@@ -24,7 +24,7 @@
 # 严格模式
 # set -euo pipefail #慎用,可能会因为部分错误(重载nginx失败)导致覆盖逻辑不触发,考虑将更新cf_ip的代码作为选项执行.
 
-version=20260629.1502
+version=20261204.1740
 
 echo "当前脚本版本: $version;"
 # ip=$(curl -sm 5 ipinfo.io | grep -Po '"ip": "\K[^"]*')
@@ -33,6 +33,18 @@ log() {
     local dt
     dt="$(date +%F-%T.%3N)"
     echo "[$HOSTNAME][$dt] $*"
+}
+# 检查 git 是否已安装且可执行,缺失时立即失败,避免被误报为网络故障.
+require_git() {
+    if ! command -v git >/dev/null 2>&1; then
+        log "[ERROR]:未检测到 git 命令，无法克隆或更新仓库。" >&2
+        log "[HINT]:请先安装 Git 后重试（Debian/Ubuntu: apt install -y git；CentOS/RHEL: yum install -y git）。" >&2
+        exit 1
+    fi
+    if ! git --version >/dev/null 2>&1; then
+        log "[ERROR]:git 命令存在但无法正常执行，请检查 Git 安装是否完整。" >&2
+        exit 1
+    fi
 }
 REPO_SOURCE='github' # gitee或github或gitlab (gitee可能对国外ip服务器用户限流或要求注册账号,优先使用github或gitlab)
 BRANCH="main"        # 或 "master"，根据实际情况调整
@@ -269,6 +281,8 @@ fi
 
 # ===从远程仓库拉取更新代码===
 if [ "$UPDATE_CODE" -eq 1 ]; then
+    require_git
+
     # 确保父目录存在
     mkdir -p "$(dirname "$SCRIPT_ROOT")"
 
@@ -331,7 +345,7 @@ if [ "$UPDATE_CODE" -eq 1 ]; then
 
         #  最终检查
         if [ "$CLONE_SUCCESS" = false ]; then
-            log "❌ 所有远程源均克隆失败，请检查网络！" >&2
+            log "❌ 所有远程源均克隆失败，请检查网络、仓库地址或分支是否存在！" >&2
             exit 1
         fi
     else
@@ -375,7 +389,7 @@ if [ "$UPDATE_CODE" -eq 1 ]; then
 
             # 最后检查是否所有源都失败了
             if [ "$UPDATE_SUCCESS" = false ]; then
-                log "❌ 错误：所有配置的远程源均无法完成更新！"
+                log "❌ 错误：所有配置的远程源均无法完成更新，请检查网络、仓库地址或分支是否存在！"
                 exit 1
             fi
 

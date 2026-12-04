@@ -4,7 +4,7 @@
 # bash <( curl -sSfL https://github.com/xuchaoxin1375/scripts/raw/main/wp/woocommerce/woo_df/sh/update_shell_config.sh)
 # 服务器版本的参考deploy_srv.sh,update_repos.sh脚本
 
-version=20260419
+version=20261204
 REPO_SOURCE='github.com'
 BRANCH="main" # 或 "master"，根据实际情况调整
 
@@ -25,6 +25,18 @@ show_help() {
         -r,--repo-source       指定代码仓库源(github.com,gitee.com)
         -h,--help       显示帮助
 EOF
+}
+# 检查 git 是否已安装且可执行,缺失时立即失败,避免被误报为网络故障.
+require_git() {
+    if ! command -v git >/dev/null 2>&1; then
+        echo "❌ 未检测到 git 命令，无法克隆或更新仓库。" >&2
+        echo "   请先安装 Git 后重试（Debian/Ubuntu: sudo apt install -y git；macOS: brew install git；Windows: winget install Git.Git）。" >&2
+        exit 1
+    fi
+    if ! git --version >/dev/null 2>&1; then
+        echo "❌ git 命令存在但无法正常执行，请检查 Git 安装是否完整。" >&2
+        exit 1
+    fi
 }
 parse_args() {
     while [[ $# -gt 0 ]]; do
@@ -59,6 +71,7 @@ parse_args() {
     done
 }
 parse_args "$@"
+require_git
 # 代码仓库来源
 REPO_URL="https://${REPO_SOURCE}.com/xuchaoxin1375/scripts.git"
 URL_GITEE="https://gitee.com/xuchaoxin1375/scripts.git"
@@ -112,7 +125,7 @@ if [ ! -d "$SCRIPT_ROOT/.git" ]; then
 
     #  最终检查
     if [ "$CLONE_SUCCESS" = false ]; then
-        echo "❌ 所有远程源均克隆失败，请检查网络！"
+        echo "❌ 所有远程源均克隆失败，请检查网络、仓库地址或分支是否存在！"
         exit 1
     fi
 else
@@ -156,7 +169,7 @@ else
 
         # 最后检查是否所有源都失败了
         if [ "$UPDATE_SUCCESS" = false ]; then
-            echo "❌ 错误：所有配置的远程源均无法完成更新！"
+            echo "❌ 错误：所有配置的远程源均无法完成更新，请检查网络、仓库地址或分支是否存在！"
             exit 1
         fi
 
