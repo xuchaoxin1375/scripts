@@ -93,3 +93,7 @@ PS/CxxuPredictor/src/obj/
 
 # 反代网关运行时路由数据，禁止入库
 routes.map.txt
+
+# AI 编码助手本地工作目录(记忆/缓存,不入库)
+.workbuddy-ai/
+.commandcode/
