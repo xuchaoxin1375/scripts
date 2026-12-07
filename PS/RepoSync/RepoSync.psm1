@@ -165,6 +165,70 @@ function Test-GitRebaseInProgress
         (Test-Path -LiteralPath (Join-Path $gitDir 'rebase-apply')))
 }
 
+function Invoke-GitCaptureUtf8
+{
+    <#
+    .SYNOPSIS
+    以 UTF-8 捕获 git 的标准输出(内部函数)。
+
+    .DESCRIPTION
+    git 在 Windows 上固定输出 UTF-8,而 PowerShell 用 [Console]::OutputEncoding 解码
+    原生命令输出(中文 Windows 默认 936),含中文的路径会变成乱码。本函数用
+    ProcessStartInfo.StandardOutputEncoding 固定按 UTF-8 读取,不依赖控制台代码页。
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [string]$WorkingDirectory = (Get-Location).ProviderPath
+    )
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $gitPath = (Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if ([string]::IsNullOrWhiteSpace($gitPath)) { $gitPath = 'git' }
+    $psi.FileName = $gitPath
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.WorkingDirectory = $WorkingDirectory
+    if ($PSVersionTable.PSVersion.Major -ge 6)
+    {
+        foreach ($arg in $Arguments) { $psi.ArgumentList.Add($arg) }
+    }
+    else
+    {
+        # 5.1 没有 ArgumentList,按 Windows 命令行规则还原参数边界
+        $quoted = foreach ($arg in $Arguments)
+        {
+            if ($arg.Length -eq 0) { '""'; continue }
+            if ($arg -notmatch '[\s"]') { $arg; continue }
+            $escaped = [regex]::Replace($arg, '(\\*)"', '$1$1\"')
+            $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+            '"' + $escaped + '"'
+        }
+        $psi.Arguments = $quoted -join ' '
+    }
+
+    $process = [System.Diagnostics.Process]::Start($psi)
+    try
+    {
+        # stderr 异步读完,避免输出填满管道导致死锁
+        $errTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $stderr = $errTask.Result
+        return [pscustomobject]@{
+            Output = $stdout
+            Error = $stderr
+            ExitCode = $process.ExitCode
+        }
+    }
+    finally
+    {
+        $process.Dispose()
+    }
+}
+
 function Update-ReposesConfiged
 {
     <#
@@ -641,8 +705,11 @@ function Update-ReposesConfiged
                 else
                 {
                     # pull --rebase 遇到已跟踪文件的未提交改动必然失败(退出码 128),与网络无关:
-                    # 先检测并单独处理,避免误报为镜像故障或私有仓库问题,也不做无用的直连重试
-                    $dirtyLines = @(& git status --porcelain --untracked-files=no 2>$null |
+                    # 先检测并单独处理,避免误报为镜像故障或私有仓库问题,也不做无用的直连重试。
+                    # 状态输出含中文路径,必须按 UTF-8 读取;直接 & git 会按控制台代码页
+                    # (中文 Windows 默认 936)解码而显示乱码。
+                    $statusResult = Invoke-GitCaptureUtf8 -Arguments @('-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=no')
+                    $dirtyLines = @($statusResult.Output -split "`r?`n" |
                         Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
                     if ($dirtyLines.Count -gt 0)
                     {
