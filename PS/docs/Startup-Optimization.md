@@ -2,16 +2,16 @@
 
 > 适用：`PS/` 模块集（`$env:PSModulePath` 引用 `C:/repos/scripts/PS`，`$profile` 里只有 `init`）。
 > 测量环境：Windows Server 级虚拟机，pwsh 7.5。个人电脑数值不同，但瓶颈排序一致。
-> 本文件按轮次追加历史实测；**现行默认值与性能以 §1 基线表和最后一轮实测为准**（最近更新 2026-11-22）。旧轮次中的“默认关/冷启动约 400ms”等结论只代表当时状态。2026-11-13 起 core 变量加载拆为独立步骤 `Update-PwshVars`；旧轮次中 `Set-PsPrompt` 的计时包含变量加载，新口径见 §38。2026-11-22 补旧提交对照与 conda hook 停用，见 §40。
+> 本文件按轮次追加历史实测；**现行默认值与性能以 §1 基线表和最后一轮实测为准**（最近更新 2026-12-10）。旧轮次中的“默认关/冷启动约 400ms”等结论只代表当时状态。2026-11-13 起 core 变量加载拆为独立步骤 `Update-PwshVars`；旧轮次中 `Set-PsPrompt` 的计时包含变量加载，新口径见 §38。2026-11-22 补旧提交对照与 conda hook 停用，见 §40；2026-12-10 记录 `conda init` 覆盖缓存块的复现与恢复，见 §41。
 
 ## 1. 基线数据
 
 | 场景 | 耗时 | 说明 |
 |---|---|---|
 | `pwsh -NoProfile -c exit` | ~208ms | 裸启动，优化天花板 |
-| conda hook（`profile.ps1`） | ~450~700ms（原始 hook） | 每个 shell 都 fork 一次 conda.exe，**是第一大户，比 init 还贵**；缓存方案约 59ms（见 §8）；2026-11-22 本机改为停用 |
+| conda hook（`profile.ps1`） | ~450~700ms（原始 hook） | 每个 shell 都 fork 一次 conda.exe，**是第一大户，比 init 还贵**；缓存方案约 59ms（见 §8）；2026-11-22 停用、2026-12-10 恢复缓存方案（见 §41） |
 | `init`（分步任务表） | +460~770ms | 沙盒多次测量区间 |
-| 真实全 profile（conda + init） | ~800~1300ms | 沙盒 1279ms，真机约 800~950ms；2026-11-22 本机停用 conda 后为 ~818ms（见 §40） |
+| 真实全 profile（conda + init） | ~800~1300ms | 沙盒 1279ms，真机约 800~950ms；2026-11-22 本机停用 conda 后为 ~818ms（见 §40）；2026-12-10 本机恢复缓存后约 1.00s，原始 hook 对照约 1.55s（见 §41，换机只看相对差值） |
 | `prompt` 每次回车 | ~100ms | 主要是 `Get-MemoryUseSummary` 的 CIM 查询（~100ms/次，由 5s 节流摊薄） |
 | 首屏 OnIdle 单发（predictor + zoxide，命令表缓存热） | ~30ms | 手势桩另计（毫秒级）；缓存缺失时 predictor 建表 +0.1~0.4s，24h 最多一次（§26；2026-11-07 本机实测） |
 | `Get-Module -ListAvailable Terminal-Icons` | ~78ms | 每次全盘扫描 PSModulePath，不可放热路径 |
@@ -1027,6 +1027,7 @@ WindowsTerminal.exe
 - 处置（2026-11-22，本机 profile）：停用 conda 自动集成，保留 `#region conda initialize`
   与注释掉的三行，并写明恢复方式；`conda` 命令仍作为 Application 可用，`CONDA_SHLVL`/
   `CONDA_DEFAULT_ENV` 为空，`conda` 函数不存在。重新运行 `conda init powershell` 会恢复该块。
+  （2026-12-10 已恢复自动集成并改用缓存块，见 §41。）
 - 停用后复测（HEAD，`Test-StartupPerformance -Repeat 3 -Report`，中位数）：
 
   | 指标 | 停用前 | 停用后 |
@@ -1054,6 +1055,33 @@ WindowsTerminal.exe
 - 边界：旧提交对照使用当前 profile 与当前外部模块；如果截图时 conda 已停用或已缓存，
   当时的绝对启动会再低约 0.5s，但仓库代码本身的差值仍是约 20–60ms。上述数值为单机、热缓存、
   三次采样中位数，受负载与杀软影响；不要用截图里的单行数字直接比较版本。
+
+## 41. 第三十四轮：`conda init` 覆盖缓存块的复现与恢复（2026-12-10）
+
+- 现场：本机 `profile.ps1` 于 2026-12-10 16:41 被 `conda init powershell` 重写回原始块
+  （每 shell 执行 `conda.exe shell.powershell hook | Invoke-Expression`）；`~/.conda_hook_cache.ps1`
+  仍在，内容与当前 hook 输出一致（仅多一个空行），但已无任何位置引用。完整 profile 启动回到约 1.55s。
+- 测量（本机、热缓存、新进程、三次中位数；与历史轮次不是同一台机器的绝对值）：
+
+  | 场景 | 耗时 |
+  | --- | ---: |
+  | 裸启动 `pwsh -NoProfile -c exit` | ~190ms |
+  | 原始 hook 单次 fork | 453–486ms |
+  | 当前完整 profile（原始 hook + init） | ~1553ms |
+  | 缓存块 + init（等效恢复后） | ~974ms |
+  | 仅 init（无 conda 自动集成） | ~951ms |
+
+  恢复缓存后复测完整 profile 为 958–1043ms；`conda activate base` / `conda deactivate` 正常，
+  后续启动未重建缓存（mtime 不变）。
+- 处置：`profile.ps1` 的 `#region conda initialize` 块改为缓存方案。缓存不存在或 `conda.exe`
+  mtime 变新时，先写 `*.tmp` 再替换 `~/.conda_hook_cache.ps1`；平时只点源缓存；重建或加载失败
+  仅 `Write-Verbose`，不阻断后续 `init`。保留 region 标记与 `conda init` 注释，便于识别。
+  改动前备份为 `profile.ps1.bak.<时间戳>`。
+- 复发条件与盲区：`conda init powershell` 会再次覆盖该块，必须重贴；`doctor` 的
+  `conda 缓存` 检查只判断缓存文件是否存在，profile 已被覆盖时仍会报 OK。缓存失效判据仍只有
+  `conda.exe` mtime，不校验 conda 根路径；切换安装根时需删除缓存或制造一次 mtime 变化。
+- 复测入口：`Measure-Command { pwsh -NoLogo -Command exit }`（完整 profile）；
+  `Test-StartupPerformance` 看 `Profile other`；`conda activate base` 验证钩子可用。
 
 ## 变量组缓存与预设变量启动开销
 

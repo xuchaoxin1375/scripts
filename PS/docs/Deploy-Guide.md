@@ -126,7 +126,7 @@ Get-Module -ListAvailable Test   # 能列出来即成功
 Add-CxxuPsModuleToProfile  # 往 $profile（CurrentUserCurrentHost）写推荐块；或手抄 Config/core_ps_profile.ps1
 ```
 
-conda 用户：跑 `conda init powershell` 后**重贴缓存块**（它会覆盖，贴法见 `Feature-Guide.md §5`）；
+conda 用户：跑 `conda init powershell` 后**重贴缓存块**（它会覆盖，贴法见 `Feature-Guide.md §5`；本机 2026-12-10 已恢复缓存方案，复现记录见 `Startup-Optimization.md §41`）；
 profile 里只保留 `init`；`argc` 由 Init 接管（部署见 [Argc-Completions-Deploy](Argc-Completions-Deploy.md)），`PSCompletions`/`fnm`/`scoop-search` 已迁到组件清单（默认关，装好后用 `Enable-CxxuComponent <Id> -Persist` 启用）。`git-completion` 不需要 profile 配置：装好模块后由 `init` 自动挂载（首次补全才导入）；`carapace` 由 `init` 按 `PsCarapace` 配置注册外部 CLI 参数位 Tab 懒加载桩，默认关闭，需要时按「可选：carapace」启用。
 
 ## 5. 补全栈与第三方 PS 模块
@@ -405,8 +405,8 @@ Test-PromptDelay     # prompt 延迟
 ```
 
 conda 缓存（`~/.conda_hook_cache.ps1`，仅启用 conda 集成时；原始 hook 每次约 530ms）与
-zoxide 缓存（`~/.zoxide_init_cache.ps1`）都是“二进制更新才重建”，平时零开销；本机 2026-11-22
-起已停用 conda 自动集成。新开终端等一拍，`Ctrl+R` / `z` 应可用
+zoxide 缓存（`~/.zoxide_init_cache.ps1`）都是“二进制更新才重建”，平时零开销；本机 2026-12-10
+起恢复 conda 缓存方案（2026-11-22 曾停用）。新开终端等一拍，`Ctrl+R` / `z` 应可用
 （`Register-PsUxLazyLoad -Now` 可强制立即装；开关 `$env:PsFzf`/`$env:PsZoxide`）。
 
 补全验收：新开终端后，ListView 输入 `get-child` 应出现 `[CxxuCommand]` 的 `Get-ChildItem`；输入 `get-chi` 后按 Tab 应包含 `Get-ChildItem`。`CxxuTab` 默认启用，首次裸命令名 Tab 才加载模块和命令表；首次与后续耗时见 [Startup-Optimization](Startup-Optimization.md) 的当前实测。函数附加摘要默认关闭，原生参数语法仍显示；需要验收摘要时，先设置 `$env:PsTabSynopsis='True'`，再补全带注释帮助的已加载函数（如 `Get-EnvVar`），菜单下方应显示 `.SYNOPSIS` 首段与参数语法，验收后设置 `$env:PsTabSynopsis='False'` 恢复默认。5.1 同样按 `get-chi<Tab>` 验收。不达预期按 [Feature-Guide](Feature-Guide.md) 的「Tab 补全自查」定位。
