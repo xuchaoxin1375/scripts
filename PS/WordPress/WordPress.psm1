@@ -1298,7 +1298,7 @@ $ArchiveSuffix=".$(Get-Date -Format yyMMdd-hh)"
 
             [alias('FormalDomain', 'NewDomain')]$Domain = @"           
 
-   DeporteAlegria.com  
+   shop24.example.com
 
 "@,
             [alias("LocalDomain", "OldDomain", "Template")]$TemplateDomain = "    ".trim(),

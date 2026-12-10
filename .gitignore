@@ -97,3 +97,17 @@ routes.map.txt
 # AI 编码助手本地工作目录(记忆/缓存,不入库)
 .workbuddy-ai/
 .commandcode/
+
+# 抓取/渲染证据：本地保留，不入库
+python/scrapling/boatid-source.html
+python/scrapling/boatid-source.html.meta.json
+python/scrapling/*.scrapling_cli.blocked.html
+
+# 真实站点/账号配置：仓库只保留模板
+**/cf_config.json
+**/server_config.json
+**/spaceship_config.json
+**/google_account.json
+**/bt_config.json
+!**/deploy_configs_templates/**
+!**/examples/**

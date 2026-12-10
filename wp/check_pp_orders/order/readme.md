@@ -37,7 +37,8 @@
 
 - **访问 Token（访问鉴权）**
   - 文件：`/order/config.php`
-  - 变量：`$access_token`
+  - 变量：`$access_token`，默认从环境变量 `ORDERS3_ACCESS_TOKEN` 读取
+  - 未配置时：`config.php` 返回 HTTP 500 并拒绝继续加载
   - 校验逻辑：`/order/auth.php` 中 `orders3_require_token()`
   - 访问方式：所有入口请求都需要携带 `?token=...`
 

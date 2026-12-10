@@ -1,7 +1,12 @@
 <?php
 
 $APP_VERSION = $APP_VERSION ?? 'v2.5.20260306';
-$access_token = $access_token ?? 'cxxu';
+// 访问令牌从环境变量读取；未配置时直接拒绝，避免弱默认值。
+$access_token = $access_token ?? getenv('ORDERS3_ACCESS_TOKEN');
+if (!is_string($access_token) || $access_token === '') {
+    http_response_code(500);
+    die('ORDERS3_ACCESS_TOKEN is not configured');
+}
 
 $CSV_HEADER_CANDIDATES = $CSV_HEADER_CANDIDATES ?? [
     'domain' => ['域名', '网站', '站点', 'domain', 'site'],

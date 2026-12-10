@@ -6,7 +6,7 @@ Copyright (C) 2025 cxxu1375. All Rights Reserved.
 尤其是遇到问题,可以参考文档中的说明
 """
 
-__author__ = "cxxu1375 <827797013@qq.com>"
+__author__ = "cxxu1375 <cxxu@example.com>"
 __status__ = "production"
 # The following module attributes are no longer updated.
 __version__ = "1.1"

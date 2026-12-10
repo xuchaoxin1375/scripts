@@ -25,3 +25,11 @@
 - 暂存审查：提交前复核 `git diff --cached --stat`；数据转储、个人临时输出与密钥类内容不得入库。
 - 隐私扫描：对暂存内容检查口令、密钥、Token、私钥块、真实服务器 IP 与域名映射、客户数据等不宜公开的内容；命中即停止并报告用户，不得提交。参考：`git diff --cached | grep -nEi 'password|passwd|secret|token|api[_-]?key|BEGIN [A-Z ]*PRIVATE KEY'`；数据类文件超 100KB 须有正当理由。
 - 提交信息编码：含中文的提交信息禁止以 `git commit -m` 经 `powershell` 5.1 传递；一律先写 UTF-8 信息文件，再由 `pwsh` 7 执行 `git commit -F <信息文件>`（`--amend` 同理）；提交后必须复验 `git log` 中文可读，乱码即停并报告，不得推送。
+
+## 隐私与真实数据
+
+- 示例统一使用 `example.com`、`example.org`、`*.invalid` 或文档保留地址（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）；真实站点域名、客户域名、源站 IP、账号和邮箱不写入代码、文档、测试数据与 README。
+- 部署配置只提交模板；真实 `cf_config.json`、`server_config.json`、`spaceship_config.json`、`google_account.json`、`bt_config.json` 放本地未跟踪目录或密码管理器，`.gitignore` 已按文件名兜底。
+- 抓取快照、渲染后 HTML、商品/订单导出、客户数据按 `repo-gov` 的证据外置原则放仓库外，仓库只保留合成 fixture。
+- 提交前扫描暂存内容：`git diff --cached | rg -nEi 'BEGIN [A-Z ]*PRIVATE KEY|password|passwd|secret|token|api[_-]?key|ghp_|sk-|AKIA'`；再用 `git diff --cached --name-only` 复核含 `domain`、`site`、`route`、`host` 的数据文件。
+- 发现真实凭据先轮换或确认失效，再清理工作树与历史；历史清理用 `git filter-repo` 并强推，操作前做 bundle 备份，且先与用户确认。
