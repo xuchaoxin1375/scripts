@@ -41,6 +41,8 @@ Test-PromptDelay                              # prompt 延迟（默认测 10 次
   缓存段。引擎的 profile 总计包含这些内容，因此通常更大；例如 init 506ms 对应 profile
   701ms 时，约 195ms 来自 conda 钩子、Init module load 与 profile 其他语句。两个数字不能
   相加，也不表示 `init` 重复执行；分段对照用 `Test-StartupPerformance`。
+- 交互终端里 `init` 结束会追加一行 `init done in <n>ms`（`total` 口径：prep + steps + other，
+  不含 `-Timing` 报告输出；重定向/CI 静默；`-Timing` 或 `CXXU_INIT_REPORT=1` 已有分项，不重复）。
 
 `init -Timing` 沙盒实测（顺序大致即耗时顺序；`Json` 拆分 + conf 缓存后复测；当前 macOS 口径见 §30）：
 

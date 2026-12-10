@@ -367,6 +367,11 @@ function init
         $prepText = ($prepDetail.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ' + '
         Write-Host ("Init prep: {0} ms ({1})" -f $prepMs, $prepText) -ForegroundColor Cyan
     }
+    # 交互终端给一行总耗时；重定向/CI 静默。-Timing 或 CXXU_INIT_REPORT=1 已有分项报告，不重复。
+    if ($consoleInteractive -and (-not $needTiming) -and ($env:CXXU_INIT_REPORT -ne '1'))
+    {
+        Write-Host ("init done in {0}ms" -f $totalMs) -ForegroundColor DarkGray
+    }
     # 清理竞争关系变量
     # $env:PsInit = $null
     # Remove-Variable $env:PsInit

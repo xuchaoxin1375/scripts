@@ -121,6 +121,8 @@ Test-StartupPerformance -Simple   # 只测一次新 pwsh 启动（带 profile）
   （`pwsh -noe -c p`）会让外层 profile 先 `init` 一次，再由 `p` 开的子进程 `init` 一次，
   终端里就会出现两行 `initing...`；启动器只写 `pwsh`。
 - 只保留 `$profile` 这一条路径即可；WT 不需要额外启动参数。
+- 交互终端里 `init` 完成后会打印一行 `init done in <n>ms`（总耗时；重定向/CI 静默；
+  `init -Timing` 或 `CXXU_INIT_REPORT=1` 已有分项报告，不重复）。
 - 本机 conda 自动集成 2026-11-22 停用，2026-12-10 恢复为缓存方案：原始 hook 每次启动
   fork `conda.exe`，本机实测约 0.5s；缓存命中只点源 `~/.conda_hook_cache.ps1`。
   2026-12-10 复测完整 profile 约 1.55s（原始 hook）→ 约 1.00s（缓存），`conda activate` 正常。
@@ -213,8 +215,9 @@ Get-CxxuComponent | Select-Object Id, Enabled, TierAllowed, Effective
 - **看不到 `Loading personal and system profiles took ...ms`**：正常。引擎只在四个
   profile 合计 >500ms（硬编码）才打印，不到就静默。
 - **`Environment Loading time` 与 `Loading personal and system profiles took` 数值不同**：
-  正常启动默认不再打印 `Environment Loading time`；需要时运行 `init -Timing`，或直接看
-  `Test-StartupPerformance`。前者是 `init` 函数内部耗时（`total` = prep + steps + other），
+  正常启动默认不再打印 `Environment Loading time`，交互终端只显示 `init done in <n>ms`
+  总耗时；需要分项时运行 `init -Timing`，或直接看 `Test-StartupPerformance`。
+  前者是 `init` 函数内部耗时（`total` = prep + steps + other），
   后者是 pwsh 引擎统计的 profile 总耗时，还包含 profile 文件本身、`Init module load` 与进程退出。
   两者不是同一口径，后者通常更大；分段对照用 `Test-StartupPerformance`，口径说明见
   [Startup-Optimization](Startup-Optimization.md) 的「计时口径」、§39 与 §40。
