@@ -2684,9 +2684,24 @@ def cmd_list_domains(client: APIClient, args: argparse.Namespace, auth: dict[str
     # 3) 当前账号
     take = 0 if args.all else args.take
     result = client.list_domains(take=take, skip=args.skip, order_by=args.order_by)
+    raw_items = result.get("items", [])
+    account_total = result.get("accountTotal")
+    filter_active = status != "all" or bool(lifecycle_tokens) or exclude_expired
+    if (
+        filter_active
+        and not args.all
+        and isinstance(account_total, int)
+        and account_total > len(raw_items)
+    ):
+        LOG.warning(
+            "账号 %s 共 %d 个域名,本次只取回 %d 个;过滤结果可能不完整,请加 --all 查询全部",
+            client.account or "-",
+            account_total,
+            len(raw_items),
+        )
 
     items = filter_domains_by_status(
-        result.get("items", []),
+        raw_items,
         status=status,
         exclude_expired=exclude_expired,
         reasons=reasons,
@@ -2923,6 +2938,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  # 只看 RAA 验证失败的域名(子串匹配,raa 也能命中 raaVerification)\n"
             "  spaceship_api.py list-domains --all-accounts --suspension-reason raaVerification \\\n"
             "      --export-csv raa.csv --csv-fields account,name,suspensions,expirationDate\n\n"
+            "  # 单账号按原因过滤:必须加 --all(否则只查前 12 条)\n"
+            "  spaceship_api.py -a ACCOUNT list-domains --suspension-reason abuse --all --names-only\n\n"
             "  # 同上但要完整详情(含 nameservers/verificationStatus 等)\n"
             "  spaceship_api.py list-domains --all-accounts --suspension-reason raaVerification \\\n"
             "      --output raa.json\n\n"
@@ -2935,11 +2952,17 @@ def build_parser() -> argparse.ArgumentParser:
             "  spaceship_api.py list-domains --all --status normal --exclude-expired --export-csv normal.csv\n"
         ),
     )
-    p.add_argument("--take", type=int, default=12, help="返回条数(0=全部,配合 --all)")
+    p.add_argument(
+        "--take", type=int, default=12,
+        help="返回条数(默认 12;0=全部,单账号过滤或导出全部时配合 --all)",
+    )
     p.add_argument("--skip", type=int, default=0, help="跳过条数")
     p.add_argument("--order-by", type=str, default="expirationDate", help="排序字段")
     p.add_argument("--names-only", action="store_true", help="只输出域名,每行一个")
-    p.add_argument("--all", action="store_true", help="获取账号下全部域名")
+    p.add_argument(
+        "--all", action="store_true",
+        help="获取账号下全部域名;单账号过滤/导出前建议加上(--all-accounts 自动全量)",
+    )
     p.add_argument("--all-accounts", action="store_true", help="查询配置中所有账号")
     p.add_argument(
         "--from-all-accounts", type=str, default=None, nargs="?", const="",
@@ -2965,7 +2988,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="REASON",
         help="按停用原因过滤(可重复或逗号分隔;子串匹配、不区分大小写),"
-        "如 raaVerification、abuse、suspendCourt;指定后自动只查 suspended",
+        "如 raaVerification、abuse、suspendCourt;指定后自动只查 suspended;"
+        "单账号需同时加 --all(否则只查前 12 条)",
     )
     p.add_argument("--exclude-expired", action="store_true", help="额外剔除已过期域名")
     p.add_argument(

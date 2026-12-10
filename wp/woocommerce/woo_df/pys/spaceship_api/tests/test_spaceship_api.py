@@ -738,6 +738,42 @@ class TestCliContract(unittest.TestCase):
         self.assertEqual(code, ss.EXIT_OK)
         self.assertEqual(out.strip(), "")
 
+    def test_single_account_filter_without_all_warns_truncated(self):
+        """单账号过滤未加 --all 时,只取回默认 12 条,应提示结果可能不完整。"""
+        items = [{"name": f"d{i}.com"} for i in range(12)]
+        items[0] = {"name": "abuse.com", "suspensions": [{"reasonCode": "abuse"}]}
+        router = lambda m, u, k: _ok({"items": items, "total": 593})
+        code, out, err = self._run(
+            ["list-domains", "--suspension-reason", "abuse", "--names-only"], router
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertEqual(out.strip(), "abuse.com")
+        self.assertIn("可能不完整", err)
+        self.assertIn("593", err)
+        self.assertIn("--all", err)
+
+    def test_single_account_filter_with_all_does_not_warn(self):
+        """加 --all 拉全量后,不应出现截断警告。"""
+        items = [{"name": f"d{i}.com"} for i in range(12)]
+        items[0] = {"name": "abuse.com", "suspensions": [{"reasonCode": "abuse"}]}
+        router = lambda m, u, k: _ok({"items": items, "total": 12})
+        code, out, err = self._run(
+            ["list-domains", "--suspension-reason", "abuse", "--all", "--names-only"],
+            router,
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertEqual(out.strip(), "abuse.com")
+        self.assertNotIn("可能不完整", err)
+
+    def test_single_account_unfiltered_does_not_warn(self):
+        """未加过滤时,默认 12 条是预期行为,不应提示截断。"""
+        items = [{"name": f"d{i}.com"} for i in range(12)]
+        router = lambda m, u, k: _ok({"items": items, "total": 593})
+        code, out, err = self._run(["list-domains", "--names-only"], router)
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertEqual(len(out.strip().splitlines()), 12)
+        self.assertNotIn("可能不完整", err)
+
     def test_lifecycle_filter_cli(self):
         items = [
             {"name": "reg.com", "lifecycleStatus": "registered"},

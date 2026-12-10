@@ -232,6 +232,9 @@ python spaceship_api.py list-domains --all-accounts --lifecycle redemption --nam
 python spaceship_api.py list-domains --all-accounts --status suspended \
     --export-csv suspended.csv --csv-fields account,name,suspensions,expirationDate
 
+# 只查单个账号:必须加 --all(原因过滤在本地进行,默认只取前 12 条)
+python spaceship_api.py -a ACCOUNT list-domains --suspension-reason abuse --all --names-only
+
 # 只看 RAA 验证失败
 python spaceship_api.py list-domains --all-accounts --suspension-reason raaVerification \
     --export-csv raa.csv
@@ -258,7 +261,7 @@ python spaceship_api.py list-domains --list-suspended-domains all raa.json --bri
 
 > 性能提示:Spaceship 没有「按原因查域名」的服务端接口,所以 `--all-accounts` 会先把
 > 每个账号的域名列表拉全再本地过滤(22 个账号约 1~2 分钟,受 300 次/5 分钟限流保护)。
-> 只想看某个账号时用 `-a 账号名` 会快很多。
+> 只想看某个账号时用 `-a 账号名` 并加 `--all` 会快很多(单账号也必须加 `--all`,否则只过滤默认前 12 条)。
 
 #### 检查账号本身的健康状态(封禁 / 限流 / 停用)
 
@@ -347,7 +350,8 @@ python spaceship_api.py save-contact --first-name 张 --last-name 三 --email zh
 - **`unreachable`**:本机网络/代理问题。脚本对连接失败会自动重试 3 次,仍失败时优先检查代理
   (`HTTP_PROXY`/`HTTPS_PROXY`)与 DNS,而不是怀疑域名不存在。
 - **`429`**:超出速率限制(域名列表 300 次/5 分钟/账号),脚本会按 `Retry-After` 自动退避重试。
-- **导出为空**:`--take` 是「过滤前」的数量,导出全部请用 `--all`;`--status normal` 只看
+- **过滤结果为空或不完整**:`--take` 是「过滤前」的数量(默认 12),单账号按状态/原因/生命周期过滤
+  或导出全部时请加 `--all`;`--all-accounts` 会自动拉全量。`--status normal` 只看
   `suspensions`,要连过期一起排除再加 `--exclude-expired`。
 - 配置文件缺失/JSON 语法错误会直接给出路径与解析错误(退出码 2),不再抛裸 traceback。
 
@@ -527,11 +531,14 @@ python spaceship_api.py list-domains --all --status normal --export-csv normal.c
 其中 `problems` 是**不可用原因**（`suspended` / `expired`，可用则为空），多标签用 `;` 连接，例如 `suspended;expired`。
 过期状态不写在这里——看 `expirationDate` 与 `lifecycleStatus` 两列。
 
-注意：`--take` 为过滤前获取数量，要导出全部正常域名请使用 `--all`。
+注意：`--take` 为过滤前获取数量（默认 12），要过滤或导出全部域名请使用 `--all`；单账号按状态/原因/生命周期过滤同理。
 
 ### 按停用原因过滤（`--suspension-reason`）
 
 ```bash
+# 单个账号：必须加 --all（原因过滤在本地进行，默认只取前 12 条）
+python spaceship_api.py -a ACCOUNT list-domains --suspension-reason abuse --all --names-only
+
 # 单个原因（子串匹配，raa → raaVerification）
 python spaceship_api.py list-domains --all-accounts --suspension-reason raaVerification --export-csv raa.csv
 
@@ -546,6 +553,7 @@ python spaceship_api.py list-domains --all-accounts --suspension-reason abuse \
 ```
 
 - 指定 `--suspension-reason` 后**自动等价于 `--status suspended`**，不必重复写。
+- **单账号必须加 `--all`**：原因过滤在本地进行，单账号默认只取 `--take`（12）条；不加 `--all` 可能静默返回空或不完整结果。`--all-accounts` 会自动拉全量，无需再写 `--all`。
 - 匹配规则：不区分大小写、**子串匹配**（`raa` 命中 `raaVerification`）。
 - CSV 的 `suspensions` 列会是 `abuse;raaVerification` 这种分号拼接形式，多原因一目了然。
 - 无命中时输出空结果并以退出码 0 结束（不是错误）。
