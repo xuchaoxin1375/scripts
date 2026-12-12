@@ -6,7 +6,8 @@
 - 模块面向 PowerShell 7 编写（`CxxuPredictor` 需 7.5+，7.6 可直接用），部署脚本同时支持 Windows PowerShell 5.1 与 PowerShell 7，允许先部署模块再安装 PowerShell 7。
 - 默认不安装 PowerShell 7；需要时显式加 `-InstallPwsh7`。
 - 默认下载前缀为 `https://gh-proxy.org`，用于 git 克隆、raw 脚本与离线包；可用 `-GithubMirror` 或 `$env:PsGithubMirror` 替换。克隆失败会自动回退离线包。
-- 部署完成后需重开终端并执行 `init`；Windows PowerShell 5.1 的可用功能与限制见 [Feature-Guide.md](../docs/Feature-Guide.md) 的 5.1 兼容章节。
+- 目标目录已存在时默认尝试更新：git 部署 `fetch` 后 `reset --hard` 对齐远端；离线包部署先备份旧目录再重新下载最新包。保留本地改动用 `-SafeUpdate`，重装用 `-Force`。
+- 部署或更新完成后需重开终端并执行 `init`；若包含 dll 变更，按脚本提示运行 `Deploy-CompletionStack` 或 `Update-ReposesConfiged` 同步活件。Windows PowerShell 5.1 的可用功能与限制见 [Feature-Guide.md](../docs/Feature-Guide.md) 的 5.1 兼容章节。
 - 查看功能依赖与安装状态：运行 `Get-CxxuDependencyReport`，只读、默认零网络；完整清单与安装建议见 [Feature-Dependencies.md](../docs/Feature-Dependencies.md)。
 - 本文示例统一使用两个变量：`$mirror`（下载镜像）与 `$deployScript`（部署脚本副本），两者都在「准备部署脚本」中赋值；新开终端窗口后需重新执行该节。
 
@@ -45,13 +46,15 @@ irm "$mirror/https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/
 | 目标 | 命令 | 行为 |
 |---|---|---|
 | 新机器首次部署 | `& $deployScript` | 有 git 时镜像克隆；无 git 时可选安装 Git 或直接下载压缩包；克隆失败回退离线包 |
-| 只有 Windows PowerShell 5.1，且不装 git | `& $deployScript -Light` | 无 git 不提示安装，改走离线包；不安装 PowerShell 7 |
-| 需要 PowerShell 7 | `& $deployScript -InstallPwsh7` | 部署完成后安装便携版；已有 `pwsh` 时跳过 |
-| 已下载仓库 zip 或网络不稳定 | `& $deployScript -Mode Default -PackagePath <zip>` | 优先使用本地 zip，不依赖 git |
+| 已部署更新（默认） | `& $deployScript` | git 部署 fetch 后 `reset --hard` 对齐远端，会丢弃已跟踪改动与本地提交；离线包部署备份旧目录后重新下载最新包 |
+| 已部署更新（保留本地改动） | `& $deployScript -SafeUpdate` | git 部署只快进；有未提交改动且落后时跳过并保留改动，无法快进时报告原因 |
+| 只有 Windows PowerShell 5.1，且不装 git | `& $deployScript -Light` | 无 git 不提示安装，改走离线包；不安装 PowerShell 7；重复执行会按默认更新 |
+| 需要 PowerShell 7 | `& $deployScript -InstallPwsh7` | 部署或更新完成后安装便携版；已有 `pwsh` 时跳过 |
+| 已下载仓库 zip 或网络不稳定 | `& $deployScript -Mode Default -PackagePath <zip>` | 首次部署优先使用本地 zip；已有 git 部署仍走 git 更新，需按包重装时加 `-Force` |
 | 部署到其他目录 | `& $deployScript -RepoPath <目录>` | 仓库解压或克隆到指定目录，模块根默认为 `<目录>\PS` |
-| 默认目录已存在，需要重新部署 | `& $deployScript -Force` | 旧目录重命名为 `<名称>.bak.<时间戳>` 后重新部署 |
-| 更新已有部署 | `Update-ReposesConfiged` | 拉取代码并按需同步 dll 活件，见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的更新章节 |
-| 修改部署脚本本身 | `& $deployScript -Dev` | 使用仓库内的本地脚本，不拉远端 |
+| 已部署，需要重新部署 | `& $deployScript -Force` | 旧目录重命名为 `<名称>.bak.<时间戳>` 后重新部署，不是增量更新 |
+| 批量更新且同步 dll 活件 | `Update-ReposesConfiged` | 拉取代码并按需同步 dll 活件，见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的更新章节 |
+| 修改部署脚本本身 | `& $deployScript -Dev` | 使用仓库内的本地脚本，不拉远端；已有目录时跳过自动更新 |
 | 验证部署流程 | `& $deployScript -Sandbox` | 在下载目录下建沙箱目录，不写环境变量与 profile |
 
 ## 按需修改参数
@@ -69,7 +72,9 @@ $deployParams = @{
     # 使用已下载的 zip，完全离线
     # Mode         = 'Default'
     # PackagePath  = 'D:\downloads\scripts-main.zip'
-    # 目标目录已存在时先备份再重新部署
+    # 已部署更新时保留本地改动（不 reset --hard）
+    # SafeUpdate   = $true
+    # 已部署时先备份旧目录再重新部署
     # Force        = $true
     # 替换下载镜像
     # GithubMirror = 'https://gh-proxy.org'
@@ -94,18 +99,20 @@ $deployParams = @{
 | `-RepoPath` | `$env:SystemDrive\repos\scripts` | 仓库解压或克隆的目标目录 |
 | `-NewPsPath` | `<RepoPath>\PS` | 写入 `PSModulePath` 的模块根目录 |
 | `-Light` | 关 | 无 git 时不提示安装，改走离线包；不安装 PowerShell 7；写 5.1 专属 profile |
-| `-InstallPwsh7` | 关 | 部署完成后安装 PowerShell 7 便携版；已有 `pwsh` 时跳过 |
-| `-Force` | 关 | 目标目录已存在时，先重命名为 `<名称>.bak.<时间戳>` 再部署 |
+| `-InstallPwsh7` | 关 | 部署或更新完成后安装 PowerShell 7 便携版；已有 `pwsh` 时跳过 |
+| `-SafeUpdate` | 关 | 已部署 git 仓库时只快进：不 `reset --hard`，保留本地改动与本地提交；有未提交改动且落后时跳过。与 `-Force` 互斥 |
+| `-Force` | 关 | 目标目录已存在时，先重命名为 `<名称>.bak.<时间戳>` 再重新部署；不是增量更新 |
 | `-Dev` | 关 | 使用仓库内的本地脚本，不拉远端；`-DevRoot` 可指定仓库根 |
 | `-Sandbox` | 关 | 沙箱部署：下载目录下独立目录；不写环境变量与 profile，不装 git 与 PowerShell 7 |
 | `-KeepSandbox` | 关 | 保留沙箱目录；失败时总是保留 |
 
 - 运行时脚本还会定义同名函数 `Deploy-CxxuPsModules`，参数与上表基本一致；日常部署用脚本参数即可，不需要先加载函数。
-- 需要先加载再反复调整时，可用点源执行（会先按默认参数部署一次，默认目录已存在时会提前返回）：
+- 已有 git 部署时默认走 git 更新，`-Mode`/`-PackagePath` 不参与；要按包重装时用 `-Force`（可同时指定 `-PackagePath`）。
+- 需要先加载再反复调整时，可用点源执行；注意脚本尾部会按默认参数真实执行一次，已有默认目录时现在会走更新（git 部署默认 `reset --hard`）。不想动真实仓库时改用 `-Sandbox` 或在独立目录测试：
 
 ```powershell
-. $deployScript
-Deploy-CxxuPsModules -RepoPath 'D:\repos\scripts' -Mode Default -PackagePath 'D:\downloads\scripts-main.zip' -Verbose
+. $deployScript -SafeUpdate
+Deploy-CxxuPsModules -RepoPath 'D:\repos\scripts' -SafeUpdate -Verbose
 ```
 
 ### 典型参数组合
@@ -113,7 +120,8 @@ Deploy-CxxuPsModules -RepoPath 'D:\repos\scripts' -Mode Default -PackagePath 'D:
 在仓库内调试时，也可把 `$deployScript` 换成 `C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1`。
 
 - 5.1 最小部署：`& $deployScript -Light`
-- 标准部署（有 git）：`& $deployScript`
+- 标准部署（有 git）：`& $deployScript`（首次安装；已部署时默认更新）
+- 已部署更新并保留本地改动：`& $deployScript -SafeUpdate`
 - 标准部署并安装 PowerShell 7：`& $deployScript -InstallPwsh7`
 - 重新部署默认目录：`& $deployScript -Force`
 - 完全离线（已下载 zip）：`& $deployScript -Mode Default -PackagePath D:\downloads\scripts-main.zip`
@@ -130,6 +138,7 @@ Deploy-CxxuPsModules -RepoPath 'D:\repos\scripts' -Mode Default -PackagePath 'D:
 ```
 
 - 无 git 时不提示安装，改为下载离线包；包源按镜像、codeload、gitcode 顺序静默重试，不弹窗选源。
+- 再次执行时检测到旧目录没有 `.git`，会先备份为 `.bak.<时间戳>`，再重新下载最新离线包。
 - 不安装 PowerShell 7；需要时另加 `-InstallPwsh7`。
 - 追加用户级 `PSModulePath`，不覆盖原有取值。
 - 写入 Windows PowerShell 5.1 专属 profile；重开 `powershell.exe` 后自动执行 `init`。
@@ -143,7 +152,7 @@ Deploy-CxxuPsModules -RepoPath 'D:\repos\scripts' -Mode Default -PackagePath 'D:
 
 - 加 `-Dev` 后，一键脚本使用仓库内的本地文件，不下载远端版本；仓库根默认从脚本位置推导，可用 `-DevRoot` 指定。
 - 同类一键脚本通用：`Deploy-CxxuPsModules`、`Deploy-GitForWindows`、`Deploy-Pwsh7Portable`、`Register-GithubHostsAutoUpdater`。
-- 脚本尾部有真实部署调用；在已有默认目录的机器上会因目录存在而提前返回，需要时加 `-Force` 或改用 `-Sandbox` 验证。
+- 脚本尾部有真实部署调用；`-Dev` 在已有默认目录时会跳过自动更新（不拉远端），需要验证完整更新流程改用 `-Sandbox`，或加 `-Force` 备份后重装。
 
 ```powershell
 C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Dev -Verbose # 可叠 -Light；注意脚本尾部有真实调用
@@ -189,7 +198,7 @@ C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 提示 Git 不可用 | 未安装 git | 按提示选择安装 Git 后重开终端重试，或选 2 直接下载压缩包；也可改用 `-Light` |
-| 目标目录已存在 | 之前部署残留 | 加 `-Force` 重命名旧目录；或用 `-RepoPath` 指定新目录 |
+| 目标目录已存在 | 之前部署残留 | 默认执行会尝试更新；需要重装时加 `-Force` 重命名旧目录，或用 `-RepoPath` 指定新目录 |
 | 镜像超时或返回错误页 | 镜像不可用或网络受限 | 换 `-GithubMirror`；或手动下载 zip 后用 `-PackagePath` |
 | 执行策略拒绝运行 | 用户级策略为 Restricted/AllSigned | 先执行 `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`；临时一次性也可用 `powershell -ExecutionPolicy Bypass -File $deployScript`（只影响本次进程） |
 | 解压后提示模块未签名 | 下载的 zip 带 Mark-of-the-Web | 对解压目录执行 `Get-ChildItem -Recurse` 再接 `Unblock-File` |
@@ -238,7 +247,7 @@ $deployParams = @{
 ```
 
 - `-PackagePath` 指向 zip 文件本身，不是所在目录。
-- `-RepoPath` 是解压目标；目标已存在时脚本会返回并提示，需加 `-Force` 或换目录。
+- `-RepoPath` 是解压目标；目标已存在时默认会尝试更新（非 git 目录先备份再重新下载），需要重装时加 `-Force` 或换目录。
 - 成功后输出模块路径的写入结果；重开终端执行 `init` 后生效。
 
 ## 查看参数与帮助

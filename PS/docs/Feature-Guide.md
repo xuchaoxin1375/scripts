@@ -441,6 +441,7 @@ Git Bash 使用同一个 carapace 二进制，Linux/macOS 使用各自平台的�
 | 移除 | `Sync-CxxuPredictor -Uninstall`（有其他会话锁定加 `-Force`） | 删除两套指针与版本目录（含 `ps51`）；被会话锁定的版本删不掉会报告，下次再收；`Remove-Module` 不能卸载程序集（锁随进程存在，已实测）；彻底停用请持久化 `$env:PsPredictor='False'`（5.1 Tab 另加 `$env:PsTab='False'`），否则下次同步或更新会重新安装 |
 | 自编译 | 先 `dotnet build`（见 `Live-Versions.md §10`），再 `Sync-CxxuPredictor -DllPath <产物>`；5.1 Tab 用 `-Ps51DllPath <产物>` | macOS/新版 pwsh 与仓库源 dll 的 SMA 对不上时用；不碰仓库源，检查端显示 `自编译版本[哈希]` 属正常，`Update-ReposesConfiged` 会保持活件不动 |
 
+- 重跑部署脚本也会更新已有部署：git 部署默认 `fetch` + `reset --hard`，保留本地改动用 `-SafeUpdate`；离线包部署先备份旧目录再重新下载。该路径只提示 dll 变更，不自动同步活件。
 - 5.1 Tab：`Sync-CxxuPredictor` 生成的 `ps51` 活件由 `CxxuTab` 在 PowerShell 5.1 下选用；默认开，首次裸命令名 Tab 才导入模块并读命令表缓存（缓存缺失时现建）。不需要时 `Disable-PsPlugin Tab -Persist`（或 `$env:PsTab='False'` 后重跑 `init`）。只提供 Tab 菜单，不提供边输边弹的内联预测。
 - 自编译 net9 活件保持不动时，更新流程只对 5.1 Tab 活件调用 `Sync-CxxuPredictor -Ps51Only`；手动等价命令相同。
 - 拉取网络：`Update-ReposesConfiged` 按名单分流——`$CommonRepos` 走 GitHub（默认 `https://gh-proxy.org` 加速），其余仓库走 gitee；`-RepoSource github|gitee` 本次强制统一源，`-NoMirror` 直连、`-GithubMirror` 换镜像、`-Proxy`/`-NoProxy` 控制代理；优先级与 `-Force` 的丢弃范围见 [Deploy-Guide.md](Deploy-Guide.md) 的更新章节。已跟踪文件存在未提交改动时，命令先 `fetch` 核对远端：无新提交只报告已是最新并保留改动，有新提交则跳过该仓库并提示先提交或 `git stash`；拉取失败按原因给出对应处理建议。

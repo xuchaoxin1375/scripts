@@ -42,6 +42,7 @@ Deploy-CompletionStack
 ```
 
 - 只使用 Windows PowerShell 5.1 时直接运行即可；若同时没有 git，改用 `& $deployScript -Light`（见下）。
+- 已部署过时，同一命令默认尝试更新：git 部署 `fetch` 后 `reset --hard` 对齐远端，会丢弃已跟踪改动与本地提交；需要保留时加 `-SafeUpdate`。离线包部署先备份旧目录再重新下载最新包。
 - 需要 PowerShell 7 时用 `& $deployScript -InstallPwsh7`；默认不安装。
 - 默认下载前缀为 `https://gh-proxy.org`，用于 git 克隆、raw 脚本与离线包；可用 `-GithubMirror '<镜像>'` 或持久化 `$env:PsGithubMirror` 覆盖。
 - 核心 `CxxuCommand` 的内联预测要求 PowerShell 7.5 及以上（7.5/7.6 均可，7.6 基于 .NET 10 可直接加载）；版本不足时只有警告，其余功能照常。仅用 Windows PowerShell 5.1 时另有 Tab 补全（`ps51` netstandard2.0 活件），没有内联预测。
@@ -73,10 +74,11 @@ $deployParams = @{
 ### 典型参数组合
 
 - 只有 Windows PowerShell 5.1、免 git：`& $deployScript -Light`
-- 标准部署（有 git，镜像克隆）：`& $deployScript`
+- 标准部署（有 git，镜像克隆）：`& $deployScript`（首次安装；已部署时默认更新）
+- 已部署更新并保留本地改动：`& $deployScript -SafeUpdate`
 - 同时安装 PowerShell 7：`& $deployScript -InstallPwsh7`
 - 已下载 zip、完全离线：`& $deployScript -Mode Default -PackagePath D:\downloads\scripts-main.zip`
-- 默认目录已存在、重新部署：`& $deployScript -Force`
+- 已部署、备份后重装：`& $deployScript -Force`
 - 部署到其他目录：`& $deployScript -RepoPath D:\repos\scripts`
 
 ## 0. 先查缺口
@@ -467,6 +469,7 @@ Update-ReposesConfiged        # 批量更新：拉取后若 scripts 含 dll 变�
 Sync-CxxuPredictor            # 单点操作（首次安装生成/手动修复/本地重编后分发；同时发布 net9 predictor 与 5.1 Tab；日常更新不需要执行）
 ```
 
+- 直接重跑部署脚本也会更新已有部署：git 部署默认 `fetch` + `reset --hard`，保留本地改动用 `-SafeUpdate`；离线包部署先备份旧目录再重新下载。部署脚本只提示 dll 变更，不自动同步活件；需要同步时用 `Update-ReposesConfiged` 或重开终端后运行 `Deploy-CompletionStack`。
 - 入口 loader 只静默装载（旧版照常使用，无警告）：版本检查使用 `Test-PsEnvReadiness` 备注列。活件并排版本存放（只新增版本目录，从不覆盖），同步不受锁限制，任何会话都可执行。
 - 源域名与镜像：`Update-ReposesConfiged` 默认按名单选源——`$CommonRepos` 内的仓库走 GitHub（固定默认经 `https://gh-proxy.org` 加速），其余仓库（含 `$CxxuRepos`）走 gitee；`-RepoSource github|gitee` 本次强制统一源，`$PrivateRepos` 名单内仓库始终按 gitee 处理。镜像不做会话测速；未显式传参时读 `$env:PsGithubMirror`，该变量为空时仍用默认值。`-GithubMirror '<前缀>'` 临时换镜像，`-NoMirror` 或 `-GithubMirror ''` 直连。代理默认依次读 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`（兼容小写形式），也可用 `-Proxy '<地址>'` 指定、用 `-NoProxy` 忽略环境变量。命令会把指向 `xuchaoxin1375/<仓库>` 的 http(s) `origin` 改为名单对应主机，使后续拉取沿用本次选择；GitHub 源的推送地址设为直连 GitHub（保留 gitee 等其他推送地址），`Push-ReposesConfiged` 不受影响；SSH 与自定义远端不改写。gitee 源在凭据缺失时快速失败，不会停在交互式输入。
 - 更新范围：默认处理 `$CommonRepos`，本机在 `CxxuComputers` 名单内时追加 `$CxxuRepos`；`-RepoDirs 'blogs','scripts'` 只处理列出的仓库。`-Force` 先执行 `fetch`，再执行 `reset --hard origin/<当前分支>`，会丢弃该仓库已跟踪文件的本地未提交改动；未跟踪文件不受影响。

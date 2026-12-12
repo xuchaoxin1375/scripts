@@ -53,10 +53,11 @@
 
 前置条件：具备 PowerShell 执行环境(`powershell.exe` 或 `pwsh`)与可用网络；先按下面第 1 步设置执行策略。
 
-- 部署脚本是仓库里的 `PS/Deploy/Deploy-CxxuPsModules.ps1`。先保存到本地，再按参数运行；保存后可反复使用，也便于查看内容。
+- 部署脚本是仓库里的 `PS/Deploy/Deploy-CxxuPsModules.ps1`。先保存到本地，再按参数运行；保存后可反复使用：首次部署安装，已部署时默认尝试更新。
+- 已有部署时默认更新：git 部署先 fetch 再 `reset --hard` 对齐远端，会丢弃已跟踪文件的本地改动与本地提交；需要保留时加 `-SafeUpdate`，它只快进，有未提交改动且落后时跳过。离线包部署会先备份旧目录（`.bak.<时间戳>`）再重新下载最新包；`-Force` 仍是备份后重装。
 - 脚本会检查 git：已安装则用镜像克隆仓库；未安装时提示选择安装 Git 或直接下载仓库压缩包；克隆失败自动回退离线包。
 - 默认不安装 PowerShell 7，需要时加 `-InstallPwsh7`。
-- 下载与仓库更新默认走 `https://gh-proxy.org`，可用 `-GithubMirror` 或 `$env:PsGithubMirror` 覆盖，更新时也可用 `-NoMirror` 直连；镜像与代理细节见 [Deploy-Guide.md](PS/docs/Deploy-Guide.md)。
+- 下载默认走 `https://gh-proxy.org`，可用 `-GithubMirror` 或 `$env:PsGithubMirror` 覆盖；更新命令 `Update-ReposesConfiged` 支持 `-NoMirror` 直连。镜像与代理细节见 [Deploy-Guide.md](PS/docs/Deploy-Guide.md)。
 - 参数较多时建议写进哈希表，完整参数、离线安装与沙箱调试见 [PS/Deploy/readme.md](PS/Deploy/readme.md)。
 
 ```powershell
@@ -71,11 +72,13 @@ irm "$mirror/https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/
 # 3. 下载文件带 Mark-of-the-Web 时先解锁（irm 保存的通常没有）
 Unblock-File $deployScript
 
-# 4. 运行
+# 4. 运行（首次安装；已部署时默认更新）
 & $deployScript
 # 需要时改用参数，例如：
 # & $deployScript -Light          # 只有 5.1、免 git
 # & $deployScript -InstallPwsh7   # 顺便安装 PowerShell 7
+# & $deployScript -SafeUpdate     # 已部署：保留本地改动，只快进
+# & $deployScript -Force          # 已部署：备份旧目录后重装
 ```
 
 > 第 1 步若报错，通常是 `MachinePolicy`/`UserPolicy` 组策略在管控，`Set-ExecutionPolicy` 改不动，需要管理员处理后再运行。

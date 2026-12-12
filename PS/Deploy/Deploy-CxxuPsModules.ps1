@@ -18,7 +18,9 @@ PS> irm '<此文件的在线地址>' -OutFile ~/dcp.ps1; ~/dcp.ps1 -Light
 在仓库目录中直接运行此脚本并加 -Dev 即可,不拉取远程代码
 PS> C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Dev -Light -Verbose
 
-默认行为:可用 git 时优先镜像克隆,克隆失败自动回退离线包;默认不安装 PowerShell 7,
+默认行为:目标目录已存在时尝试更新:git 部署默认 fetch + reset --hard 对齐远端,
+需要保留本地改动时加 -SafeUpdate;离线包部署先备份旧目录再重新下载最新包。
+目录不存在时可用 git 时优先镜像克隆,克隆失败自动回退离线包。默认不安装 PowerShell 7,
 需要时显式加 -InstallPwsh7。脚本启动时会先放行当前进程的执行策略,必要时把用户级
 执行策略从 Restricted/AllSigned 调为 RemoteSigned。
 本地调试(不碰真实环境,产物落用户下载目录,失败或加 -KeepSandbox 时保留):
@@ -37,6 +39,8 @@ param(
     [switch]$Dev,
     $DevRoot = '',
     [switch]$Force,
+    # 已有 git 部署时保留本地改动：不 reset --hard，只快进；有未提交改动且落后时跳过
+    [switch]$SafeUpdate,
     # 仓库解压或克隆的目标目录(默认 $env:SystemDrive\repos\scripts)
     $RepoPath = '',
     # 写入 PSModulePath 的模块根目录(默认 <RepoPath>\PS)
@@ -56,6 +60,10 @@ param(
     # 本地调试:保留沙箱目录(失败时也会保留),便于检查解压/克隆结果
     [switch]$KeepSandbox
 )
+if ($Force -and $SafeUpdate)
+{
+    throw '-Force（备份后重装）与 -SafeUpdate（保留本地改动的更新）不能同时使用。'
+}
 # 预先放行脚本执行:本脚本会落盘并执行 dgw/dp7 等下载脚本,执行策略过严会直接中断
 try
 {
@@ -191,6 +199,214 @@ elseif (!$Light -and !$Dev -and !$Sandbox)
     }
 }
 
+function Get-CxxuPsModulesDllFingerprint
+{
+    <#
+    .SYNOPSIS
+    计算仓库内 CxxuPredictor 两套 dll 的指纹，用于判断更新是否涉及活件同步。
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string]$RepoPath
+    )
+    $paths = @(
+        (Join-Path $RepoPath 'PS/CxxuPredictor/CxxuPredictor.dll'),
+        (Join-Path $RepoPath 'PS/CxxuPredictor/ps51/CxxuPredictor.dll')
+    )
+    $hashes = @($paths | ForEach-Object {
+        if (Test-Path -LiteralPath $_)
+        {
+            (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
+        }
+        else
+        {
+            ''
+        }
+    })
+    return ($hashes -join '|')
+}
+
+function Update-CxxuPsModulesRepo
+{
+    <#
+    .SYNOPSIS
+    更新已存在的 CxxuPsModules git 仓库。
+
+    .DESCRIPTION
+    默认 fetch 后执行 reset --hard 对齐远端，本地未提交改动和本地提交都会被丢弃。
+    加 -SafeUpdate 改为只做快进：本地有已跟踪文件的未提交改动时先核对远端，
+    有落后就跳过并保留改动；工作区干净时才快进，无法快进时报告原因。
+
+    .PARAMETER RepoPath
+    已存在的仓库目录。
+
+    .PARAMETER RepoSource
+    仓库源，用于 origin 拉取失败后构造直连地址。
+
+    .PARAMETER GithubMirror
+    GitHub 加速前缀；仅 RepoSource 为 github 时参与备用地址。
+
+    .PARAMETER SafeUpdate
+    安全更新：不执行 reset --hard，不丢弃本地改动与本地提交。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$RepoPath,
+        [ValidateSet('gitee', 'github')]
+        [string]$RepoSource = 'github',
+        [string]$GithubMirror = '',
+        [switch]$SafeUpdate
+    )
+
+    $result = [pscustomobject]@{
+        Success = $false
+        Updated = $false
+        Branch  = ''
+        Behind  = 0
+    }
+
+    if (-not (Get-Command git -ErrorAction SilentlyContinue))
+    {
+        Write-Warning '未找到 git，无法更新已有仓库；可加 -Force 备份旧目录后重新部署。'
+        return $result
+    }
+    $gitDir = Join-Path $RepoPath '.git'
+    if (-not (Test-Path -LiteralPath $gitDir))
+    {
+        Write-Warning "目录 [$RepoPath] 不是 git 仓库，无法原地更新。"
+        return $result
+    }
+    if ((Test-Path -LiteralPath (Join-Path $gitDir 'rebase-merge')) -or
+        (Test-Path -LiteralPath (Join-Path $gitDir 'rebase-apply')) -or
+        (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD')))
+    {
+        Write-Warning '仓库处于未完成的 rebase/merge 状态；请先处理完冲突再更新。'
+        return $result
+    }
+
+    $branch = [string](& git -C $RepoPath rev-parse --abbrev-ref HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($branch) -or $branch -eq 'HEAD')
+    {
+        $branch = 'main'
+    }
+    $branch = $branch.Trim()
+
+    $dirtyLines = @(& git -C $RepoPath status --porcelain --untracked-files=no 2>$null |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $dirtyCount = $dirtyLines.Count
+
+    $directUrl = "https://$RepoSource.com/xuchaoxin1375/scripts.git"
+    $mirror = ([string]$GithubMirror).TrimEnd('/')
+    $fetchUrls = @()
+    if ($RepoSource -eq 'github' -and -not [string]::IsNullOrWhiteSpace($mirror))
+    {
+        $fetchUrls += "$mirror/$directUrl"
+    }
+    $fetchUrls += $directUrl
+    $fetchUrls = @($fetchUrls | Select-Object -Unique)
+
+    Write-Host "检测到已有 git 部署，尝试更新：$RepoPath（分支 $branch）" -ForegroundColor Cyan
+    if ($SafeUpdate)
+    {
+        if ($dirtyCount -gt 0)
+        {
+            Write-Host "本地有 $dirtyCount 个已跟踪文件未提交；-SafeUpdate 不会重置，只核对远端。" -ForegroundColor Yellow
+        }
+    }
+    elseif ($dirtyCount -gt 0)
+    {
+        Write-Warning "本地有 $dirtyCount 个已跟踪文件未提交；若远端有新提交，默认更新会 reset --hard 丢弃这些改动；需要保留时改用 -SafeUpdate。"
+    }
+
+    # 先尊重现有 origin（可能是自定义远端或历史镜像地址），失败再按镜像/直连地址回退
+    $fetchRef = ''
+    $fetchOk = $false
+    & git -C $RepoPath fetch --quiet origin $branch 2>$null
+    if ($LASTEXITCODE -eq 0)
+    {
+        # 统一用 FETCH_HEAD，避免依赖自定义/缺失的 remote-tracking refspec
+        $fetchRef = 'FETCH_HEAD'
+        $fetchOk = $true
+    }
+    else
+    {
+        foreach ($url in $fetchUrls)
+        {
+            & git -C $RepoPath fetch --quiet $url $branch 2>$null
+            if ($LASTEXITCODE -eq 0)
+            {
+                $fetchRef = 'FETCH_HEAD'
+                $fetchOk = $true
+                break
+            }
+        }
+    }
+    if (-not $fetchOk)
+    {
+        Write-Warning '获取远端更新失败（origin 与备用地址均不可用）；请检查网络、镜像或凭据后重试。需要重装时加 -Force。'
+        return $result
+    }
+
+    $behind = 0
+    $behindText = [string](& git -C $RepoPath rev-list --count "HEAD..$fetchRef" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $behindText -match '^\s*(\d+)\s*$')
+    {
+        $behind = [int]$Matches[1]
+    }
+    $ahead = 0
+    $aheadText = [string](& git -C $RepoPath rev-list --count "$fetchRef..HEAD" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $aheadText -match '^\s*(\d+)\s*$')
+    {
+        $ahead = [int]$Matches[1]
+    }
+    $result.Branch = $branch
+    $result.Behind = $behind
+
+    if ($behind -eq 0)
+    {
+        Write-Host '仓库已是远端最新。' -ForegroundColor Green
+        $result.Success = $true
+        return $result
+    }
+
+    if (-not $SafeUpdate -and $ahead -gt 0)
+    {
+        Write-Warning "本地领先远端 $ahead 个提交，reset --hard 会一并丢弃；需要保留时改用 -SafeUpdate。"
+    }
+
+    if ($SafeUpdate -and $dirtyCount -gt 0)
+    {
+        Write-Warning "远端有 $behind 个新提交，但本地有未提交改动；已跳过更新（未重置）。提交或 git stash 后重试。"
+        return $result
+    }
+
+    if ($SafeUpdate)
+    {
+        & git -C $RepoPath merge --ff-only $fetchRef 2>&1 | ForEach-Object { Write-Host $_ }
+        if ($LASTEXITCODE -ne 0)
+        {
+            Write-Warning '快进失败（可能有本地提交或冲突）；请手动处理，或确认丢弃本地改动后加 -Force 重装。'
+            return $result
+        }
+        Write-Host "仓库已安全更新（$behind 个新提交）。" -ForegroundColor Green
+        $result.Success = $true
+        $result.Updated = $true
+        return $result
+    }
+
+    & git -C $RepoPath reset --hard $fetchRef 2>&1 | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -ne 0)
+    {
+        Write-Warning '对齐远端失败（文件可能被占用或权限不足）。'
+        return $result
+    }
+    Write-Host "仓库已强制对齐远端（$behind 个新提交）。" -ForegroundColor Green
+    $result.Success = $true
+    $result.Updated = $true
+    return $result
+}
+
 function Deploy-CxxuPsModules
 {
     <# 
@@ -199,6 +415,9 @@ function Deploy-CxxuPsModules
     .DESCRIPTION
     部署方案有多种,可以自动操作,如果失败,可以尝试分步骤操作
     此脚本部署的模块为windows适配,调用了.Net API,其他平台部署可能会出错或不适用
+    目标目录已存在时默认尝试更新:git 部署先 fetch 再 reset --hard 对齐远端(会丢弃
+    本地未提交改动与本地提交);需要保留本地改动时加 -SafeUpdate,它只快进并在有冲突
+    风险时跳过。离线包部署会先备份旧目录,再重新下载最新包。重装仍使用 -Force。
     默认不安装 PowerShell 7;需要时加 -InstallPwsh7。可用 git 时优先用镜像克隆,
     克隆失败(例如直连 github 被重置)会自动回退到离线包下载。未安装 Git 时会提示选择:
     安装 Git 后克隆,或直接下载仓库压缩包;克隆过程会显示实时进度。
@@ -207,6 +426,9 @@ function Deploy-CxxuPsModules
     FromPackage 重新下载离线包后安装(不使用 -PackagePath);FromRemoteGit 只从远程仓库克隆(要求已安装 git)。
     .PARAMETER GithubMirror
     下载加速镜像,默认 https://gh-proxy.org;用于 git clone、raw 脚本与离线包下载。
+    .PARAMETER SafeUpdate
+    已有 git 部署时只做安全更新:不执行 reset --hard,保留本地未提交改动与本地提交;
+    有未提交改动且远端有更新时跳过。与 -Force(备份后重装)互斥。
     .PARAMETER InstallPwsh7
     部署完成后安装 PowerShell 7 portable;默认关闭,只想要 Windows PowerShell 5.1 的机器不必下载。
     .PARAMETER Sandbox
@@ -217,8 +439,11 @@ function Deploy-CxxuPsModules
     .PARAMETER PackagePath
     本地 zip 包路径;默认模式下优先使用,配合 -Sandbox 可在不通网时快速回归。
     .EXAMPLE
-    直接调用,不是用参数,适合第一次部署
+    直接调用,不是用参数:首次部署安装;已有部署则尝试更新
     deploy-CxxuPsModules
+    .EXAMPLE
+    已有 git 部署,保留本地未提交改动与本地提交
+    deploy-CxxuPsModules -SafeUpdate
     .EXAMPLE
     轻量部署(仅 Windows PowerShell 5.1,免 git):无 git 时不提示安装,直走离线包下载;
     改写 5.1 专属 profile,新开 powershell.exe 跑 init 即用
@@ -285,6 +510,8 @@ function Deploy-CxxuPsModules
         [ValidateSet('Default', 'FromPackage', 'FromRemoteGit')]
         $Mode = 'Default', 
         [switch]$Force,
+        # 已有 git 部署时保留本地改动：不 reset --hard，只快进；有未提交改动且落后时跳过
+        [switch]$SafeUpdate,
         # 下载加速镜像:显式指定时不测速、不弹窗;为空则回退脚本级参数/环境变量
         [Alias('Mirror')]
         $GithubMirror = '',
@@ -296,6 +523,12 @@ function Deploy-CxxuPsModules
         [switch]$Sandbox,
         [switch]$KeepSandbox
     )
+    if ($Force -and $SafeUpdate)
+    {
+        throw '-Force（备份后重装）与 -SafeUpdate（保留本地改动的更新）不能同时使用。'
+    }
+    # 显式传入 -PackagePath 时，非 git 自动更新优先使用该包；否则重新下载最新包
+    $hasExplicitPackage = $PSBoundParameters.ContainsKey('PackagePath')
     # 函数参数为空时继承脚本级默认值(直接调用函数也能拿到同一镜像)
     if ([string]::IsNullOrWhiteSpace($GithubMirror))
     {
@@ -318,6 +551,7 @@ function Deploy-CxxuPsModules
         PackagePath  = $PackagePath
         Mode         = $Mode
         Force        = $Force
+        SafeUpdate   = $SafeUpdate
         GithubMirror = $GithubMirror
     }
     Write-Verbose "check deploy params (by user):"
@@ -325,11 +559,11 @@ function Deploy-CxxuPsModules
     Write-Verbose "check deploy params (full:user and default):"
     $params | Format-Table
 
-    $isContinue = $PSCmdlet.ShouldProcess("$env:UserName@$env:COMPUTERNAME", 'Deploy CxxuPsModules')
+    $isContinue = $PSCmdlet.ShouldProcess("$env:UserName@$env:COMPUTERNAME", 'Deploy or update CxxuPsModules')
     if ($isContinue)
     {
         # 用户选择继续执行
-        Write-Host '正在部署 CxxuPsModules...'
+        Write-Host '正在部署或更新 CxxuPsModules...'
     }
     else
     {
@@ -345,10 +579,13 @@ function Deploy-CxxuPsModules
     #     Write-Warning 'Please use powershell7 use full feature of the CxxuPsModules!' 
     # }
     
-    # 路径准备
-    # $NewPsPath = $NewPsPathPattern | Invoke-Expression
-    # 检查路径占用
-    if (Test-Path $RepoPath)
+    # 路径准备：目录已存在时默认尝试更新；-Force 仍为备份后重装
+    $repoReady = $false
+    $updatedExisting = $false
+    $updateApplied = $false
+    $freshPackageOnUpdate = $false
+    $dllBefore = Get-CxxuPsModulesDllFingerprint -RepoPath $RepoPath
+    if (Test-Path -LiteralPath $RepoPath)
     {
         if ($Force)
         {
@@ -356,27 +593,41 @@ function Deploy-CxxuPsModules
             $backupName = "$([IO.Path]::GetFileName($RepoPath)).bak.$((Get-Date).ToString('yyyy-MM-dd--HH-mm-ss'))"
             Write-Host "目标目录已存在,按 -Force 将其改名为 [$backupName],然后重新部署。" -ForegroundColor Yellow
             Rename-Item -Path $RepoPath -NewName $backupName
+            New-Item -ItemType Directory -Path $RepoPath | Out-Null
+        }
+        elseif ($script:Dev)
+        {
+            # -Dev 明确要求不拉远端，已有目录保持原样，只继续后续环境配置
+            Write-Host '开发模式：已有目标目录，跳过自动更新，直接使用当前目录内容。' -ForegroundColor Yellow
+            $repoReady = $true
+        }
+        elseif (Test-Path -LiteralPath (Join-Path $RepoPath '.git'))
+        {
+            $update = Update-CxxuPsModulesRepo -RepoPath $RepoPath -RepoSource $RepoSource -GithubMirror $GithubMirror -SafeUpdate:$SafeUpdate
+            if (-not $update.Success)
+            {
+                return $false
+            }
+            $repoReady = $true
+            $updatedExisting = $true
+            $updateApplied = [bool]$update.Updated
         }
         else
         {
-            Write-Host "目标目录 [$RepoPath] 已存在,本次不覆盖。" -ForegroundColor Magenta
-            Write-Host '需要重新部署时加 -Force(旧目录会改名为 <目录名>.bak.<时间戳>),或用 -RepoPath 指定其他目录。' -ForegroundColor Magenta
-
-            # Throw 'Try another path(RepoPath)! OR delete or rename(backup) the exist directory!' #报错可能会让新用户不知所措,这里直接退出即可
-            return $false
-
-            # $RepoPath = Read-Host -Prompt 'Input new path (Ctrl+C to exit)'
-            # Write-Verbose "Updated RepoPath to [$RepoPath]"
-            # # $newPsPath = "$RepoPath\PS"
-            # $NewPsPath = $NewPsPathPattern | Invoke-Expression
-            # Write-Verbose "Updated newPsPath to [$newPsPath]"
+            if ($SafeUpdate)
+            {
+                Write-Warning '检测到离线包部署（没有 .git）；-SafeUpdate 只适用于 git 部署，已取消。请确认后加 -Force 备份重装。'
+                return $false
+            }
+            $backupName = "$([IO.Path]::GetFileName($RepoPath)).bak.$((Get-Date).ToString('yyyy-MM-dd--HH-mm-ss'))"
+            Write-Host "检测到离线包部署（没有 .git）；默认更新会将其改名为 [$backupName]，然后重新下载最新离线包。" -ForegroundColor Yellow
+            Rename-Item -Path $RepoPath -NewName $backupName
+            New-Item -ItemType Directory -Path $RepoPath | Out-Null
+            $updatedExisting = $true
+            $updateApplied = $true
+            $freshPackageOnUpdate = $true
         }
-        New-Item -ItemType Directory $RepoPath | Out-Null
     }
-    # if (!(Test-Path $RepoPath))
-    # {
-    #     New-Item -ItemType Directory $RepoPath -Verbose
-    # }
 
     # 定义代码下载安装模式片段
     # 模式1:从远程Git仓库克隆(镜像优先,失败再直连,最后交给调用方回退离线包)
@@ -488,7 +739,16 @@ function Deploy-CxxuPsModules
         }
         New-Item -ItemType Directory -Path $RepoPath -Force | Out-Null
     }
-    if ($Mode -eq 'Default')
+    if ($freshPackageOnUpdate)
+    {
+        # 非 git 自动更新默认重新下载最新包；显式 -PackagePath 或 -Mode 时尊重用户选择
+        if (-not $hasExplicitPackage -and -not $PSBoundParameters.ContainsKey('Mode'))
+        {
+            $Mode = 'FromPackage'
+        }
+        Write-Host "离线包更新方式:$Mode" -ForegroundColor Cyan
+    }
+    if (-not $repoReady -and $Mode -eq 'Default')
     {
         # 本地包优先(有则省一次网络);损坏/解压失败时继续走 git 或重新下载
         if ((Test-Path $PackagePath))
@@ -584,7 +844,7 @@ function Deploy-CxxuPsModules
             } 
         }
     }
-    elseif ($Mode -eq 'FromPackage')
+    elseif (-not $repoReady -and $Mode -eq 'FromPackage')
     {
         # 自动调用默认的下载行为
         # 您也可以手动调用Get-CxxuPsModulePackage下载包到指定位置,然后通过外部传递包的目录
@@ -592,7 +852,7 @@ function Deploy-CxxuPsModules
         $PackagePath = Get-CxxuPsModulePackage -Silent:($Light -or $Sandbox) -Directory $packageDirectory
         & $LocalScript | Out-Null
     }
-    elseif ($Mode -eq 'FromRemoteGit')
+    elseif (-not $repoReady -and $Mode -eq 'FromRemoteGit')
     {
         $cloned = & $RemoteGitCloneScript
         if (-not $cloned)
@@ -600,6 +860,35 @@ function Deploy-CxxuPsModules
             & $ResetRepoPath
             throw 'Git clone failed from all sources. Check network or use -Mode FromPackage.'
         }
+    }
+
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoPath 'PS')))
+    {
+        throw "目标目录 [$RepoPath] 缺少 PS 子目录,部署/更新未完成。"
+    }
+
+    # 更新后只提示活件同步,不自动改 ~/.cxxu/bin(避免覆盖本地自编译版本)
+    $dllChanged = $false
+    if ($updatedExisting)
+    {
+        $dllAfter = Get-CxxuPsModulesDllFingerprint -RepoPath $RepoPath
+        $dllChanged = $dllBefore -ne $dllAfter
+    }
+    $completionVerb = if ($updatedExisting)
+    {
+        if ($updateApplied) { '更新完成' } else { '已是最新' }
+    }
+    else
+    {
+        '部署完成'
+    }
+    $liveVersionHint = if ($updatedExisting -and $dllChanged)
+    {
+        '检测到 CxxuPredictor 仓库 dll 有变化：重新打开终端后运行 Deploy-CompletionStack（或 Update-ReposesConfiged）同步活件；纯文本变更重开终端即可。'
+    }
+    else
+    {
+        ''
     }
  
     if ($Sandbox)
@@ -750,7 +1039,8 @@ function Deploy-CxxuPsModules
                 }
             }
             Install-Ps51Profile -ErrorAction Stop
-            Write-Host "部署完成。请重新打开 powershell.exe(Windows PowerShell 5.1),再执行 init。" -ForegroundColor Green
+            Write-Host "$completionVerb。请重新打开 powershell.exe(Windows PowerShell 5.1),再执行 init。" -ForegroundColor Green
+            if ($liveVersionHint) { Write-Host $liveVersionHint -ForegroundColor Yellow }
             Write-Host "提示：5.1 自带 PSReadLine 2.0.0；需要历史预测或 ListView 时，重开 5.1 后运行 Install-Ps51PSReadLine（或 Deploy-CompletionStack -IncludePSReadLine51）。" -ForegroundColor Yellow
         }
         catch
@@ -762,7 +1052,8 @@ function Deploy-CxxuPsModules
 
     if ($PwshAvailability)
     {
-        Write-Host "部署完成。请重新打开终端,再执行 init。" -ForegroundColor Green
+        Write-Host "$completionVerb。请重新打开终端,再执行 init。" -ForegroundColor Green
+        if ($liveVersionHint) { Write-Host $liveVersionHint -ForegroundColor Yellow }
     }
 }
 function Get-CxxuPsModulePackage
@@ -892,11 +1183,16 @@ if ($Sandbox)
         PackagePath  = if ([string]::IsNullOrWhiteSpace($PackagePath)) { Join-Path $sandboxRoot 'packages/scripts*.zip' } else { $PackagePath }
         RepoSource   = $RepoSource
         GithubMirror = $GithubMirror
-        Mode         = $Mode
         Sandbox      = $true
         KeepSandbox  = $KeepSandbox
         Force        = $Force
+        SafeUpdate   = $SafeUpdate
         Confirm      = $false
+    }
+    # 只有显式传入 -Mode 才覆盖函数默认值，便于函数区分“默认更新”和用户指定模式
+    if ($PSBoundParameters.ContainsKey('Mode'))
+    {
+        $sandboxArgs.Mode = $Mode
     }
     try
     {
@@ -917,10 +1213,16 @@ else
     $deployArgs = @{
         RepoSource   = $RepoSource
         GithubMirror = $GithubMirror
-        Mode         = $Mode
         Force        = $Force
+        SafeUpdate   = $SafeUpdate
         Light        = $Light
         InstallPwsh7 = $InstallPwsh7
+    }
+    # 注意：Mode 不能无条件传入，否则函数内的 $PSBoundParameters 无法区分
+    # 用户显式 -Mode Default 与未指定 Mode（非 git 自动更新需要后者来下载最新包）
+    if ($PSBoundParameters.ContainsKey('Mode'))
+    {
+        $deployArgs.Mode = $Mode
     }
     if (-not [string]::IsNullOrWhiteSpace($PackagePath))
     {
