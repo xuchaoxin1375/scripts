@@ -2,6 +2,12 @@
 
 本程序用于通过命令行管理 Spaceship 域名、DNS、联系人等。
 
+## v2.1 变更
+
+- `--status normal` 现在表示**未停用且未过期**，过期域名默认不再归入正常范畴；只判断是否被停用请用 `--status suspended` 或 `is_suspended_domain()`。
+- `is_normal_domain()` 同步调整为“未停用且未过期”，与 `--status abnormal`（停用 ∪ 过期）互补。
+- `domain_fix.py` 的默认 `--ss-status normal` 随之自动排除过期域名，不再把过期域名当作“缺失域名”重新添加。
+
 ## v2.0 更新要点
 
 | 项目 | 旧行为 | 现在 |
@@ -15,11 +21,13 @@
 | 分页 | `skip` 被应用两次,漏数据 | 游标翻页,`skip`/`take` 语义正确 |
 | 导入 | 打印版本号、`input()` 交互、`exit()` | 导入零副作用;库函数不打印、不交互 |
 | 健康检查 | 无 | 新增 `check-account-health`,探测账号可用性并聚合域名停用情况 |
-| 异常域名 | 只能判断"有没有 suspensions",过期域名被当成正常 | `--status abnormal` = **不可用**(停用 ∪ 过期);CSV 增 `problems` 列写明原因 |
+| 异常域名 | 只能判断"有没有 suspensions",过期域名被当成正常 | `--status abnormal` = **不可用**(停用 ∪ 过期);`--status normal` = **未停用且未过期**;CSV 增 `problems` 列写明原因 |
 
 > 兼容性:`APIClient` / `get_auth` / `filter_domains_by_status` / `export_domains_to_csv` /
 > `filter_out_expired` / `DEPLOY_CONFIGS` / `DEFAULT_CONFIG_PATH` 等对外符号与签名保持不变;
 > `DEFAULT_CONFIG_PATH` 默认值改为 CSV,找不到时回退 JSON;`update_nameservers.py` 仍使用自己的 JSON 默认值。
+> 语义变更:`is_normal_domain()` 与 `--status normal` 不再包含过期域名;需要旧行为（只看停用）请用
+> `is_suspended_domain()` 或 `--status suspended`。
 
 ## 文档索引
 
@@ -106,6 +114,7 @@ python spaceship_api.py [子命令] [参数]
 | 哪些账号不正常(封禁/限流/大面积停用) | `check-account-health --all-accounts --deep` |
 | 每个账号被停用了多少域名、什么原因 | `check-account-health --all-accounts --deep --csv health.csv` |
 | **哪些域名不可用(被停用/已过期)** | `list-domains --all-accounts --status abnormal --export-csv abnormal.csv` |
+| **哪些域名正常、可用于建站** | `list-domains --all-accounts --status normal --export-csv normal.csv` |
 | 哪些域名被停用(全部账号) | `list-domains --all-accounts --status suspended --export-csv suspended.csv` |
 | 哪些域名已过期(该续费还是放弃) | `list-domains --all-accounts --status expired --export-csv expired.csv` |
 | 哪些域名在宽限期(可平价续费) | `list-domains --all-accounts --lifecycle grace --export-csv grace.csv` |
@@ -183,16 +192,20 @@ suspended;expired
 | `--status` | 含义 | 是否包含过期域名 |
 |-----------|------|-----------------|
 | `all` | 全部 | 包含 |
-| `normal` | 无 `suspensions` | **包含**(过期但未停用的仍算 normal) |
+| `normal` | **正常** = 未停用且未过期(具备建站基本条件) | **不包含** |
 | `suspended` | 被停用 | 包含(过期且被停用的也算) |
 | `abnormal` | **不可用** = 停用 ∪ 过期 | **包含** |
 | `expired` | 仅已过期(不论是否被停用) | 只含过期的 |
 
-`--exclude-expired` 是在上述结果上**再剔除**过期域名,可与任意状态组合。
-例如 `--status abnormal --exclude-expired` = 只看被停用、还没过期的。
+`normal` 与 `abnormal` 互补:一个域名要么正常,要么异常,不会同时属于两边。
+**过期就是不可用**:即使还在宽限期、解析暂时没停,也不能算正常,更不能直接拿来建站。
 
-> 历史行为提醒:`--status normal` 一直只看 `suspensions`,所以**过期域名会被算作正常**。
-> 要「真正正常」的域名请用 `--status normal --exclude-expired`。
+> 这里判断的是**域名状态**(是否停用/过期),不检查 DNS 解析、nameserver 配置或网站是否已部署。
+> 能否真正访问,还需要站点侧配置正确。
+
+`--exclude-expired` 是在上述结果上**再剔除**过期域名,可与任意状态组合。
+`normal` 已经默认排除过期域名,所以对 `normal` 而言该参数是多余的;
+它主要用于 `all`、`suspended`、`abnormal`,例如 `--status abnormal --exclude-expired` = 只看被停用、还没过期的。
 
 ### 域名生命周期(`lifecycleStatus`)说明
 
@@ -214,7 +227,7 @@ suspended;expired
 ```
         过期        +0~6天      +7~28天      +30~75天         之后
 registered ──▶ grace1 ──▶ grace2 ──▶ redemption ──▶ 删除并释放
-              └──── 宽限期:解析可能仍在,可平价续费 ────┘
+              └──── 宽限期:解析可能仍在,但已不算正常 ────┘
                                              └─ 解析已停,高价赎回 ─┘
 ```
 
@@ -226,8 +239,8 @@ registered ──▶ grace1 ──▶ grace2 ──▶ redemption ──▶ 删�
   第二段到第 28 天结束,第 30 天左右进入赎回期。
 - **代码没有硬编码 `grace1` / `grace2`**:`--lifecycle` 用子串匹配,Spaceship 以后新增状态
   (如 `pendingDelete`)也能直接筛,不用改代码。
-- **进入 `redemption` 后解析基本已停**。若 Cloudflare zone 已被删,`domain_fix.py` 会把它当成
-  "缺失域名"重新加回来——那只是治标,真正要处理的是续费或赎回。
+- **进入 `redemption` 后解析基本已停**。`normal` 已默认排除过期域名,`domain_fix.py`
+  不会再把它当成"缺失域名"重新加回来;真正要处理的是续费或赎回。
 
 只想看某个阶段(`--lifecycle`,子串匹配,写 `grace` 可同时命中 `grace1` / `grace2`):
 
@@ -421,8 +434,8 @@ python spaceship_api.py lock-domain --domain example.com --is-locked
   (`HTTP_PROXY`/`HTTPS_PROXY`)与 DNS,而不是怀疑域名不存在。
 - **`429`**:超出速率限制(域名列表 300 次/5 分钟/账号;取码/改锁 5 次/域名/5 分钟),脚本会按 `Retry-After` 自动退避重试;批量导出可用 `--account-workers` 降低单账号并发。
 - **过滤结果为空或不完整**:`--take` 是「过滤前」的数量(默认 12),单账号按状态/原因/生命周期过滤
-  或导出全部时请加 `--all`;`--all-accounts` 会自动拉全量。`--status normal` 只看
-  `suspensions`,要连过期一起排除再加 `--exclude-expired`。
+  或导出全部时请加 `--all`;`--all-accounts` 会自动拉全量。`--status normal` 已表示
+  **未停用且未过期**,无需再加 `--exclude-expired`。
 - 配置文件缺失/JSON 语法错误会直接给出路径与解析错误(退出码 2),不再抛裸 traceback。
 
 ## 五、输出、退出码与通用选项
@@ -568,20 +581,18 @@ python spaceship_api.py list-domains --all --names-only
 
 ### 按状态过滤并导出 CSV
 
-`--status` 可选 `all`（全部，默认）、`normal`（无 suspensions）、`suspended`（被停用）、
+`--status` 可选 `all`（全部，默认）、`normal`（**未停用且未过期**）、`suspended`（被停用）、
 `abnormal`（**不可用**=停用∪过期）、`expired`（仅过期），
 各状态与过期的关系见上文「五种状态与『过期』的关系」。
 需要按停用原因筛选时见后面的 `--suspension-reason`。
-注意：`normal` 只看 `suspensions`，**已过期但未被停用的域名仍会被算作正常**；如需「未过期且正常」，
-再加 `--exclude-expired`（按 `expirationDate` <= 当前时间剔除；缺失或无法解析则保留）：
+
+`normal` 默认就会排除过期域名，不需要再写 `--exclude-expired`。判定依据是
+`expirationDate <= 当前时间`；**缺失或无法解析 `expirationDate` 的域名会被保留**，
+需要结合 `lifecycleStatus` 或人工核对。`--exclude-expired` 仍可用于 `all`、`suspended`、
+`abnormal` 等其他状态。
 
 ```bash
-# 未过期且正常的域名（推荐用于 domain_fix 的源数据核对）
-python spaceship_api.py list-domains --all --status normal --exclude-expired --export-csv normal_unexpired.csv
-```
-
-```bash
-# 当前账号的正常域名导出为 CSV
+# 当前账号的正常域名导出为 CSV（未停用且未过期，具备建站基本条件）
 python spaceship_api.py list-domains --all --status normal --export-csv normal.csv
 
 # 所有账号的正常域名导出为 CSV
@@ -600,7 +611,7 @@ python spaceship_api.py list-domains --all --status normal --export-csv normal.c
 默认 CSV 列（顺序即列顺序）：`account,name,unicodeName,registrationDate,expirationDate,autoRenew,isPremium,lifecycleStatus,verificationStatus,eppStatuses,suspensions,nsProvider,nameservers,privacyLevel,problems`。CSV 为 `utf-8-sig` 编码，Excel 可直接打开。
 
 其中 `problems` 是**不可用原因**（`suspended` / `expired`，可用则为空），多标签用 `;` 连接，例如 `suspended;expired`。
-过期状态不写在这里——看 `expirationDate` 与 `lifecycleStatus` 两列。
+具体到期时间看 `expirationDate`，过期阶段（宽限期/赎回期）看 `lifecycleStatus`。
 
 注意：`--take` 为过滤前获取数量（默认 12），要过滤或导出全部域名请使用 `--all`；单账号按状态/原因/生命周期过滤同理。
 

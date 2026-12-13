@@ -4,8 +4,8 @@
 
 背景:
     Cloudflare 偶尔会误删仍然正常的域名(zone)。本工具把 spaceship 账号下的
-    全部正常域名,与 Cloudflare 全部账号的 active zone 做差集,找出"在
-    spaceship 正常、却不在 Cloudflare"的缺失域名,并可将它们重新添加
+    全部正常域名(未停用且未过期),与 Cloudflare 全部账号的 active zone 做差集,
+    找出"在 spaceship 正常、却不在 Cloudflare"的缺失域名,并可将它们重新添加
     (create_zone) 到指定的 Cloudflare 账号,并按需补齐 DNS 记录、等待激活、
     重建邮箱转发、设置 SSL 与基础安全/加速选项。
 
@@ -1511,12 +1511,13 @@ def parse_args() -> argparse.Namespace:
         "--ss-status",
         default="normal",
         choices=["normal", "suspended", "all"],
-        help="spaceship 域名状态过滤,默认 normal(无 suspensions)",
+        help="spaceship 域名状态过滤,默认 normal(未停用且未过期)",
     )
     parser.add_argument(
         "--exclude-expired",
         action="store_true",
-        help="额外剔除已过期域名(expirationDate<=当前时间);缺失/无法解析则保留",
+        help="额外剔除已过期域名(expirationDate<=当前时间);"
+        "normal 已默认剔除,主要用于 suspended/all 或复用已有 CSV;缺失/无法解析则保留",
     )
     parser.add_argument(
         "--zone-status",

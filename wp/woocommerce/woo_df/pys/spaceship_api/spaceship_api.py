@@ -114,7 +114,7 @@ __all__ = [
     "setup_logging",
 ]
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # ---------------------------------------------------------------- 常量与路径
 
@@ -191,7 +191,7 @@ TRANSFER_CSV_FIELDS = [
 
 # 域名状态过滤可选值
 #   all       全部
-#   normal    无 suspensions(过期但未停用的仍算 normal,保持旧行为)
+#   normal    正常 = 未停用且未过期(具备建站的基本条件)
 #   suspended 被停用
 #   abnormal  异常 = **不可用** = 停用 ∪ 过期(不能建站提供访问的都算)
 #   expired   仅已过期(不论是否被停用)
@@ -757,8 +757,13 @@ def is_suspended_domain(domain: Any) -> bool:
 
 
 def is_normal_domain(domain: Any) -> bool:
-    """域名是否正常(无 suspensions)。"""
-    return not is_suspended_domain(domain)
+    """域名是否正常(未停用且未过期),即具备建站的基本条件。
+
+    过期域名即使仍处于宽限期、解析暂时还在,也不归入正常范畴;
+    只判断是否被停用请用 :func:`is_suspended_domain`。
+    这里只判断域名状态,不检查 DNS 解析、nameserver 或站点是否已部署。
+    """
+    return not is_abnormal_domain(domain)
 
 
 def domain_transfer_lock_status(domain: Any) -> str:
@@ -912,9 +917,9 @@ def domain_matches_reasons(domain: Any, tokens: Sequence[str]) -> bool:
 
 
 def domain_problems(domain: Any) -> list[str]:
-    """列出域名**不可用**的原因;空列表表示可以正常建站访问。
+    """列出域名**不可用**的原因;空列表表示域名状态正常(未停用且未过期)。
 
-    判定标准只有一条:**它现在还能不能用来建站并提供访问**。
+    判定只看域名状态:**它现在还能不能用于建站**;DNS 解析与站点部署不在检查范围。
 
     - ``suspended``:``suspensions`` 非空 —— 被注册局/注册商停用
       (滥用投诉、法院要求、RAA 验证失败),解析会被 clientHold 掐断。
@@ -1005,8 +1010,10 @@ def filter_domains_by_status(
     Args:
         items: 域名对象列表(元素为 dict,或极简的 str 域名)
         status: ``all`` | ``normal`` | ``suspended`` | ``abnormal`` | ``expired``
-            (``normal`` 只看 suspensions;``abnormal`` = 停用 ∪ 验证失败,**不含过期**)
+            (``normal`` = 未停用且未过期,过期域名默认不算正常;
+            ``abnormal`` = 停用 ∪ 过期)
         exclude_expired: 为 True 时额外剔除已过期域名
+            (``normal`` 已默认剔除过期,该参数对其他状态仍有意义)
         reasons: 停用原因 token(见 :func:`parse_filter_tokens`);非空时
             自动只保留被停用的域名
         lifecycle: 生命周期 token(如 ``grace1`` / ``redemption``),子串匹配
@@ -2170,7 +2177,7 @@ class APIClient:
         self, take: int = 0, skip: int = 0, order_by: str = "expirationDate",
         exclude_expired: bool = False,
     ) -> dict[str, Any]:
-        """列出当前账号下的正常域名(无 suspensions)。"""
+        """列出当前账号下的正常域名(未停用且未过期)。"""
         return self.list_filtered_domains(
             take=take, skip=skip, order_by=order_by, status="normal",
             exclude_expired=exclude_expired,
@@ -2199,7 +2206,7 @@ class APIClient:
         config: Mapping[str, Any] | None = None,
         exclude_expired: bool = False,
     ) -> tuple[str, int]:
-        """一键导出正常域名到 CSV(最常用入口)。"""
+        """一键导出正常域名(未停用且未过期)到 CSV(最常用入口)。"""
         if mode == "all":
             results = self.list_domains_from_all_accounts(
                 config or self.auth, names_only=False
@@ -3794,8 +3801,10 @@ def build_parser() -> argparse.ArgumentParser:
             "      --export-csv grace.csv --csv-fields account,name,lifecycleStatus,expirationDate\n\n"
             "  # 只看赎回期(redemption):解析多已停,续费需付赎回费\n"
             "  spaceship_api.py list-domains --all-accounts --lifecycle redemption --names-only\n\n"
-            "  # 未过期且正常的域名\n"
-            "  spaceship_api.py list-domains --all --status normal --exclude-expired --export-csv normal.csv\n"
+            "  # 正常域名 = 未停用且未过期,具备建站的基本条件\n"
+            "  spaceship_api.py list-domains --all --status normal --export-csv normal.csv\n\n"
+            "  # 正常域名,并额外保存 JSON\n"
+            "  spaceship_api.py list-domains --all --status normal --output normal.json\n"
         ),
     )
     p.add_argument(
@@ -3816,7 +3825,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--status", type=str, choices=list(DOMAIN_STATUS_CHOICES), default="all",
-        help="按状态过滤:all 全部 / normal 无 suspensions(过期仍算 normal)/ "
+        help="按状态过滤:all 全部 / normal 正常=未停用且未过期(具备建站条件)/ "
         "suspended 被停用 / abnormal 异常=不可用(停用∪过期)/ "
         "expired 仅已过期",
     )

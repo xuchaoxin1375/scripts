@@ -2,7 +2,7 @@
 
 本工具用于修复「Cloudflare 误删正常域名」的问题，并在重新添加后按需补齐 Cloudflare 配置：
 
-1. 导出 **spaceship** 全部账号下的 **正常域名**（无 `suspensions`）为 CSV。
+1. 导出 **spaceship** 全部账号下的 **正常域名**（未停用且未过期）为 CSV。
 2. 导出 **Cloudflare** 全部账号下的 **active zone**（正常/激活）为 CSV。
 3. 计算差集：**在 spaceship 正常、但不在 Cloudflare** 的域名，写入缺失清单 CSV。
 4. 可用**白名单**收窄为「差集 ∩ 白名单」，只修复交集内的域名。
@@ -87,8 +87,10 @@ python domain_fix.py --no-export --whitelist "C:/Users/Administrator/Desktop/dms
 
 优先级：`--missing-csv` > `--ss-csv`/`--cf-csv` > `--no-export` > 联网计算。
 
-`--exclude-expired` 在差集计算前剔除已过期域名（依据 `expirationDate`），对新鲜导出、
-`--ss-csv`/`--no-export`、`--missing-csv` 三路均生效；缺失或无法解析该字段的行会被保留。
+默认的 `--ss-status normal` 已经排除过期域名（未停用且未过期才进入差集），无需再加
+`--exclude-expired`。该参数仍可用于 `--ss-status suspended`/`all`，或在复用已有 CSV 时
+额外剔除过期行（依据 `expirationDate`），对新鲜导出、`--ss-csv`/`--no-export`、
+`--missing-csv` 三路均生效；缺失或无法解析该字段的行会被保留。
 
 ### 白名单文件格式
 
@@ -262,7 +264,7 @@ python domain_fix.py --apply --record @:A:1.2.3.4 --record www:A:1.2.3.4
 
 ```mermaid
 flowchart TD
-    S["导出 spaceship 正常域名<br>无 suspensions，可选去过期"] --> C["导出 CF active zone"]
+    S["导出 spaceship 正常域名<br>未停用且未过期"] --> C["导出 CF active zone"]
     C --> D["算差集 missing_domains.csv<br>spaceship 有而 CF 无"]
     D --> W{"给 --whitelist？"}
     W -->|"是"| E["取交集 missing_domains_whitelisted.csv"]
@@ -344,8 +346,8 @@ JSON 读取上述旧字段（账号来源仍以 `--cf-config` 为准）。命令
 | ----------------------------------------------------------------- | -------------------------- | --------------------------------------------------------------------------- |
 | `--ss-config` / `--cf-config`                                 | 自动探测                   | spaceship / Cloudflare 配置                                                 |
 | `--output-dir`                                                  | `<配置目录>/domain_fix`  | CSV 输出目录                                                                |
-| `--ss-status` / `--zone-status`                               | `normal` / `active`    | 两侧状态过滤                                                                |
-| `--exclude-expired`                                             | 关闭                       | 剔除已过期域名（未过期且正常才进入差集）                                    |
+| `--ss-status` / `--zone-status`                               | `normal` / `active`    | 两侧状态过滤；`normal` = 未停用且未过期                                      |
+| `--exclude-expired`                                             | 关闭                       | 额外剔除过期域名；`normal` 已默认剔除，主要用于 `suspended`/`all` 或复用 CSV |
 | `--no-export` / `--ss-csv` / `--cf-csv` / `--missing-csv` | —                         | 数据来源选择                                                                |
 | `--whitelist PATH`                                              | 空                         | 白名单；只修复「差集 ∩ 白名单」                                            |
 | `--add-account`                                                 | 最后一个 CF 账号           | 修复目标账号（账号名/邮箱/序号）                                            |

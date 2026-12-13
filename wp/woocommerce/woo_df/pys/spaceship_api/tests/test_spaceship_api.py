@@ -1543,10 +1543,28 @@ class TestAbnormalStatus(unittest.TestCase):
         names = [d["name"] for d in ss.filter_domains_by_status(self.DOMAINS, "expired")]
         self.assertEqual(names, ["exp.com", "redemption.com", "both.com"])
 
-    def test_normal_still_ignores_expiry(self):
-        """保持旧语义:normal 只看 suspensions。"""
+    def test_normal_excludes_expired(self):
+        """normal = 未停用且未过期,过期域名默认不算正常。"""
         names = [d["name"] for d in ss.filter_domains_by_status(self.DOMAINS, "normal")]
-        self.assertIn("exp.com", names, "旧语义:过期未停用仍算 normal")
+        self.assertEqual(names, ["ok.com", "verifyfail.com"])
+        self.assertNotIn("exp.com", names)
+        self.assertNotIn("redemption.com", names)
+
+    def test_is_normal_domain_requires_unexpired(self):
+        by_name = {d["name"]: d for d in self.DOMAINS}
+        self.assertTrue(ss.is_normal_domain(by_name["ok.com"]))
+        self.assertTrue(ss.is_normal_domain(by_name["verifyfail.com"]))
+        self.assertFalse(ss.is_normal_domain(by_name["exp.com"]))
+        self.assertFalse(ss.is_normal_domain(by_name["susp.com"]))
+        self.assertFalse(ss.is_normal_domain(by_name["both.com"]))
+
+    def test_normal_and_abnormal_are_complements(self):
+        normal = {d["name"] for d in ss.filter_domains_by_status(self.DOMAINS, "normal")}
+        abnormal = {
+            d["name"] for d in ss.filter_domains_by_status(self.DOMAINS, "abnormal")
+        }
+        self.assertEqual(normal | abnormal, {d["name"] for d in self.DOMAINS})
+        self.assertFalse(normal & abnormal)
 
     def test_suspended_and_expired_appears_in_both_views(self):
         """既停用又过期的域名,abnormal 与 expired 都能查到。"""
