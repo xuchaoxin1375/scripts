@@ -1100,6 +1100,8 @@ class TestCliContract(unittest.TestCase):
         self.assertIn("开始导出转移码", err)
         self.assertIn("拉取域名 1/1 个账号", err)
         self.assertIn("开始取码并解锁", err)
+        self.assertIn("并发汇总", err)
+        self.assertIn("单账号并发=4", err)
         with open(csv_path, encoding="utf-8-sig") as fh:
             rows = list(__import__("csv").DictReader(fh))
         self.assertEqual(len(rows), 1)

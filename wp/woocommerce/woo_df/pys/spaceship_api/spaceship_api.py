@@ -3740,6 +3740,7 @@ def cmd_export_transfer_codes(
     accounts = _resolve_transfer_accounts(client, auth, args)
     if not accounts:
         raise ConfigError("没有可处理的账号:请用 --all-accounts、--accounts 或 -a 指定")
+    started = time.monotonic()
     limit = max(0, int(args.limit or 0))
     unlock = bool(args.unlock)
     csv_path = (args.csv or "").strip() or default_transfer_csv_path()
@@ -3817,17 +3818,18 @@ def cmd_export_transfer_codes(
                 tasks.append((state, index, state.domains[index]))
 
     total_tasks = len(tasks)
+    task_workers = min(workers, total_tasks) if total_tasks else 0
     if total_tasks:
         LOG.log(
             NOTICE_LEVEL,
             "开始取码%s:%d 个域名,总并发 %d,单账号并发 %d",
             "并解锁" if unlock else "",
             total_tasks,
-            min(workers, total_tasks),
+            task_workers,
             account_workers,
         )
         progress = _TransferProgress(total_tasks)
-        with ThreadPoolExecutor(max_workers=min(workers, total_tasks)) as pool:
+        with ThreadPoolExecutor(max_workers=task_workers) as pool:
             futures = [
                 pool.submit(
                     _run_transfer_task,
@@ -3874,6 +3876,18 @@ def cmd_export_transfer_codes(
         errors,
         skipped,
         written,
+    )
+    elapsed = max(time.monotonic() - started, 1e-9)
+    rate = count / elapsed
+    notice(
+        "并发汇总:账号拉取并发=%d,取码并发=%d(上限 %d),单账号并发=%d;"
+        "耗时=%.1f 秒,平均=%.1f 个/秒;可用 --workers/--account-workers 调整",
+        phase1_workers,
+        task_workers,
+        workers,
+        account_workers,
+        elapsed,
+        rate,
     )
     if unlock:
         notice("已对取码成功的域名执行解锁;如需恢复锁定,可用 lock-domain 单独处理。")
