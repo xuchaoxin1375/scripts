@@ -60,6 +60,7 @@ python spaceship_api.py [子命令] [参数]
 | 恢复域名         | restore-domain       | --domain |
 | 域名转移         | transfer-domain      | --domain --auth-code |
 | 设置转移锁       | lock-domain          | --domain --is-locked --no-lock |
+| 批量导出转移码   | export-transfer-codes | --all-accounts --accounts --unlock --csv --limit --workers |
 | 设置隐私保护     | privacy-domain       | --domain --privacy-level --user-consent |
 | 设置邮箱保护     | email-protect        | --domain --contact-form |
 | 查询DNS记录      | list-dns             | --domain --take --skip --order-by |
@@ -339,7 +340,50 @@ python spaceship_api.py add-dns --domain example.com --type A --name www --addre
 python spaceship_api.py save-contact --first-name 张 --last-name 三 --email zhangsan@example.com --country CN --phone 13800000000
 ```
 
+### 7. 批量导出转移码（取码 + 解锁）
 
+`export-transfer-codes`（别名 `transfer-codes`）用于批量获取域名转移授权码（EPP/Auth Code），
+可选关闭转移锁，并生成 Excel 可直接打开的 CSV 表格。
+
+```bash
+# 单账号小范围试跑：只读，不解锁
+python spaceship_api.py -a dezhe export-transfer-codes --limit 1 --csv test.csv
+
+# 指定账号：取码成功后解锁
+python spaceship_api.py export-transfer-codes --accounts dezhe,WLL077 --unlock
+
+# 全部配置账号：取码并解锁
+python spaceship_api.py export-transfer-codes --all-accounts --unlock
+```
+
+行为说明：
+
+- **默认只读**：不加 `--unlock` 只取码，不修改转移锁。
+- **先取码后解锁**：只有取码成功的域名才会执行 `isLocked=false`；取码失败的域名（如已过期/赎回期）保持原锁定状态。
+- **账号范围**：`--accounts` 支持逗号分隔或重复传参；`--all-accounts` 使用配置中的全部账号；都不写时使用 `-a` 或配置默认账号。
+- **重复域名去重**：同一账号内同名域名只处理一次（分页期间状态变化可能产生重复行）。
+- **单条失败不中断**：401/403/429/网络/5xx 视为账号级失败，停止该账号并把剩余域名标记为 `skipped`；其他域名级错误写入 `error` 列。
+- **接口权限**：API Key 需要 `domains:transfer` scope；缺失时该账号会返回 403，表格中记为 `error` / `skipped`。
+- **默认输出**：`~/Desktop/transfer_codes/spaceship_transfer_codes_<YYYYMMDD_HHMMSS>.csv`；可用 `--csv` 指定路径。
+- **敏感凭据**：CSV 含转移码，请保存在仓库外，不要提交到 Git、上传网盘或公开分享。命令检测到输出位于 Git 仓库内时会额外警告。
+
+CSV 列（顺序即列顺序）：`account,name,unicodeName,registrationDate,expirationDate,lifecycleStatus,verificationStatus,eppStatuses,problems,lockStatusBefore,unlockResult,lockStatusAfter,authCode,authCodeExpires,status,error,checkedAt`。
+
+其中 `authCodeExpires` 仅在 API 返回 `expires` 时有值，当前接口实际常为空；以注册商/注册局的实际有效期为准。
+
+`status` 取值：
+
+- `ok`：取码成功，解锁成功或无需解锁（只读模式）。
+- `partial`：取码成功，但解锁失败。
+- `error`：取码失败；`error` 列写明原因。
+- `skipped`：账号级失败后未处理。
+- `account-error`：账号域名列表拉取失败（如 401）。
+
+需要重新锁定某个域名时：
+
+```bash
+python spaceship_api.py lock-domain --domain example.com --is-locked
+```
 
 ## 四、常见问题
 

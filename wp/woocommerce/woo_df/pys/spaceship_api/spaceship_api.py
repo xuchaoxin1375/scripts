@@ -30,6 +30,9 @@
   即使域名确实存在且正常。先查 ``HTTP_PROXY``/``HTTPS_PROXY``/DNS。
 - **账号被封禁/注销**时,Spaceship 通常直接吊销 API 凭证并返回 **401**,
   而不是 403。因此 ``invalid_credentials`` 需要同时怀疑"key 被删"和"账号没了"。
+- **转移码不是所有域名都能取**:已过期/赎回期,以及因滥用被 suspend 的域名,
+  ``GET /domains/{domain}/transfer/auth-code`` 会返回 422;这类域名不会被自动解锁,
+  ``export-transfer-codes`` 会逐条记录错误并继续处理其他域名。
 - 官方没有账号状态端点,``check_account_health`` 是基于探测的推断,
   不是权威结论;它把"403 且连不存在的域名也 403"作为账号级拦截的判据。
 """
@@ -72,6 +75,7 @@ __all__ = [
     "LOG",
     "LOG_HEALTH",
     "LOG_HTTP",
+    "TRANSFER_CSV_FIELDS",
     "VERSION",
     "APIClient",
     "AccountHealth",
@@ -85,10 +89,13 @@ __all__ = [
     "SpaceshipForbiddenError",
     "SpaceshipNotFoundError",
     "SpaceshipRateLimitError",
+    "default_transfer_csv_path",
     "domain_problems",
     "domain_to_csv_row",
+    "domain_transfer_lock_status",
     "export_domains_to_csv",
     "export_health_to_csv",
+    "export_transfer_codes_to_csv",
     "filter_domains_by_status",
     "filter_out_expired",
     "format_problem_summary",
@@ -150,6 +157,28 @@ DEFAULT_CSV_FIELDS = [
     "problems",
 ]
 ALLOWED_CSV_FIELDS = frozenset(DEFAULT_CSV_FIELDS)
+
+# 转移码导出的 CSV 列(顺序即列顺序)。
+#: authCode / authCodeExpires 属于敏感凭据,只写文件,不写日志。
+TRANSFER_CSV_FIELDS = [
+    "account",
+    "name",
+    "unicodeName",
+    "registrationDate",
+    "expirationDate",
+    "lifecycleStatus",
+    "verificationStatus",
+    "eppStatuses",
+    "problems",
+    "lockStatusBefore",
+    "unlockResult",
+    "lockStatusAfter",
+    "authCode",
+    "authCodeExpires",
+    "status",
+    "error",
+    "checkedAt",
+]
 
 # 域名状态过滤可选值
 #   all       全部
@@ -723,6 +752,37 @@ def is_normal_domain(domain: Any) -> bool:
     return not is_suspended_domain(domain)
 
 
+def domain_transfer_lock_status(domain: Any) -> str:
+    """从 ``eppStatuses`` 判断转移锁状态。
+
+    Returns:
+        ``locked``(含 ``clientTransferProhibited``)/ ``unlocked`` / ``unknown``
+        (列表缺失,无法判断)。
+    """
+    if not isinstance(domain, Mapping):
+        return "unknown"
+    statuses = domain.get("eppStatuses")
+    if not isinstance(statuses, (list, tuple, set)):
+        return "unknown"
+    lowered = {str(item).strip().lower() for item in statuses}
+    return "locked" if "clienttransferprohibited" in lowered else "unlocked"
+
+
+def _is_fatal_transfer_error(exc: SpaceshipError) -> bool:
+    """账号级失败:继续请求只会得到同样的错误,应停止本账号。"""
+    if isinstance(
+        exc,
+        (
+            SpaceshipAuthError,
+            SpaceshipForbiddenError,
+            SpaceshipRateLimitError,
+            SpaceshipConnectionError,
+        ),
+    ):
+        return True
+    return isinstance(exc, SpaceshipAPIError) and exc.status_code >= 500
+
+
 def parse_expiration_date(value: Any) -> datetime | None:
     """解析 ``expirationDate`` 为带时区的时间,失败返回 None。
 
@@ -1179,6 +1239,69 @@ def export_domains_to_csv(
         for account, domain in rows:
             writer.writerow(domain_to_csv_row(domain, account=account, fields=cols))
     return target, len(rows)
+
+
+def default_transfer_csv_path(now: datetime | None = None) -> str:
+    """转移码表格的默认路径(桌面,仓库外,避免误提交)。
+
+    文件名带来源与本地时间:``spaceship_transfer_codes_YYYYMMDD_HHMMSS.csv``。
+    """
+    stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return os.path.join(DESKTOP, "transfer_codes", f"spaceship_transfer_codes_{stamp}.csv")
+
+
+def _transfer_code_row(domain: Any, account: str = "") -> dict[str, Any]:
+    """把域名对象转换成转移码表格的初始行。"""
+    item = domain if isinstance(domain, Mapping) else {}
+    return {
+        "account": account or str(item.get("account") or ""),
+        "name": str(item.get("name") or ""),
+        "unicodeName": str(item.get("unicodeName") or ""),
+        "registrationDate": str(item.get("registrationDate") or ""),
+        "expirationDate": str(item.get("expirationDate") or ""),
+        "lifecycleStatus": str(item.get("lifecycleStatus") or ""),
+        "verificationStatus": str(item.get("verificationStatus") or ""),
+        "eppStatuses": _format_list_field(item.get("eppStatuses")),
+        "problems": ";".join(domain_problems(item)),
+        "lockStatusBefore": domain_transfer_lock_status(item),
+        "unlockResult": "skipped",
+        "lockStatusAfter": "",
+        "authCode": "",
+        "authCodeExpires": "",
+        "status": "pending",
+        "error": "",
+        "checkedAt": _now_iso(),
+    }
+
+
+def export_transfer_codes_to_csv(
+    rows: Iterable[Mapping[str, Any]],
+    csv_path: str,
+    fields: Sequence[str] | None = None,
+) -> tuple[str, int]:
+    """把转移码表格导出为 CSV(``utf-8-sig``,Excel 可直接打开)。
+
+    文件含转移码,属于敏感凭据:POSIX 下尽量收紧为 ``0600``。
+
+    Returns:
+        (绝对路径, 写入行数)
+    """
+    cols = list(fields) if fields else list(TRANSFER_CSV_FIELDS)
+    items = [dict(row) for row in rows]
+    target = resolve_output_path(csv_path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(target, "w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        writer.writeheader()
+        for row in items:
+            writer.writerow({key: row.get(key, "") for key in cols})
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return target, len(items)
 
 
 def export_health_to_csv(
@@ -2194,6 +2317,128 @@ class APIClient:
         payload = {"name": domain, "authCode": auth_code}
         return self._request("POST", f"/domains/{domain}/transfer", json=payload)
 
+    def get_transfer_auth_code(self, domain: str) -> dict[str, Any]:
+        """获取域名的转移授权码(EPP/Auth Code)。
+
+        Returns:
+            ``{"authCode": "...", "expires": "..."}``;``expires`` 可能缺失。
+        """
+        payload = self._request("GET", f"/domains/{domain}/transfer/auth-code")
+        return dict(payload) if isinstance(payload, Mapping) else {"authCode": ""}
+
+    def collect_transfer_codes(
+        self,
+        domains: Sequence[Mapping[str, Any]],
+        *,
+        unlock: bool = False,
+        limit: int = 0,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """逐个域名取转移码,并在取码成功后可选解锁。
+
+        先取码再解锁:取码失败的域名保持原锁定状态,避免无意义地降低保护。
+        单个域名失败不中断;401/403/429/网络/5xx 视为账号级失败,停止本账号,
+        剩余域名标记为 ``skipped``。
+
+        Args:
+            domains: 域名对象列表(含 ``name`` / ``eppStatuses``)
+            unlock: 是否在取码成功后执行 ``isLocked=false``
+            limit: 每个账号最多处理多少个域名;0 表示全部
+
+        Returns:
+            ``(rows, fatal_error)``;``fatal_error`` 为空表示没有账号级失败。
+        """
+        selected = [item for item in domains if isinstance(item, Mapping)]
+        # 分页期间域名状态变化可能让同一域名出现两次;按名称去重,避免重复取码/解锁
+        deduped: list[Mapping[str, Any]] = []
+        seen: set[str] = set()
+        for item in selected:
+            key = str(item.get("name") or "").strip().lower()
+            if key and key in seen:
+                LOG.debug("跳过重复域名: %s", item.get("name"))
+                continue
+            if key:
+                seen.add(key)
+            deduped.append(item)
+        selected = deduped
+        if limit > 0:
+            selected = selected[:limit]
+        rows: list[dict[str, Any]] = []
+        fatal = ""
+        for index, domain in enumerate(selected):
+            row = _transfer_code_row(domain, account=self.account or "")
+            rows.append(row)
+            name = str(row.get("name") or "").strip()
+            if not name:
+                row["status"] = "error"
+                row["error"] = "域名为空"
+                continue
+
+            # 1) 先取码:失败的域名不解锁
+            try:
+                payload = self.get_transfer_auth_code(name)
+                code = str(payload.get("authCode") or "").strip()
+                if not code:
+                    raise SpaceshipAPIError(200, "响应中没有 authCode")
+            except SpaceshipError as exc:
+                row["lockStatusAfter"] = row["lockStatusBefore"]
+                row["status"] = "error"
+                row["error"] = str(exc)
+                if _is_fatal_transfer_error(exc):
+                    fatal = f"{type(exc).__name__}: {exc}"
+                    self._mark_transfer_rows_skipped(rows, selected[index + 1:], fatal)
+                    break
+                continue
+
+            row["authCode"] = code
+            row["authCodeExpires"] = str(payload.get("expires") or "").strip()
+
+            # 2) 取码成功后再决定是否解锁
+            if not unlock:
+                row["unlockResult"] = "skipped"
+                row["lockStatusAfter"] = row["lockStatusBefore"]
+                row["status"] = "ok"
+                continue
+
+            if row["lockStatusBefore"] == "unlocked":
+                row["unlockResult"] = "already-unlocked"
+                row["lockStatusAfter"] = "unlocked"
+                row["status"] = "ok"
+                continue
+
+            try:
+                self.lock_domain(name, False)
+            except SpaceshipError as exc:
+                row["unlockResult"] = "failed"
+                row["lockStatusAfter"] = row["lockStatusBefore"]
+                row["status"] = "partial"
+                row["error"] = f"解锁失败: {exc}"
+                if _is_fatal_transfer_error(exc):
+                    fatal = f"{type(exc).__name__}: {exc}"
+                    self._mark_transfer_rows_skipped(rows, selected[index + 1:], fatal)
+                    break
+                continue
+
+            row["unlockResult"] = "unlocked"
+            row["lockStatusAfter"] = "unlocked"
+            row["status"] = "ok"
+
+        return rows, fatal
+
+    def _mark_transfer_rows_skipped(
+        self,
+        rows: list[dict[str, Any]],
+        remaining: Sequence[Mapping[str, Any]],
+        reason: str,
+    ) -> None:
+        """账号级失败后,把未处理的域名补成 ``skipped`` 行,保证表格完整。"""
+        for domain in remaining:
+            row = _transfer_code_row(domain, account=self.account or "")
+            row["unlockResult"] = "skipped"
+            row["lockStatusAfter"] = row["lockStatusBefore"]
+            row["status"] = "skipped"
+            row["error"] = f"账号级失败后跳过: {reason}"
+            rows.append(row)
+
     def lock_domain(self, domain: str, is_locked: bool) -> Any:
         """设置域名转移锁。"""
         return self._request(
@@ -2837,6 +3082,158 @@ def cmd_lock_domain(client: APIClient, args: argparse.Namespace, auth: dict[str,
     return EXIT_OK
 
 
+def _split_account_tokens(values: Sequence[str] | None) -> list[str]:
+    """把 ``--accounts a,b`` / 重复传参拆成去重后的账号名列表。"""
+    names: list[str] = []
+    for value in values or []:
+        for token in str(value).replace("，", ",").split(","):
+            name = token.strip()
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _resolve_transfer_accounts(
+    client: APIClient, auth: Mapping[str, Any], args: argparse.Namespace
+) -> list[str]:
+    """解析转移码导出的目标账号:--accounts > --all-accounts > 当前账号。"""
+    configured = [
+        str(item.get("account") or "")
+        for item in _normalize_accounts(auth.get("accounts"))
+        if item.get("account")
+    ]
+    explicit = _split_account_tokens(getattr(args, "accounts", None))
+    if explicit:
+        if not configured:
+            raise ConfigError(
+                "--accounts 需要配置文件中的 accounts;当前只有命令行传入的单一凭证"
+            )
+        unknown = [name for name in explicit if name not in configured]
+        if unknown:
+            raise ConfigError(f"账号不存在: {unknown};可用账号: {configured}")
+        return explicit
+    if getattr(args, "all_accounts", False):
+        if not configured:
+            raise ConfigError("--all-accounts 需要配置文件中有 accounts")
+        return configured
+    current = str(client.account or "")
+    return [current] if current else []
+
+
+def _process_transfer_account(
+    client: APIClient, account: str, *, unlock: bool, limit: int
+) -> dict[str, Any]:
+    """处理单个账号:拉域名 → 逐条取码/解锁。返回表格行与错误。"""
+    try:
+        target = client.for_account(account) if account else client
+        LOG.info("账号 %s:拉取域名", account or "-")
+        domains = target.fetch_all_domains()
+        LOG.info("账号 %s:共 %d 个域名,开始取转移码", account or "-", len(domains))
+        rows, fatal = target.collect_transfer_codes(domains, unlock=unlock, limit=limit)
+        return {"account": account, "rows": rows, "error": fatal, "total": len(domains)}
+    except SpaceshipError as exc:
+        LOG.warning("账号 %s 处理失败: %s", account or "-", exc)
+        return {"account": account, "rows": [], "error": str(exc), "total": 0}
+
+
+def _find_git_root(start: str) -> str:
+    """向上查找包含 ``.git`` 的目录;找不到返回空字符串。"""
+    current = os.path.abspath(start)
+    while True:
+        if os.path.exists(os.path.join(current, ".git")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return ""
+        current = parent
+
+
+def _warn_if_sensitive_output(path: str) -> None:
+    """转移码表格落进 Git 仓库时给出醒目警告(不阻止写入)。"""
+    root = _find_git_root(os.getcwd())
+    if not root:
+        return
+    target = os.path.abspath(path)
+    try:
+        inside = os.path.commonpath([target, root]) == root
+    except ValueError:
+        inside = False
+    if inside:
+        LOG.warning(
+            "转移码表格位于 Git 仓库内(%s),属于敏感凭据;请移到仓库外,且不要提交",
+            path,
+        )
+
+
+def cmd_export_transfer_codes(
+    client: APIClient, args: argparse.Namespace, auth: dict[str, Any]
+) -> int:
+    """export-transfer-codes:批量取转移码并可选解锁,导出 CSV 表格。"""
+    accounts = _resolve_transfer_accounts(client, auth, args)
+    if not accounts:
+        raise ConfigError("没有可处理的账号:请用 --all-accounts、--accounts 或 -a 指定")
+    limit = max(0, int(args.limit or 0))
+    unlock = bool(args.unlock)
+    csv_path = (args.csv or "").strip() or default_transfer_csv_path()
+    LOG.info(
+        "开始导出转移码:账号=%d,解锁=%s,每账号上限=%s",
+        len(accounts),
+        "是" if unlock else "否",
+        limit or "全部",
+    )
+    if unlock:
+        LOG.warning("已启用 --unlock:取码成功后将关闭转移锁(isLocked=false)")
+
+    workers = max(1, min(int(args.workers or 4), len(accounts)))
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(
+                _process_transfer_account, client, account, unlock=unlock, limit=limit
+            )
+            for account in accounts
+        ]
+        for future in as_completed(futures):
+            results.append(future.result())
+    results.sort(key=lambda item: item.get("account", ""))
+
+    rows: list[dict[str, Any]] = []
+    for result in results:
+        account = str(result.get("account") or "")
+        account_rows = result.get("rows") or []
+        if not account_rows and result.get("error"):
+            row = _transfer_code_row({}, account=account)
+            row["status"] = "account-error"
+            row["error"] = str(result.get("error") or "")
+            rows.append(row)
+        else:
+            rows.extend(account_rows)
+        if result.get("error") and account_rows:
+            LOG.warning("账号 %s 中途停止: %s", account or "-", result["error"])
+
+    written, count = export_transfer_codes_to_csv(rows, csv_path)
+    _warn_if_sensitive_output(written)
+
+    counts = Counter(str(row.get("status") or "") for row in rows)
+    ok = counts.get("ok", 0)
+    partial = counts.get("partial", 0)
+    errors = counts.get("error", 0) + counts.get("account-error", 0)
+    skipped = counts.get("skipped", 0)
+    notice(
+        "已导出 %d 个域名(成功 %d,部分成功 %d,失败 %d,跳过 %d) → %s",
+        count,
+        ok,
+        partial,
+        errors,
+        skipped,
+        written,
+    )
+    if unlock:
+        notice("已对取码成功的域名执行解锁;如需恢复锁定,可用 lock-domain 单独处理。")
+    LOG.warning("CSV 含转移码,属于敏感凭据:请勿提交到 Git、上传网盘或公开分享。")
+    return EXIT_OK if errors == 0 and skipped == 0 and partial == 0 else EXIT_ERROR
+
+
 def cmd_save_contact(client: APIClient, args: argparse.Namespace, auth: dict[str, Any]) -> int:
     payload = {
         key: value
@@ -3086,6 +3483,55 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-lock", action="store_true", help="解锁")
     p.set_defaults(handler=cmd_lock_domain)
 
+    p = sub.add_parser(
+        "export-transfer-codes",
+        aliases=["transfer-codes"],
+        help="批量取转移码(EPP)并可选解锁,导出 CSV 表格",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "说明:\n"
+            "  - 默认只读:只取码,不解锁;加 --unlock 才会关闭转移锁。\n"
+            "  - 先取码后解锁:取码失败的域名保持原锁定状态。\n"
+            "  - 每个域名最多 2 次请求(取码 + 解锁);单条失败不影响其他域名。\n"
+            "  - CSV 含转移码,请保存到仓库外,不要提交或公开分享。\n\n"
+            "示例:\n"
+            "  # 单账号小范围试跑(只读)\n"
+            "  spaceship_api.py -a dezhe export-transfer-codes --limit 1 --csv test.csv\n\n"
+            "  # 全部账号:取码并解锁,默认保存到桌面 transfer_codes/\n"
+            "  spaceship_api.py export-transfer-codes --all-accounts --unlock\n\n"
+            "  # 指定账号(逗号分隔或重复传参)\n"
+            "  spaceship_api.py export-transfer-codes --accounts dezhe,WLL077 --unlock \\\n"
+            "      --csv D:/backup/transfer_codes.csv\n"
+        ),
+    )
+    p.add_argument("--all-accounts", action="store_true", help="处理配置中的全部账号")
+    p.add_argument(
+        "--accounts",
+        action="append",
+        default=[],
+        metavar="NAME[,NAME...]",
+        help="指定账号,可重复或逗号分隔(默认使用 -a/配置默认账号)",
+    )
+    p.add_argument(
+        "--unlock",
+        action="store_true",
+        help="取码成功后关闭转移锁(isLocked=false);默认只读,不解锁",
+    )
+    p.add_argument(
+        "--csv",
+        type=str,
+        default="",
+        help="CSV 输出路径;默认保存到桌面 transfer_codes/spaceship_transfer_codes_<时间>.csv",
+    )
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="每个账号最多处理多少个域名(0=全部;用于小范围试跑)",
+    )
+    p.add_argument("--workers", type=int, default=4, help="并发处理的账号数(默认 4)")
+    p.set_defaults(handler=cmd_export_transfer_codes)
+
     p = sub.add_parser("privacy-domain", help="设置隐私保护")
     p.add_argument("--domain", type=str, required=True)
     p.add_argument("--privacy-level", type=str, choices=["public", "high"], required=True)
@@ -3229,7 +3675,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         LOG.error("%s", exc)
         return EXIT_CONFIG
 
-    needs_creds = not (args.command == "check-account-health" and args.all_accounts)
+    needs_creds = not (
+        (args.command == "check-account-health" and args.all_accounts)
+        or (
+            args.command in ("export-transfer-codes", "transfer-codes")
+            and (args.all_accounts or bool(getattr(args, "accounts", None)))
+        )
+    )
     if needs_creds and not (auth.get("api_key") and auth.get("api_secret")):
         LOG.error(
             "缺少 API Key/Secret:请配置 %s,或设置 SP_KEY/SP_SECRET,或使用 --api-key/--api-secret",

@@ -500,6 +500,149 @@ class TestDomainOps(unittest.TestCase):
         self.assertNotIn("command", body)
 
 
+# ---------------------------------------------------------------- 转移码
+
+
+class TestTransferCodes(unittest.TestCase):
+    def test_lock_status_detection(self):
+        self.assertEqual(
+            ss.domain_transfer_lock_status(
+                {"eppStatuses": ["clientTransferProhibited"]}
+            ),
+            "locked",
+        )
+        self.assertEqual(
+            ss.domain_transfer_lock_status({"eppStatuses": ["clientHold"]}),
+            "unlocked",
+        )
+        self.assertEqual(ss.domain_transfer_lock_status({}), "unknown")
+        self.assertEqual(ss.domain_transfer_lock_status(None), "unknown")
+
+    def test_get_transfer_auth_code_endpoint(self):
+        session = FakeSession(
+            lambda m, u, k: _ok({"authCode": "CODE-1", "expires": "2030-01-01T00:00:00Z"})
+        )
+        client = ss.APIClient("k", "s", account="a", session=session)
+        payload = client.get_transfer_auth_code("x.com")
+        self.assertEqual(payload["authCode"], "CODE-1")
+        self.assertEqual(payload["expires"], "2030-01-01T00:00:00Z")
+        method, url, _kwargs = session.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertTrue(url.endswith("/domains/x.com/transfer/auth-code"))
+
+    def test_collect_fetches_code_then_unlocks(self):
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append((method, url))
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return _ok({"authCode": "CODE-1"})
+            if method == "PUT" and url.endswith("/transfer/lock"):
+                self.assertEqual(kwargs["json"], {"isLocked": False})
+                return _ok({})
+            return FakeResponse(404, {})
+
+        client = _client(router)
+        rows, fatal = client.collect_transfer_codes(
+            [{"name": "a.com", "eppStatuses": ["clientTransferProhibited"]}],
+            unlock=True,
+        )
+        self.assertEqual(fatal, "")
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(rows[0]["authCode"], "CODE-1")
+        self.assertEqual(rows[0]["lockStatusBefore"], "locked")
+        self.assertEqual(rows[0]["unlockResult"], "unlocked")
+        self.assertEqual(rows[0]["lockStatusAfter"], "unlocked")
+        self.assertEqual([method for method, _url in calls], ["GET", "PUT"])
+
+    def test_collect_read_only_does_not_touch_lock(self):
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append(method)
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return _ok({"authCode": "CODE-1"})
+            return FakeResponse(404, {})
+
+        client = _client(router)
+        rows, fatal = client.collect_transfer_codes(
+            [{"name": "a.com", "eppStatuses": ["clientTransferProhibited"]}],
+            unlock=False,
+        )
+        self.assertEqual(fatal, "")
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(rows[0]["unlockResult"], "skipped")
+        self.assertEqual(rows[0]["lockStatusAfter"], "locked")
+        self.assertEqual(calls, ["GET"])
+
+    def test_collect_does_not_unlock_when_code_fails(self):
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append(method)
+            return FakeResponse(422, {"detail": "domain is expired"})
+
+        rows, fatal = _client(router).collect_transfer_codes(
+            [{"name": "expired.com", "eppStatuses": ["clientTransferProhibited"]}],
+            unlock=True,
+        )
+        self.assertEqual(fatal, "")
+        self.assertEqual(rows[0]["status"], "error")
+        self.assertEqual(rows[0]["unlockResult"], "skipped")
+        self.assertEqual(calls, ["GET"])
+
+    def test_collect_deduplicates_domains_by_name(self):
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append(url)
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return _ok({"authCode": "CODE-1"})
+            return FakeResponse(404, {})
+
+        rows, fatal = _client(router).collect_transfer_codes(
+            [{"name": "x.com"}, {"name": "X.COM"}, {"name": "y.com"}],
+            unlock=False,
+        )
+        self.assertEqual(fatal, "")
+        self.assertEqual([row["name"] for row in rows], ["x.com", "y.com"])
+        self.assertEqual(len(calls), 2)
+
+    def test_collect_aborts_account_on_fatal_error(self):
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append(method)
+            return FakeResponse(403, {"detail": "scope missing"})
+
+        rows, fatal = _client(router).collect_transfer_codes(
+            [{"name": "a.com"}, {"name": "b.com"}], unlock=True
+        )
+        self.assertTrue(fatal)
+        self.assertEqual(rows[0]["status"], "error")
+        self.assertEqual(rows[1]["status"], "skipped")
+        self.assertIn("账号级失败", rows[1]["error"])
+        self.assertEqual(calls, ["GET"])
+
+    def test_export_transfer_codes_csv(self):
+        tmpdir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmpdir, "codes.csv")
+            written, count = ss.export_transfer_codes_to_csv(
+                [{"account": "a", "name": "x.com", "authCode": "SECRET", "status": "ok"}],
+                path,
+            )
+            self.assertEqual(count, 1)
+            with open(written, encoding="utf-8-sig") as fh:
+                content = fh.read()
+            self.assertIn("authCode", content)
+            self.assertIn("SECRET", content)
+        finally:
+            import shutil
+
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- 过滤/导出
 
 
@@ -648,6 +791,124 @@ class TestCliContract(unittest.TestCase):
         router = lambda m, u, k: FakeResponse(404, {"detail": "nope"})
         code, _, _ = self._run(["get-domain", "--domain", "x.com"], router)
         self.assertEqual(code, ss.EXIT_NOT_FOUND)
+
+    def test_export_transfer_codes_cli_unlocks_and_writes_csv(self):
+        csv_path = os.path.join(self.tmpdir, "codes.csv")
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append(method)
+            if method == "GET" and url.endswith("/domains"):
+                return _ok(
+                    {
+                        "items": [
+                            {
+                                "name": "a.com",
+                                "eppStatuses": ["clientTransferProhibited"],
+                            }
+                        ],
+                        "total": 1,
+                    }
+                )
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return _ok({"authCode": "CODE-1"})
+            if method == "PUT" and url.endswith("/transfer/lock"):
+                return _ok({})
+            return FakeResponse(404, {})
+
+        code, out, err = self._run(
+            ["export-transfer-codes", "--unlock", "--csv", csv_path], router
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        self.assertEqual(out.strip(), "")
+        with open(csv_path, encoding="utf-8-sig") as fh:
+            rows = list(__import__("csv").DictReader(fh))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "a.com")
+        self.assertEqual(rows[0]["authCode"], "CODE-1")
+        self.assertEqual(rows[0]["unlockResult"], "unlocked")
+        self.assertIn("PUT", calls)
+
+    def test_export_transfer_codes_cli_read_only_by_default(self):
+        csv_path = os.path.join(self.tmpdir, "codes.csv")
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append(method)
+            if method == "GET" and url.endswith("/domains"):
+                return _ok(
+                    {
+                        "items": [
+                            {
+                                "name": "a.com",
+                                "eppStatuses": ["clientTransferProhibited"],
+                            }
+                        ],
+                        "total": 1,
+                    }
+                )
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return _ok({"authCode": "CODE-1"})
+            return FakeResponse(404, {})
+
+        code, out, err = self._run(
+            ["export-transfer-codes", "--csv", csv_path], router
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        self.assertEqual(out.strip(), "")
+        self.assertNotIn("PUT", calls)
+        with open(csv_path, encoding="utf-8-sig") as fh:
+            rows = list(__import__("csv").DictReader(fh))
+        self.assertEqual(rows[0]["unlockResult"], "skipped")
+        self.assertEqual(rows[0]["lockStatusAfter"], "locked")
+
+    def test_export_transfer_codes_cli_records_account_error(self):
+        config = os.path.join(self.tmpdir, "multi.json")
+        with open(config, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "account": "good",
+                    "accounts": [
+                        {"account": "good", "api_key": "good", "api_secret": "s"},
+                        {"account": "bad", "api_key": "bad", "api_secret": "s"},
+                    ],
+                },
+                fh,
+            )
+        csv_path = os.path.join(self.tmpdir, "codes.csv")
+
+        def router(method, url, kwargs):
+            if kwargs["headers"]["X-API-Key"] == "bad":
+                return FakeResponse(401, {"detail": "bad key"})
+            if method == "GET" and url.endswith("/domains"):
+                return _ok({"items": [{"name": "good.com"}], "total": 1})
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return _ok({"authCode": "CODE-1"})
+            return FakeResponse(404, {})
+
+        original = ss.APIClient._build_session
+        ss.APIClient._build_session = lambda self: FakeSession(router)  # type: ignore[assignment]
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ss.main(
+                    [
+                        "--config",
+                        config,
+                        "export-transfer-codes",
+                        "--all-accounts",
+                        "--csv",
+                        csv_path,
+                    ]
+                )
+        finally:
+            ss.APIClient._build_session = original  # type: ignore[assignment]
+        self.assertEqual(code, ss.EXIT_ERROR)
+        with open(csv_path, encoding="utf-8-sig") as fh:
+            rows = list(__import__("csv").DictReader(fh))
+        statuses = {row["account"]: row["status"] for row in rows}
+        self.assertEqual(statuses["good"], "ok")
+        self.assertEqual(statuses["bad"], "account-error")
 
     def test_from_all_accounts_flag_without_value_means_all_accounts(self):
         """`--from-all-accounts` 不带值时应等价 --all-accounts(旧写法兼容)。"""
