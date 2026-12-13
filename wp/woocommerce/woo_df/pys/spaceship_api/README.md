@@ -2,6 +2,12 @@
 
 本程序用于通过命令行管理 Spaceship 域名、DNS、联系人等。
 
+## v2.2 变更
+
+- 新增 `unlock-domains`：按 CSV 清单或账号扫描批量关闭转移锁；默认 dry-run，加 `--apply` 才执行。
+- 转移码导出结束按账号核对服务端 `total`、唯一域名、差值与重复；不一致时以非零退出码提示。
+- 需要单独解锁取码失败（过期/赎回期/停用）的域名时，用 `unlock-domains`，不必重新取全部转移码。
+
 ## v2.1 变更
 
 - `--status normal` 现在表示**未停用且未过期**，过期域名默认不再归入正常范畴；只判断是否被停用请用 `--status suspended` 或 `is_suspended_domain()`。
@@ -96,6 +102,7 @@ python spaceship_api.py [子命令] [参数]
 | 域名转移         | transfer-domain      | --domain --auth-code |
 | 设置转移锁       | lock-domain          | --domain --is-locked --no-lock |
 | 批量导出转移码   | export-transfer-codes | --all-accounts --accounts --unlock --csv --limit --workers --account-workers |
+| 批量解锁转移锁   | unlock-domains       | --from-csv --all-accounts --accounts --apply --csv --workers --account-workers |
 | 设置隐私保护     | privacy-domain       | --domain --privacy-level --user-consent |
 | 设置邮箱保护     | email-protect        | --domain --contact-form |
 | 查询DNS记录      | list-dns             | --domain --take --skip --order-by |
@@ -149,6 +156,7 @@ python spaceship_api.py [子命令] [参数]
 - 全量结果完整，不再依赖服务端对同值项的稳定排序。
 - 输出顺序仍由 `--order-by` 决定，默认 `expirationDate`。
 - 旧导出文件不会自动补全；怀疑漏项时请重新导出。
+- 转移码导出结束会输出完整性核对（服务端 `total`、唯一域名、差值与重复）；全量导出不一致时退出码非 0。
 - 单页查询（`--take` 不超过 100）仍直接把 `--order-by` 传给服务端。
 
 ### 异常排查速查表
@@ -440,7 +448,7 @@ python spaceship_api.py export-transfer-codes --all-accounts --unlock
 行为说明：
 
 - **默认只读**：不加 `--unlock` 只取码，不修改转移锁。
-- **先取码后解锁**：只有取码成功的域名才会执行 `isLocked=false`；取码失败的域名（如已过期/赎回期）保持原锁定状态。
+- **先取码后解锁**：只有取码成功的域名才会执行 `isLocked=false`；取码失败的域名（如已过期/赎回期）保持原锁定状态。需要单独解锁这些域名时，用下面的 `unlock-domains`。
 - **账号范围**：`--accounts` 支持逗号分隔或重复传参；`--all-accounts` 使用配置中的全部账号；都不写时使用 `-a` 或配置默认账号。
 - **重复域名去重**：同一账号内同名域名只处理一次（分页期间状态变化可能产生重复行）。
 - **并发处理**：所有账号的域名任务进入同一个全局线程池，`--workers` 控制总并发（默认 8）；`--account-workers` 控制单账号并发（默认 4），避免单个账号域名多时触发限流。任务按账号轮转提交，不会让某个大账号堵住其他账号。
@@ -468,6 +476,44 @@ CSV 列（顺序即列顺序）：`account,name,unicodeName,registrationDate,exp
 ```bash
 python spaceship_api.py lock-domain --domain example.com --is-locked
 ```
+
+### 8. 批量解锁转移锁（dry-run + apply）
+
+`unlock-domains` 用于在不重新取转移码的情况下，批量关闭域名的转移锁。它有两种输入模式：
+
+| 模式 | 触发方式 | 读取范围 | 适用场景 |
+| --- | --- | --- | --- |
+| CSV 清单 | `--from-csv PATH` | 只处理清单中的域名；`account` 列可选 | 处理上次导出的锁定域名清单，避免重新取 1000+ 个码 |
+| 账号扫描 | `--all-accounts` 或 `--accounts` | 拉取账号当前域名，只处理锁定域名 | 定期巡检或不知道哪些域名仍锁定 |
+
+```bash
+# 1) 按锁定清单 dry-run：只生成报告，不修改域名
+python spaceship_api.py unlock-domains --from-csv /path/to/spaceship_locked_domains.csv
+
+# 2) 确认报告后执行
+python spaceship_api.py unlock-domains --from-csv /path/to/spaceship_locked_domains.csv --apply
+
+# 3) 扫描全部账号当前锁定域名（dry-run）
+python spaceship_api.py unlock-domains --all-accounts
+
+# 4) 只处理指定账号
+python spaceship_api.py unlock-domains --accounts acct-a,acct-b --apply
+```
+
+行为说明：
+
+- **默认 dry-run**：不加 `--apply` 只生成计划/报告，不调用解锁接口；确认后加 `--apply`。
+- **CSV 格式**：至少需要 `name` 列；有 `account` 列时按账号路由，没有时使用 `-a`/配置默认账号。上次导出的 `spaceship_locked_domains_*.csv` 可直接使用。
+- **只处理锁定域名**：CSV 中 `lockStatusBefore=unlocked` 的行会标记为 `already-unlocked` 并跳过；账号扫描只处理 `clientTransferProhibited` 的域名。
+- **CSV 是快照**：`--from-csv` 不会重新查询当前锁状态；需要实时状态请用 `--all-accounts` / `--accounts` 扫描模式。
+- **不取转移码**：解锁与取码分离，不会重新请求 `transfer/auth-code`，也不会在报告中写入转移码。
+- **失败不中断**：单域名失败写入报告；401/403/429/网络/5xx 视为账号级失败，停止该账号并把剩余行标记为 `skipped`。
+- **并发与进度**：`--workers` 控制总并发（默认 8），`--account-workers` 控制单账号并发（默认 4）；dry-run 不发起解锁请求，实际解锁并发显示为 0。
+- **报告**：默认 `~/Desktop/transfer_codes/spaceship_unlock_report_<YYYYMMDD_HHMMSS>.csv`，可用 `--csv` 指定。报告列：`account,name,lifecycleStatus,expirationDate,problems,lockStatusBefore,unlockResult,lockStatusAfter,status,error,checkedAt`。
+- **状态取值**：`planned`（dry-run 计划）、`ok`（解锁成功或原本已解锁）、`error`（解锁失败）、`account-error`（账号域名列表失败）、`skipped`（账号级失败后未处理）。
+- **过期/停用域名**：接口可能返回 422；报告会记录错误，不会因此中断其他域名。解锁成功也不代表域名已可转移，仍需满足注册商/注册局的转移条件。
+
+> 转移码导出中的 `--unlock` 仍然只在取码成功后解锁；取码失败的域名请用 `unlock-domains` 单独处理。
 
 ## 四、常见问题
 

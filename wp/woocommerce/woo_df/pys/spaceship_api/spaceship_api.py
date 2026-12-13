@@ -33,6 +33,7 @@
 - **转移码不是所有域名都能取**:已过期/赎回期,以及因滥用被 suspend 的域名,
   ``GET /domains/{domain}/transfer/auth-code`` 会返回 422;这类域名不会被自动解锁,
   ``export-transfer-codes`` 会逐条记录错误并继续处理其他域名。
+  需要单独关闭这些域名的转移锁时用 ``unlock-domains``(默认 dry-run)。
 - 官方没有账号状态端点,``check_account_health`` 是基于探测的推断,
   不是权威结论;它把"403 且连不存在的域名也 403"作为账号级拦截的判据。
 """
@@ -76,6 +77,7 @@ __all__ = [
     "LOG_HEALTH",
     "LOG_HTTP",
     "TRANSFER_CSV_FIELDS",
+    "UNLOCK_CSV_FIELDS",
     "VERSION",
     "APIClient",
     "AccountHealth",
@@ -90,12 +92,14 @@ __all__ = [
     "SpaceshipNotFoundError",
     "SpaceshipRateLimitError",
     "default_transfer_csv_path",
+    "default_unlock_csv_path",
     "domain_problems",
     "domain_to_csv_row",
     "domain_transfer_lock_status",
     "export_domains_to_csv",
     "export_health_to_csv",
     "export_transfer_codes_to_csv",
+    "export_unlock_report_to_csv",
     "filter_domains_by_status",
     "filter_out_expired",
     "format_problem_summary",
@@ -114,7 +118,7 @@ __all__ = [
     "setup_logging",
 ]
 
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 
 # ---------------------------------------------------------------- 常量与路径
 
@@ -186,6 +190,21 @@ TRANSFER_CSV_FIELDS = [
     "lockStatusAfter",
     "authCode",
     "authCodeExpires",
+    "status",
+    "error",
+    "checkedAt",
+]
+
+# 批量解锁报告列(不含转移码,可安全用于复核)。
+UNLOCK_CSV_FIELDS = [
+    "account",
+    "name",
+    "lifecycleStatus",
+    "expirationDate",
+    "problems",
+    "lockStatusBefore",
+    "unlockResult",
+    "lockStatusAfter",
     "status",
     "error",
     "checkedAt",
@@ -1296,6 +1315,17 @@ def default_transfer_csv_path(now: datetime | None = None) -> str:
     return os.path.join(DESKTOP, "transfer_codes", f"spaceship_transfer_codes_{stamp}.csv")
 
 
+def default_unlock_csv_path(now: datetime | None = None) -> str:
+    """批量解锁报告的默认路径(桌面,仓库外)。
+
+    文件名带来源与本地时间:``spaceship_unlock_report_YYYYMMDD_HHMMSS.csv``。
+    """
+    stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return os.path.join(
+        DESKTOP, "transfer_codes", f"spaceship_unlock_report_{stamp}.csv"
+    )
+
+
 def _transfer_code_row(domain: Any, account: str = "") -> dict[str, Any]:
     """把域名对象转换成转移码表格的初始行。"""
     item = domain if isinstance(domain, Mapping) else {}
@@ -1443,9 +1473,9 @@ def export_transfer_codes_to_csv(
     csv_path: str,
     fields: Sequence[str] | None = None,
 ) -> tuple[str, int]:
-    """把转移码表格导出为 CSV(``utf-8-sig``,Excel 可直接打开)。
+    """把表格导出为 CSV(``utf-8-sig``,Excel 可直接打开)。
 
-    文件含转移码,属于敏感凭据:POSIX 下尽量收紧为 ``0600``。
+    行内含转移码等敏感字段时,文件属于敏感凭据:POSIX 下尽量收紧为 ``0600``。
 
     Returns:
         (绝对路径, 写入行数)
@@ -1466,6 +1496,13 @@ def export_transfer_codes_to_csv(
     except OSError:
         pass
     return target, len(items)
+
+
+def export_unlock_report_to_csv(
+    rows: Iterable[Mapping[str, Any]], csv_path: str
+) -> tuple[str, int]:
+    """把批量解锁报告导出为 CSV(不含转移码)。"""
+    return export_transfer_codes_to_csv(rows, csv_path, fields=UNLOCK_CSV_FIELDS)
 
 
 def export_health_to_csv(
@@ -3576,26 +3613,36 @@ def _split_account_tokens(values: Sequence[str] | None) -> list[str]:
     return names
 
 
-def _resolve_transfer_accounts(
-    client: APIClient, auth: Mapping[str, Any], args: argparse.Namespace
-) -> list[str]:
-    """解析转移码导出的目标账号:--accounts > --all-accounts > 当前账号。"""
-    configured = list(
+def _configured_account_names(auth: Mapping[str, Any]) -> list[str]:
+    """返回配置中声明的账号名(去重,保持配置顺序)。"""
+    return list(
         dict.fromkeys(
             str(item.get("account") or "")
             for item in _normalize_accounts(auth.get("accounts"))
             if item.get("account")
         )
     )
+
+
+def _validate_account_names(names: Sequence[str], configured: Sequence[str]) -> None:
+    """校验显式账号名;未知账号直接报错并列出可用账号。"""
+    unknown = [name for name in names if name not in configured]
+    if unknown:
+        raise ConfigError(f"账号不存在: {unknown};可用账号: {list(configured)}")
+
+
+def _resolve_transfer_accounts(
+    client: APIClient, auth: Mapping[str, Any], args: argparse.Namespace
+) -> list[str]:
+    """解析转移码导出的目标账号:--accounts > --all-accounts > 当前账号。"""
+    configured = _configured_account_names(auth)
     explicit = _split_account_tokens(getattr(args, "accounts", None))
     if explicit:
         if not configured:
             raise ConfigError(
                 "--accounts 需要配置文件中的 accounts;当前只有命令行传入的单一凭证"
             )
-        unknown = [name for name in explicit if name not in configured]
-        if unknown:
-            raise ConfigError(f"账号不存在: {unknown};可用账号: {configured}")
+        _validate_account_names(explicit, configured)
         return explicit
     if getattr(args, "all_accounts", False):
         if not configured:
@@ -3605,19 +3652,27 @@ def _resolve_transfer_accounts(
     return [current] if current else []
 
 
-def _fetch_transfer_account_domains(
+def _fetch_account_domains(
     client: APIClient, account: str
 ) -> dict[str, Any]:
     """拉取单个账号的域名列表;失败时返回 error,不抛出业务异常。"""
     try:
         target = client.for_account(account) if account else client
         LOG.info("账号 %s:拉取域名", account or "-")
-        domains = target.fetch_all_domains()
-        LOG.info("账号 %s:共 %d 个域名", account or "-", len(domains))
+        result = target.list_domains(take=0, skip=0)
+        domains = list(result.get("items") or [])
+        account_total = result.get("accountTotal")
+        LOG.info(
+            "账号 %s:共 %d 个域名(服务端 total=%s)",
+            account or "-",
+            len(domains),
+            account_total if isinstance(account_total, int) else "-",
+        )
         return {
             "account": account,
             "client": target,
             "domains": domains,
+            "account_total": account_total,
             "error": "",
         }
     except SpaceshipError as exc:
@@ -3626,6 +3681,7 @@ def _fetch_transfer_account_domains(
             "account": account,
             "client": None,
             "domains": [],
+            "account_total": None,
             "error": str(exc),
         }
 
@@ -3716,8 +3772,8 @@ def _find_git_root(start: str) -> str:
         current = parent
 
 
-def _warn_if_sensitive_output(path: str) -> None:
-    """转移码表格落进 Git 仓库时给出醒目警告(不阻止写入)。"""
+def _warn_if_sensitive_output(path: str, what: str = "转移码表格") -> None:
+    """敏感表格落进 Git 仓库时给出醒目警告(不阻止写入)。"""
     root = _find_git_root(os.getcwd())
     if not root:
         return
@@ -3728,7 +3784,8 @@ def _warn_if_sensitive_output(path: str) -> None:
         inside = False
     if inside:
         LOG.warning(
-            "转移码表格位于 Git 仓库内(%s),属于敏感凭据;请移到仓库外,且不要提交",
+            "%s 位于 Git 仓库内(%s),属于敏感数据;请移到仓库外,且不要提交",
+            what,
             path,
         )
 
@@ -3768,7 +3825,7 @@ def cmd_export_transfer_codes(
     phase1_workers = max(1, min(workers, len(accounts)))
     with ThreadPoolExecutor(max_workers=phase1_workers) as pool:
         futures = [
-            pool.submit(_fetch_transfer_account_domains, client, account)
+            pool.submit(_fetch_account_domains, client, account)
             for account in accounts
         ]
         last_emit = time.monotonic()
@@ -3790,6 +3847,51 @@ def cmd_export_transfer_codes(
                     found,
                     failed,
                 )
+
+    # 全量导出前按唯一域名数量核对服务端 total,避免分页漏项被静默忽略。
+    incomplete = False
+    checked_accounts = 0
+    nonempty_accounts = 0
+    empty_accounts = 0
+    server_total = 0
+    unique_total = 0
+    duplicate_total = 0
+    unknown_total = 0
+    for item in fetched:
+        account = str(item.get("account") or "")
+        if item.get("error"):
+            continue
+        raw = list(item.get("domains") or [])
+        unique = _dedupe_transfer_domains(raw)
+        duplicates = len(raw) - len(unique)
+        duplicate_total += duplicates
+        if limit > 0:
+            continue
+        total = item.get("account_total")
+        if not isinstance(total, int):
+            unknown_total += 1
+            LOG.warning("账号 %s 未返回服务端 total,无法核对完整性", account or "-")
+            continue
+        checked_accounts += 1
+        if total or unique:
+            nonempty_accounts += 1
+        else:
+            empty_accounts += 1
+        server_total += total
+        unique_total += len(unique)
+        delta = total - len(unique)
+        if delta or duplicates:
+            incomplete = True
+            LOG.warning(
+                "账号 %s 完整性异常:服务端 total=%d,唯一域名=%d,差值=%+d,重复=%d",
+                account or "-",
+                total,
+                len(unique),
+                delta,
+                duplicates,
+            )
+        else:
+            LOG.info("账号 %s 完整性核对通过:%d 个域名", account or "-", len(unique))
 
     # 阶段 2:所有账号的域名任务进入同一个全局线程池;单账号再用 Semaphore
     # 限制并发,避免某个账号域名多时把其他账号挤在后面或触发限流。
@@ -3891,8 +3993,611 @@ def cmd_export_transfer_codes(
     )
     if unlock:
         notice("已对取码成功的域名执行解锁;如需恢复锁定,可用 lock-domain 单独处理。")
+    if limit > 0:
+        notice("完整性核对:本次使用 --limit,跳过全量核对")
+    elif checked_accounts:
+        delta = server_total - unique_total
+        notice(
+            "完整性核对:%d 个账号(有域名 %d,空账号 %d),服务端总数=%d,"
+            "唯一域名=%d,差值=%+d,重复=%d",
+            checked_accounts,
+            nonempty_accounts,
+            empty_accounts,
+            server_total,
+            unique_total,
+            delta,
+            duplicate_total,
+        )
+        if unknown_total:
+            LOG.warning("%d 个账号未返回 total,完整性核对不完整", unknown_total)
+        if incomplete:
+            LOG.error("完整性核对未通过:导出可能不完整;请检查分页或重跑")
+    else:
+        notice("完整性核对:服务端未返回 total,跳过")
     LOG.warning("CSV 含转移码,属于敏感凭据:请勿提交到 Git、上传网盘或公开分享。")
-    return EXIT_OK if errors == 0 and skipped == 0 and partial == 0 else EXIT_ERROR
+    return (
+        EXIT_OK
+        if errors == 0 and skipped == 0 and partial == 0 and not incomplete
+        else EXIT_ERROR
+    )
+
+
+# ---------------------------------------------------------------- 批量解锁转移锁
+
+
+def _read_unlock_csv(path: str) -> list[dict[str, str]]:
+    """读取批量解锁清单;``name`` 必需,``account`` 可选。"""
+    target = os.path.abspath(os.path.expanduser(str(path)))
+    if not os.path.exists(target):
+        raise ConfigError(f"CSV 文件不存在: {target}")
+    try:
+        with open(target, "r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            fieldnames = [
+                str(name).strip().lower()
+                for name in (reader.fieldnames or [])
+                if name is not None
+            ]
+            if "name" not in fieldnames:
+                raise ValueError(f"CSV 缺少 name 列: {target}")
+            records: list[dict[str, str]] = []
+            for line_no, raw in enumerate(reader, start=2):
+                record = {
+                    str(key).strip().lower(): str(value or "").strip()
+                    for key, value in raw.items()
+                    if key is not None
+                }
+                if not record.get("name"):
+                    raise ValueError(f"CSV 第 {line_no} 行缺少 name: {target}")
+                records.append(record)
+    except OSError as exc:
+        raise ConfigError(f"CSV 读取失败: {target} ({exc})") from exc
+    if not records:
+        raise ValueError(f"CSV 没有数据行: {target}")
+    return records
+
+
+def _unlock_row(
+    account: str,
+    name: str,
+    *,
+    lifecycle: str = "",
+    expiration: str = "",
+    problems: str = "",
+    lock_before: str = "unknown",
+) -> dict[str, Any]:
+    """构造批量解锁报告的一行。"""
+    before = str(lock_before or "").strip().lower()
+    if before not in ("locked", "unlocked"):
+        before = "unknown"
+    return {
+        "account": account,
+        "name": name,
+        "lifecycleStatus": lifecycle,
+        "expirationDate": expiration,
+        "problems": problems,
+        "lockStatusBefore": before,
+        "unlockResult": "skipped",
+        "lockStatusAfter": before,
+        "status": "pending",
+        "error": "",
+        "checkedAt": _now_iso(),
+    }
+
+
+def _unlock_row_from_domain(domain: Any, account: str) -> dict[str, Any]:
+    """把域名对象转换成批量解锁报告行。"""
+    item = domain if isinstance(domain, Mapping) else {}
+    return _unlock_row(
+        account,
+        str(item.get("name") or ""),
+        lifecycle=str(item.get("lifecycleStatus") or ""),
+        expiration=str(item.get("expirationDate") or ""),
+        problems=";".join(domain_problems(item)),
+        lock_before=domain_transfer_lock_status(item),
+    )
+
+
+def _unlock_row_from_record(record: Mapping[str, str], account: str) -> dict[str, Any]:
+    """把 CSV 记录转换成批量解锁报告行。"""
+    return _unlock_row(
+        account,
+        str(record.get("name") or ""),
+        lifecycle=str(record.get("lifecyclestatus") or ""),
+        expiration=str(record.get("expirationdate") or ""),
+        problems=str(record.get("problems") or ""),
+        lock_before=str(record.get("lockstatusbefore") or ""),
+    )
+
+
+def _set_unlock_row_skipped(row: dict[str, Any], reason: str) -> None:
+    """账号级失败后把未执行的行标记为 ``skipped``。"""
+    row["unlockResult"] = "skipped"
+    row["lockStatusAfter"] = row["lockStatusBefore"]
+    row["status"] = "skipped"
+    row["error"] = f"账号级失败后跳过: {reason}" if reason else "账号级失败后跳过"
+
+
+def _build_unlock_rows_from_csv(
+    records: Sequence[Mapping[str, str]],
+    auth: Mapping[str, Any],
+    client: APIClient,
+    explicit_accounts: Sequence[str],
+) -> list[tuple[str, dict[str, Any]]]:
+    """把 CSV 记录解析成 ``(账号, 报告行)``;未知账号与重复项在此处理。"""
+    configured = _configured_account_names(auth)
+    default_account = str(client.account or auth.get("account") or "")
+    has_account_column = any("account" in record for record in records)
+    if not has_account_column and explicit_accounts:
+        if len(explicit_accounts) != 1:
+            raise ConfigError("CSV 没有 account 列时,--accounts 只能指定一个账号")
+        default_account = explicit_accounts[0]
+    allowed = (
+        set(explicit_accounts)
+        if explicit_accounts and has_account_column
+        else None
+    )
+    unknown: set[str] = set()
+    rows: list[tuple[str, dict[str, Any]]] = []
+    seen: set[tuple[str, str]] = set()
+    filtered = 0
+    duplicates = 0
+    for record in records:
+        account = str(record.get("account") or default_account).strip()
+        if not account:
+            raise ConfigError(
+                "CSV 行缺少 account,且没有默认账号;请用 --accounts 或 -a 指定"
+            )
+        if allowed is not None and account not in allowed:
+            filtered += 1
+            continue
+        if account not in configured and account != default_account:
+            unknown.add(account)
+            continue
+        name = str(record.get("name") or "").strip()
+        key = (account.lower(), name.lower())
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        rows.append((account, _unlock_row_from_record(record, account)))
+    if unknown:
+        raise ConfigError(
+            f"CSV 中的账号不存在: {sorted(unknown)};可用账号: {configured}"
+        )
+    if filtered:
+        LOG.info("按 --accounts 过滤掉 %d 行", filtered)
+    if duplicates:
+        LOG.info("跳过 %d 行重复域名", duplicates)
+    return rows
+
+
+def _collect_unlock_scan_rows(
+    client: APIClient,
+    auth: Mapping[str, Any],
+    args: argparse.Namespace,
+    workers: int,
+) -> tuple[
+    list[str],
+    list[tuple[str, dict[str, Any]]],
+    dict[str, APIClient],
+    int,
+    bool,
+]:
+    """扫描账号当前域名,返回锁定域名行、客户端映射与完整性标记。"""
+    accounts = _resolve_transfer_accounts(client, auth, args)
+    if not accounts:
+        raise ConfigError("没有可处理的账号:请用 --all-accounts、--accounts 或 -a 指定")
+    phase1_workers = max(1, min(workers, len(accounts)))
+    fetched: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=phase1_workers) as pool:
+        futures = [
+            pool.submit(_fetch_account_domains, client, account) for account in accounts
+        ]
+        last_emit = time.monotonic()
+        for future in as_completed(futures):
+            fetched.append(future.result())
+            now = time.monotonic()
+            if (
+                now - last_emit >= TRANSFER_PROGRESS_INTERVAL
+                or len(fetched) == len(accounts)
+            ):
+                last_emit = now
+                found = sum(len(item.get("domains") or []) for item in fetched)
+                failed = sum(1 for item in fetched if item.get("error"))
+                LOG.log(
+                    NOTICE_LEVEL,
+                    "扫描账号 %d/%d,已发现 %d 个域名,失败 %d 个账号",
+                    len(fetched),
+                    len(accounts),
+                    found,
+                    failed,
+                )
+
+    fetched.sort(key=lambda item: str(item.get("account") or ""))
+    rows: list[tuple[str, dict[str, Any]]] = []
+    clients: dict[str, APIClient] = {}
+    incomplete = False
+    for item in fetched:
+        account = str(item.get("account") or "")
+        if item.get("error"):
+            row = _unlock_row(account, "", lock_before="unknown")
+            row["status"] = "account-error"
+            row["unlockResult"] = "skipped"
+            row["error"] = str(item["error"])
+            rows.append((account, row))
+            continue
+        target = item.get("client")
+        if isinstance(target, APIClient):
+            clients[account] = target
+        domains = _dedupe_transfer_domains(item.get("domains") or [])
+        account_total = item.get("account_total")
+        if isinstance(account_total, int):
+            if len(domains) != account_total:
+                incomplete = True
+                LOG.warning(
+                    "账号 %s 完整性异常:服务端 total=%d,唯一域名=%d,缺失=%d,重复=%d",
+                    account or "-",
+                    account_total,
+                    len(domains),
+                    max(account_total - len(domains), 0),
+                    max(len(item.get("domains") or []) - len(domains), 0),
+                )
+        else:
+            LOG.warning("账号 %s 未返回服务端 total,无法核对完整性", account or "-")
+        locked = [
+            domain
+            for domain in domains
+            if domain_transfer_lock_status(domain) == "locked"
+        ]
+        LOG.info(
+            "账号 %s:共 %d 个域名,其中锁定 %d 个",
+            account or "-",
+            len(domains),
+            len(locked),
+        )
+        for domain in locked:
+            rows.append((account, _unlock_row_from_domain(domain, account)))
+    return accounts, rows, clients, phase1_workers, incomplete
+
+
+@dataclass
+class _UnlockAccountState:
+    """批量解锁中单个账号的共享状态。"""
+
+    account: str
+    client: APIClient | None
+    semaphore: Semaphore
+    error: str = ""
+    abort: Event = field(default_factory=Event)
+    fatal: str = ""
+    fatal_lock: Lock = field(default_factory=Lock)
+
+
+class _UnlockProgress:
+    """批量解锁的进度日志(线程安全,按时间节流)。"""
+
+    def __init__(
+        self, total: int, *, interval: float = TRANSFER_PROGRESS_INTERVAL
+    ) -> None:
+        self.total = max(0, int(total))
+        self.interval = max(0.5, float(interval))
+        self.done = 0
+        self.counts: Counter[str] = Counter()
+        self.started = time.monotonic()
+        self._last_emit = self.started
+        self._lock = Lock()
+
+    def advance(self, status: str) -> None:
+        """记录一个完成项;距上次输出超过间隔时打印一行进度。"""
+        with self._lock:
+            self.done += 1
+            self.counts[str(status or "unknown")] += 1
+            now = time.monotonic()
+            if now - self._last_emit < self.interval:
+                return
+            self._last_emit = now
+            self._emit_locked(now)
+
+    def _emit_locked(self, now: float) -> None:
+        elapsed = max(now - self.started, 1e-9)
+        rate = self.done / elapsed
+        remaining = max(self.total - self.done, 0)
+        eta = remaining / rate if rate > 0 else 0.0
+        percent = (self.done / self.total * 100) if self.total else 100.0
+        LOG.log(
+            NOTICE_LEVEL,
+            "解锁进度 %d/%d (%.1f%%),成功 %d,失败 %d,跳过 %d,"
+            "%.1f 个/秒,剩余约 %s",
+            self.done,
+            self.total,
+            percent,
+            self.counts.get("ok", 0),
+            self.counts.get("error", 0) + self.counts.get("account-error", 0),
+            self.counts.get("skipped", 0),
+            rate,
+            _format_eta(eta),
+        )
+
+
+def _build_unlock_tasks(
+    rows: Sequence[tuple[str, dict[str, Any]]],
+    clients: Mapping[str, APIClient],
+    account_workers: int,
+) -> tuple[
+    list[_UnlockAccountState],
+    list[tuple[_UnlockAccountState, int, dict[str, Any]]],
+]:
+    """按账号分组并生成 ``(状态, 序号, 行)`` 任务。"""
+    states: dict[str, _UnlockAccountState] = {}
+    tasks: list[tuple[_UnlockAccountState, int, dict[str, Any]]] = []
+    for index, (account, row) in enumerate(rows):
+        state = states.get(account)
+        if state is None:
+            target = clients.get(account)
+            error = "" if target is not None else str(row.get("error") or "账号不可用")
+            state = _UnlockAccountState(
+                account=account,
+                client=target,
+                semaphore=Semaphore(account_workers),
+                error=error,
+            )
+            states[account] = state
+        tasks.append((state, index, row))
+    return list(states.values()), tasks
+
+
+def _run_unlock_task(
+    state: _UnlockAccountState,
+    index: int,
+    row: dict[str, Any],
+    *,
+    progress: _UnlockProgress,
+) -> tuple[int, dict[str, Any], bool]:
+    """执行单个域名解锁;返回 ``(序号, 行, 是否账号级失败)``。"""
+    if state.abort.is_set():
+        _set_unlock_row_skipped(row, state.fatal)
+        progress.advance("skipped")
+        return index, row, False
+
+    with state.semaphore:
+        if state.abort.is_set():
+            _set_unlock_row_skipped(row, state.fatal)
+            progress.advance("skipped")
+            return index, row, False
+        if state.client is None:
+            row["unlockResult"] = "skipped"
+            row["lockStatusAfter"] = row["lockStatusBefore"]
+            row["status"] = "account-error"
+            row["error"] = state.error or "账号不可用"
+            progress.advance("account-error")
+            return index, row, False
+
+        name = str(row.get("name") or "").strip()
+        if not name:
+            row["unlockResult"] = "failed"
+            row["status"] = "error"
+            row["error"] = "域名为空"
+            progress.advance("error")
+            return index, row, False
+
+        before = str(row.get("lockStatusBefore") or "unknown")
+        if before == "unlocked":
+            row["unlockResult"] = "already-unlocked"
+            row["lockStatusAfter"] = "unlocked"
+            row["status"] = "ok"
+            progress.advance("ok")
+            return index, row, False
+
+        try:
+            state.client.lock_domain(name, False)
+        except SpaceshipError as exc:
+            row["unlockResult"] = "failed"
+            row["lockStatusAfter"] = before
+            row["status"] = "error"
+            row["error"] = str(exc)
+            fatal = (
+                f"{type(exc).__name__}: {exc}"
+                if _is_fatal_transfer_error(exc)
+                else ""
+            )
+            if fatal:
+                with state.fatal_lock:
+                    if state.abort.is_set():
+                        _set_unlock_row_skipped(row, state.fatal)
+                        fatal = ""
+                    else:
+                        state.fatal = fatal
+                        state.abort.set()
+            progress.advance(str(row.get("status") or ""))
+            return index, row, bool(fatal)
+
+        row["unlockResult"] = "unlocked"
+        row["lockStatusAfter"] = "unlocked"
+        row["status"] = "ok"
+        progress.advance("ok")
+        return index, row, False
+
+
+def _finalize_unlock_rows(
+    results: Sequence[tuple[int, dict[str, Any], bool]],
+    states: Sequence[_UnlockAccountState],
+) -> list[dict[str, Any]]:
+    """按原顺序整理行;每个账号只保留最早一条账号级错误。"""
+    ordered = sorted(results, key=lambda item: item[0])
+    fatal_reasons = {state.account: state.fatal for state in states if state.fatal}
+    seen_fatal: dict[str, int] = {}
+    for _index, row, is_fatal in ordered:
+        if not is_fatal:
+            continue
+        account = str(row.get("account") or "")
+        count = seen_fatal.get(account, 0)
+        if count:
+            _set_unlock_row_skipped(row, fatal_reasons.get(account, ""))
+        seen_fatal[account] = count + 1
+    return [row for _index, row, _is_fatal in ordered]
+
+
+def cmd_unlock_domains(
+    client: APIClient, args: argparse.Namespace, auth: dict[str, Any]
+) -> int:
+    """unlock-domains:批量关闭域名转移锁;默认 dry-run,``--apply`` 才写入。"""
+    started = time.monotonic()
+    apply = bool(args.apply)
+    workers = max(1, int(args.workers or DEFAULT_TRANSFER_WORKERS))
+    account_workers = max(
+        1,
+        min(int(args.account_workers or DEFAULT_TRANSFER_ACCOUNT_WORKERS), workers),
+    )
+    csv_path = (args.csv or "").strip() or default_unlock_csv_path()
+    from_csv = (getattr(args, "from_csv", "") or "").strip()
+    explicit_accounts = _split_account_tokens(getattr(args, "accounts", None))
+    if from_csv and getattr(args, "all_accounts", False):
+        raise ValueError("--from-csv 不能与 --all-accounts 同时使用")
+    if (
+        not from_csv
+        and not explicit_accounts
+        and not getattr(args, "all_accounts", False)
+        and not (client.api_key and client.api_secret)
+    ):
+        raise ConfigError(
+            "缺少默认账号 API Key/Secret:请用 --accounts、--all-accounts 或配置默认账号"
+        )
+
+    LOG.log(
+        NOTICE_LEVEL,
+        "开始批量解锁转移锁:配置=%s,模式=%s,执行=%s,输出=%s",
+        args.config,
+        f"CSV({from_csv})" if from_csv else "账号扫描",
+        "是" if apply else "否(dry-run)",
+        csv_path,
+    )
+    if apply:
+        LOG.warning("已启用 --apply:将关闭匹配域名的转移锁(isLocked=false)")
+    else:
+        LOG.warning("dry-run:不会修改任何域名;确认后加 --apply 执行")
+
+    clients: dict[str, APIClient] = {}
+    phase1_workers = 0
+    incomplete = False
+    scanned_accounts: list[str] = []
+
+    if from_csv:
+        records = _read_unlock_csv(from_csv)
+        configured = _configured_account_names(auth)
+        if explicit_accounts:
+            _validate_account_names(explicit_accounts, configured)
+        rows = _build_unlock_rows_from_csv(records, auth, client, explicit_accounts)
+        for account, _row in rows:
+            if account in clients:
+                continue
+            clients[account] = (
+                client
+                if account == str(client.account or "")
+                else client.for_account(account)
+            )
+    else:
+        scanned_accounts, rows, clients, phase1_workers, incomplete = (
+            _collect_unlock_scan_rows(client, auth, args, workers)
+        )
+
+    if not rows:
+        notice("没有可处理的域名:请检查 CSV 内容或 --accounts 过滤")
+    states, tasks = _build_unlock_tasks(rows, clients, account_workers)
+    task_workers = min(workers, len(tasks)) if tasks and apply else 0
+
+    if not apply:
+        for state, _index, row in tasks:
+            if state.client is None:
+                row["status"] = "account-error"
+                row["unlockResult"] = "skipped"
+                row["error"] = state.error
+            elif str(row.get("lockStatusBefore") or "") == "unlocked":
+                row["unlockResult"] = "already-unlocked"
+                row["lockStatusAfter"] = "unlocked"
+                row["status"] = "ok"
+            else:
+                row["unlockResult"] = "planned"
+                row["status"] = "planned"
+        result_rows = [row for _state, _index, row in tasks]
+    elif tasks:
+        progress = _UnlockProgress(len(tasks))
+        with ThreadPoolExecutor(max_workers=task_workers) as pool:
+            futures = [
+                pool.submit(
+                    _run_unlock_task,
+                    state,
+                    index,
+                    row,
+                    progress=progress,
+                )
+                for state, index, row in tasks
+            ]
+            results = [future.result() for future in as_completed(futures)]
+        result_rows = _finalize_unlock_rows(results, states)
+    else:
+        result_rows = []
+
+    written, count = export_unlock_report_to_csv(result_rows, csv_path)
+    _warn_if_sensitive_output(written, "解锁报告")
+
+    counts = Counter(str(row.get("status") or "") for row in result_rows)
+    ok = counts.get("ok", 0)
+    planned = counts.get("planned", 0)
+    errors = counts.get("error", 0) + counts.get("account-error", 0)
+    skipped = counts.get("skipped", 0)
+    already = sum(
+        1 for row in result_rows if row.get("unlockResult") == "already-unlocked"
+    )
+
+    if apply:
+        notice(
+            "解锁完成:成功 %d(原本已解锁 %d),失败 %d,跳过 %d → %s",
+            ok,
+            already,
+            errors,
+            skipped,
+            written,
+        )
+    else:
+        notice(
+            "dry-run 完成:计划解锁 %d 个,原本已解锁 %d 个,异常 %d 个;"
+            "未修改任何域名 → %s",
+            planned,
+            already,
+            errors,
+            written,
+        )
+    elapsed = max(time.monotonic() - started, 1e-9)
+    if apply:
+        rate = count / elapsed
+        notice(
+            "并发汇总:账号拉取并发=%d,解锁并发=%d(上限 %d),单账号并发=%d;"
+            "耗时=%.1f 秒,平均=%.1f 个/秒;可用 --workers/--account-workers 调整",
+            phase1_workers,
+            task_workers,
+            workers,
+            account_workers,
+            elapsed,
+            rate,
+        )
+    else:
+        notice(
+            "并发汇总:账号拉取并发=%d,解锁并发=0(上限 %d),单账号并发=%d;"
+            "耗时=%.1f 秒;dry-run 未发起解锁请求",
+            phase1_workers,
+            workers,
+            account_workers,
+            elapsed,
+        )
+    if scanned_accounts:
+        notice("扫描账号 %d 个,生成 %d 行报告", len(scanned_accounts), count)
+    if not apply:
+        notice("确认无误后加 --apply 执行解锁")
+    if incomplete:
+        LOG.error("完整性核对未通过:扫描结果可能不完整;请重跑或检查分页")
+        return EXIT_ERROR
+    return EXIT_OK if errors == 0 and skipped == 0 else EXIT_ERROR
 
 
 def cmd_save_contact(client: APIClient, args: argparse.Namespace, auth: dict[str, Any]) -> int:
@@ -4225,6 +4930,75 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(handler=cmd_export_transfer_codes)
 
+    p = sub.add_parser(
+        "unlock-domains",
+        help="批量关闭域名转移锁(默认 dry-run,加 --apply 执行)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "说明:\n"
+            "  - 默认 dry-run:只生成计划和报告,不修改任何域名;加 --apply 才执行。\n"
+            "  - 输入两种模式:--from-csv 读取域名清单;--all-accounts/--accounts 扫描账号当前锁定域名。\n"
+            "  - CSV 至少需要 name 列;有 account 列时按账号路由,没有时使用 -a/默认账号。\n"
+            "  - CSV 是锁状态快照,不会重新查询;需要实时状态请用账号扫描模式。\n"
+            "  - 已解锁的域名会跳过;过期/赎回期/停用域名可能解锁失败,错误写入报告。\n"
+            "  - 报告不含转移码;默认保存到桌面 transfer_codes/。\n\n"
+            "示例:\n"
+            "  # 按上一次导出的锁定域名清单 dry-run\n"
+            "  spaceship_api.py unlock-domains --from-csv /path/to/locked_domains.csv\n\n"
+            "  # 确认后执行\n"
+            "  spaceship_api.py unlock-domains --from-csv /path/to/locked_domains.csv --apply\n\n"
+            "  # 扫描全部账号当前锁定域名(dry-run)\n"
+            "  spaceship_api.py unlock-domains --all-accounts\n"
+        ),
+    )
+    p.add_argument(
+        "--from-csv",
+        type=str,
+        default="",
+        metavar="PATH",
+        help="从 CSV 读取域名(name 必需,account 可选)",
+    )
+    p.add_argument(
+        "--all-accounts", action="store_true", help="扫描配置中的全部账号"
+    )
+    p.add_argument(
+        "--accounts",
+        action="append",
+        default=[],
+        metavar="NAME[,NAME...]",
+        help="指定账号,可重复或逗号分隔",
+    )
+    p.add_argument(
+        "--apply",
+        action="store_true",
+        help="实际执行解锁;不加时只 dry-run",
+    )
+    p.add_argument(
+        "--csv",
+        type=str,
+        default="",
+        help=(
+            "报告 CSV 输出路径;默认保存到桌面 "
+            "transfer_codes/spaceship_unlock_report_<时间>.csv"
+        ),
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_TRANSFER_WORKERS,
+        help=f"总并发域名任务数(默认 {DEFAULT_TRANSFER_WORKERS})",
+    )
+    p.add_argument(
+        "--account-workers",
+        type=int,
+        default=DEFAULT_TRANSFER_ACCOUNT_WORKERS,
+        help=(
+            f"单账号并发上限(默认 {DEFAULT_TRANSFER_ACCOUNT_WORKERS},"
+            "避免触发限流)"
+        ),
+    )
+    p.set_defaults(handler=cmd_unlock_domains)
+
     p = sub.add_parser("privacy-domain", help="设置隐私保护")
     p.add_argument("--domain", type=str, required=True)
     p.add_argument("--privacy-level", type=str, choices=["public", "high"], required=True)
@@ -4374,6 +5148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.command in ("export-transfer-codes", "transfer-codes")
             and (args.all_accounts or bool(getattr(args, "accounts", None)))
         )
+        or args.command == "unlock-domains"
     )
     if needs_creds and not (auth.get("api_key") and auth.get("api_secret")):
         LOG.error(

@@ -1277,6 +1277,215 @@ class TestCliContract(unittest.TestCase):
         self.assertEqual(statuses["good"], "ok")
         self.assertEqual(statuses["bad"], "account-error")
 
+    def test_export_transfer_codes_reports_incomplete_pagination(self):
+        csv_path = os.path.join(self.tmpdir, "codes.csv")
+
+        def router(method, url, kwargs):
+            if method == "GET" and url.endswith("/domains"):
+                return _ok(
+                    {
+                        "items": [{"name": "a.com", "eppStatuses": []}],
+                        "total": 2,
+                    }
+                )
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return _ok({"authCode": "CODE-1"})
+            return FakeResponse(404, {})
+
+        code, _out, err = self._run(
+            ["export-transfer-codes", "--csv", csv_path], router
+        )
+        self.assertEqual(code, ss.EXIT_ERROR, err)
+        self.assertIn("完整性核对", err)
+        self.assertIn("差值=+1", err)
+        self.assertIn("完整性核对未通过", err)
+
+    def _write_unlock_csv(self, name="locked.csv", include_account=True):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            header = ["name", "lockStatusBefore"]
+            if include_account:
+                header.insert(0, "account")
+            writer.writerow(header)
+            writer.writerow(
+                (["a"] if include_account else [])
+                + ["locked.com", "locked"]
+            )
+            writer.writerow(
+                (["a"] if include_account else [])
+                + ["open.com", "unlocked"]
+            )
+        return path
+
+    def test_unlock_domains_csv_dry_run_plans_without_writes(self):
+        source = self._write_unlock_csv()
+        report = os.path.join(self.tmpdir, "unlock.csv")
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append((method, url))
+            return _ok({})
+
+        code, _out, err = self._run(
+            [
+                "unlock-domains",
+                "--from-csv",
+                source,
+                "--csv",
+                report,
+            ],
+            router,
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        self.assertEqual(calls, [])
+        self.assertIn("dry-run 完成:计划解锁 1 个", err)
+        self.assertIn("解锁并发=0", err)
+        with open(report, encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(rows[0]["status"], "planned")
+        self.assertEqual(rows[0]["unlockResult"], "planned")
+        self.assertEqual(rows[1]["status"], "ok")
+        self.assertEqual(rows[1]["unlockResult"], "already-unlocked")
+
+    def test_unlock_domains_csv_without_account_uses_accounts_option(self):
+        source = self._write_unlock_csv(include_account=False)
+        report = os.path.join(self.tmpdir, "unlock.csv")
+
+        code, _out, err = self._run(
+            [
+                "unlock-domains",
+                "--from-csv",
+                source,
+                "--accounts",
+                "a",
+                "--csv",
+                report,
+            ],
+            lambda m, u, k: _ok({}),
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        with open(report, encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual([row["account"] for row in rows], ["a", "a"])
+
+    def test_unlock_domains_csv_apply_unlocks_locked_only(self):
+        source = self._write_unlock_csv()
+        report = os.path.join(self.tmpdir, "unlock.csv")
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append((method, url, kwargs))
+            if method == "PUT" and url.endswith("/transfer/lock"):
+                return _ok({})
+            return FakeResponse(404, {})
+
+        code, _out, err = self._run(
+            [
+                "unlock-domains",
+                "--from-csv",
+                source,
+                "--apply",
+                "--csv",
+                report,
+            ],
+            router,
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "PUT")
+        self.assertIn("locked.com", calls[0][1])
+        self.assertIn("解锁完成:成功 2(原本已解锁 1)", err)
+        with open(report, encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(rows[0]["unlockResult"], "unlocked")
+        self.assertEqual(rows[0]["lockStatusAfter"], "unlocked")
+        self.assertEqual(rows[1]["unlockResult"], "already-unlocked")
+
+    def test_unlock_domains_csv_apply_records_failure(self):
+        source = os.path.join(self.tmpdir, "locked.csv")
+        with open(source, "w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["account", "name", "lockStatusBefore"])
+            writer.writerow(["a", "locked.com", "locked"])
+        report = os.path.join(self.tmpdir, "unlock.csv")
+
+        def router(method, url, kwargs):
+            if method == "PUT" and url.endswith("/transfer/lock"):
+                return FakeResponse(422, {"detail": "domain is expired"})
+            return FakeResponse(404, {})
+
+        code, _out, err = self._run(
+            [
+                "unlock-domains",
+                "--from-csv",
+                source,
+                "--apply",
+                "--csv",
+                report,
+            ],
+            router,
+        )
+        self.assertEqual(code, ss.EXIT_ERROR, err)
+        with open(report, encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(rows[0]["status"], "error")
+        self.assertEqual(rows[0]["unlockResult"], "failed")
+        self.assertIn("422", rows[0]["error"])
+
+    def test_unlock_domains_scan_only_locked_domains(self):
+        report = os.path.join(self.tmpdir, "unlock.csv")
+        calls = []
+
+        def router(method, url, kwargs):
+            calls.append((method, url))
+            if method == "GET" and url.endswith("/domains"):
+                return _ok(
+                    {
+                        "items": [
+                            {
+                                "name": "locked.com",
+                                "eppStatuses": ["clientTransferProhibited"],
+                            },
+                            {"name": "open.com", "eppStatuses": []},
+                        ],
+                        "total": 2,
+                    }
+                )
+            if method == "PUT" and url.endswith("/transfer/lock"):
+                return _ok({})
+            return FakeResponse(404, {})
+
+        code, _out, err = self._run(
+            [
+                "unlock-domains",
+                "--all-accounts",
+                "--apply",
+                "--csv",
+                report,
+            ],
+            router,
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        self.assertIn("扫描账号 1 个", err)
+        with open(report, encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual([row["name"] for row in rows], ["locked.com"])
+        self.assertEqual(rows[0]["unlockResult"], "unlocked")
+
+    def test_unlock_domains_csv_unknown_account_fails(self):
+        source = os.path.join(self.tmpdir, "unknown.csv")
+        with open(source, "w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["account", "name", "lockStatusBefore"])
+            writer.writerow(["b", "locked.com", "locked"])
+        code, _out, err = self._run(
+            ["unlock-domains", "--from-csv", source],
+            lambda m, u, k: _ok({}),
+        )
+        self.assertEqual(code, ss.EXIT_CONFIG, err)
+        self.assertIn("CSV 中的账号不存在", err)
+
     def test_all_accounts_flag_means_all_accounts(self):
         router = lambda m, u, k: _ok({"items": [{"name": "a.com"}], "total": 1})
         code, out, _ = self._run(
