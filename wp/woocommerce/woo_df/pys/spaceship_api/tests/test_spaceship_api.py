@@ -17,7 +17,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from collections import Counter
 from typing import ClassVar
 from unittest import mock
 
@@ -777,6 +780,21 @@ class TestTransferCodes(unittest.TestCase):
         self.assertIn("账号级失败", rows[1]["error"])
         self.assertEqual(calls, ["GET"])
 
+    def test_progress_logs_periodically(self):
+        clock = iter([100.0, 106.0, 106.0, 106.0])
+        with (
+            mock.patch.object(ss.time, "monotonic", side_effect=lambda: next(clock)),
+            self.assertLogs(ss.LOG, level=ss.NOTICE_LEVEL) as captured,
+        ):
+            progress = ss._TransferProgress(2)
+            progress.advance("ok")
+        self.assertTrue(any("进度 1/2" in line for line in captured.output))
+
+    def test_eta_format(self):
+        self.assertEqual(ss._format_eta(0), "00:00")
+        self.assertEqual(ss._format_eta(65), "01:05")
+        self.assertEqual(ss._format_eta(3661), "1:01:01")
+
     def test_export_transfer_codes_csv(self):
         tmpdir = tempfile.mkdtemp()
         try:
@@ -988,6 +1006,9 @@ class TestCliContract(unittest.TestCase):
         )
         self.assertEqual(code, ss.EXIT_OK, err)
         self.assertEqual(out.strip(), "")
+        self.assertIn("开始导出转移码", err)
+        self.assertIn("拉取域名 1/1 个账号", err)
+        self.assertIn("开始取码并解锁", err)
         with open(csv_path, encoding="utf-8-sig") as fh:
             rows = list(__import__("csv").DictReader(fh))
         self.assertEqual(len(rows), 1)
@@ -995,6 +1016,92 @@ class TestCliContract(unittest.TestCase):
         self.assertEqual(rows[0]["authCode"], "CODE-1")
         self.assertEqual(rows[0]["unlockResult"], "unlocked")
         self.assertIn("PUT", calls)
+
+    def test_export_transfer_codes_cli_processes_domains_concurrently(self):
+        csv_path = os.path.join(self.tmpdir, "codes.csv")
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def router(method, url, kwargs):
+            nonlocal active, max_active
+            if method == "GET" and url.endswith("/domains"):
+                return _ok(
+                    {
+                        "items": [
+                            {"name": "c.com"},
+                            {"name": "a.com"},
+                            {"name": "b.com"},
+                            {"name": "d.com"},
+                        ],
+                        "total": 4,
+                    }
+                )
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.1)
+                with lock:
+                    active -= 1
+                return _ok({"authCode": "CODE-1"})
+            return FakeResponse(404, {})
+
+        code, _out, err = self._run(
+            [
+                "export-transfer-codes",
+                "--workers",
+                "4",
+                "--account-workers",
+                "4",
+                "--csv",
+                csv_path,
+            ],
+            router,
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        self.assertGreaterEqual(max_active, 2)
+        with open(csv_path, encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(
+            [row["name"] for row in rows],
+            ["c.com", "a.com", "b.com", "d.com"],
+        )
+
+    def test_export_transfer_codes_cli_marks_fatal_remainder_skipped(self):
+        csv_path = os.path.join(self.tmpdir, "codes.csv")
+
+        def router(method, url, kwargs):
+            if method == "GET" and url.endswith("/domains"):
+                return _ok(
+                    {
+                        "items": [{"name": f"d{index}.com"} for index in range(4)],
+                        "total": 4,
+                    }
+                )
+            if method == "GET" and url.endswith("/transfer/auth-code"):
+                return FakeResponse(403, {"detail": "scope missing"})
+            return FakeResponse(404, {})
+
+        code, _out, err = self._run(
+            [
+                "export-transfer-codes",
+                "--workers",
+                "4",
+                "--account-workers",
+                "4",
+                "--unlock",
+                "--csv",
+                csv_path,
+            ],
+            router,
+        )
+        self.assertEqual(code, ss.EXIT_ERROR, err)
+        with open(csv_path, encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        statuses = Counter(row["status"] for row in rows)
+        self.assertEqual(statuses["error"], 1)
+        self.assertEqual(statuses["skipped"], 3)
 
     def test_export_transfer_codes_cli_read_only_by_default(self):
         csv_path = os.path.join(self.tmpdir, "codes.csv")

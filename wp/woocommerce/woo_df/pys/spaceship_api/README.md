@@ -84,7 +84,7 @@ python spaceship_api.py [子命令] [参数]
 | 恢复域名         | restore-domain       | --domain |
 | 域名转移         | transfer-domain      | --domain --auth-code |
 | 设置转移锁       | lock-domain          | --domain --is-locked --no-lock |
-| 批量导出转移码   | export-transfer-codes | --all-accounts --accounts --unlock --csv --limit --workers |
+| 批量导出转移码   | export-transfer-codes | --all-accounts --accounts --unlock --csv --limit --workers --account-workers |
 | 设置隐私保护     | privacy-domain       | --domain --privacy-level --user-consent |
 | 设置邮箱保护     | email-protect        | --domain --contact-form |
 | 查询DNS记录      | list-dns             | --domain --take --skip --order-by |
@@ -386,9 +386,11 @@ python spaceship_api.py export-transfer-codes --all-accounts --unlock
 - **先取码后解锁**：只有取码成功的域名才会执行 `isLocked=false`；取码失败的域名（如已过期/赎回期）保持原锁定状态。
 - **账号范围**：`--accounts` 支持逗号分隔或重复传参；`--all-accounts` 使用配置中的全部账号；都不写时使用 `-a` 或配置默认账号。
 - **重复域名去重**：同一账号内同名域名只处理一次（分页期间状态变化可能产生重复行）。
-- **单条失败不中断**：401/403/429/网络/5xx 视为账号级失败，停止该账号并把剩余域名标记为 `skipped`；其他域名级错误写入 `error` 列。
+- **并发处理**：所有账号的域名任务进入同一个全局线程池，`--workers` 控制总并发（默认 8）；`--account-workers` 控制单账号并发（默认 4），避免单个账号域名多时触发限流。任务按账号轮转提交，不会让某个大账号堵住其他账号。
+- **进度可见**：默认每 5 秒向 stderr 输出一行进度，包含完成数、百分比、成功/失败/跳过、速率和预计剩余时间；`-q` 可关闭，`-v` 额外显示逐账号细节。
+- **单条失败不中断**：401/403/429/网络/5xx 视为账号级失败，停止该账号并把未处理的域名标记为 `skipped`；其他域名级错误写入 `error` 列。并发时已在途的同账号请求可能同时失败，表格只保留最早一条账号级错误，其余改为 `skipped`。
 - **接口权限**：API Key 需要 `domains:transfer` scope；缺失时该账号会返回 403，表格中记为 `error` / `skipped`。
-- **默认输出**：`~/Desktop/transfer_codes/spaceship_transfer_codes_<YYYYMMDD_HHMMSS>.csv`；可用 `--csv` 指定路径。
+- **默认输出**：`~/Desktop/transfer_codes/spaceship_transfer_codes_<YYYYMMDD_HHMMSS>.csv`；可用 `--csv` 指定路径。CSV 在全部任务结束后一次性写入，中断后需要重新运行。
 - **敏感凭据**：CSV 含转移码，请保存在仓库外，不要提交到 Git、上传网盘或公开分享。命令检测到输出位于 Git 仓库内时会额外警告。
 
 CSV 列（顺序即列顺序）：`account,name,unicodeName,registrationDate,expirationDate,lifecycleStatus,verificationStatus,eppStatuses,problems,lockStatusBefore,unlockResult,lockStatusAfter,authCode,authCodeExpires,status,error,checkedAt`。
@@ -417,7 +419,7 @@ python spaceship_api.py lock-domain --domain example.com --is-locked
   则更可能是账号级限制,状态会显示为 `suspected_banned`。
 - **`unreachable`**:本机网络/代理问题。脚本对连接失败会自动重试 3 次,仍失败时优先检查代理
   (`HTTP_PROXY`/`HTTPS_PROXY`)与 DNS,而不是怀疑域名不存在。
-- **`429`**:超出速率限制(域名列表 300 次/5 分钟/账号),脚本会按 `Retry-After` 自动退避重试。
+- **`429`**:超出速率限制(域名列表 300 次/5 分钟/账号;取码/改锁 5 次/域名/5 分钟),脚本会按 `Retry-After` 自动退避重试;批量导出可用 `--account-workers` 降低单账号并发。
 - **过滤结果为空或不完整**:`--take` 是「过滤前」的数量(默认 12),单账号按状态/原因/生命周期过滤
   或导出全部时请加 `--all`;`--all-accounts` 会自动拉全量。`--status normal` 只看
   `suspensions`,要连过期一起排除再加 `--exclude-expired`。

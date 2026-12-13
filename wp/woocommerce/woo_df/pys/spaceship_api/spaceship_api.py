@@ -5,8 +5,8 @@
 --------------
 1. **stdout 只放数据**,stderr 只放诊断。所有进度/警告走 ``logging``,
    因此 ``... > out.json`` / ``| jq`` 拿到的永远是干净数据。
-   默认级别为 ``NOTICE``:正常执行只有 1 行结论(含输出文件的绝对路径),
-   ``-v`` 看阶段进度,``-vv`` 看请求明细。
+   默认级别为 ``NOTICE``:正常执行只有结果摘要(含输出文件的绝对路径)、
+   警告与长任务进度(批量导出每 5 秒一行),``-v`` 看阶段细节,``-vv`` 看请求明细。
 2. **库不打印、不交互、不退出**。模块导入无副作用;需要交互的选择逻辑
    只在显式传入 CLI 参数时启用(且非 TTY 时报错而不是卡住)。
 3. **错误是类型化的**。网络/鉴权/权限/限流/未找到分别抛不同异常,并携带
@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from logging.handlers import RotatingFileHandler
-from threading import Lock
+from threading import Event, Lock, Semaphore
 from typing import Any, Self
 
 try:  # 依赖缺失时给出可执行的修复命令,而不是裸 ImportError 堆栈
@@ -137,6 +137,12 @@ RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 PAGE_SIZE = 100
 MAX_PAGES = 500  # 防御性上限:防止服务端分页异常导致死循环
+
+# 转移码批量导出的并发与进度。官方限流:取码/改锁 5 次/域名/300 秒,
+# 域名列表 300 次/用户/300 秒;单账号并发压低到 4,避免触发账号级限流。
+DEFAULT_TRANSFER_WORKERS = 8
+DEFAULT_TRANSFER_ACCOUNT_WORKERS = 4
+TRANSFER_PROGRESS_INTERVAL = 5.0
 
 # 域名 CSV 导出的默认列(顺序即 CSV 列顺序,可用 --csv-fields 自定义子集)
 DEFAULT_CSV_FIELDS = [
@@ -641,7 +647,7 @@ def setup_logging(
     """配置本模块的日志输出(幂等)。
 
     级别优先级:``level`` 参数 > ``verbose`` / ``quiet`` > 环境变量 ``SP_LOG_LEVEL``
-    > 默认 ``NOTICE``(只输出结果摘要与警告)。
+    > 默认 ``NOTICE``(只输出结果摘要、长任务进度与警告)。
 
     Args:
         level: 显式级别(名称或数值);None 表示按下面规则推断
@@ -1272,6 +1278,102 @@ def _transfer_code_row(domain: Any, account: str = "") -> dict[str, Any]:
         "error": "",
         "checkedAt": _now_iso(),
     }
+
+
+def _dedupe_transfer_domains(
+    domains: Iterable[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """按域名名称去重(忽略大小写),保留首次出现顺序。"""
+    result: list[Mapping[str, Any]] = []
+    seen: set[str] = set()
+    for item in domains:
+        if not isinstance(item, Mapping):
+            continue
+        key = str(item.get("name") or "").strip().lower()
+        if key and key in seen:
+            LOG.debug("跳过重复域名: %s", item.get("name"))
+            continue
+        if key:
+            seen.add(key)
+        result.append(item)
+    return result
+
+
+def _set_transfer_row_skipped(row: dict[str, Any], reason: str) -> None:
+    """把一行标记为账号级失败后跳过(保留取码前状态)。"""
+    row["unlockResult"] = "skipped"
+    row["lockStatusAfter"] = row["lockStatusBefore"]
+    row["status"] = "skipped"
+    row["error"] = f"账号级失败后跳过: {reason}" if reason else "账号级失败后跳过"
+    row["authCode"] = ""
+    row["authCodeExpires"] = ""
+
+
+def _skipped_transfer_row(
+    domain: Mapping[str, Any], account: str, reason: str
+) -> dict[str, Any]:
+    """构造一行未执行任务的 ``skipped`` 记录。"""
+    row = _transfer_code_row(domain, account=account)
+    _set_transfer_row_skipped(row, reason)
+    return row
+
+
+def _format_eta(seconds: float) -> str:
+    """把剩余秒数格式化成 ``MM:SS`` 或 ``H:MM:SS``。"""
+    total = max(0, round(seconds))
+    minutes, sec = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{sec:02d}" if hours else f"{minutes:02d}:{sec:02d}"
+
+
+class _TransferProgress:
+    """批量转移码的进度日志(线程安全,按时间节流)。
+
+    只经由 ``LOG`` 写 stderr,不影响 stdout 的数据输出;默认级别下可见。
+    """
+
+    def __init__(
+        self, total: int, *, interval: float = TRANSFER_PROGRESS_INTERVAL
+    ) -> None:
+        self.total = max(0, int(total))
+        self.interval = max(0.5, float(interval))
+        self.done = 0
+        self.counts: Counter[str] = Counter()
+        self.started = time.monotonic()
+        self._last_emit = self.started
+        self._lock = Lock()
+
+    def advance(self, status: str) -> None:
+        """记录一个完成项;距上次输出超过间隔时打印一行进度。"""
+        with self._lock:
+            self.done += 1
+            self.counts[str(status or "unknown")] += 1
+            now = time.monotonic()
+            if now - self._last_emit < self.interval:
+                return
+            self._last_emit = now
+            self._emit_locked(now)
+
+    def _emit_locked(self, now: float) -> None:
+        elapsed = max(now - self.started, 1e-9)
+        rate = self.done / elapsed
+        remaining = max(self.total - self.done, 0)
+        eta = remaining / rate if rate > 0 else 0.0
+        percent = (self.done / self.total * 100) if self.total else 100.0
+        LOG.log(
+            NOTICE_LEVEL,
+            "进度 %d/%d (%.1f%%),成功 %d,部分成功 %d,失败 %d,跳过 %d,"
+            "%.1f 个/秒,剩余约 %s",
+            self.done,
+            self.total,
+            percent,
+            self.counts.get("ok", 0),
+            self.counts.get("partial", 0),
+            self.counts.get("error", 0),
+            self.counts.get("skipped", 0),
+            rate,
+            _format_eta(eta),
+        )
 
 
 def export_transfer_codes_to_csv(
@@ -2326,6 +2428,73 @@ class APIClient:
         payload = self._request("GET", f"/domains/{domain}/transfer/auth-code")
         return dict(payload) if isinstance(payload, Mapping) else {"authCode": ""}
 
+    def _transfer_code_for_domain(
+        self, domain: Mapping[str, Any], *, unlock: bool = False
+    ) -> tuple[dict[str, Any], str]:
+        """处理单个域名:取码,成功后可选解锁。
+
+        Returns:
+            ``(row, fatal_error)``;``fatal_error`` 非空表示账号级失败。
+        """
+        row = _transfer_code_row(domain, account=self.account or "")
+        name = str(row.get("name") or "").strip()
+        if not name:
+            row["status"] = "error"
+            row["error"] = "域名为空"
+            return row, ""
+
+        # 1) 先取码:失败的域名不解锁
+        try:
+            payload = self.get_transfer_auth_code(name)
+            code = str(payload.get("authCode") or "").strip()
+            if not code:
+                raise SpaceshipAPIError(200, "响应中没有 authCode")
+        except SpaceshipError as exc:
+            row["lockStatusAfter"] = row["lockStatusBefore"]
+            row["status"] = "error"
+            row["error"] = str(exc)
+            fatal = (
+                f"{type(exc).__name__}: {exc}"
+                if _is_fatal_transfer_error(exc)
+                else ""
+            )
+            return row, fatal
+
+        row["authCode"] = code
+        row["authCodeExpires"] = str(payload.get("expires") or "").strip()
+
+        # 2) 取码成功后再决定是否解锁
+        if not unlock:
+            row["unlockResult"] = "skipped"
+            row["lockStatusAfter"] = row["lockStatusBefore"]
+            row["status"] = "ok"
+            return row, ""
+
+        if row["lockStatusBefore"] == "unlocked":
+            row["unlockResult"] = "already-unlocked"
+            row["lockStatusAfter"] = "unlocked"
+            row["status"] = "ok"
+            return row, ""
+
+        try:
+            self.lock_domain(name, False)
+        except SpaceshipError as exc:
+            row["unlockResult"] = "failed"
+            row["lockStatusAfter"] = row["lockStatusBefore"]
+            row["status"] = "partial"
+            row["error"] = f"解锁失败: {exc}"
+            fatal = (
+                f"{type(exc).__name__}: {exc}"
+                if _is_fatal_transfer_error(exc)
+                else ""
+            )
+            return row, fatal
+
+        row["unlockResult"] = "unlocked"
+        row["lockStatusAfter"] = "unlocked"
+        row["status"] = "ok"
+        return row, ""
+
     def collect_transfer_codes(
         self,
         domains: Sequence[Mapping[str, Any]],
@@ -2333,7 +2502,7 @@ class APIClient:
         unlock: bool = False,
         limit: int = 0,
     ) -> tuple[list[dict[str, Any]], str]:
-        """逐个域名取转移码,并在取码成功后可选解锁。
+        """逐个域名取转移码,并在取码成功后可选解锁(串行版本)。
 
         先取码再解锁:取码失败的域名保持原锁定状态,避免无意义地降低保护。
         单个域名失败不中断;401/403/429/网络/5xx 视为账号级失败,停止本账号,
@@ -2347,82 +2516,17 @@ class APIClient:
         Returns:
             ``(rows, fatal_error)``;``fatal_error`` 为空表示没有账号级失败。
         """
-        selected = [item for item in domains if isinstance(item, Mapping)]
-        # 分页期间域名状态变化可能让同一域名出现两次;按名称去重,避免重复取码/解锁
-        deduped: list[Mapping[str, Any]] = []
-        seen: set[str] = set()
-        for item in selected:
-            key = str(item.get("name") or "").strip().lower()
-            if key and key in seen:
-                LOG.debug("跳过重复域名: %s", item.get("name"))
-                continue
-            if key:
-                seen.add(key)
-            deduped.append(item)
-        selected = deduped
+        selected = _dedupe_transfer_domains(domains)
         if limit > 0:
             selected = selected[:limit]
         rows: list[dict[str, Any]] = []
-        fatal = ""
         for index, domain in enumerate(selected):
-            row = _transfer_code_row(domain, account=self.account or "")
+            row, fatal = self._transfer_code_for_domain(domain, unlock=unlock)
             rows.append(row)
-            name = str(row.get("name") or "").strip()
-            if not name:
-                row["status"] = "error"
-                row["error"] = "域名为空"
-                continue
-
-            # 1) 先取码:失败的域名不解锁
-            try:
-                payload = self.get_transfer_auth_code(name)
-                code = str(payload.get("authCode") or "").strip()
-                if not code:
-                    raise SpaceshipAPIError(200, "响应中没有 authCode")
-            except SpaceshipError as exc:
-                row["lockStatusAfter"] = row["lockStatusBefore"]
-                row["status"] = "error"
-                row["error"] = str(exc)
-                if _is_fatal_transfer_error(exc):
-                    fatal = f"{type(exc).__name__}: {exc}"
-                    self._mark_transfer_rows_skipped(rows, selected[index + 1:], fatal)
-                    break
-                continue
-
-            row["authCode"] = code
-            row["authCodeExpires"] = str(payload.get("expires") or "").strip()
-
-            # 2) 取码成功后再决定是否解锁
-            if not unlock:
-                row["unlockResult"] = "skipped"
-                row["lockStatusAfter"] = row["lockStatusBefore"]
-                row["status"] = "ok"
-                continue
-
-            if row["lockStatusBefore"] == "unlocked":
-                row["unlockResult"] = "already-unlocked"
-                row["lockStatusAfter"] = "unlocked"
-                row["status"] = "ok"
-                continue
-
-            try:
-                self.lock_domain(name, False)
-            except SpaceshipError as exc:
-                row["unlockResult"] = "failed"
-                row["lockStatusAfter"] = row["lockStatusBefore"]
-                row["status"] = "partial"
-                row["error"] = f"解锁失败: {exc}"
-                if _is_fatal_transfer_error(exc):
-                    fatal = f"{type(exc).__name__}: {exc}"
-                    self._mark_transfer_rows_skipped(rows, selected[index + 1:], fatal)
-                    break
-                continue
-
-            row["unlockResult"] = "unlocked"
-            row["lockStatusAfter"] = "unlocked"
-            row["status"] = "ok"
-
-        return rows, fatal
+            if fatal:
+                self._mark_transfer_rows_skipped(rows, selected[index + 1:], fatal)
+                return rows, fatal
+        return rows, ""
 
     def _mark_transfer_rows_skipped(
         self,
@@ -2432,12 +2536,7 @@ class APIClient:
     ) -> None:
         """账号级失败后,把未处理的域名补成 ``skipped`` 行,保证表格完整。"""
         for domain in remaining:
-            row = _transfer_code_row(domain, account=self.account or "")
-            row["unlockResult"] = "skipped"
-            row["lockStatusAfter"] = row["lockStatusBefore"]
-            row["status"] = "skipped"
-            row["error"] = f"账号级失败后跳过: {reason}"
-            rows.append(row)
+            rows.append(_skipped_transfer_row(domain, self.account or "", reason))
 
     def lock_domain(self, domain: str, is_locked: bool) -> Any:
         """设置域名转移锁。"""
@@ -3257,11 +3356,13 @@ def _resolve_transfer_accounts(
     client: APIClient, auth: Mapping[str, Any], args: argparse.Namespace
 ) -> list[str]:
     """解析转移码导出的目标账号:--accounts > --all-accounts > 当前账号。"""
-    configured = [
-        str(item.get("account") or "")
-        for item in _normalize_accounts(auth.get("accounts"))
-        if item.get("account")
-    ]
+    configured = list(
+        dict.fromkeys(
+            str(item.get("account") or "")
+            for item in _normalize_accounts(auth.get("accounts"))
+            if item.get("account")
+        )
+    )
     explicit = _split_account_tokens(getattr(args, "accounts", None))
     if explicit:
         if not configured:
@@ -3280,20 +3381,103 @@ def _resolve_transfer_accounts(
     return [current] if current else []
 
 
-def _process_transfer_account(
-    client: APIClient, account: str, *, unlock: bool, limit: int
+def _fetch_transfer_account_domains(
+    client: APIClient, account: str
 ) -> dict[str, Any]:
-    """处理单个账号:拉域名 → 逐条取码/解锁。返回表格行与错误。"""
+    """拉取单个账号的域名列表;失败时返回 error,不抛出业务异常。"""
     try:
         target = client.for_account(account) if account else client
         LOG.info("账号 %s:拉取域名", account or "-")
         domains = target.fetch_all_domains()
-        LOG.info("账号 %s:共 %d 个域名,开始取转移码", account or "-", len(domains))
-        rows, fatal = target.collect_transfer_codes(domains, unlock=unlock, limit=limit)
-        return {"account": account, "rows": rows, "error": fatal, "total": len(domains)}
+        LOG.info("账号 %s:共 %d 个域名", account or "-", len(domains))
+        return {
+            "account": account,
+            "client": target,
+            "domains": domains,
+            "error": "",
+        }
     except SpaceshipError as exc:
-        LOG.warning("账号 %s 处理失败: %s", account or "-", exc)
-        return {"account": account, "rows": [], "error": str(exc), "total": 0}
+        LOG.warning("账号 %s 拉取域名失败: %s", account or "-", exc)
+        return {
+            "account": account,
+            "client": None,
+            "domains": [],
+            "error": str(exc),
+        }
+
+
+@dataclass
+class _TransferAccountState:
+    """并发处理中单个账号的共享状态。"""
+
+    account: str
+    client: APIClient | None
+    domains: list[Mapping[str, Any]]
+    semaphore: Semaphore
+    error: str = ""
+    abort: Event = field(default_factory=Event)
+    fatal: str = ""
+    fatal_lock: Lock = field(default_factory=Lock)
+    rows: list[tuple[int, dict[str, Any], bool]] = field(default_factory=list)
+
+
+def _run_transfer_task(
+    state: _TransferAccountState,
+    index: int,
+    domain: Mapping[str, Any],
+    *,
+    unlock: bool,
+    progress: _TransferProgress,
+) -> tuple[_TransferAccountState, int, dict[str, Any], bool]:
+    """执行单个域名任务;返回 (账号状态, 序号, 行, 是否账号级失败)。"""
+    if state.abort.is_set():
+        row = _skipped_transfer_row(domain, state.account, state.fatal)
+        progress.advance(str(row.get("status") or ""))
+        return state, index, row, False
+
+    with state.semaphore:
+        # 排队期间账号可能已被其他任务判定为账号级失败,直接跳过
+        if state.abort.is_set():
+            row = _skipped_transfer_row(domain, state.account, state.fatal)
+            progress.advance(str(row.get("status") or ""))
+            return state, index, row, False
+        if state.client is None:
+            row = _skipped_transfer_row(
+                domain, state.account, state.error or "账号不可用"
+            )
+            progress.advance(str(row.get("status") or ""))
+            return state, index, row, False
+        row, fatal = state.client._transfer_code_for_domain(domain, unlock=unlock)
+
+    if fatal:
+        with state.fatal_lock:
+            if state.abort.is_set():
+                # 账号已由其他任务判定为失败;已取到码的行保留,其余改为 skipped
+                if not str(row.get("authCode") or ""):
+                    _set_transfer_row_skipped(row, state.fatal)
+            else:
+                state.fatal = fatal
+                state.abort.set()
+    progress.advance(str(row.get("status") or ""))
+    return state, index, row, bool(fatal)
+
+
+def _finalize_transfer_account_rows(
+    items: Sequence[tuple[int, dict[str, Any], bool]], fatal: str
+) -> list[dict[str, Any]]:
+    """按域名原顺序整理行;只保留最早一条账号级错误,其余改为 skipped。"""
+    ordered = sorted(items, key=lambda item: item[0])
+    if fatal:
+        fatal_rows = [
+            (index, row)
+            for index, row, is_fatal in ordered
+            if is_fatal
+            and not str(row.get("authCode") or "")
+            and str(row.get("status") or "") != "skipped"
+        ]
+        for _index, row in fatal_rows[1:]:
+            _set_transfer_row_skipped(row, fatal)
+    return [row for _index, row, _is_fatal in ordered]
 
 
 def _find_git_root(start: str) -> str:
@@ -3335,41 +3519,120 @@ def cmd_export_transfer_codes(
     limit = max(0, int(args.limit or 0))
     unlock = bool(args.unlock)
     csv_path = (args.csv or "").strip() or default_transfer_csv_path()
-    LOG.info(
-        "开始导出转移码:账号=%d,解锁=%s,每账号上限=%s",
+    workers = max(1, int(args.workers or DEFAULT_TRANSFER_WORKERS))
+    account_workers = max(
+        1,
+        min(int(args.account_workers or DEFAULT_TRANSFER_ACCOUNT_WORKERS), workers),
+    )
+    LOG.log(
+        NOTICE_LEVEL,
+        "开始导出转移码:配置=%s,账号=%d,总并发=%d,单账号并发=%d,解锁=%s,输出=%s",
+        args.config,
         len(accounts),
+        workers,
+        account_workers,
         "是" if unlock else "否",
-        limit or "全部",
+        csv_path,
     )
     if unlock:
         LOG.warning("已启用 --unlock:取码成功后将关闭转移锁(isLocked=false)")
 
-    workers = max(1, min(int(args.workers or 4), len(accounts)))
-    results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    # 阶段 1:并发拉取各账号的域名列表。拉取期间账号级错误(401/403/429 等)
+    # 会直接记为 account-error,不进入后续取码阶段。
+    fetched: list[dict[str, Any]] = []
+    phase1_workers = max(1, min(workers, len(accounts)))
+    with ThreadPoolExecutor(max_workers=phase1_workers) as pool:
         futures = [
-            pool.submit(
-                _process_transfer_account, client, account, unlock=unlock, limit=limit
-            )
+            pool.submit(_fetch_transfer_account_domains, client, account)
             for account in accounts
         ]
+        last_emit = time.monotonic()
         for future in as_completed(futures):
-            results.append(future.result())
-    results.sort(key=lambda item: item.get("account", ""))
+            fetched.append(future.result())
+            now = time.monotonic()
+            if (
+                now - last_emit >= TRANSFER_PROGRESS_INTERVAL
+                or len(fetched) == len(accounts)
+            ):
+                last_emit = now
+                found = sum(len(item.get("domains") or []) for item in fetched)
+                failed = sum(1 for item in fetched if item.get("error"))
+                LOG.log(
+                    NOTICE_LEVEL,
+                    "拉取域名 %d/%d 个账号,已发现 %d 个域名,失败 %d 个账号",
+                    len(fetched),
+                    len(accounts),
+                    found,
+                    failed,
+                )
+
+    # 阶段 2:所有账号的域名任务进入同一个全局线程池;单账号再用 Semaphore
+    # 限制并发,避免某个账号域名多时把其他账号挤在后面或触发限流。
+    states: list[_TransferAccountState] = []
+    for item in fetched:
+        domains = _dedupe_transfer_domains(item.get("domains") or [])
+        if limit > 0:
+            domains = domains[:limit]
+        states.append(
+            _TransferAccountState(
+                account=str(item.get("account") or ""),
+                client=item.get("client"),
+                domains=domains,
+                semaphore=Semaphore(account_workers),
+                error=str(item.get("error") or ""),
+            )
+        )
+    states.sort(key=lambda item: item.account)
+
+    # 按域名序号轮转交错提交,避免大账号的任务排在队列最前面造成队头阻塞
+    tasks: list[tuple[_TransferAccountState, int, Mapping[str, Any]]] = []
+    longest = max((len(state.domains) for state in states), default=0)
+    for index in range(longest):
+        for state in states:
+            if index < len(state.domains):
+                tasks.append((state, index, state.domains[index]))
+
+    total_tasks = len(tasks)
+    if total_tasks:
+        LOG.log(
+            NOTICE_LEVEL,
+            "开始取码%s:%d 个域名,总并发 %d,单账号并发 %d",
+            "并解锁" if unlock else "",
+            total_tasks,
+            min(workers, total_tasks),
+            account_workers,
+        )
+        progress = _TransferProgress(total_tasks)
+        with ThreadPoolExecutor(max_workers=min(workers, total_tasks)) as pool:
+            futures = [
+                pool.submit(
+                    _run_transfer_task,
+                    state,
+                    index,
+                    domain,
+                    unlock=unlock,
+                    progress=progress,
+                )
+                for state, index, domain in tasks
+            ]
+            for future in as_completed(futures):
+                state, index, row, fatal = future.result()
+                state.rows.append((index, row, fatal))
 
     rows: list[dict[str, Any]] = []
-    for result in results:
-        account = str(result.get("account") or "")
-        account_rows = result.get("rows") or []
-        if not account_rows and result.get("error"):
-            row = _transfer_code_row({}, account=account)
+    for state in states:
+        state_rows = _finalize_transfer_account_rows(state.rows, state.fatal)
+        if not state_rows and state.error:
+            row = _transfer_code_row({}, account=state.account)
             row["status"] = "account-error"
-            row["error"] = str(result.get("error") or "")
+            row["error"] = state.error
             rows.append(row)
         else:
-            rows.extend(account_rows)
-        if result.get("error") and account_rows:
-            LOG.warning("账号 %s 中途停止: %s", account or "-", result["error"])
+            rows.extend(state_rows)
+        if state.fatal:
+            LOG.warning(
+                "账号 %s 因账号级错误停止: %s", state.account or "-", state.fatal
+            )
 
     written, count = export_transfer_codes_to_csv(rows, csv_path)
     _warn_if_sensitive_output(written)
@@ -3432,7 +3695,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  3) 某域名在哪个账号下\n"
             "       spaceship_api.py get-domain --from-all-accounts --domain example.com\n\n"
             "输出约定:数据写 stdout,诊断写 stderr(可安全重定向)。\n"
-            "默认只输出结果摘要(含文件绝对路径)与警告;加 -v 看过程,-vv 看请求明细。\n"
+            "默认只输出结果摘要(含文件绝对路径)、警告与长任务进度;加 -v 看过程,-vv 看请求明细。\n"
             "退出码:0 成功 / 1 业务失败 / 2 配置错误 / 3 不存在 / 4 鉴权 / 5 网络。\n"
             "完整说明见 README.md。"
         ),
@@ -3658,15 +3921,16 @@ def build_parser() -> argparse.ArgumentParser:
             "  - 默认只读:只取码,不解锁;加 --unlock 才会关闭转移锁。\n"
             "  - 先取码后解锁:取码失败的域名保持原锁定状态。\n"
             "  - 每个域名最多 2 次请求(取码 + 解锁);单条失败不影响其他域名。\n"
+            "  - 域名任务全局并发,单账号另有并发上限;默认每 5 秒输出一行进度。\n"
             "  - CSV 含转移码,请保存到仓库外,不要提交或公开分享。\n\n"
             "示例:\n"
             "  # 单账号小范围试跑(只读)\n"
             "  spaceship_api.py -a dezhe export-transfer-codes --limit 1 --csv test.csv\n\n"
             "  # 全部账号:取码并解锁,默认保存到桌面 transfer_codes/\n"
             "  spaceship_api.py export-transfer-codes --all-accounts --unlock\n\n"
-            "  # 指定账号(逗号分隔或重复传参)\n"
+            "  # 指定账号(逗号分隔或重复传参),并压低单账号并发\n"
             "  spaceship_api.py export-transfer-codes --accounts dezhe,WLL077 --unlock \\\n"
-            "      --csv D:/backup/transfer_codes.csv\n"
+            "      --account-workers 2 --csv D:/backup/transfer_codes.csv\n"
         ),
     )
     p.add_argument("--all-accounts", action="store_true", help="处理配置中的全部账号")
@@ -3694,7 +3958,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="每个账号最多处理多少个域名(0=全部;用于小范围试跑)",
     )
-    p.add_argument("--workers", type=int, default=4, help="并发处理的账号数(默认 4)")
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_TRANSFER_WORKERS,
+        help=f"总并发域名任务数(默认 {DEFAULT_TRANSFER_WORKERS})",
+    )
+    p.add_argument(
+        "--account-workers",
+        type=int,
+        default=DEFAULT_TRANSFER_ACCOUNT_WORKERS,
+        help=(
+            f"单账号并发上限(默认 {DEFAULT_TRANSFER_ACCOUNT_WORKERS},"
+            "避免触发限流)"
+        ),
+    )
     p.set_defaults(handler=cmd_export_transfer_codes)
 
     p = sub.add_parser("privacy-domain", help="设置隐私保护")
