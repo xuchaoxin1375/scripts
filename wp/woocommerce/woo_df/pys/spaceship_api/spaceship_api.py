@@ -110,6 +110,7 @@ __all__ = [
     "parse_expiration_date",
     "parse_level",
     "resolve_csv_fields",
+    "resolve_default_config_path",
     "setup_logging",
 ]
 
@@ -121,7 +122,9 @@ VERSION = "2.0.0"
 HOME = os.environ.get("USERPROFILE") or os.environ.get("HOME") or os.path.expanduser("~")
 DESKTOP = os.path.join(HOME, "Desktop")
 DEPLOY_CONFIGS = os.path.join(DESKTOP, "deploy_configs")
-DEFAULT_CONFIG_PATH = os.path.join(DEPLOY_CONFIGS, "spaceship_config.json")
+#: 默认配置文件名:优先 CSV,找不到时回退 JSON(见 ``resolve_default_config_path``)。
+_DEFAULT_CONFIG_FILENAMES = ("spaceship_config.csv", "spaceship_config.json")
+DEFAULT_CONFIG_PATH = os.path.join(DEPLOY_CONFIGS, _DEFAULT_CONFIG_FILENAMES[0])
 
 BASE_URL = "https://spaceship.dev/api/v1"
 
@@ -2883,6 +2886,21 @@ def load_config(config_path: str) -> dict[str, Any]:
     return _table_config_from_rows(config_path, _read_csv_config_rows(config_path))
 
 
+def resolve_default_config_path() -> str:
+    """解析默认配置文件路径:优先 CSV,其次 JSON。
+
+    只检查 ``DEPLOY_CONFIGS`` 下的标准文件名;两者都不存在时返回 CSV 路径,
+    让后续的"配置文件不存在"错误直接指向推荐格式。
+    """
+    candidates = [
+        os.path.join(DEPLOY_CONFIGS, name) for name in _DEFAULT_CONFIG_FILENAMES
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[0]
+
+
 def _select_account_interactive(names: Sequence[str], requested: str) -> str:
     """交互式选择账号;非 TTY 环境直接报错,避免脚本卡死。"""
     if not sys.stdin.isatty():
@@ -3706,8 +3724,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=str,
-        default=DEFAULT_CONFIG_PATH,
-        help="配置文件路径(JSON/CSV/XLSX;XLSX 需要 openpyxl)",
+        default=resolve_default_config_path(),
+        help=(
+            "配置文件路径(默认优先 spaceship_config.csv,回退 .json;"
+            "XLSX 需要 openpyxl)"
+        ),
     )
     parser.add_argument(
         "-a", "--account", type=str, default="",

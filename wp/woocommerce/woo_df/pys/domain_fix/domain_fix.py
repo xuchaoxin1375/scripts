@@ -417,8 +417,9 @@ def pick_first_existing(candidates: list[str]) -> str:
 def resolve_default_configs() -> tuple[str, str]:
     """解析默认的 spaceship / cloudflare 配置文件路径。"""
     ss_config = pick_first_existing(
-        [os.path.join(d, "spaceship_config.json") for d in CONFIG_DIR_CANDIDATES]
-        + [ss.DEFAULT_CONFIG_PATH]
+        [os.path.join(d, "spaceship_config.csv") for d in CONFIG_DIR_CANDIDATES]
+        + [os.path.join(d, "spaceship_config.json") for d in CONFIG_DIR_CANDIDATES]
+        + [ss.resolve_default_config_path()]
     )
     cf_config = pick_first_existing(
         [os.path.join(d, "cf_config.csv") for d in CONFIG_DIR_CANDIDATES]

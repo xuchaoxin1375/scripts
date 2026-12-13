@@ -18,8 +18,8 @@
 | 异常域名 | 只能判断"有没有 suspensions",过期域名被当成正常 | `--status abnormal` = **不可用**(停用 ∪ 过期);CSV 增 `problems` 列写明原因 |
 
 > 兼容性:`APIClient` / `get_auth` / `filter_domains_by_status` / `export_domains_to_csv` /
-> `filter_out_expired` / `DEPLOY_CONFIGS` / `DEFAULT_CONFIG_PATH` 等对外符号与签名保持不变,
-> `domain_fix.py`、`update_nameservers.py` 无需改动即可继续使用。
+> `filter_out_expired` / `DEPLOY_CONFIGS` / `DEFAULT_CONFIG_PATH` 等对外符号与签名保持不变;
+> `DEFAULT_CONFIG_PATH` 默认值改为 CSV,找不到时回退 JSON;`update_nameservers.py` 仍使用自己的 JSON 默认值。
 
 ## 文档索引
 
@@ -36,7 +36,7 @@
 1. 获取 Spaceship API Key 和 API Secret。
    - 登录 Spaceship 官网，进入 [API 管理页面](https://www.spaceship.com/zh/application/api-manager/)，创建并复制 API Key 和 Secret。
 2. 配置 API 信息。
-   - 推荐将 API 信息保存到 `spaceship_config.json`（JSON）或 `spaceship_config.csv` / `.xlsx`（表格），格式见下节；也可每次命令行加参数 `--api-key` 和 `--api-secret`。
+   - 推荐将 API 信息保存到 `spaceship_config.csv`（默认优先读取）；也支持 `spaceship_config.json` / `.xlsx`（表格），格式见下节；也可每次命令行加参数 `--api-key` 和 `--api-secret`。
 3. 官方api和文档:[Spaceship public API documentation.](https://docs.spaceship.dev/)
 
 ### 配置文件格式（JSON / CSV / XLSX）
@@ -62,7 +62,7 @@ account2,your_short_api_key2,your_secret_long_string2
 - 只读取 `account` / `api_key` / `api_secret` 三列，其他列忽略。
 - 空行会跳过；同一账号出现多次时，以后出现的凭证为准。
 - 旧版 `.xls` 不支持，请另存为 `.xlsx` 或 CSV。
-- 默认仍读取 `spaceship_config.json`；使用 CSV/XLSX 时通过 `--config` 指定路径。
+- 默认优先读取 `spaceship_config.csv`；若不存在则回退 `spaceship_config.json`。XLSX 或其他路径通过 `--config` 指定。
 - 模板：[spaceship_config_template_readonly.csv](./spaceship_config_template_readonly.csv)。
 
 ## 二、基本用法

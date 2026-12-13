@@ -421,6 +421,43 @@ class TestConfig(unittest.TestCase):
                     [{"account": "a", "api_key": "k", "api_secret": "s"}],
                 )
 
+    def test_default_config_prefers_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "spaceship_config.csv")
+            json_path = os.path.join(tmp, "spaceship_config.json")
+            for path in (csv_path, json_path):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("")
+            with mock.patch.object(ss, "DEPLOY_CONFIGS", tmp):
+                self.assertEqual(ss.resolve_default_config_path(), csv_path)
+
+    def test_default_config_falls_back_to_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = os.path.join(tmp, "spaceship_config.json")
+            with open(json_path, "w", encoding="utf-8") as handle:
+                handle.write("")
+            with mock.patch.object(ss, "DEPLOY_CONFIGS", tmp):
+                self.assertEqual(ss.resolve_default_config_path(), json_path)
+
+    def test_default_config_returns_csv_when_missing(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(ss, "DEPLOY_CONFIGS", tmp),
+        ):
+            self.assertEqual(
+                ss.resolve_default_config_path(),
+                os.path.join(tmp, "spaceship_config.csv"),
+            )
+
+    def test_parser_uses_resolved_default_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "spaceship_config.csv")
+            with open(csv_path, "w", encoding="utf-8") as handle:
+                handle.write("")
+            with mock.patch.object(ss, "DEPLOY_CONFIGS", tmp):
+                args = ss.build_parser().parse_args(["list-domains"])
+            self.assertEqual(args.config, csv_path)
+
     def _write_csv(self, content: str, suffix: str = ".csv") -> str:
         fd, path = tempfile.mkstemp(suffix=suffix)
         with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:

@@ -31,7 +31,7 @@ pys/
 ## 二、输出目录约定
 
 默认输出目录 = **spaceship 配置文件所在目录** 下的 `domain_fix/` 子目录。例如配置为
-`C:/repos/configs/deploy_configs/spaceship_config.json`，则输出：
+`C:/repos/configs/deploy_configs/spaceship_config.csv`，则输出：
 
 ```text
 C:/repos/configs/deploy_configs/domain_fix/
