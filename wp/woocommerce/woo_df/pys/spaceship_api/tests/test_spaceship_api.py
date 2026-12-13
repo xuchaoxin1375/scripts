@@ -1025,6 +1025,14 @@ class TestCliContract(unittest.TestCase):
         code, _, _ = self._run(["get-domain", "--domain", "x.com"], router)
         self.assertEqual(code, ss.EXIT_NOT_FOUND)
 
+    def test_get_domain_all_accounts(self):
+        router = lambda m, u, k: _ok({"name": "x.com"})
+        code, out, _ = self._run(
+            ["get-domain", "--all-accounts", "--domain", "x.com"], router
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertEqual(json.loads(out)["domain_info"]["name"], "x.com")
+
     def test_export_transfer_codes_cli_unlocks_and_writes_csv(self):
         csv_path = os.path.join(self.tmpdir, "codes.csv")
         calls = []
@@ -1232,25 +1240,43 @@ class TestCliContract(unittest.TestCase):
         self.assertEqual(statuses["good"], "ok")
         self.assertEqual(statuses["bad"], "account-error")
 
-    def test_from_all_accounts_flag_without_value_means_all_accounts(self):
-        """`--from-all-accounts` 不带值时应等价 --all-accounts(旧写法兼容)。"""
+    def test_all_accounts_flag_means_all_accounts(self):
         router = lambda m, u, k: _ok({"items": [{"name": "a.com"}], "total": 1})
         code, out, _ = self._run(
-            ["list-domains", "--from-all-accounts", "--names-only"], router
+            ["list-domains", "--all-accounts", "--names-only"], router
         )
         self.assertEqual(code, ss.EXIT_OK)
         self.assertEqual(out.strip(), "a.com")
 
-    def test_from_all_accounts_with_csv_filename(self):
+    def test_all_accounts_with_csv_export(self):
         router = lambda m, u, k: _ok({"items": [{"name": "a.com"}], "total": 1})
-        csv_path = os.path.join(self.tmpdir, "legacy.csv")
+        csv_path = os.path.join(self.tmpdir, "all_accounts.csv")
         code, _, _ = self._run(
-            ["list-domains", "--from-all-accounts", csv_path], router
+            ["list-domains", "--all-accounts", "--export-csv", csv_path], router
         )
         self.assertEqual(code, ss.EXIT_OK)
         self.assertTrue(os.path.exists(csv_path))
         with open(csv_path, encoding="utf-8-sig") as fh:
             self.assertIn("a.com", fh.read())
+
+    def test_deprecated_from_all_accounts_still_works_with_warning(self):
+        router = lambda m, u, k: _ok({"items": [{"name": "a.com"}], "total": 1})
+        code, out, err = self._run(
+            ["list-domains", "--from-all-accounts", "--names-only"], router
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertEqual(out.strip(), "a.com")
+        self.assertIn("--from-all-accounts 已弃用", err)
+
+    def test_deprecated_from_all_accounts_csv_filename_still_works(self):
+        router = lambda m, u, k: _ok({"items": [{"name": "a.com"}], "total": 1})
+        csv_path = os.path.join(self.tmpdir, "legacy.csv")
+        code, _, err = self._run(
+            ["list-domains", "--from-all-accounts", csv_path], router
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertTrue(os.path.exists(csv_path))
+        self.assertIn("--from-all-accounts 已弃用", err)
 
     # -- 停用原因过滤(CLI 层) --
 

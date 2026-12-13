@@ -8,6 +8,7 @@
 - `is_normal_domain()` 同步调整为“未停用且未过期”，与 `--status abnormal`（停用 ∪ 过期）互补。
 - `domain_fix.py` 的默认 `--ss-status normal` 随之自动排除过期域名，不再把过期域名当作“缺失域名”重新添加。
 - `list-domains --all` / `--all-accounts` 增加分页/账号阶段进度，不再等到最后才输出提示。
+- 统一使用 `--all-accounts`；`--from-all-accounts` 仅保留为隐藏兼容别名，使用时输出弃用警告。导出用 `--export-csv`，保存 JSON 用 `--output`。
 
 ## v2.0 更新要点
 
@@ -86,7 +87,7 @@ python spaceship_api.py [子命令] [参数]
 |------------------|----------------------|-------------|
 | 列出域名         | list-domains         | --take --skip --order-by --names-only --all --status --suspension-reason --lifecycle --exclude-expired --include-empty --export-csv --csv-fields --all-accounts --output |
 | 检查账号健康     | check-account-health | --all-accounts --deep --json --csv --strict --workers(别名 health / account-health) |
-| 查询域名详情     | get-domain           | --domain |
+| 查询域名详情     | get-domain           | --domain --all-accounts |
 | 注册域名         | register-domain      | --domain --auto-renew --privacy-level |
 | 删除域名         | delete-domain        | --domain |
 | 续费域名         | renew-domain         | --domain --years --current-expiration-date |
@@ -150,8 +151,8 @@ python spaceship_api.py [子命令] [参数]
 | 哪些域名在宽限期(可平价续费) | `list-domains --all-accounts --lifecycle grace --export-csv grace.csv` |
 | 哪些域名已进入赎回期 | `list-domains --all-accounts --lifecycle redemption --names-only` |
 | **只看 RAA 验证失败的域名** | `list-domains --all-accounts --suspension-reason raaVerification --export-csv raa.csv` |
-| 某个域名的完整详情 | `get-domain --domain x.com`(或加 `--from-all-accounts` 定位账号) |
-| 某域名在哪个账号下 | `get-domain --from-all-accounts --domain x.com` |
+| 某个域名的完整详情 | `get-domain --domain x.com`(或加 `--all-accounts` 定位账号) |
+| 某域名在哪个账号下 | `get-domain --all-accounts --domain x.com` |
 
 > 提示:`--suspension-reason` 是**子串匹配、不区分大小写**,写 `raa` 也能命中 `raaVerification`;
 > 指定原因后会自动只查被停用的域名,不需要再写 `--status suspended`。
@@ -371,7 +372,7 @@ python spaceship_api.py check-account-health --all-accounts --deep --json --stri
 假设我有多个spaceship账号,但是最近购买的域名忘记是哪个账号买的,可以利用这些账号的api配置文件并发查询,快速获取结果
 
 ```bash
-python C:\repos\scripts\wp\woocommerce\woo_df\pys\spaceship_api\spaceship_api.py get-domain  --from-all-accounts --domain example.com
+python C:\repos\scripts\wp\woocommerce\woo_df\pys\spaceship_api\spaceship_api.py get-domain --all-accounts --domain example.com
 ```
 
 
@@ -627,9 +628,6 @@ python spaceship_api.py list-domains --all --status normal --export-csv normal.c
 
 # 所有账号的正常域名导出为 CSV
 python spaceship_api.py list-domains --all --status normal --all-accounts --export-csv all_normal.csv
-
-# 兼容旧写法：--from-all-accounts 直接给出文件名
-python spaceship_api.py list-domains --status normal --from-all-accounts all_normal.csv
 
 # 只导出需要的列（逗号分隔，缺省为全部默认列）
 python spaceship_api.py list-domains --all --status normal --export-csv mini.csv --csv-fields name,expirationDate,account

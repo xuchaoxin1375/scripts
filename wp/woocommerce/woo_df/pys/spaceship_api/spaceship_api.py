@@ -3164,6 +3164,11 @@ def cmd_list_domains(client: APIClient, args: argparse.Namespace, auth: dict[str
     json_output = (args.output or "").strip()
     from_all_given = args.from_all_accounts is not None
     from_all = (args.from_all_accounts or "").strip()
+    if from_all_given:
+        LOG.warning(
+            "--from-all-accounts 已弃用,请改用 --all-accounts;"
+            "导出用 --export-csv,保存 JSON 用 --output"
+        )
     reasons = parse_filter_tokens(args.suspension_reason)
     if reasons:
         status = "suspended"
@@ -3454,7 +3459,11 @@ def cmd_check_health(client: APIClient, args: argparse.Namespace, auth: dict[str
 
 
 def cmd_get_domain(client: APIClient, args: argparse.Namespace, auth: dict[str, Any]) -> int:
+    all_accounts = bool(args.all_accounts)
     if args.from_all_accounts:
+        LOG.warning("--from-all-accounts 已弃用,请改用 --all-accounts")
+        all_accounts = True
+    if all_accounts:
         found = client.get_domain_from_all_accounts(args.domain, auth)
         if not found:
             LOG.error("域名 %s 不在任何已配置账号下", args.domain)
@@ -3868,7 +3877,7 @@ def build_parser() -> argparse.ArgumentParser:
             "       spaceship_api.py list-domains --all-accounts --suspension-reason raaVerification \\\n"
             "           --export-csv raa.csv\n\n"
             "  3) 某域名在哪个账号下\n"
-            "       spaceship_api.py get-domain --from-all-accounts --domain example.com\n\n"
+            "       spaceship_api.py get-domain --all-accounts --domain example.com\n\n"
             "输出约定:数据写 stdout,诊断写 stderr(可安全重定向)。\n"
             "默认只输出结果摘要(含文件绝对路径)、警告与长任务进度;加 -v 看过程,-vv 看请求明细。\n"
             "退出码:0 成功 / 1 业务失败 / 2 配置错误 / 3 不存在 / 4 鉴权 / 5 网络。\n"
@@ -3969,9 +3978,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="获取账号下全部域名;单账号过滤/导出前建议加上(--all-accounts 自动全量)",
     )
     p.add_argument("--all-accounts", action="store_true", help="查询配置中所有账号")
+    # 兼容旧脚本:隐藏的弃用别名,新用法统一 --all-accounts + --export-csv/--output
     p.add_argument(
         "--from-all-accounts", type=str, default=None, nargs="?", const="",
-        help="旧写法:值为 JSON/CSV 输出文件名;不带值时等价 --all-accounts",
+        help=argparse.SUPPRESS,
     )
     p.add_argument(
         "--status", type=str, choices=list(DOMAIN_STATUS_CHOICES), default="all",
@@ -4046,7 +4056,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("get-domain", help="查询域名详情")
     p.add_argument("--domain", type=str, required=True)
-    p.add_argument("--from-all-accounts", action="store_true", help="在所有账号中查找")
+    p.add_argument("--all-accounts", action="store_true", help="在所有账号中查找")
+    # 兼容旧脚本:隐藏的弃用别名
+    p.add_argument("--from-all-accounts", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(handler=cmd_get_domain)
 
     p = sub.add_parser("get-nameservers", help="查看域名 nameservers")
