@@ -105,8 +105,13 @@ python/scrapling/*.scrapling_cli.blocked.html
 
 # 真实站点/账号配置：仓库只保留模板
 **/cf_config.json
+**/cf_config.csv
+**/cf_config.xlsx
 **/server_config.json
 **/spaceship_config.json
+**/spaceship_config.csv
+**/spaceship_config.xlsx
+**/spaceship_config.xlsm
 **/google_account.json
 **/bt_config.json
 !**/deploy_configs_templates/**
