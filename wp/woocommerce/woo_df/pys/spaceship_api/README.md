@@ -9,6 +9,7 @@
 - `domain_fix.py` 的默认 `--ss-status normal` 随之自动排除过期域名，不再把过期域名当作“缺失域名”重新添加。
 - `list-domains --all` / `--all-accounts` 增加分页/账号阶段进度，不再等到最后才输出提示。
 - 统一使用 `--all-accounts`；`--from-all-accounts` 仅保留为隐藏兼容别名，使用时输出弃用警告。导出用 `--export-csv`，保存 JSON 用 `--output`。
+- 修复全量分页在大量域名共享同一 `expirationDate` 时可能漏项的问题：分页内部改用唯一的 `name` 排序，拉取后再按 `--order-by` 本地排序。
 
 ## v2.0 更新要点
 
@@ -137,6 +138,18 @@ python spaceship_api.py [子命令] [参数]
 - 进度行按时间节流（约 2 秒），并保证首页/末页、首个/末个账号一定输出；拉取很快时可能只看到开始和结束。
 - 简单的 `list-domains`（默认 `--take 12`）仍保持安静，只在结束时给一行结论。
 - 所有进度都在 stderr；stdout 仍只放数据，`> out.json`、`| jq` 不受影响。
+
+### 全量分页的排序与完整性
+
+`--all` / `--all-accounts` 需要多页拉取。Spaceship 的 `expirationDate` 存在大量重复值
+（同一批注册的域名常共享同一时间），服务端按 `skip/take` 翻页时同值项顺序不稳定，
+可能漏域名或重复。脚本内部固定用唯一的 `name` 排序翻页，拉取完再按 `--order-by`
+本地排序：
+
+- 全量结果完整，不再依赖服务端对同值项的稳定排序。
+- 输出顺序仍由 `--order-by` 决定，默认 `expirationDate`。
+- 旧导出文件不会自动补全；怀疑漏项时请重新导出。
+- 单页查询（`--take` 不超过 100）仍直接把 `--order-by` 传给服务端。
 
 ### 异常排查速查表
 

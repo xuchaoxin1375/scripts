@@ -114,7 +114,7 @@ __all__ = [
     "setup_logging",
 ]
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 
 # ---------------------------------------------------------------- 常量与路径
 
@@ -832,6 +832,34 @@ def parse_expiration_date(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed
+
+
+def _sort_domain_items(
+    items: Iterable[Mapping[str, Any]], order_by: str
+) -> list[Mapping[str, Any]]:
+    """按用户请求的字段本地排序。
+
+    全量分页固定用 ``name`` 作为 API 排序键(域名唯一,分页稳定),
+    拉取完成后再在本地恢复 ``--order-by`` 的展示顺序。
+    """
+    key = (order_by or "").strip()
+    seq = list(items)
+    if not key or key == "name":
+        return sorted(seq, key=lambda item: str(item.get("name") or "").lower())
+    if key in ("expirationDate", "registrationDate"):
+        fallback = datetime.min.replace(tzinfo=UTC)
+
+        def date_key(item: Mapping[str, Any]) -> tuple[bool, datetime]:
+            parsed = parse_expiration_date(item.get(key))
+            return (parsed is None, parsed or fallback)
+
+        return sorted(seq, key=date_key)
+
+    def text_key(item: Mapping[str, Any]) -> tuple[bool, str]:
+        value = item.get(key)
+        return (value is None or value == "", str(value or ""))
+
+    return sorted(seq, key=text_key)
 
 
 def is_expired_domain(domain: Any, now: datetime | None = None) -> bool:
@@ -1866,16 +1894,28 @@ class APIClient:
         limit = int(take) if take and int(take) > 0 else None
         # INFO = 粗粒度进度(每个阶段一行);逐账号/逐请求的细节留给 DEBUG
         LOG.info("账号 %s:拉取域名(take=%s, skip=%s)", self.account or "-", take, skip)
+        # 全量分页(take=0)用 name 作为稳定排序键:expirationDate 等字段存在
+        # 大量相同值,服务端按 skip/take 翻页时同值项顺序不稳定,会漏域名或重复。
+        paged = limit is None
+        api_order_by = "name" if paged else order_by
         items, server_total = self._paged_domains(
-            skip=skip, limit=limit, order_by=order_by, progress=progress
+            skip=skip, limit=limit, order_by=api_order_by, progress=progress
         )
+        if paged:
+            items = _sort_domain_items(items, order_by)
         LOG.debug("账号 %s:取得 %d 个域名", self.account or "-", len(items))
         return {"items": items, "total": len(items), "accountTotal": server_total}
 
     def iter_domains(
         self, order_by: str = "expirationDate", page_size: int = PAGE_SIZE
     ) -> Iterator[dict[str, Any]]:
-        """流式遍历全部域名,避免一次性占用大量内存。"""
+        """流式遍历全部域名,避免一次性占用大量内存。
+
+        为保证分页完整,内部固定按 ``name`` 拉取;``order_by`` 仅为兼容旧签名,
+        不再影响流式输出的顺序。
+        """
+        if order_by != "name":
+            LOG.debug("iter_domains 固定按 name 分页,忽略 order_by=%s", order_by)
         cursor = 0
         pages = 0
         page_size = max(1, min(int(page_size), 100))
@@ -1883,7 +1923,7 @@ class APIClient:
             payload = self._request(
                 "GET",
                 "/domains",
-                params={"take": page_size, "skip": cursor, "orderBy": order_by},
+                params={"take": page_size, "skip": cursor, "orderBy": "name"},
             )
             items = payload.get("items") if isinstance(payload, Mapping) else payload
             items = list(items or [])
@@ -3971,7 +4011,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="返回条数(默认 12;0=全部,单账号过滤或导出全部时配合 --all)",
     )
     p.add_argument("--skip", type=int, default=0, help="跳过条数")
-    p.add_argument("--order-by", type=str, default="expirationDate", help="排序字段")
+    p.add_argument(
+        "--order-by", type=str, default="expirationDate",
+        help="排序字段(默认 expirationDate;全量分页内部按 name 拉取后本地排序,"
+        "避免同到期时间域名漏项)",
+    )
     p.add_argument("--names-only", action="store_true", help="只输出域名,每行一个")
     p.add_argument(
         "--all", action="store_true",

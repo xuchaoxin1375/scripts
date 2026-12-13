@@ -248,6 +248,41 @@ class TestPagination(unittest.TestCase):
         )
         self.assertEqual(seen, [(1, 100, 150), (2, 150, 150)])
 
+    def test_full_pagination_uses_stable_name_order(self):
+        domains = [
+            {"name": "b.com", "expirationDate": "2027-01-02T00:00:00Z"},
+            {"name": "a.com", "expirationDate": "2027-01-01T00:00:00Z"},
+            {"name": "c.com", "expirationDate": "2027-01-01T00:00:00Z"},
+        ]
+        calls: list[dict] = []
+
+        def router(method, url, kwargs):
+            calls.append(dict(kwargs["params"]))
+            skip = kwargs["params"]["skip"]
+            take = kwargs["params"]["take"]
+            ordered = sorted(domains, key=lambda item: item["name"])
+            return _ok({"items": ordered[skip:skip + take], "total": len(ordered)})
+
+        client = _client(router)
+        result = client.list_domains(take=0, order_by="expirationDate")
+        self.assertTrue(calls)
+        self.assertTrue(all(call["orderBy"] == "name" for call in calls))
+        self.assertEqual(
+            [item["name"] for item in result["items"]],
+            ["a.com", "c.com", "b.com"],
+        )
+
+    def test_single_page_uses_requested_order(self):
+        calls: list[dict] = []
+
+        def router(method, url, kwargs):
+            calls.append(dict(kwargs["params"]))
+            return _ok({"items": [{"name": "a.com"}], "total": 1})
+
+        client = _client(router)
+        client.list_domains(take=3, order_by="expirationDate")
+        self.assertEqual(calls[0]["orderBy"], "expirationDate")
+
 
 # ---------------------------------------------------------------- 健康检查
 
