@@ -1,7 +1,7 @@
 """
 
 更新spaceship中域名的域名服务器(nameservers)
-读取配置文件spaceship_config.json中的信息,获取API_KEY和API_SECRET,并创建APIClient对象,完成配置
+读取配置文件(JSON/CSV/XLSX)中的信息,获取API_KEY和API_SECRET,并创建APIClient对象,完成配置
 
 方便起见,下面用SS表示SpaceShip
 ---
@@ -41,6 +41,9 @@
     "skip": 0,
     "order_by": "expirationDate"
 }
+
+CSV/XLSX 也可作为配置文件(表头 account,api_key,api_secret,第一行数据为默认账号),
+但表格配置只提供账号凭证;nameserver1/2 默认值需写在域名表格中,或继续使用 JSON 配置。
 """
 
 import argparse
@@ -191,7 +194,7 @@ def parse_args():
         "--config",
         type=str,
         default=SS_CONFIG_PATH,
-        help=f"SpaceShip API配置文件路径 (json),默认值:f{SS_CONFIG_PATH}",
+        help=f"SpaceShip API配置文件路径 (json/csv/xlsx),默认值:f{SS_CONFIG_PATH}",
     )
     parser.add_argument(
         "-w", "--threads", type=int, default=8, help="最大并发线程数"

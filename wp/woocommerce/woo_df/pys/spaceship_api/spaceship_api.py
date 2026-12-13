@@ -2606,22 +2606,182 @@ def _normalize_accounts(raw: Any) -> list[dict[str, str]]:
     return result
 
 
-def load_config(config_path: str) -> dict[str, Any]:
-    """读取 JSON 配置,失败抛出带路径的 ConfigError。"""
-    if not config_path:
-        raise ConfigError("未指定配置文件路径")
-    if not os.path.exists(config_path):
-        raise ConfigError(f"配置文件不存在: {config_path}")
+CONFIG_TABLE_COLUMNS = ("account", "api_key", "api_secret")
+
+
+def _normalize_config_header(value: Any) -> str:
+    """表格配置表头归一化:去空白、转小写,空格/连字符转下划线。"""
+    text = str(value or "").strip().lower()
+    for char in ("-", " "):
+        text = text.replace(char, "_")
+    return text
+
+
+def _config_cell_text(value: Any) -> str:
+    """把 CSV/XLSX 单元格转成字符串;整数值的浮点数去掉 ``.0``。"""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _read_csv_config_rows(config_path: str) -> list[tuple[Any, ...]]:
+    """读取 CSV 配置的原始行(UTF-8-SIG,兼容 Excel 导出)。"""
     try:
-        with open(config_path, "r", encoding="utf-8") as fh:
+        with open(config_path, "r", encoding="utf-8-sig", newline="") as fh:
+            return [tuple(row) for row in csv.reader(fh)]
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"配置文件不是 UTF-8 编码: {config_path} ({exc})") from exc
+    except csv.Error as exc:
+        raise ConfigError(f"配置文件不是合法 CSV: {config_path} ({exc})") from exc
+    except OSError as exc:
+        raise ConfigError(f"配置文件读取失败: {config_path} ({exc})") from exc
+
+
+def _read_xlsx_config_rows(config_path: str) -> list[tuple[Any, ...]]:
+    """读取 XLSX 第一个工作表的原始行;openpyxl 为可选依赖。"""
+    try:
+        from openpyxl import load_workbook
+    except ImportError as exc:  # pragma: no cover - 环境问题
+        raise ConfigError(
+            "读取 .xlsx 配置需要 openpyxl,请先执行: python -m pip install openpyxl"
+        ) from exc
+
+    try:
+        workbook = load_workbook(config_path, read_only=True, data_only=True)
+    except Exception as exc:
+        raise ConfigError(
+            f"配置文件读取失败: {config_path} ({exc});旧版 .xls 请另存为 .xlsx 或 CSV"
+        ) from exc
+    try:
+        if not workbook.worksheets:
+            raise ConfigError(f"配置文件中没有工作表: {config_path}")
+        sheet = workbook.worksheets[0]
+        return [tuple(row) for row in sheet.iter_rows(values_only=True)]
+    finally:
+        workbook.close()
+
+
+def _table_config_from_rows(
+    config_path: str, rows: Sequence[Sequence[Any]]
+) -> dict[str, Any]:
+    """把 CSV/XLSX 行转换为与 JSON 兼容的配置字典。
+
+    表格约定:第一行非空行为表头,必须包含 ``account`` / ``api_key`` /
+    ``api_secret``;每行一个账号,第一行数据为默认账号。其他列忽略。
+    """
+    header_index = -1
+    headers: list[str] = []
+    for index, row in enumerate(rows):
+        cells = [_config_cell_text(value) for value in row]
+        if any(cells):
+            header_index = index
+            headers = [_normalize_config_header(value) for value in cells]
+            break
+    if header_index < 0:
+        raise ConfigError(f"配置文件为空: {config_path}")
+
+    columns = [(index, name) for index, name in enumerate(headers) if name]
+    header_names = {name for _index, name in columns}
+    missing = [name for name in CONFIG_TABLE_COLUMNS if name not in header_names]
+    if missing:
+        raise ConfigError(
+            f"配置文件缺少列 {missing}: {config_path};"
+            "需要表头 account,api_key,api_secret"
+        )
+
+    accounts: list[dict[str, str]] = []
+    positions: dict[str, int] = {}
+    for row_number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
+        values = {
+            name: _config_cell_text(row[index]) if index < len(row) else ""
+            for index, name in columns
+        }
+        account = values.get("account", "")
+        api_key = values.get("api_key", "")
+        api_secret = values.get("api_secret", "")
+        if not account and not api_key and not api_secret:
+            continue
+        if not account:
+            raise ConfigError(f"配置文件第 {row_number} 行缺少 account: {config_path}")
+        if not api_key or not api_secret:
+            raise ConfigError(
+                f"配置文件第 {row_number} 行账号 {account!r} 缺少 api_key 或 api_secret: "
+                f"{config_path}"
+            )
+        entry = {"account": account, "api_key": api_key, "api_secret": api_secret}
+        if account in positions:
+            # 重名账号以后出现的凭证为准,但保持首次出现的位置
+            accounts[positions[account]] = entry
+        else:
+            positions[account] = len(accounts)
+            accounts.append(entry)
+
+    if not accounts:
+        raise ConfigError(f"配置文件中没有有效账号: {config_path}")
+    default = accounts[0]
+    return {
+        "account": default["account"],
+        "api_key": default["api_key"],
+        "api_secret": default["api_secret"],
+        "accounts": accounts,
+    }
+
+
+def _load_json_config(config_path: str) -> dict[str, Any]:
+    """读取 JSON 配置,失败抛出带路径的 ConfigError。"""
+    try:
+        with open(config_path, "r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"配置文件不是合法 JSON: {config_path} ({exc})") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"配置文件不是 UTF-8 编码: {config_path} ({exc})") from exc
     except OSError as exc:
         raise ConfigError(f"配置文件读取失败: {config_path} ({exc})") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"配置文件顶层必须是对象: {config_path}")
     return data
+
+
+def load_config(config_path: str) -> dict[str, Any]:
+    """读取配置文件,支持 JSON / CSV / XLSX。
+
+    - ``.json``:原有 JSON 结构(``account`` / ``accounts`` / ...)
+    - ``.csv``:每行一个账号,表头 ``account,api_key,api_secret``;第一行数据为默认账号
+    - ``.xlsx`` / ``.xlsm``:第一个工作表,表头与 CSV 相同;需要 ``openpyxl``
+    - 其他扩展名:按内容判断(``{``/``[`` 开头视为 JSON,``PK`` 开头视为 XLSX,否则按 CSV)
+    """
+    if not config_path:
+        raise ConfigError("未指定配置文件路径")
+    if not os.path.exists(config_path):
+        raise ConfigError(f"配置文件不存在: {config_path}")
+
+    suffix = os.path.splitext(config_path)[1].lower()
+    if suffix == ".json":
+        return _load_json_config(config_path)
+    if suffix == ".csv":
+        return _table_config_from_rows(config_path, _read_csv_config_rows(config_path))
+    if suffix in (".xlsx", ".xlsm"):
+        return _table_config_from_rows(config_path, _read_xlsx_config_rows(config_path))
+    if suffix == ".xls":
+        raise ConfigError(
+            f"不支持旧版 .xls 配置,请另存为 .xlsx 或 CSV: {config_path}"
+        )
+
+    # 未知扩展名:按内容判断,兼容 .conf / 无扩展名等旧用法
+    try:
+        with open(config_path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError as exc:
+        raise ConfigError(f"配置文件读取失败: {config_path} ({exc})") from exc
+    stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if stripped.startswith((b"{", b"[")):
+        return _load_json_config(config_path)
+    if stripped.startswith(b"PK"):
+        return _table_config_from_rows(config_path, _read_xlsx_config_rows(config_path))
+    return _table_config_from_rows(config_path, _read_csv_config_rows(config_path))
 
 
 def _select_account_interactive(names: Sequence[str], requested: str) -> str:
@@ -3280,7 +3440,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--api-key", type=str, default="", help="Spaceship API Key(优先级最高)")
     parser.add_argument("--api-secret", type=str, default="", help="Spaceship API Secret")
-    parser.add_argument("--config", type=str, default=DEFAULT_CONFIG_PATH, help="配置文件路径")
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=DEFAULT_CONFIG_PATH,
+        help="配置文件路径(JSON/CSV/XLSX;XLSX 需要 openpyxl)",
+    )
     parser.add_argument(
         "-a", "--account", type=str, default="",
         help="指定账号名;不存在时在交互终端下可选择",

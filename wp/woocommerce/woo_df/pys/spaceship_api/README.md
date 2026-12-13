@@ -26,7 +26,7 @@
 - `README.md`（本文档，总入口）：`spaceship_api.py` 完整用法，覆盖域名/DNS/联系人管理、状态过滤与 CSV 导出。
 - [README@update_nameservers.md](./README@update_nameservers.md)：批量更新域名服务器（`update_nameservers.py`）专用说明，含表格文件格式约定。
 - [../domain_fix/README.md](../domain_fix/README.md)：spaceship 正常域名与 Cloudflare zone 差集检测/修复（`domain_fix.py`），并在重加域名后补齐 DNS、激活、邮箱转发、SSL 与基础安全/加速。
-- [spaceship_config_template_readonly.json](./spaceship_config_template_readonly.json)：鉴权配置文件模板。
+- [spaceship_config_template_readonly.json](./spaceship_config_template_readonly.json) / [spaceship_config_template_readonly.csv](./spaceship_config_template_readonly.csv)：鉴权配置文件模板（JSON / CSV / XLSX 均可，XLSX 使用与 CSV 相同的表头）。
 - [domains_nameservers_template_readonly.csv](./domains_nameservers_template_readonly.csv)：批量改 NS 的域名表格模板。
 - `archived/`：历史版本存档。
 
@@ -36,10 +36,34 @@
 1. 获取 Spaceship API Key 和 API Secret。
    - 登录 Spaceship 官网，进入 [API 管理页面](https://www.spaceship.com/zh/application/api-manager/)，创建并复制 API Key 和 Secret。
 2. 配置 API 信息。
-   - 推荐将 API 信息保存到 `spaceship_config.json` 文件，格式参考[spaceship_config_template_readonly.json](./spaceship_config_template_readonly.json)
-   - 或者每次命令行加参数 `--api-key` 和 `--api-secret`。
-
+   - 推荐将 API 信息保存到 `spaceship_config.json`（JSON）或 `spaceship_config.csv` / `.xlsx`（表格），格式见下节；也可每次命令行加参数 `--api-key` 和 `--api-secret`。
 3. 官方api和文档:[Spaceship public API documentation.](https://docs.spaceship.dev/)
+
+### 配置文件格式（JSON / CSV / XLSX）
+
+`--config` 支持三种格式，账号凭证字段一致：
+
+- JSON：原有 `spaceship_config.json`，`accounts` 数组每项含 `account` / `api_key` / `api_secret`。
+- CSV：每行一个账号，表头需包含 `account,api_key,api_secret`；第一行数据为默认账号。
+- XLSX：读取第一个工作表，首行表头与 CSV 相同；需要 `openpyxl`（`python -m pip install openpyxl`）。
+
+CSV 示例（可直接另存为 XLSX）：
+
+```csv
+account,api_key,api_secret
+account1,your_short_api_key1,your_secret_long_string1
+account2,your_short_api_key2,your_secret_long_string2
+```
+
+说明：
+
+- 表头不区分大小写，空格和连字符会转成下划线（`API Key` 等价于 `api_key`）。
+- 第一行数据为默认账号；用 `-a 账号名` 可指定其他账号。
+- 只读取 `account` / `api_key` / `api_secret` 三列，其他列忽略。
+- 空行会跳过；同一账号出现多次时，以后出现的凭证为准。
+- 旧版 `.xls` 不支持，请另存为 `.xlsx` 或 CSV。
+- 默认仍读取 `spaceship_config.json`；使用 CSV/XLSX 时通过 `--config` 指定路径。
+- 模板：[spaceship_config_template_readonly.csv](./spaceship_config_template_readonly.csv)。
 
 ## 二、基本用法
 
@@ -505,7 +529,8 @@ python spaceship_api.py --log-file logs/ss.log --log-json -vv list-domains > out
 
 ## 认证
 
-可通过命令行参数 `--api-key` 和 `--api-secret`，或配置文件 `spaceship_config.json` 提供认证信息。
+可通过命令行参数 `--api-key` 和 `--api-secret`，或配置文件提供认证信息。
+配置文件支持 JSON / CSV / XLSX，格式见「一、准备工作」的「配置文件格式」。
 使用指定位置的配置文件,可以使用`--config`参数指定
 例如
 ```bash

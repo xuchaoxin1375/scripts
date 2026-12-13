@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import io
 import json
 import logging
@@ -417,6 +418,158 @@ class TestConfig(unittest.TestCase):
                     [{"account": "a", "api_key": "k", "api_secret": "s"}],
                 )
 
+    def _write_csv(self, content: str, suffix: str = ".csv") -> str:
+        fd, path = tempfile.mkstemp(suffix=suffix)
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
+            handle.write(content)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def _write_xlsx(self, rows) -> str:
+        try:
+            from openpyxl import Workbook
+        except ImportError:  # pragma: no cover - 环境问题
+            self.skipTest("openpyxl 未安装")
+        fd, path = tempfile.mkstemp(suffix=".xlsx")
+        os.close(fd)
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in rows:
+            sheet.append(list(row))
+        workbook.save(path)
+        workbook.close()
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_csv_config_first_row_is_default(self):
+        path = self._write_csv(
+            "account,api_key,api_secret\n"
+            "a,ka,sa\n"
+            "b,kb,sb\n"
+        )
+        auth = ss.get_auth(path)
+        self.assertEqual(
+            (auth["account"], auth["api_key"], auth["api_secret"]), ("a", "ka", "sa")
+        )
+        self.assertEqual([item["account"] for item in auth["accounts"]], ["a", "b"])
+
+    def test_csv_config_account_selection_and_list(self):
+        path = self._write_csv(
+            "account,api_key,api_secret\n"
+            "a,ka,sa\n"
+            "b,kb,sb\n"
+        )
+        args = mock.Mock(account="b", api_key="", api_secret="", list_accounts=False)
+        auth = ss.get_auth(path, args)
+        self.assertEqual(
+            (auth["account"], auth["api_key"], auth["api_secret"]), ("b", "kb", "sb")
+        )
+        args.list_accounts = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            ss.get_auth(path, args)
+        self.assertIn("a", out.getvalue())
+        self.assertIn("b", out.getvalue())
+
+    def test_csv_config_header_normalization_and_blank_rows(self):
+        path = self._write_csv(
+            "Account,API Key,API Secret\n"
+            "\n"
+            ",,\n"
+            "  a  ,  ka  ,  sa  \n"
+        )
+        auth = ss.get_auth(path)
+        self.assertEqual(
+            (auth["account"], auth["api_key"], auth["api_secret"]), ("a", "ka", "sa")
+        )
+
+    def test_csv_config_ignores_extra_columns(self):
+        path = self._write_csv(
+            "account,api_key,api_secret,take,skip,order_by\n"
+            "a,ka,sa,100,0,expirationDate\n"
+        )
+        auth = ss.get_auth(path)
+        self.assertNotIn("take", auth)
+        self.assertNotIn("skip", auth)
+        self.assertNotIn("order_by", auth)
+
+    def test_csv_config_missing_columns_raises(self):
+        path = self._write_csv("account,api_key\na,ka\n")
+        with self.assertRaises(ss.ConfigError) as ctx:
+            ss.get_auth(path)
+        self.assertIn("api_secret", str(ctx.exception))
+
+    def test_csv_config_missing_secret_raises(self):
+        path = self._write_csv("account,api_key,api_secret\na,ka,\n")
+        with self.assertRaises(ss.ConfigError) as ctx:
+            ss.get_auth(path)
+        self.assertIn("api_secret", str(ctx.exception))
+
+    def test_csv_config_duplicate_account_last_wins(self):
+        path = self._write_csv(
+            "account,api_key,api_secret\n"
+            "a,ka,sa\n"
+            "a,kb,sb\n"
+        )
+        auth = ss.get_auth(path)
+        self.assertEqual(len(auth["accounts"]), 1)
+        self.assertEqual(auth["api_key"], "kb")
+
+    def test_xlsx_config_uses_first_sheet(self):
+        try:
+            from openpyxl import Workbook
+        except ImportError:  # pragma: no cover - 环境问题
+            self.skipTest("openpyxl 未安装")
+        fd, path = tempfile.mkstemp(suffix=".xlsx")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        workbook = Workbook()
+        first = workbook.active
+        first.append(["account", "api_key", "api_secret"])
+        first.append(["first", "k1", "s1"])
+        second = workbook.create_sheet("second")
+        second.append(["account", "api_key", "api_secret"])
+        second.append(["second", "k2", "s2"])
+        workbook.save(path)
+        workbook.close()
+
+        auth = ss.get_auth(path)
+        self.assertEqual(
+            (auth["account"], auth["api_key"], auth["api_secret"]), ("first", "k1", "s1")
+        )
+        self.assertEqual([item["account"] for item in auth["accounts"]], ["first"])
+
+    def test_unknown_extension_json_is_detected(self):
+        fd, path = tempfile.mkstemp(suffix=".conf")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "account": "a",
+                    "accounts": [
+                        {"account": "a", "api_key": "ka", "api_secret": "sa"}
+                    ],
+                },
+                handle,
+            )
+        self.addCleanup(os.unlink, path)
+        auth = ss.get_auth(path)
+        self.assertEqual((auth["account"], auth["api_key"]), ("a", "ka"))
+
+    def test_unknown_extension_csv_is_detected(self):
+        path = self._write_csv(
+            "account,api_key,api_secret\na,ka,sa\n", suffix=".conf"
+        )
+        auth = ss.get_auth(path)
+        self.assertEqual((auth["account"], auth["api_key"]), ("a", "ka"))
+
+    def test_xls_config_rejected_with_hint(self):
+        fd, path = tempfile.mkstemp(suffix=".xls")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        with self.assertRaises(ss.ConfigError) as ctx:
+            ss.get_auth(path)
+        self.assertIn(".xlsx", str(ctx.exception))
+
     def test_list_accounts_exits_cleanly(self):
         path = self._write({"accounts": [{"account": "a", "api_key": "k", "api_secret": "s"}]})
         args = mock.Mock(account="", api_key="", api_secret="", list_accounts=True)
@@ -738,13 +891,14 @@ class TestCliContract(unittest.TestCase):
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _run(self, argv, router):
+    def _run(self, argv, router, config=None):
+        config = config or self.config
         original = ss.APIClient._build_session
         ss.APIClient._build_session = lambda self: FakeSession(router)  # type: ignore[assignment]
         out, err = io.StringIO(), io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = ss.main(["--config", self.config, *argv])
+                code = ss.main(["--config", config, *argv])
         finally:
             ss.APIClient._build_session = original  # type: ignore[assignment]
         return code, out.getvalue(), err.getvalue()
@@ -761,6 +915,19 @@ class TestCliContract(unittest.TestCase):
         code, out, _ = self._run(["list-domains"], router)
         self.assertEqual(code, ss.EXIT_OK)
         self.assertEqual(json.loads(out)["items"][0]["name"], "a.com")
+
+    def test_csv_config_cli(self):
+        config = os.path.join(self.tmpdir, "spaceship_config.csv")
+        with open(config, "w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["account", "api_key", "api_secret"])
+            writer.writerow(["a", "k", "s"])
+        router = lambda m, u, k: _ok({"items": [{"name": "a.com"}], "total": 1})
+        code, out, err = self._run(
+            ["list-domains", "--names-only"], router, config=config
+        )
+        self.assertEqual(code, ss.EXIT_OK, err)
+        self.assertEqual(out.strip(), "a.com")
 
     def test_health_exit_code_on_bad_account(self):
         router = lambda m, u, k: FakeResponse(401, {"detail": "bad"})

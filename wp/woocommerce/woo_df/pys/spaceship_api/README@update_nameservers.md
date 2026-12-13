@@ -20,6 +20,8 @@ json中配置spaceship的密钥,以及你的常用或默认域名服务器,比�
 }
 ```
 
+`--config` 也支持 CSV/XLSX，每行一个账号，表头 `account,api_key,api_secret`，第一行数据为默认账号；表格配置只提供账号凭证，`nameserver1`/`nameserver2` 默认值仍需写在域名表格中，或继续使用 JSON 配置。详见主 README 的「配置文件格式」。
+
 ### 配置需要更改域名服务器的文件
 
 这种文件(表格形式的数据)可以采用多种格式,比如excel,csv,conf,txt甚至可以省略后缀名
