@@ -7,13 +7,14 @@
 - `--status normal` 现在表示**未停用且未过期**，过期域名默认不再归入正常范畴；只判断是否被停用请用 `--status suspended` 或 `is_suspended_domain()`。
 - `is_normal_domain()` 同步调整为“未停用且未过期”，与 `--status abnormal`（停用 ∪ 过期）互补。
 - `domain_fix.py` 的默认 `--ss-status normal` 随之自动排除过期域名，不再把过期域名当作“缺失域名”重新添加。
+- `list-domains --all` / `--all-accounts` 增加分页/账号阶段进度，不再等到最后才输出提示。
 
 ## v2.0 更新要点
 
 | 项目 | 旧行为 | 现在 |
 |------|--------|------|
 | 输出 | 进度、警告、数据全混在 stdout | **stdout 只放数据**,诊断全部走 stderr;`> out.json` / `\| jq` 永远干净 |
-| 默认输出 | 每条命令 2~4 行进度 | 默认只 1 行结论(**含文件绝对路径**),`-v` / `-vv` 逐级展开 |
+| 默认输出 | 每条命令 2~4 行进度 | 默认只 1 行结论(**含文件绝对路径**);批量拉取/导出额外输出阶段进度,`-v` / `-vv` 逐级展开 |
 | 日志 | 零散 `print`,无法分级/落盘 | 标准 `logging`:分级、按模块(`http`/`health`)、JSON、滚动文件、TTY 彩色 |
 | 错误 | `请求失败` 无信息量,异常被吞 | 类型化异常(401/403/404/429/网络),带 `detail`、`requestId`、HTTP 状态码 |
 | 重试 | 无 | 幂等请求遇 429/5xx/连接错误按指数退避重试,遵守 `Retry-After`;**POST 不重试** |
@@ -106,6 +107,35 @@ python spaceship_api.py [子命令] [参数]
 | 查询异步操作     | get-async            | --operation-id |
 | 查看域名nameservers | get-nameservers   | --domain |
 | 更新域名nameservers | update-nameservers | --domain --provider --hosts |
+
+### 批量拉取的阶段进度
+
+`list-domains --all`、`--all-accounts` 以及一次拉取超过 100 条时，默认会在 **stderr**
+输出阶段进度，不再等到最后才给结果：
+
+```text
+15:40:34 NOTICE  开始查询域名:配置=...,账号=WLL077,范围=全部,状态=normal,输出=...\normal.csv
+15:40:35 NOTICE  拉取域名:第 1 页,已获取 100/402 个
+15:40:38 NOTICE  拉取域名:第 2 页,已获取 200/402 个
+15:40:43 NOTICE  拉取域名:第 4 页,已获取 400/402 个
+15:40:44 NOTICE  拉取域名:第 5 页,已获取 402/402 个
+15:40:44 NOTICE  过滤完成:389 个域名命中(状态=normal,剔除 13 个),耗时 13.4 秒
+15:40:44 NOTICE  已导出 389 个域名(状态=normal) → ...\normal.csv
+```
+
+多账号查询会按账号汇总，并带上最近完成的账号：
+
+```text
+15:41:10 NOTICE  开始查询域名:配置=...,账号=全部(13),状态=normal,输出=...\normal.csv
+15:41:12 NOTICE  拉取域名 1/13 个账号,已发现 0 个域名,失败 0 个账号;最近完成:Yu004(0 个)
+15:41:14 NOTICE  拉取域名 7/13 个账号,已发现 235 个域名,失败 0 个账号;最近完成:qinsh1(100 个)
+15:41:18 NOTICE  拉取完成:13/13 个账号,共 1212 个域名,失败 0 个账号,耗时 8.4 秒;最近完成:WLL077(402 个)
+15:41:19 NOTICE  已导出 1138 个域名(状态=normal,来自 7 个账号,另有 6 个账号无命中已省略) → ...\normal.csv
+```
+
+- 进度行按时间节流（约 2 秒），并保证首页/末页、首个/末个账号一定输出；拉取很快时可能只看到开始和结束。
+- 简单的 `list-domains`（默认 `--take 12`）仍保持安静，只在结束时给一行结论。
+- 所有进度都在 stderr；stdout 仍只放数据，`> out.json`、`| jq` 不受影响。
 
 ### 异常排查速查表
 
@@ -443,7 +473,7 @@ python spaceship_api.py lock-domain --domain example.com --is-locked
 ### stdout 与 stderr 的分工
 
 - **stdout**:只放数据(JSON / CSV 行 / 域名列表 / 健康表格),可直接重定向或管道处理。
-- **stderr**:所有进度、警告、错误。默认格式 `HH:MM:SS LEVEL 消息`。
+- **stderr**:所有进度、警告、错误。默认格式 `HH:MM:SS LEVEL 消息`;批量拉取的阶段进度见上文「批量拉取的阶段进度」。
 
 ```bash
 # 干净的数据管道:进度不会污染 JSON

@@ -50,7 +50,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -140,6 +140,8 @@ RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 PAGE_SIZE = 100
 MAX_PAGES = 500  # 防御性上限:防止服务端分页异常导致死循环
+#: 批量列出域名时,进度行之间的最短间隔(秒);首尾行不受限制
+LIST_PROGRESS_INTERVAL = 2.0
 
 # 转移码批量导出的并发与进度。官方限流:取码/改锁 5 次/域名/300 秒,
 # 域名列表 300 次/用户/300 秒;单账号并发压低到 4,避免触发账号级限流。
@@ -1336,6 +1338,28 @@ def _format_eta(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{sec:02d}" if hours else f"{minutes:02d}:{sec:02d}"
 
 
+class _ProgressThrottle:
+    """按时间节流进度输出;第一次调用立即放行。"""
+
+    def __init__(self, interval: float = LIST_PROGRESS_INTERVAL) -> None:
+        self.interval = max(0.5, float(interval))
+        self._last = 0.0
+
+    def ready(self) -> bool:
+        now = time.monotonic()
+        if now - self._last >= self.interval:
+            self._last = now
+            return True
+        return False
+
+
+#: 域名分页进度回调:(已拉取页数, 已获取条数, 服务端总数|None)
+_PageProgressCallback = Callable[[int, int, int | None], None]
+#: 多账号进度回调:
+#: (已完成账号数, 账号总数, 已发现域名数, 失败账号数, 最近完成账号, 该账号域名数)
+_AccountsProgressCallback = Callable[[int, int, int, int, str, int], None]
+
+
 class _TransferProgress:
     """批量转移码的进度日志(线程安全,按时间节流)。
 
@@ -1773,6 +1797,7 @@ class APIClient:
         page_size: int = PAGE_SIZE,
         order_by: str = "expirationDate",
         max_pages: int = MAX_PAGES,
+        progress: _PageProgressCallback | None = None,
     ) -> tuple[list[dict[str, Any]], int | None]:
         """按游标翻页拉取域名,返回 (items, 服务端 total)。"""
         page_size = max(1, min(int(page_size), 100))
@@ -1799,6 +1824,8 @@ class APIClient:
             collected.extend(items)
             cursor += len(items)
             pages += 1
+            if progress is not None:
+                progress(pages, len(collected), server_total)
 
             if limit is not None and len(collected) >= limit:
                 break
@@ -1819,7 +1846,11 @@ class APIClient:
         return collected, server_total
 
     def list_domains(
-        self, take: int = 0, skip: int = 0, order_by: str = "expirationDate"
+        self,
+        take: int = 0,
+        skip: int = 0,
+        order_by: str = "expirationDate",
+        progress: _PageProgressCallback | None = None,
     ) -> dict[str, Any]:
         """列出域名。
 
@@ -1827,6 +1858,7 @@ class APIClient:
             take: 最多返回条数;0 表示尽可能多(自动翻页)
             skip: 服务端跳过的条数(真实生效,不再被二次切片)
             order_by: 排序字段
+            progress: 每拉完一页时回调 ``(页数, 已获取条数, 服务端总数|None)``
 
         Returns:
             ``{"items": [...], "total": 本次返回条数, "accountTotal": 服务端总数|None}``
@@ -1835,7 +1867,7 @@ class APIClient:
         # INFO = 粗粒度进度(每个阶段一行);逐账号/逐请求的细节留给 DEBUG
         LOG.info("账号 %s:拉取域名(take=%s, skip=%s)", self.account or "-", take, skip)
         items, server_total = self._paged_domains(
-            skip=skip, limit=limit, order_by=order_by
+            skip=skip, limit=limit, order_by=order_by, progress=progress
         )
         LOG.debug("账号 %s:取得 %d 个域名", self.account or "-", len(items))
         return {"items": items, "total": len(items), "accountTotal": server_total}
@@ -2237,9 +2269,18 @@ class APIClient:
     # -- 多账号 ---------------------------------------------------
 
     def list_domains_from_all_accounts(
-        self, config: Mapping[str, Any] | None, output: str = "", names_only: bool = False
+        self,
+        config: Mapping[str, Any] | None,
+        output: str = "",
+        names_only: bool = False,
+        progress: _AccountsProgressCallback | None = None,
     ) -> list[dict[str, Any]]:
         """并发获取所有账号的域名列表。
+
+        Args:
+            progress: 每完成一个账号时回调
+                ``(已完成账号数, 账号总数, 已发现域名数, 失败账号数,
+                最近完成账号, 该账号域名数)``
 
         Returns:
             ``[{"account":.., "domains": {...}|[...], "total": n, "error": ""}]``
@@ -2279,10 +2320,32 @@ class APIClient:
                 }
 
         results: list[dict[str, Any]] = []
+        found = 0
+        failed = 0
         with ThreadPoolExecutor(max_workers=max(1, min(8, len(accounts)))) as pool:
             futures = [pool.submit(fetch, entry) for entry in accounts]
             for future in as_completed(futures):
-                results.append(future.result())
+                result = future.result()
+                results.append(result)
+                domains = result.get("domains")
+                if isinstance(domains, Mapping):
+                    account_domains = len(domains.get("items") or [])
+                elif isinstance(domains, (list, tuple)):
+                    account_domains = len(domains)
+                else:
+                    account_domains = 0
+                found += account_domains
+                if result.get("error"):
+                    failed += 1
+                if progress is not None:
+                    progress(
+                        len(results),
+                        len(accounts),
+                        found,
+                        failed,
+                        str(result.get("account") or ""),
+                        account_domains,
+                    )
         results.sort(key=lambda item: item.get("account", ""))
 
         self.domains_in_all_accounts = results
@@ -3150,7 +3213,55 @@ def cmd_list_domains(client: APIClient, args: argparse.Namespace, auth: dict[str
 
     # 2) 所有账号
     if args.all_accounts or from_all_given:
-        raw = client.list_domains_from_all_accounts(auth, names_only=False)
+        json_path = json_output or (
+            from_all if from_all and not from_all.lower().endswith(".csv") else ""
+        )
+        account_entries = _normalize_accounts(auth.get("accounts"))
+        notice(
+            "开始查询域名:配置=%s,账号=全部(%d),状态=%s,输出=%s",
+            args.config,
+            len(account_entries),
+            status,
+            export_csv or json_path or "stdout",
+        )
+        throttle = _ProgressThrottle()
+        started = time.monotonic()
+
+        def all_progress(
+            done: int,
+            total_accounts: int,
+            found: int,
+            failed: int,
+            account: str,
+            account_domains: int,
+        ) -> None:
+            if done == total_accounts:
+                notice(
+                    "拉取完成:%d/%d 个账号,共 %d 个域名,失败 %d 个账号,"
+                    "耗时 %.1f 秒;最近完成:%s(%d 个)",
+                    done,
+                    total_accounts,
+                    found,
+                    failed,
+                    time.monotonic() - started,
+                    account or "-",
+                    account_domains,
+                )
+            elif throttle.ready():
+                notice(
+                    "拉取域名 %d/%d 个账号,已发现 %d 个域名,失败 %d 个账号;"
+                    "最近完成:%s(%d 个)",
+                    done,
+                    total_accounts,
+                    found,
+                    failed,
+                    account or "-",
+                    account_domains,
+                )
+
+        raw = client.list_domains_from_all_accounts(
+            auth, names_only=False, progress=all_progress
+        )
         grouped_all = _filter_grouped(
             raw, status, exclude_expired, reasons, lifecycle_tokens
         )
@@ -3167,7 +3278,6 @@ def cmd_list_domains(client: APIClient, args: argparse.Namespace, auth: dict[str
                 ", ".join(str(item.get("account", "")) for item in failures),
             )
 
-        json_path = json_output or (from_all if from_all and not from_all.lower().endswith(".csv") else "")
         if status == "abnormal":
             summary = format_problem_summary(_grouped_items(grouped))
             if summary:
@@ -3212,7 +3322,39 @@ def cmd_list_domains(client: APIClient, args: argparse.Namespace, auth: dict[str
 
     # 3) 当前账号
     take = 0 if args.all else args.take
-    result = client.list_domains(take=take, skip=args.skip, order_by=args.order_by)
+    bulk = (
+        bool(args.all)
+        or not isinstance(take, int)
+        or take <= 0
+        or take > PAGE_SIZE
+    )
+    if bulk:
+        notice(
+            "开始查询域名:配置=%s,账号=%s,范围=%s,状态=%s,输出=%s",
+            args.config,
+            client.account or "-",
+            "全部" if take <= 0 else f"前 {take} 条",
+            status,
+            export_csv or json_output or "stdout",
+        )
+        throttle = _ProgressThrottle()
+        started = time.monotonic()
+
+        def page_progress(pages: int, fetched: int, total: int | None) -> None:
+            if pages == 1 or total is None or fetched >= total or throttle.ready():
+                suffix = f"/{total}" if total is not None else ""
+                notice(
+                    "拉取域名:第 %d 页,已获取 %d%s 个",
+                    pages,
+                    fetched,
+                    suffix,
+                )
+
+        result = client.list_domains(
+            take=take, skip=args.skip, order_by=args.order_by, progress=page_progress
+        )
+    else:
+        result = client.list_domains(take=take, skip=args.skip, order_by=args.order_by)
     raw_items = result.get("items", [])
     account_total = result.get("accountTotal")
     filter_active = status != "all" or bool(lifecycle_tokens) or exclude_expired
@@ -3237,6 +3379,14 @@ def cmd_list_domains(client: APIClient, args: argparse.Namespace, auth: dict[str
         lifecycle=lifecycle_tokens,
     )
     filtered = {"items": items, "total": len(items)}
+    if bulk:
+        notice(
+            "过滤完成:%d 个域名命中(状态=%s,剔除 %d 个),耗时 %.1f 秒",
+            len(items),
+            status,
+            len(raw_items) - len(items),
+            time.monotonic() - started,
+        )
 
     if status == "abnormal":
         summary = format_problem_summary(items)

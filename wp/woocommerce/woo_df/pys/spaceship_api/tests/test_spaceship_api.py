@@ -237,6 +237,17 @@ class TestPagination(unittest.TestCase):
         client.list_domains(take=0)
         self.assertEqual(len(session.calls), 1)
 
+    def test_progress_callback_reports_each_page(self):
+        client = _client(self._router(total=150))
+        seen: list[tuple[int, int, int | None]] = []
+        client.list_domains(
+            take=0,
+            progress=lambda pages, fetched, total: seen.append(
+                (pages, fetched, total)
+            ),
+        )
+        self.assertEqual(seen, [(1, 100, 150), (2, 150, 150)])
+
 
 # ---------------------------------------------------------------- 健康检查
 
@@ -1917,6 +1928,24 @@ class TestLoggingCli(unittest.TestCase):
         self.assertEqual(code, ss.EXIT_OK)
         self.assertEqual(out.strip(), "a.com")
         self.assertEqual(err.strip(), "")
+
+    def test_bulk_listing_shows_stage_progress_by_default(self):
+        code, _, err = self._run(
+            ["list-domains", "--all", "--status", "normal"], self._router()
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertIn("开始查询域名", err)
+        self.assertIn("拉取域名:第 1 页", err)
+        self.assertIn("过滤完成", err)
+
+    def test_all_accounts_shows_stage_progress_by_default(self):
+        code, _, err = self._run(
+            ["list-domains", "--all-accounts", "--status", "normal"], self._router()
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        self.assertIn("账号=全部(1)", err)
+        self.assertIn("拉取完成:1/1 个账号", err)
+        self.assertIn("最近完成:a(1 个)", err)
 
     def test_v_shows_progress_but_not_http(self):
         code, _, err = self._run(["-v", "list-domains", "--all"], self._router())
