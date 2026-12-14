@@ -185,35 +185,58 @@ function Add-CFZoneDNSRecords
 {
     <# 
     .SYNOPSIS
-    利用cloudflare API设置域名的DNS记录
-    这里调用 cloudflare_dns_tool.py(--add-domain / --add-record)操作
-    
-    默认情况下(不使用额外参数),此命令会尝试从读取到的域名列表添加cloudflare账户中,但是dns不会默认立即添加,除非使用-AddRecordAtOnce参数
-    此外,如果你的cloudflare验证了你的账号对dns的所有权,那么你可以利用此函数的-AddRecordOnly参数,添加dns记录到对应的域名解析记录
+    将域名加入当前 Cloudflare 账号，并按参数决定是否添加 DNS 记录。
 
     .DESCRIPTION
-    认证优先取当前环境变量(由 Set-CFCredentials 设置),否则回退到配置文件
-    根据授权方式不同,有不同的配置api key/api token
-    例如使用传统的api key
-    配置两个环境变量:
-    CF_API_EMAIL
-    CF_API_KEY
+    本命令有三种工作模式：
+    - 仅建 zone（默认）：把域名逐个加入 Cloudflare 账号，不添加 DNS 记录。
+    - 建 zone 并添加记录：使用 -AddRecordAtOnce 与 -Value，在建 zone 后添加根域名、www 与通配符记录。
+    - 仅添加记录：使用 -AddRecordOnly、-AddRecordAtOnce 与 -Value，向已有 zone 添加记录。
+
+    认证信息由 Set-CFCredentials 写入当前会话的环境变量；没有环境变量时，脚本把 --config $cf_config 传给 Python 工具，请确保 $cf_config 指向实际配置文件。每个域名单独调用 cloudflare_dns_tool.py，默认串行执行。
+    已存在的 zone 在“仅建 zone”模式下会报错，但不会中断后续域名；重复执行前先排除已存在域名。
+
+    .PARAMETER Domains
+    域名表，可以是文件路径或多行字符串。默认按 DF 表解析，第一列是域名，可包含申请人列；使用 -Common 时按原样传入。批量文件不要使用 -Common，当前实现不会按行拆分。
+
+    .PARAMETER AddRecordAtOnce
+    建 zone 后添加 DNS 记录，需要同时提供 -Value。该模式不复用已存在的 zone；已有 zone 请使用 -AddRecordOnly。
+
+    .PARAMETER AddRecordOnly
+    不建 zone，只向已有 zone 添加记录，需要同时使用 -AddRecordAtOnce 与 -Value。
+
+    .PARAMETER Value
+    -AddRecordAtOnce 使用的 IP 地址或记录内容。
+
+    .PARAMETER Type
+    记录类型，默认 A；也支持 MX。
+
+    .PARAMETER RecordNames
+    要添加的记录名，默认 www 与 *；根域名默认也会添加，除非使用 -No2LDDomain。
+
+    .PARAMETER Force
+    跳过确认提示。
 
     .EXAMPLE
-    Set-CFCredentials -Account account3-1
-    Add-CFZoneDNSRecords -Domains .\table-s3.conf -Parallel -Verbose -Debug
+    # 仅建 zone：只把域名加入 Cloudflare 账号，不添加 DNS 记录。
+    Set-CFCredentials -CfConfig $cf_config -Account account1
+    Add-CFZoneDNSRecords -Domains C:/path/domains.conf
+
+    .EXAMPLE
+    # 建 zone 并添加 DNS 记录。
+    Set-CFCredentials -CfConfig $cf_config -Account account1
+    Add-CFZoneDNSRecords -Domains C:/path/table.conf -AddRecordAtOnce -Value 192.0.2.10
+
+    .EXAMPLE
+    # 仅向已有 zone 添加 DNS 记录。
+    Set-CFCredentials -CfConfig $cf_config -Account account1
+    Add-CFZoneDNSRecords -Domains C:/path/table.conf -AddRecordOnly -AddRecordAtOnce -Value 192.0.2.10
 
     .NOTES
-    -Parallel 参数保留以兼容旧调用,但实现为串行调用 Python 工具(工具自带限流与重试)
-    cloudflare推荐使用新式地api token,而非旧式的api key,因此如果你要使用api key,可能更不容易找到入口
-    api key的形式是否被启用,请查看cloudflare的官方文档
-    如果没有被弃用,可以参考如下链接到你的cloudflare账号中找到设置入口
-    https://dash.cloudflare.com/profile/api-tokens    
-    注意,查看global api token的权限,可能会让你输入cloudflare的登录密码(如果你是使用google账号登录的,
-    那么可能需要退出登录,回到cloudflare登入页面,输入邮箱(google gmial),然后点击忘记密码,
-    这可以让你通过google邮箱来设定/重置你的密码,即便你从未设置过密码)
-
-    默认清空下,函数添加三条A类记录
+    本命令只处理 zone 与 DNS 记录，不修改注册商 nameservers，不在宝塔面板建站，不配置 SSL、邮箱转发、安全与加速，也不等待 zone 激活。新建 zone 通常为 pending，注册商 NS 生效后才会变为 active。
+    Parallel 参数（-Parallel）保留以兼容旧调用，但实现为串行调用 Python 工具（工具自带限流与重试）。
+    Cloudflare 推荐使用 API Token；若使用 API Key，需在 Cloudflare 控制台的 API Tokens 页面确认该认证方式是否启用：https://dash.cloudflare.com/profile/api-tokens
+    完整批量部署流程见 wp/woocommerce/woo_df/pys/Readme@建站命令行说明.md；“在 Cloudflare 账号中添加域名并激活”专文见 wp/woocommerce/woo_df/pys/ReadMe@CF账号添加域名@获取NS与激活.md。
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param (

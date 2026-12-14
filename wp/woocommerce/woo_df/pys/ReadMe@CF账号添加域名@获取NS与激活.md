@@ -1,0 +1,254 @@
+# 在 Cloudflare 账号中添加域名并激活
+
+本文说明把一批域名加入指定 Cloudflare（以下简称 CF）账号，并完成取回 CF 分配的 nameservers、在注册商侧修改 NS、等待与核对激活的完整流程。它不包含 DNS 解析记录、宝塔建站、SSL、邮箱转发、安全与加速配置；这些在激活后另行处理。
+
+## 一、任务与边界
+
+### 1.1 任务目标
+
+把域名表中尚未加入目标账号的根域名（如 `example.com`）创建为 CF zone，取回 CF 为该 zone 分配的两条 nameservers，在注册商侧把域名的 NS 改为这两条，并等待 CF 将 zone 状态判定为 `active`。
+
+### 1.2 不在本任务内
+
+- 不添加 A、AAAA、CNAME、MX、TXT 等 DNS 记录。
+- 不在宝塔面板创建站点，不上传网站文件，不更新 nginx。
+- 不设置 SSL 模式、邮箱转发、安全开关与加速选项。
+- 不等待网站可访问；激活只表示 CF 已确认域名归它托管，不等于网站已经上线。
+
+需要一次完成上述工作时，仍使用 `Deploy-WpSitesOnline`；本文把其中的“域名入 CF 账号、取 NS、改 NS、等待激活”拆开说明。
+
+### 1.3 适用与不适用
+
+| 场景 | 是否适用 | 说明 |
+|---|---|---|
+| 新购域名，先加入 CF 账号并取 NS，稍后部署 | 适用 | 域名可以尚未在注册商改 NS |
+| 按 CF 账号分批归档域名 | 适用 | 先用 `Set-CFCredentials -Account` 选定账号；Python 路线用 `--select-account` |
+| 域名误删后重新加入 CF 并恢复激活 | 适用 | 若原 NS 未变，CF 可能很快判定 `active` |
+| 域名已在其他 CF 账号中 | 不适用 | 同一域名只能存在于一个 CF 账号；需先在原账号删除或走转移流程 |
+| 需要网站立即可访问 | 不适用 | 还需要 DNS 记录、宝塔建站、SSL 与证书生效 |
+| 只给已有 zone 补 DNS 记录 | 不适用 | 使用 `Add-CFZoneDNSRecords -AddRecordOnly -AddRecordAtOnce` |
+
+### 1.4 术语
+
+| 术语 | 含义 |
+|---|---|
+| zone | CF 中的一个域名条目，例如 `example.com` |
+| nameservers / NS | CF 分配给 zone 的两条域名服务器，形如 `xxx.ns.cloudflare.com` |
+| `pending` | CF 尚未在注册商侧确认 NS，zone 未激活 |
+| `active` | CF 已确认 NS，zone 可用于 DNS、SSL、邮箱等配置 |
+| `moved` | zone 被移动到其他账号或服务商，或 NS 仍指向别处 |
+
+## 二、前置条件
+
+- 目标 CF 账号已写入配置文件，并包含可用的 API Token（`cf_api_token`）或 API Key + Email（`cf_api_key` 与 `cf_api_email`）。
+- 域名已在注册商购买且状态正常（未过期、未暂停、未被 `clientHold`），并允许修改 NS。
+- PowerShell 路线使用 `cf_config.json`（`accounts` 对象）；Python 路线使用 `--config`，支持 JSON、CSV 与 Excel 表格。只有 `cf_config.csv` 时，优先使用 Python 路线。
+- 域名表可用：每行一个根域名，或沿用现有 `table.conf`（第一列域名）。建议直接写根域名（如 `example.com`），不要带 `https://` 或 `www.`；PowerShell 的 DF 表解析只对部分 URL 形式做归一化。
+- 注册商为 Spaceship 并准备改 NS 时，已配置 `spaceship_config.json`（或 CSV/Excel），且对应账号能管理这批域名；`update_nameservers.py` 依赖 `pandas`。
+- 使用 PowerShell 路线时，当前会话已加载 `$cf_config`、`$spaceship_config` 与 `$pys`，并已加载 `SpiderTeam.json` 的 `DFTableStructure` 与申请人映射；纯域名单列或 Python 路线不依赖申请人映射。
+- 本机 `python` 命令可用；底层调用 `pys/cf_api/cloudflare_dns_tool.py` 与 `pys/spaceship_api/update_nameservers.py`。
+
+## 三、总体流程
+
+```mermaid
+flowchart TD
+    A[准备域名表、CF 账号与注册商账号] --> B[Set-CFCredentials 选定 CF 账号]
+    B --> C{目标账号中是否已有该 zone}
+    C -->|否| D[Add-CFZoneDNSRecords 建 zone]
+    C -->|是| E[复用已有 zone]
+    D --> F[Get-CFZoneNameServersTable 取 NS]
+    E --> F
+    F --> G{注册商 NS 是否已是目标 NS}
+    G -->|否| H[Update-SSNameServers 改 NS]
+    G -->|是| I[等待 CF 检查]
+    H --> I
+    I --> J{CF 状态是否为 active}
+    J -->|否| K[核对 NS 等待或触发检查]
+    K --> J
+    J -->|是| L[激活完成进入 DNS 与 SSL 配置]
+```
+
+图中的两个关键判定是：目标账号是否已有 zone，决定是否需要创建；注册商 NS 是否已是 CF 分配的两条，决定是否需要修改。只有 NS 改到注册商并被 CF 确认后，zone 才会从 `pending` 变为 `active`。
+
+## 四、操作步骤
+
+### 4.1 选定 CF 账号
+
+```powershell
+Set-CFCredentials -CfConfig $cf_config -Account account1
+```
+
+`-Account` 取配置文件中 `accounts` 下的账号代号。函数把凭据写入当前会话的环境变量，并做一次 API 验证。当前会话没有 `$cf_config` 时，先执行 `Update-PwshVars -Core`，或把 `-CfConfig` 换成实际配置文件路径。
+
+### 4.2 创建 zone
+
+```powershell
+Add-CFZoneDNSRecords -Domains /path/to/domains.conf
+```
+
+- 不加 `-AddRecordAtOnce`、不加 `-AddRecordOnly`，函数才会停在“只建 zone”。
+- 每个域名调用一次 `cloudflare_dns_tool.py --add-domain <domain>`，不传 `--add-record`。
+- 域名表可以是每行一个根域名，也可以是现有 `table.conf`；函数会去掉 `www.` 前缀并转为小写。
+- 默认串行执行；`-Parallel` 仅为兼容旧调用保留，不会提高并发。
+- 已存在的域名会报 `[ERR] 添加域名失败 ...`，但不会中断后续域名；重复执行前先排除已存在的 zone，或使用第六节的幂等模式。
+
+### 4.3 取回 CF 分配的 NS
+
+```powershell
+Get-CFZoneNameServersTable -FromTable /path/to/domains.conf -ToTable /path/to/domains_nameservers.csv
+```
+
+输出三列 `domain,nameserver1,nameserver2`，每行是该 zone 专属的两条 NS。也可以先预览：
+
+```powershell
+Get-CFZoneInfoFromTable -Table /path/to/domains.conf |
+    Format-Table Zone, status, 'Name Servers'
+```
+
+注意：NS 是 **按 zone 分配** 的，不能把某个域名的 NS 套给另一个域名；新建 zone 后应以其实际返回值为准。
+
+### 4.4 在注册商侧修改 NS
+
+Spaceship 账号可以使用现成脚本。先预览，再执行：
+
+```powershell
+# 预览：只打印将要修改的域名与 NS，不提交 API
+python $pys/spaceship_api/update_nameservers.py `
+  -f /path/to/domains_nameservers.csv `
+  -c $spaceship_config `
+  --dry-run -v
+
+# 执行：PS 包装器（没有 dry-run 参数）
+Update-SSNameServers -Table /path/to/domains_nameservers.csv -Config $spaceship_config
+```
+
+多 Spaceship 账号时，脚本支持 `-a/--account <账号用户名>`；可先用 `--list-accounts` 查看配置中的账号。PS 包装器不暴露 `-a`，需要指定账号时直接调用 Python。
+
+使用其他注册商时，在注册商面板把这批域名的 NS 改为 `domains_nameservers.csv` 中的两条，并移除旧的 NS。改完后用公共解析器核对：
+
+```powershell
+Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
+```
+
+也可用 `nslookup -type=NS example.com 1.1.1.1`。若注册商已启用 DNSSEC，先按注册商流程关闭 DNSSEC 或移除旧 DS 记录，再修改 NS；否则可能出现解析验证失败。激活后如需要，再在 CF 启用 DNSSEC 并把新的 DS 记录写回注册商。
+
+### 4.5 等待与核对激活
+
+CF 会周期性检查注册商侧 NS。状态查询：
+
+```powershell
+Get-CFZoneInfoFromTable -Table /path/to/domains.conf |
+    Format-Table Zone, status, ID, 'Name Servers'
+```
+
+也可以使用：
+
+```powershell
+Add-CFZoneCheckActivation -Account account1 -Table /path/to/domains.conf -ConfigPath $cf_config
+```
+
+`Add-CFZoneCheckActivation` 只读取并打印状态，不会主动触发检查；它内部会调用 `Set-CFCredentials`，会回显凭据。需要无回显时，直接用 `Get-CFZoneInfoFromTable` 或 Python `--list-zones`。
+
+需要轮询到激活时，可以设一个截止时间循环查询：
+
+```powershell
+$Deadline = (Get-Date).AddMinutes(30)
+do {
+    $Zones = @(Get-CFZoneInfoFromTable -Table /path/to/domains.conf)
+    if ($Zones.Count -eq 0) { throw 'No zones matched the domain table.' }
+    $Zones | Format-Table Zone, status
+    $Pending = @($Zones | Where-Object { $_.status -ne 'active' })
+    if ($Pending.Count -eq 0) { break }
+    Start-Sleep -Seconds 30
+} while ((Get-Date) -lt $Deadline)
+```
+
+激活时间的经验边界：NS 已正确时，CF 可能在几分钟内判定 `active`；NS 刚改或解析尚未传播时，可能需要数十分钟到数小时。现有 `Deploy-WpSitesOnline` 的重试窗口是 20 轮、每轮 30 秒；`$WaitTimeBasic` 默认是 0，基础等待默认不执行。该窗口不保证覆盖所有激活延迟。
+
+CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 对应 `PUT /zones/{zone_id}/activation_check`。调用成功只表示进入优先检查队列，不代表立即 `active`。当前 PowerShell 流程没有独立的触发命令；`domain_fix` 的回访逻辑会调用该端点，但它同时会做其他修复，不建议仅为催激活而运行。
+
+状态不是 `active` 时，按以下顺序排查：
+
+- **`pending`**：注册商是否真的保存了两条 NS；是否还保留旧 NS；NS 名称是否与 CF 返回值完全一致；等待解析传播后重试。
+- **`moved`**：zone 是否被移动到其他账号或服务商；注册商 NS 是否仍指向旧服务商。
+- **注册商侧限制**：域名是否过期、被暂停、处于 `clientHold`，或注册商不允许修改 NS。
+- **DNSSEC**：注册商是否仍启用旧 DNSSEC/DS 配置；先处理再重试。
+- **API 限流**：CF 返回 429 时降低查询频率，等待冷却后重试。
+
+### 4.6 激活后
+
+激活只完成“域名归 CF 托管”。要上线网站，还需要：
+
+- 配置 DNS 记录（`Add-CFZoneDNSRecords -AddRecordOnly -AddRecordAtOnce`，或 `Add-CFZoneConfig`，后者内部调用 `--provision`）。
+- 配置 SSL、邮箱转发、安全与加速（`Add-CFZoneConfig`）。
+- 在宝塔创建站点、上传网站、更新 nginx（完整部署流程）。
+
+## 五、模式对照
+
+| 目标 | 命令组合 | 写入或网络行为 | 前置条件 | 结果 |
+|---|---|---|---|---|
+| 仅建 zone | `Add-CFZoneDNSRecords -Domains <表>` | 对每个域名执行 `POST /zones` | 域名不在目标账号 | 新建 zone，状态 `pending`；已存在域名报错并继续 |
+| 建 zone 并取 NS | 上一行加 `Get-CFZoneNameServersTable` | 读取 zone 并写本地 CSV | zone 已存在 | 得到两条 NS |
+| 建 zone 并改 NS | 上一行加 `Update-SSNameServers` | 调 Spaceship API 修改 NS | NS CSV 与 Spaceship 配置可用 | 注册商 NS 改为 CF 分配值 |
+| 建 zone、改 NS 并等待激活 | 上一行加状态查询或轮询 | 只读 CF 状态 | NS 已改 | `active` 或超时 |
+| 完整部署 | `Deploy-WpSitesOnline` | 建 zone、DNS、NS、配置、宝塔建站、nginx | 完整配置 | 网站上线 |
+| 幂等建 zone | Python `--provision --create-zone` 并关闭其他步骤 | 查已有 zone，缺的才创建 | CF 配置与域名表 | 已有 zone 复用，新 zone 创建，输出 CSV |
+
+## 六、幂等建 zone（Python）
+
+需要反复执行、自动跳过已存在 zone 并留下 CSV 结果时，使用 `cloudflare_dns_tool.py` 的 `--provision` 模式：
+
+```powershell
+python $pys/cf_api/cloudflare_dns_tool.py --provision `
+  --provision-table /path/to/domains.conf `
+  --select-account account1 `
+  --config $cf_config `
+  --create-zone `
+  --no-dns --no-email --no-ssl --no-security --no-optimize --no-activation `
+  --provision-output /path/to/cf_zones.csv
+```
+
+- 先查目标账号已有 zone，缺的才创建；已有 zone 直接复用。
+- 上述开关关闭 DNS、邮箱、SSL、安全、加速与激活等待；除 zone 查询与创建外不修改账号。
+- 本节只建 zone；若要同时等待激活，去掉 `--no-activation`，并确保已先改注册商 NS；否则会在每个域名上等到超时。
+- `--provision` 目前不使用 `--dry-run` 阻止 `--create-zone`；不要把它当预览。
+- `.conf` 或 `.txt` 表格按每行第一个 token 取域名；`.csv` 需要 `domain` 列。
+- 省略 `--select-account` 时使用配置中的全部账号，未找到的 zone 会创建在第一个账号。
+
+## 七、与完整部署的关系
+
+`Deploy-WpSitesOnline` 的 CF 步骤调用 `Add-CFZoneDNSRecords -AddRecordAtOnce`，并假定本批 zone 尚未创建。若先按本文单独建好 zone，再跑完整部署，CF 步骤仍会尝试 `--add-domain`，对已存在 zone 逐个报错；按当前实现，后续 `Add-CFZoneConfig` 的 `--provision` 默认会补 DNS 记录，但日志会出现失败噪音。需要严格幂等时，先按第六节执行 Python 模式，或给 `Add-CFZoneDNSRecords` 增加“已存在则改用 `-z`”的分支。
+
+完整部署中的宝塔建站、nginx 更新与网站初始化不在本文范围。
+
+## 八、失败与边界
+
+- **域名已存在**：输出 `[ERR] 添加域名失败 <domain>: ...`，当前域名结束，后续域名继续。重复跑前先用 `Get-CFZoneInfoFromTable` 排除已存在域名。
+- **新 zone 为 `pending`**：不是失败；注册商 NS 尚未生效或 CF 尚未完成验证。
+- **`-Common` 不适用于批量文件**：当前实现不会按行拆分多行域名文件；请使用默认的 DF 表解析。
+- **申请人映射缺失**：表中有申请人列且名字不在 `SpiderTeam.json` 时，旧解析函数可能 `Pause` 并 `exit`；先用纯域名单列或补齐映射。
+- **`DFTableStructure` 缺失**：`$SiteOwnersDict` 为空或没有 `DFTableStructure` 时，DF 解析可能生成空域名并静默不建 zone；先确认 `SpiderTeam.json` 含 `"DFTableStructure": "Domain,User"`，或改用 Python 路线。
+- **凭据回显**：`Set-CFCredentials` 会在控制台输出 token/key；在录屏、日志或 agent 会话中执行时，改用 Python `--config` 路线，或先静默设置 `CF_API_*` 环境变量。
+- **API Token 账号的提示**：当前 `Set-CFCredentials` 在 token 模式下设置完环境变量后，仍可能输出一条“请提供 API Token 或 API Key + Email”的非终止错误。token 环境变量已设置，通常可以继续；需要无噪音时改用 Python `--config` 路线。
+- **`Add-CFZoneCheckActivation` 的默认账号**：`-Account` 默认是 `account2`，不是当前会话已选的账号；调用时会重新 `Set-CFCredentials` 并切换凭据。必须显式传入目标账号，否则会查到另一个账号，或查不到本批域名。
+- **跨账号**：同一域名只能存在于一个 CF 账号；在另一个账号执行 `--add-domain` 会报已存在，工具不会自动迁移。
+- **注册商 NS 未保存**：`Update-SSNameServers` 成功只代表 API 调用成功，仍需用 `Resolve-DnsName` 或注册商面板复核。
+- **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。
+- **限流**：CF API 返回 429 时，底层工具按限流与重试策略处理；仍失败时缩小单批域名数量或降低轮询频率。
+
+## 九、验收
+
+- `Get-CFZoneInfoFromTable -Table <表>` 能列出本批域名；新建域名从 `pending` 变为 `active`。
+- `Get-CFZoneNameServersTable -FromTable <表> -ToTable <csv>` 生成两条 NS，且与 CF 面板一致。
+- 注册商侧用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 查询，返回的 NS 与 CSV 一致。
+- 不需要的副作用没有发生：没有写入 DNS 记录、没有建宝塔站点、没有配置 SSL/邮箱/安全（按本文范围执行时）。
+
+## 十、相关文档
+
+- [建站命令行说明](Readme@建站命令行说明.md)
+- [Cloudflare DNS 工具说明](cf_api/ReadMe.md)
+- [Spaceship NS 更新说明](spaceship_api/README@update_nameservers.md)
+- [域名差集修复工具](domain_fix/README.md)
+- [Cloudflare.psm1](../../../../PS/Cloudflare/Cloudflare.psm1)
+- [WpOnline.psm1](../../../../PS/WpOnline/WpOnline.psm1)
+- [Web.psm1](../../../../PS/Web/Web.psm1)

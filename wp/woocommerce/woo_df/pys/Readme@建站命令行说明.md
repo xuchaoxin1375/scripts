@@ -93,7 +93,18 @@ setx PsModulePath C:/repos/scripts/PS
 
   其中网站标题是可选的,如果有,则在本地批量部署的时候会将其设置为站点标题,例如上述例子配置了2个站,第一个站域名是`domain1.com`,人员是'张三',将使用`7.es`这个模板,站点标题为`Descubre libros que ....undo`
 
-  
+## 在 Cloudflare 账号中添加域名并激活
+
+如果要把一批域名加入指定 Cloudflare 账号，并继续取回 CF 分配的 NS、在注册商侧改 NS、等待激活，完整流程见 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。
+
+仅建 zone 的最小命令：
+
+```powershell
+Set-CFCredentials -CfConfig $cf_config -Account account1
+Add-CFZoneDNSRecords -Domains /path/to/domains.conf
+```
+
+激活还需要取 NS、在注册商改 NS 并等待 CF 状态变为 `active`；这些步骤、状态含义与失败处理都在专文中。
 
 ## FAQ
 
