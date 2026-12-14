@@ -108,6 +108,7 @@ def make_options(domains_path, **overrides):
         "trigger_check": False,
         "activation_timeout": 0,
         "poll_interval": 1,
+        "offset": 0,
         "limit": 0,
         "threads": 1,
         "verbose": False,
@@ -149,6 +150,15 @@ class TestDomainLoading(unittest.TestCase):
         path = write_domains("a.com\nb.com\nc.com\n")
         try:
             self.assertEqual(batch.load_domains(path, limit=2), ["a.com", "b.com"])
+        finally:
+            os.unlink(path)
+
+    def test_load_offset_and_limit(self):
+        path = write_domains("a.com\nb.com\nc.com\nd.com\n")
+        try:
+            self.assertEqual(
+                batch.load_domains(path, offset=1, limit=2), ["b.com", "c.com"]
+            )
         finally:
             os.unlink(path)
 
@@ -212,6 +222,16 @@ class TestSsConfigResolution(unittest.TestCase):
                 self.assertEqual(batch.resolve_ss_config(""), fallback)
                 os.unlink(fallback)
                 self.assertEqual(batch.resolve_ss_config(""), json_path)
+
+
+class TestParser(unittest.TestCase):
+    def test_default_is_write_and_preview_aliases(self):
+        parser = batch.build_parser()
+        base = ["--cf-config", "cfg", "--cf-account", "acc", "--domains", "domains"]
+        self.assertFalse(parser.parse_args(base).what_if)
+        self.assertTrue(parser.parse_args(base + ["--what-if"]).what_if)
+        self.assertTrue(parser.parse_args(base + ["--dry-run"]).what_if)
+        self.assertEqual(parser.parse_args(base + ["--offset", "5"]).offset, 5)
 
 
 class TestBatchFlow(unittest.TestCase):

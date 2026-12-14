@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """批量把域名加入指定 Cloudflare 账号，并按需更新 Spaceship NS、等待激活。
 
-默认 dry-run：只读取 CF zone 与 Spaceship 当前 NS，输出计划 CSV，不修改任何账号。
-传入 --apply 才会创建 zone、修改 NS。
+默认真实写入：创建 zone、修改 NS。传入 --what-if 或 --dry-run 只预览，不修改任何账号；
+--apply 仅保留用于兼容旧命令。
 
 典型用法：
     python cf_batch_activate.py \
@@ -28,7 +28,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +53,9 @@ from spaceship_api import (
     get_auth,
     load_config,
 )
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
 
 CSV_FIELDNAMES = [
     "account",
@@ -107,6 +110,10 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
 def looks_like_domain(value: str) -> bool:
     value = value.strip().lower().rstrip(".")
     if not value or value == "domain" or "." not in value:
@@ -116,7 +123,7 @@ def looks_like_domain(value: str) -> bool:
     return bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+", value))
 
 
-def load_domains(path: str, limit: int = 0) -> list[str]:
+def load_domains(path: str, limit: int = 0, offset: int = 0) -> list[str]:
     table = load_provision_table(path)
     domains: list[str] = []
     for raw in table:
@@ -125,6 +132,8 @@ def load_domains(path: str, limit: int = 0) -> list[str]:
             continue
         if domain not in domains:
             domains.append(domain)
+    if offset and offset > 0:
+        domains = domains[offset:]
     if limit and limit > 0:
         domains = domains[:limit]
     if not domains:
@@ -252,8 +261,10 @@ def is_zone_exists_error(exc: Exception) -> bool:
 
 def create_missing_zones(updater: Any, rows: Sequence[Row], threads: int) -> None:
     missing = [row for row in rows if row.zone_action == "would-create"]
+    total = len(missing)
     if not missing:
         return
+    log(f"[zone] 待创建 {total} 个，开始创建...")
 
     def process(row: Row) -> None:
         try:
@@ -277,15 +288,22 @@ def create_missing_zones(updater: Any, rows: Sequence[Row], threads: int) -> Non
             row.add_error(f"zone: {exc}")
 
     if threads <= 1:
-        for row in missing:
+        for index, row in enumerate(missing, 1):
             process(row)
+            if index % 10 == 0 or index == total:
+                log(f"[zone] {index}/{total}")
         return
     with ThreadPoolExecutor(max_workers=threads) as pool:
-        list(pool.map(process, missing))
+        futures = [pool.submit(process, row) for row in missing]
+        for index, future in enumerate(as_completed(futures), 1):
+            future.result()
+            if index % 10 == 0 or index == total:
+                log(f"[zone] {index}/{total}")
 
 
 def refresh_zone_rows(updater: Any, rows: Sequence[Row]) -> None:
     """用一次 zone 列表刷新 id、状态与 NS；避免逐域名请求。"""
+    log("[zone] 刷新 zone 状态与 NS...")
     zones = updater.get_all_zones()
     by_name = {
         str(zone.get("name") or "").lower(): zone
@@ -336,8 +354,10 @@ def update_nameservers_for_rows(
         for row in rows
         if row.nameserver1 and row.nameserver2 and row.zone_action != "error"
     ]
+    total = len(targets)
     if not targets:
         return
+    log(f"[ns] 待检查/更新 {total} 个域名的 NS...")
 
     def process(row: Row) -> None:
         target = [row.nameserver1, row.nameserver2]
@@ -357,11 +377,17 @@ def update_nameservers_for_rows(
             row.add_error(f"ns: {exc}")
 
     if threads <= 1:
-        for row in targets:
+        for index, row in enumerate(targets, 1):
             process(row)
+            if index % 10 == 0 or index == total:
+                log(f"[ns] {index}/{total}")
         return
     with ThreadPoolExecutor(max_workers=threads) as pool:
-        list(pool.map(process, targets))
+        futures = [pool.submit(process, row) for row in targets]
+        for index, future in enumerate(as_completed(futures), 1):
+            future.result()
+            if index % 10 == 0 or index == total:
+                log(f"[ns] {index}/{total}")
 
 
 def refresh_activation(updater: Any, rows: Sequence[Row]) -> None:
@@ -402,21 +428,34 @@ def wait_for_activation(
 ) -> None:
     deadline = time.monotonic() + max(0.0, timeout)
     triggered: set[str] = set()
+    log("[激活] 开始轮询...")
     while True:
         refresh_activation(updater, rows)
         pending = [row for row in rows if row.zone_id and row.activation != "active"]
+        active_count = sum(
+            1 for row in rows if row.zone_id and row.activation == "active"
+        )
+        log(
+            f"[激活] {datetime.now():%H:%M:%S} "
+            f"active={active_count} pending={len(pending)}"
+        )
         if not pending:
             return
         if trigger_check:
+            newly_triggered = 0
             for row in pending:
                 if row.domain in triggered:
                     continue
                 triggered.add(row.domain)
+                newly_triggered += 1
                 try:
                     updater.trigger_activation_check(row.zone_id)
                 except Exception as exc:  # noqa: BLE001 - 触发失败只提示，不判定域名失败
-                    print(f"[WARN] {row.domain} 触发激活检查失败: {exc}")
+                    print(f"[WARN] {row.domain} 触发激活检查失败: {exc}", flush=True)
+            if newly_triggered:
+                log(f"[激活] 已触发 {newly_triggered} 个域名的激活检查")
         if time.monotonic() >= deadline:
+            log("[激活] 等待超时，保留当前状态")
             refresh_activation(updater, rows)
             return
         time.sleep(max(1.0, poll_interval))
@@ -469,14 +508,27 @@ def run_batch(
     updater: Any = None,
     ss_client: Any = None,
 ) -> tuple[list[Row], int]:
-    domains = load_domains(options.domains, limit=options.limit)
-    print(f"域名: {len(domains)} 个；模式: {'apply' if options.apply else 'dry-run'}")
+    domains = load_domains(
+        options.domains, limit=options.limit, offset=options.offset
+    )
+    log(
+        f"域名: {len(domains)} 个；模式: "
+        f"{'write' if options.apply else 'preview'}"
+    )
+    log(
+        f"[并发] 批量线程={options.threads}；"
+        f"CF 最小请求间隔={CF_RATE_INTERVAL}s；"
+        "Spaceship 账号探测=最多 16 路"
+    )
+    if options.wait:
+        log(f"[并发] 激活轮询间隔={options.poll_interval}s")
 
     if updater is None:
         updater = make_cf_updater(options.cf_config, options.cf_account, options.threads)
     options.resolved_cf_account = getattr(updater, "account_name", options.cf_account)
 
     rows = [Row(domain=domain) for domain in domains]
+    log("[zone] 读取现有 zone...")
     existing = updater.get_all_zones()
     by_name = {
         str(zone.get("name") or "").lower(): zone
@@ -496,7 +548,7 @@ def run_batch(
 
     reused = sum(1 for row in rows if row.zone_action == "reused")
     missing = sum(1 for row in rows if row.zone_action == "would-create")
-    print(f"CF 账号 {options.resolved_cf_account}: 已有 {reused}，待创建 {missing}")
+    log(f"CF 账号 {options.resolved_cf_account}: 已有 {reused}，待创建 {missing}")
 
     if options.apply:
         create_missing_zones(updater, rows, options.threads)
@@ -516,7 +568,7 @@ def run_batch(
                     "domain_accounts/spaceship.csv 或 spaceship_config.json；"
                     "只建 zone 请加 --skip-ns"
                 )
-            print(f"Spaceship 配置: {ss_config}")
+            log(f"[ns] Spaceship 配置: {ss_config}")
             ss_client = make_ss_client(ss_config, options.ss_account)
         update_nameservers_for_rows(
             ss_client,
@@ -535,6 +587,7 @@ def run_batch(
                 trigger_check=options.trigger_check,
             )
         else:
+            log("[激活] 查询一次状态...")
             refresh_activation(updater, rows)
 
     has_errors = any(row.errors for row in rows)
@@ -552,16 +605,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="批量把域名加入指定 Cloudflare 账号，并按需更新 Spaceship NS、等待激活。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "默认是 dry-run，只读取并输出计划；加 --apply 才写入。\n"
+            "默认真实写入；加 --what-if 或 --dry-run 只预览。\n"
             "退出码：0=完成；1=存在失败项；2=激活等待超时。\n\n"
             "示例：\n"
             "  # 只预览：不创建 zone、不改 NS\n"
             "  python cf_batch_activate.py --cf-config cf_config.csv --cf-account cfz1 "
-            "--domains table.conf --ss-config spaceship_config.json --ss-account dezhe\n\n"
+            "--domains table.conf --ss-account dezhe --what-if\n\n"
             "  # 创建 zone、改 NS，并轮询激活\n"
             "  python cf_batch_activate.py --cf-config cf_config.csv --cf-account cfz1 "
-            "--domains table.conf --ss-config spaceship_config.json --ss-account dezhe "
-            "--apply --wait --trigger-check\n"
+            "--domains table.conf --ss-account dezhe --wait --trigger-check\n"
         ),
     )
     parser.add_argument("--cf-config", required=True, help="CF 配置路径（JSON/CSV/Excel）")
@@ -581,7 +633,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--ss-account", default="", help="Spaceship 账号名；默认用配置中的 account")
     parser.add_argument("--output", default="", help="结果 CSV 路径；默认与域名表同目录并带运行时间")
-    parser.add_argument("--apply", action="store_true", help="实际创建 zone 并修改 NS；默认 dry-run")
+    parser.add_argument(
+        "--what-if",
+        "--dry-run",
+        dest="what_if",
+        action="store_true",
+        help="只预览：读取 CF/Spaceship 并输出计划，不创建 zone、不改 NS",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="兼容旧命令；默认真实写入，此开关不改变行为",
+    )
     parser.add_argument("--skip-ns", action="store_true", help="只建 zone 并取 NS，不更新注册商")
     parser.add_argument("--wait", action="store_true", help="更新 NS 后轮询到 active 或超时；默认只查一次")
     parser.add_argument(
@@ -596,6 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="等待激活的总预算（秒），默认 1800",
     )
     parser.add_argument("--poll-interval", type=float, default=30.0, help="轮询间隔（秒），默认 30")
+    parser.add_argument("--offset", type=int, default=0, help="跳过前 N 个域名；默认 0")
     parser.add_argument("--limit", type=int, default=0, help="最多处理多少个域名；0 为不限")
     parser.add_argument("--threads", type=int, default=5, help="CF 建 zone / NS 更新并发数，默认 5")
     parser.add_argument("--verbose", action="store_true", help="输出每个域名的处理结果")
@@ -608,16 +672,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.limit < 0:
         parser.error("--limit 不能为负数")
+    if args.offset < 0:
+        parser.error("--offset 不能为负数")
     if args.threads < 1 or args.threads > 20:
         parser.error("--threads 必须在 1 到 20 之间")
     if args.activation_timeout < 0:
         parser.error("--activation-timeout 不能为负数")
     if args.poll_interval <= 0:
         parser.error("--poll-interval 必须大于 0")
+    if args.what_if and args.apply:
+        print("[WARN] --what-if 与 --apply 同时使用，按预览执行")
+    args.apply = not args.what_if
     if args.wait and not args.apply:
-        print("[WARN] --wait 仅在 --apply 时生效；dry-run 不等待激活")
+        print("[WARN] --wait 仅在真实写入时生效；预览不等待激活")
     if args.trigger_check and not (args.wait and args.apply):
-        print("[WARN] --trigger-check 仅在 --apply --wait 时生效")
+        print("[WARN] --trigger-check 仅在真实写入并 --wait 时生效")
 
     try:
         rows, exit_code = run_batch(args)

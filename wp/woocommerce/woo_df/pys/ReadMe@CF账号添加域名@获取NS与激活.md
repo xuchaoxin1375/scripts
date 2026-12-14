@@ -226,16 +226,27 @@ python $pys/cf_batch_activate.py --help
 典型调用：
 
 ```powershell
+# 只预览：不创建 zone、不改 NS
+python $pys/cf_batch_activate.py `
+  --cf-config C:/repos/configs/deploy_configs/cf_config.csv `
+  --cf-account cfz1 `
+  --domains /path/to/batch.conf `
+  --ss-account dezhe `
+  --output /path/to/preview.csv `
+  --what-if
+
+# 实际写入并等待激活
 python $pys/cf_batch_activate.py `
   --cf-config C:/repos/configs/deploy_configs/cf_config.csv `
   --cf-account cfz1 `
   --domains /path/to/batch.conf `
   --ss-account dezhe `
   --output /path/to/result.csv `
-  --apply --wait --trigger-check
+  --wait --trigger-check
 ```
 
-- 默认 dry-run；`--apply` 才创建 zone、修改 NS。
+- 默认真实写入；`--what-if`/`--dry-run` 只预览；`--apply` 仅为兼容旧命令保留，不改变行为。
+- 控制台会打印 `[并发]`：批量线程、CF 最小请求间隔、Spaceship 账号探测并发；`--wait` 时还会打印轮询间隔。
 - Spaceship 配置默认按 CSV 优先查找：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；`--ss-config` 显式指定优先。
 - `--skip-ns` 只建 zone 并取 NS，不碰注册商。
 - `--wait` 才轮询激活；默认只查询一次状态并写入 CSV。
@@ -248,19 +259,20 @@ python $pys/cf_batch_activate.py `
 [Cloudflare.psm1](../../../../PS/Cloudflare/Cloudflare.psm1) 提供薄包装 `Invoke-CFBatchActivate`，参数与 Python 脚本一一对应：
 
 ```powershell
-# 只读预览：cf10、桌面 table.conf、默认 Spaceship 账号
-Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe
+# 只读预览：不创建 zone、不改 NS
+Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -WhatIf
 
 # 小批写入：先处理 5 个
-Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Limit 5
+Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Limit 5
 
 # 全量写入并等待激活
-Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Wait -TriggerCheck
+Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Wait -TriggerCheck
 ```
 
-不加 `-Limit` 时处理表内全部域名；已有 zone 会复用，已 `active` 的不会重复触发激活检查。只跑前 N 条时加 `-Limit N`。
+不加 `-Limit` 时处理表内全部域名；已有 zone 会复用，已 `active` 的不会重复触发激活检查。只跑前 N 条时加 `-Limit N`；要从第 N 条之后继续，加 `-Offset N`。
 
-- 默认 dry-run；`-Apply` 才创建 zone、修改 NS。
+- 默认真实写入；`-WhatIf`/`-Preview` 只预览；`-Apply` 仅为兼容旧命令保留，不改变行为。
+- 控制台先打印模式、`-Threads`、`-Offset`、`-Limit`、`-Wait`，再输出 Python 的 `[并发]` 与分阶段进度。
 - `-CfConfig` 默认取 `$cf_config`；`-SsConfig` 默认按 CSV 优先查找 `$deploy_configs/spaceship_config.csv` → `$deploy_configs/domain_accounts/spaceship.csv` → `$deploy_configs/spaceship_config.json`。本机 `cf_config.json` 不存在时显式传 `-CfConfig C:/repos/configs/deploy_configs/cf_config.csv`；`-SsConfig` 显式指定优先。
 - 返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
 

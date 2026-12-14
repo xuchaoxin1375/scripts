@@ -566,8 +566,9 @@ function Invoke-CFBatchActivate
     批量把域名加入指定 Cloudflare 账号，并按需更新 Spaceship NS、等待激活。
 
     .DESCRIPTION
-    本命令是 cf_batch_activate.py 的 PowerShell 入口。默认 dry-run：只读取 CF zone 与 Spaceship 当前 NS，生成计划 CSV，不修改任何账号。
-    传入 -Apply 才创建 zone、修改 NS；传入 -Wait 才轮询到 active 或超时。
+    本命令是 cf_batch_activate.py 的 PowerShell 入口。默认真实写入：创建 zone、修改 NS。
+    传入 -WhatIf 或 -Preview 只预览：读取 CF zone 与 Spaceship 当前 NS，生成计划 CSV，不修改任何账号。
+    传入 -Wait 才轮询到 active 或超时。
     Spaceship 配置默认按 CSV 优先查找：spaceship_config.csv → domain_accounts/spaceship.csv → spaceship_config.json；显式 -SsConfig 优先。
     本命令只处理 zone、NS 与激活，不写 DNS 记录、不在宝塔建站、不配置 SSL/邮箱/安全。
 
@@ -592,7 +593,10 @@ function Invoke-CFBatchActivate
     结果 CSV 路径；默认由脚本按域名表目录与运行时间生成。
 
     .PARAMETER Apply
-    实际创建 zone、修改 NS；不传则 dry-run。
+    兼容旧命令；默认真实写入，此开关不改变行为。
+
+    .PARAMETER Preview
+    只预览，不创建 zone、不改 NS；等价于 -WhatIf。
 
     .PARAMETER SkipNs
     只建 zone 并取 NS，不更新注册商。
@@ -609,6 +613,9 @@ function Invoke-CFBatchActivate
     .PARAMETER PollInterval
     轮询间隔（秒），默认 30。
 
+    .PARAMETER Offset
+    跳过前 N 个域名；默认 0。
+
     .PARAMETER Limit
     最多处理多少个域名；0 为不限。
 
@@ -620,15 +627,15 @@ function Invoke-CFBatchActivate
 
     .EXAMPLE
     # 只读预览：cf10、桌面 table.conf、默认 Spaceship 账号
-    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -WhatIf
 
     .EXAMPLE
     # 小批写入：先处理 5 个
-    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Limit 5
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Limit 5
 
     .EXAMPLE
     # 全量写入并等待激活
-    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Wait -TriggerCheck
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Wait -TriggerCheck
 
     .NOTES
     脚本入口：wp/woocommerce/woo_df/pys/cf_batch_activate.py
@@ -638,7 +645,7 @@ function Invoke-CFBatchActivate
     .LINK
     https://github.com/xuchaoxin1375/scripts
     #>
-    [CmdletBinding()]
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [Parameter(Mandatory = $true)]
         [string]$Domains,
@@ -648,12 +655,15 @@ function Invoke-CFBatchActivate
         [string]$SsConfig = "",
         [string]$SsAccount = "",
         [string]$Output = "",
+        [Alias('DryRun')]
+        [switch]$Preview,
         [switch]$Apply,
         [switch]$SkipNs,
         [switch]$Wait,
         [switch]$TriggerCheck,
         [double]$ActivationTimeout = 1800,
         [double]$PollInterval = 30,
+        [int]$Offset = 0,
         [int]$Limit = 0,
         [int]$Threads = 5,
         [switch]$Detailed
@@ -678,6 +688,10 @@ function Invoke-CFBatchActivate
     if (!$SkipNs -and ([string]::IsNullOrWhiteSpace($SsConfig) -or !(Test-Path -LiteralPath $SsConfig)))
     {
         throw "Spaceship 配置不存在: $SsConfig；默认未找到 spaceship_config.csv、domain_accounts/spaceship.csv 或 spaceship_config.json；请指定 -SsConfig 或加 -SkipNs"
+    }
+    if ($Offset -lt 0)
+    {
+        throw "-Offset 不能为负数"
     }
     if ($Limit -lt 0)
     {
@@ -711,19 +725,38 @@ function Invoke-CFBatchActivate
     }
 
     $pythonArgs = @(
-        "-X", "utf8", $script,
+        "-u", "-X", "utf8", $script,
         "--cf-config", $CfConfig,
         "--cf-account", $CfAccount,
         "--domains", $Domains,
         "--activation-timeout", "$ActivationTimeout",
         "--poll-interval", "$PollInterval",
+        "--offset", "$Offset",
         "--limit", "$Limit",
         "--threads", "$Threads"
     )
     if (![string]::IsNullOrWhiteSpace($SsConfig)) { $pythonArgs += @("--ss-config", $SsConfig) }
     if (![string]::IsNullOrWhiteSpace($SsAccount)) { $pythonArgs += @("--ss-account", $SsAccount) }
     if (![string]::IsNullOrWhiteSpace($Output)) { $pythonArgs += @("--output", $Output) }
-    if ($Apply) { $pythonArgs += "--apply" }
+    $preview = $Preview -or $WhatIfPreference
+    $modeLabel = if ($preview) { 'preview' } else { 'write' }
+    Write-Host ("[批量] 模式={0}；Threads={1}；Offset={2}；Limit={3}；Wait={4}" -f $modeLabel, $Threads, $Offset, $Limit, [bool]$Wait)
+    if ($Wait)
+    {
+        Write-Host ("[批量] 激活超时={0}s；轮询间隔={1}s" -f $ActivationTimeout, $PollInterval)
+    }
+    if ($Apply -and $preview)
+    {
+        Write-Warning "-Apply 与 -WhatIf/-Preview 同时使用，按预览执行。"
+    }
+    if ($preview)
+    {
+        $pythonArgs += "--what-if"
+    }
+    else
+    {
+        $pythonArgs += "--apply"
+    }
     if ($SkipNs) { $pythonArgs += "--skip-ns" }
     if ($Wait) { $pythonArgs += "--wait" }
     if ($TriggerCheck) { $pythonArgs += "--trigger-check" }
