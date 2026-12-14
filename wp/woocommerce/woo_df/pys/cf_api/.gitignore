@@ -3,13 +3,5 @@ __pycache__/
 *.pyc
 .ruff_cache/
 .venv/
-cf_web.db*
-webui.log*
 cf_export/
 cf_backup/
-node_modules/
-*.tsbuildinfo
-
-# WebUI 页面图标是源码资产；根 .gitignore 默认忽略图片，这里显式放行
-!webui/v2/public/favicon.svg
-!webui/v2/public/favicon.ico

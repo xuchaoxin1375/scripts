@@ -4,6 +4,9 @@
 
 这是一个用于批量管理 Cloudflare DNS 记录的 Python 命令行工具。脚本支持多账号、多域名并发处理，支持 IPv4 / IPv6，支持删除通配符 DNS 记录，并内置了 Cloudflare API 保守限流与 Ctrl+C 多线程中断处理。
 
+> WebUI 已拆分到独立仓库 `cf_dashboard`；本仓库只保留 CLI 引擎、引擎测试与 CLI 工具。
+> 修改 `cloudflare_dns_tool.py` 的公共 API 后，需要同步该仓库的引擎副本并重跑其验证。
+
 当前主脚本文件：
 
 ```text
@@ -28,10 +31,6 @@ cloudflare_dns_tool.py
 | 请求异常报告 | 域名最终成功/失败统计，按状态码分段的异常表与 CSV | [请求异常报告](#请求异常报告含重试成功) |
 | 出口代理 | 代理出口访问 API，故障切换 | [出口代理](#出口代理) |
 | 限流/中断/日志 | 速度档位，Ctrl+C，审计日志 | [限流模式](#限流模式) |
-| 批量添加（Web，已移除） | 曾为操作页批量添加模式，对应 `--add-domain/--add-record` | [WEBUI_LESSONS.md](WEBUI_LESSONS.md) |
-| 跨账号查找（Web，已移除） | 曾为浏览页全账号精确匹配，对应 `-f` | [WEBUI_LESSONS.md](WEBUI_LESSONS.md) |
-| 任务级代理（Web，已移除） | 曾为提交时覆盖出口代理，仅驻内存 | [WEBUI_LESSONS.md](WEBUI_LESSONS.md) |
-| Web 操作台 | 已彻底移除，教训见文档 | [WEBUI_LESSONS.md](WEBUI_LESSONS.md) |
 
 ---
 
@@ -43,21 +42,6 @@ CLI：
 Python >= 3.9
 pip install requests
 ```
-
-WebUI：
-
-```text
-Python >= 3.10
-Node.js ^20.19.0 或 >= 22.12.0（仅构建前端）
-```
-
-```bash
-pip install -r webui/requirements.txt
-npm ci --prefix webui/v2
-npm --prefix webui/v2 run build
-```
-
-依赖、首次部署、升级与回滚见 [webui/DEPLOY.md](webui/DEPLOY.md)。
 
 开发 / 检查工具，可选：
 
@@ -1219,12 +1203,15 @@ flowchart LR
 
 ---
 
-## Web 操作台（单一前端重建）
+## WebUI（独立仓库）
 
-启动入口 `start_web_ui.py`，后端 `webui/backend/`，前端 `webui/v2/`（构建产物
-`webui/v2/dist/`）。旧 v1 前端已移除。依赖与部署见 [webui/DEPLOY.md](webui/DEPLOY.md)，
-说明见 [webui/README.md](webui/README.md)，操作见 [webui/USAGE.md](webui/USAGE.md)。
-设计约束与历史教训见 [WEBUI_LESSONS.md](WEBUI_LESSONS.md)。
+WebUI、启动脚本、契约测试与设计文档已拆分到独立仓库 `cf_dashboard`，本仓库不再包含
+`webui/`、`start_web_ui.py` 与 `serve-webui.ps1`。
+
+- WebUI 仓库内置 `cloudflare_dns_tool.py` 的副本，通过 `webui/backend/engine_adapter.py` 加载。
+- 本仓库修改引擎公共 API（如 `CloudflareDNSUpdater`、`SPEED_PRESETS`、`mask_secret`）后，
+  需同步 WebUI 仓库的引擎副本，并重跑其 `tools/verify.ps1`。
+- WebUI 的部署、使用与历史教训见该仓库的 `webui/DEPLOY.md`、`webui/USAGE.md` 与 `WEBUI_LESSONS.md`。
 
 ---
 
