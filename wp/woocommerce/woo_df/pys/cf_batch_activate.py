@@ -9,17 +9,20 @@
         --cf-config C:/repos/configs/deploy_configs/cf_config.csv \
         --cf-account cfz1 \
         --domains C:/path/to/batch.conf \
-        --ss-config C:/repos/configs/deploy_configs/spaceship_config.json \
+        --ss-config C:/repos/configs/deploy_configs/spaceship_config.csv \
         --ss-account dezhe \
         --output C:/path/to/result.csv
 
-加 --wait 才轮询到 active；默认只查询一次状态并写入 CSV。
+Spaceship 配置默认按 CSV 优先查找：spaceship_config.csv → domain_accounts/spaceship.csv →
+spaceship_config.json；也可用 --ss-config 显式指定。加 --wait 才轮询到 active；默认只查询
+一次状态并写入 CSV。
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import os
 import re
 import sys
 import time
@@ -42,7 +45,14 @@ from cloudflare_dns_tool import (
     get_cf_accounts,
     load_provision_table,
 )
-from spaceship_api import APIClient, get_auth, load_config
+from spaceship_api import (
+    DEPLOY_CONFIGS as SS_DEPLOY_CONFIGS,
+)
+from spaceship_api import (
+    APIClient,
+    get_auth,
+    load_config,
+)
 
 CSV_FIELDNAMES = [
     "account",
@@ -167,6 +177,40 @@ def make_cf_updater(cf_config: str, cf_account: str, threads: int) -> Cloudflare
         account_name=str(account.get("name") or "unknown"),
         rate_limiter=ApiRateLimiter(min_interval=CF_RATE_INTERVAL),
     )
+
+
+def ss_config_bases() -> list[Path]:
+    bases: list[Path] = []
+    env_deploy = os.environ.get("DEPLOY_CONFIGS")
+    if env_deploy:
+        bases.append(Path(env_deploy))
+    bases.append(Path(__file__).resolve().parents[5] / "configs" / "deploy_configs")
+    bases.append(Path(SS_DEPLOY_CONFIGS))
+    result: list[Path] = []
+    for base in bases:
+        base = base.expanduser()
+        if base not in result:
+            result.append(base)
+    return result
+
+
+def resolve_ss_config(explicit: str = "") -> str:
+    """按 CSV 优先查找 Spaceship 账号配置；兼容 domain_accounts 备用路径。"""
+    if explicit:
+        return explicit
+    env_file = os.environ.get("SP_CONFIG_PATH")
+    if env_file:
+        return env_file
+    for base in ss_config_bases():
+        for relative in (
+            "spaceship_config.csv",
+            os.path.join("domain_accounts", "spaceship.csv"),
+            "spaceship_config.json",
+        ):
+            candidate = base / relative
+            if candidate.exists():
+                return str(candidate)
+    return ""
 
 
 def make_ss_client(ss_config: str, ss_account: str) -> APIClient:
@@ -465,9 +509,15 @@ def run_batch(
 
     if not options.skip_ns and any(row.nameserver1 and row.nameserver2 for row in rows):
         if ss_client is None:
-            if not options.ss_config:
-                raise ValueError("更新 NS 需要 --ss-config；只建 zone 请加 --skip-ns")
-            ss_client = make_ss_client(options.ss_config, options.ss_account)
+            ss_config = resolve_ss_config(options.ss_config)
+            if not ss_config:
+                raise ValueError(
+                    "更新 NS 需要 --ss-config；默认未找到 spaceship_config.csv、"
+                    "domain_accounts/spaceship.csv 或 spaceship_config.json；"
+                    "只建 zone 请加 --skip-ns"
+                )
+            print(f"Spaceship 配置: {ss_config}")
+            ss_client = make_ss_client(ss_config, options.ss_account)
         update_nameservers_for_rows(
             ss_client,
             rows,
@@ -521,7 +571,14 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="域名表路径：conf/txt 取每行首列；csv 需 domain 列",
     )
-    parser.add_argument("--ss-config", default="", help="Spaceship 配置路径（JSON/CSV/Excel）")
+    parser.add_argument(
+        "--ss-config",
+        default="",
+        help=(
+            "Spaceship 配置路径（JSON/CSV/Excel）；默认 CSV 优先："
+            "spaceship_config.csv → domain_accounts/spaceship.csv → spaceship_config.json"
+        ),
+    )
     parser.add_argument("--ss-account", default="", help="Spaceship 账号名；默认用配置中的 account")
     parser.add_argument("--output", default="", help="结果 CSV 路径；默认与域名表同目录并带运行时间")
     parser.add_argument("--apply", action="store_true", help="实际创建 zone 并修改 NS；默认 dry-run")

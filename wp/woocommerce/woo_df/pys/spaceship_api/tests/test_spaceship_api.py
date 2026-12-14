@@ -486,6 +486,16 @@ class TestConfig(unittest.TestCase):
             with mock.patch.object(ss, "DEPLOY_CONFIGS", tmp):
                 self.assertEqual(ss.resolve_default_config_path(), json_path)
 
+    def test_default_config_uses_domain_accounts_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fallback_dir = os.path.join(tmp, "domain_accounts")
+            os.makedirs(fallback_dir)
+            fallback = os.path.join(fallback_dir, "spaceship.csv")
+            with open(fallback, "w", encoding="utf-8") as handle:
+                handle.write("")
+            with mock.patch.object(ss, "DEPLOY_CONFIGS", tmp):
+                self.assertEqual(ss.resolve_default_config_path(), fallback)
+
     def test_default_config_returns_csv_when_missing(self):
         with (
             tempfile.TemporaryDirectory() as tmp,

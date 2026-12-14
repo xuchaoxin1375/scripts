@@ -13,7 +13,7 @@
     # 设置cf账号凭据 Set-CFCredentials -Account account1 # 注意修改account值
     # Get-CFZoneNameServersTable -FromTable $desktop/table-xxx.conf 计算domains_nameservers.csv
     # 最后执行spaceship 域名服务器更新操作
-    python $pys/spaceship_api/update_nameservers.py -c $deploy_configs/spaceship_config.json -f $Desktop/domains_nameservers.csv -v
+    python $pys/spaceship_api/update_nameservers.py -c $deploy_configs/spaceship_config.csv -f $Desktop/domains_nameservers.csv -v
 
 
 
@@ -55,15 +55,14 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
-
-from spaceship_api import APIClient, get_auth
+from spaceship_api import APIClient, get_auth, resolve_default_config_path
 
 DESKTOP = r"C:/Users/Administrator/Desktop"
-# 默认的鉴权信息配置文件(json格式)
+# 默认的鉴权信息配置文件（CSV 优先，兼容 domain_accounts 备用路径）
 DESKTOP = r"C:/Users/Administrator/Desktop"
 DEPLOY_CONFIGS = f"{DESKTOP}/deploy_configs"
-# 默认配置文件路径
-SS_CONFIG_PATH = rf"{DEPLOY_CONFIGS}/spaceship_config.json"
+# 默认配置文件路径：CSV 优先，兼容 domain_accounts/spaceship.csv，最后回退 JSON
+SS_CONFIG_PATH = resolve_default_config_path()
 
 # 域名和名称服务器配置表(二选一)
 # 格式1:简化格式的配置文件(只关注域名所在列,其他列数据被忽略,默认设置的NS1和NS2从配置文件中读取)
@@ -115,7 +114,7 @@ def read_data(file_path):
     """
     if file_path.endswith(".csv"):
         df = pd.read_csv(file_path)
-    elif file_path.endswith(".xlsx") or file_path.endswith(".xls"):
+    elif file_path.endswith((".xlsx", ".xls")):
         df = pd.read_excel(file_path)
     else:
         with open(file_path, "r", encoding="utf-8") as f:
@@ -241,7 +240,7 @@ def update_nameservers(df, api: APIClient, dry_run=False, verbose=False, threads
                     domain, "custom", [nameserver1, nameserver2]
                 )
                 print(domain, "after", result)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 单个域名失败继续处理其他域名
             print(f"[ERROR] {domain}: {e}")
 
     records = df.to_dict("records")

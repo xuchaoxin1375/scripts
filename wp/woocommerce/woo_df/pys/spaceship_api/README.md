@@ -61,7 +61,7 @@
 1. 获取 Spaceship API Key 和 API Secret。
    - 登录 Spaceship 官网，进入 [API 管理页面](https://www.spaceship.com/zh/application/api-manager/)，创建并复制 API Key 和 Secret。
 2. 配置 API 信息。
-   - 推荐将 API 信息保存到 `spaceship_config.csv`（默认优先读取）；也支持 `spaceship_config.json` / `.xlsx`（表格），格式见下节；也可每次命令行加参数 `--api-key` 和 `--api-secret`。
+   - 推荐将 API 信息保存到 `spaceship_config.csv`（默认优先读取）；也支持 `spaceship_config.json` / `.xlsx`（表格），格式见下节；也可每次命令行加参数 `--api-key` 和 `--api-secret`。标准位置不存在时，会兼容 `domain_accounts/spaceship.csv` 备用路径。
 3. 官方api和文档:[Spaceship public API documentation.](https://docs.spaceship.dev/)
 
 ### 配置文件格式（JSON / CSV / XLSX）
@@ -87,7 +87,7 @@ account2,your_short_api_key2,your_secret_long_string2
 - 只读取 `account` / `api_key` / `api_secret` 三列，其他列忽略。
 - 空行会跳过；同一账号出现多次时，以后出现的凭证为准。
 - 旧版 `.xls` 不支持，请另存为 `.xlsx` 或 CSV。
-- 默认优先读取 `spaceship_config.csv`；若不存在则回退 `spaceship_config.json`。XLSX 或其他路径通过 `--config` 指定。
+- 默认优先读取 `spaceship_config.csv`；若不存在则读 `domain_accounts/spaceship.csv`，最后回退 `spaceship_config.json`。`DEPLOY_CONFIGS` 环境变量可覆盖配置目录；XLSX 或其他路径通过 `--config` 指定。
 - 模板：[spaceship_config_template_readonly.csv](./spaceship_config_template_readonly.csv)。
 
 ## 二、基本用法

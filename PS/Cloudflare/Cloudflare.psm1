@@ -499,6 +499,66 @@ function Get-CFDNSDomains
     
 }
 
+function Resolve-CFBatchSsConfig
+{
+    <# 
+    .SYNOPSIS
+    解析批量任务的 Spaceship 配置路径：CSV 优先，兼容 domain_accounts 备用路径。
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Explicit = "",
+        [string]$SpaceshipConfig = "",
+        [string]$DeployConfigs = ""
+    )
+    if (![string]::IsNullOrWhiteSpace($Explicit))
+    {
+        return $Explicit
+    }
+
+    $bases = @()
+    if (![string]::IsNullOrWhiteSpace($DeployConfigs))
+    {
+        $bases += $DeployConfigs
+    }
+    if (![string]::IsNullOrWhiteSpace($SpaceshipConfig))
+    {
+        $bases += (Split-Path -Parent $SpaceshipConfig)
+    }
+    $bases += (Join-Path $PSScriptRoot "../../../configs/deploy_configs")
+
+    $seen = @{}
+    foreach ($base in $bases)
+    {
+        if ([string]::IsNullOrWhiteSpace($base))
+        {
+            continue
+        }
+        try
+        {
+            $fullBase = (Resolve-Path -LiteralPath $base -ErrorAction Stop).Path
+        }
+        catch
+        {
+            continue
+        }
+        if ($seen.ContainsKey($fullBase))
+        {
+            continue
+        }
+        $seen[$fullBase] = $true
+        foreach ($relative in @("spaceship_config.csv", "domain_accounts/spaceship.csv", "spaceship_config.json"))
+        {
+            $candidate = Join-Path $fullBase $relative
+            if (Test-Path -LiteralPath $candidate)
+            {
+                return $candidate
+            }
+        }
+    }
+    return ""
+}
+
 function Invoke-CFBatchActivate
 {
     <# 
@@ -508,6 +568,7 @@ function Invoke-CFBatchActivate
     .DESCRIPTION
     本命令是 cf_batch_activate.py 的 PowerShell 入口。默认 dry-run：只读取 CF zone 与 Spaceship 当前 NS，生成计划 CSV，不修改任何账号。
     传入 -Apply 才创建 zone、修改 NS；传入 -Wait 才轮询到 active 或超时。
+    Spaceship 配置默认按 CSV 优先查找：spaceship_config.csv → domain_accounts/spaceship.csv → spaceship_config.json；显式 -SsConfig 优先。
     本命令只处理 zone、NS 与激活，不写 DNS 记录、不在宝塔建站、不配置 SSL/邮箱/安全。
 
     .PARAMETER Domains
@@ -520,8 +581,9 @@ function Invoke-CFBatchActivate
     CF 配置路径，支持 JSON/CSV/Excel。默认使用当前会话的 $cf_config。
 
     .PARAMETER SsConfig
-    Spaceship 配置路径，支持 JSON/CSV/Excel。默认使用当前会话的 $spaceship_config。
-    使用 -SkipNs 时可不提供。
+    Spaceship 配置路径，支持 JSON/CSV/Excel。默认按 CSV 优先查找：
+    $deploy_configs/spaceship_config.csv、$deploy_configs/domain_accounts/spaceship.csv、
+    $deploy_configs/spaceship_config.json。使用 -SkipNs 时可不提供。
 
     .PARAMETER SsAccount
     Spaceship 账号名；默认使用配置中的 account。脚本会在当前账号未命中时回查所有账号。
@@ -583,7 +645,7 @@ function Invoke-CFBatchActivate
         [Parameter(Mandatory = $true)]
         [string]$CfAccount,
         [string]$CfConfig = $cf_config,
-        [string]$SsConfig = $spaceship_config,
+        [string]$SsConfig = "",
         [string]$SsAccount = "",
         [string]$Output = "",
         [switch]$Apply,
@@ -609,9 +671,13 @@ function Invoke-CFBatchActivate
     {
         throw "CF 配置不存在: $CfConfig；请指定 -CfConfig（本机可用 cf_config.csv）"
     }
+    if (!$SkipNs -and [string]::IsNullOrWhiteSpace($SsConfig))
+    {
+        $SsConfig = Resolve-CFBatchSsConfig -SpaceshipConfig $spaceship_config -DeployConfigs $deploy_configs
+    }
     if (!$SkipNs -and ([string]::IsNullOrWhiteSpace($SsConfig) -or !(Test-Path -LiteralPath $SsConfig)))
     {
-        throw "Spaceship 配置不存在: $SsConfig；只建 zone 时加 -SkipNs"
+        throw "Spaceship 配置不存在: $SsConfig；默认未找到 spaceship_config.csv、domain_accounts/spaceship.csv 或 spaceship_config.json；请指定 -SsConfig 或加 -SkipNs"
     }
     if ($Limit -lt 0)
     {

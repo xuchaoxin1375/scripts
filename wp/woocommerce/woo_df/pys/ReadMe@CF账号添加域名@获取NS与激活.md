@@ -44,7 +44,7 @@
 - 域名已在注册商购买且状态正常（未过期、未暂停、未被 `clientHold`），并允许修改 NS。
 - PowerShell 路线使用 `cf_config.json`（`accounts` 对象）；Python 路线使用 `--config`，支持 JSON、CSV 与 Excel 表格。只有 `cf_config.csv` 时，优先使用 Python 路线。
 - 域名表可用：每行一个根域名，或沿用现有 `table.conf`（第一列域名）。建议直接写根域名（如 `example.com`），不要带 `https://` 或 `www.`；PowerShell 的 DF 表解析只对部分 URL 形式做归一化。
-- 注册商为 Spaceship 并准备改 NS 时，已配置 `spaceship_config.json`（或 CSV/Excel），且对应账号能管理这批域名；`update_nameservers.py` 依赖 `pandas`。
+- 注册商为 Spaceship 并准备改 NS 时，已配置 `spaceship_config.csv`、`spaceship_config.json` 或 Excel；默认按 CSV 优先查找 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`，也可以用 `--ss-config`/`-SsConfig` 显式指定。`update_nameservers.py` 依赖 `pandas`。JSON 与 CSV 的账号集合可能不同，选包含本批域名的那个配置，不要假设一个包含另一个。
 - 使用 PowerShell 路线时，当前会话已加载 `$cf_config`、`$spaceship_config` 与 `$pys`，并已加载 `SpiderTeam.json` 的 `DFTableStructure` 与申请人映射；纯域名单列或 Python 路线不依赖申请人映射。
 - 本机 `python` 命令可用；底层调用 `pys/cf_api/cloudflare_dns_tool.py` 与 `pys/spaceship_api/update_nameservers.py`。
 
@@ -230,13 +230,13 @@ python $pys/cf_batch_activate.py `
   --cf-config C:/repos/configs/deploy_configs/cf_config.csv `
   --cf-account cfz1 `
   --domains /path/to/batch.conf `
-  --ss-config C:/repos/configs/deploy_configs/spaceship_config.json `
   --ss-account dezhe `
   --output /path/to/result.csv `
   --apply --wait --trigger-check
 ```
 
 - 默认 dry-run；`--apply` 才创建 zone、修改 NS。
+- Spaceship 配置默认按 CSV 优先查找：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；`--ss-config` 显式指定优先。
 - `--skip-ns` 只建 zone 并取 NS，不碰注册商。
 - `--wait` 才轮询激活；默认只查询一次状态并写入 CSV。
 - 结果 CSV 字段：`account,domain,zone_id,zone_action,zone_status,nameserver1,nameserver2,ns_action,activation,error,timestamp`。
@@ -259,7 +259,7 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/t
 ```
 
 - 默认 dry-run；`-Apply` 才创建 zone、修改 NS。
-- `-CfConfig` 与 `-SsConfig` 默认取当前会话的 `$cf_config` 与 `$spaceship_config`；本机 `cf_config.json` 不存在时显式传 `-CfConfig C:/repos/configs/deploy_configs/cf_config.csv`。
+- `-CfConfig` 默认取 `$cf_config`；`-SsConfig` 默认按 CSV 优先查找 `$deploy_configs/spaceship_config.csv` → `$deploy_configs/domain_accounts/spaceship.csv` → `$deploy_configs/spaceship_config.json`。本机 `cf_config.json` 不存在时显式传 `-CfConfig C:/repos/configs/deploy_configs/cf_config.csv`；`-SsConfig` 显式指定优先。
 - 返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
 
 不修补 `Add-CFZoneDNSRecords`：它仍保持单步 zone/DNS 语义，避免影响 `Deploy-WpSitesOnline`；批量编排统一走 `Invoke-CFBatchActivate`。
@@ -281,6 +281,7 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/t
 - **API Token 账号的提示**：当前 `Set-CFCredentials` 在 token 模式下设置完环境变量后，仍可能输出一条“请提供 API Token 或 API Key + Email”的非终止错误。token 环境变量已设置，通常可以继续；需要无噪音时改用 Python `--config` 路线。
 - **`Add-CFZoneCheckActivation` 的默认账号**：`-Account` 默认是 `account2`，不是当前会话已选的账号；调用时会重新 `Set-CFCredentials` 并切换凭据。必须显式传入目标账号，否则会查到另一个账号，或查不到本批域名。
 - **跨账号**：同一域名只能存在于一个 CF 账号；在另一个账号执行 `--add-domain` 会报已存在，工具不会自动迁移。
+- **配置账号集合不一致**：`spaceship_config.json` 与 `spaceship_config.csv` 可能各自包含不同账号；先用 `spaceship_api.py --config <配置> get-domain --all-accounts --domain <域名>` 确认归属，再用包含该账号的配置重跑。
 - **域名不在 Spaceship 账号中**：`cf_batch_activate.py` 会先创建 zone，随后 NS 阶段报 `ns: 域名不在任何 Spaceship 账号中`；需确认注册商并手动改 NS，或把对应账号加入 Spaceship 配置后重跑。
 - **注册商 NS 未保存**：`Update-SSNameServers` 成功只代表 API 调用成功，仍需用 `Resolve-DnsName` 或注册商面板复核。
 - **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。

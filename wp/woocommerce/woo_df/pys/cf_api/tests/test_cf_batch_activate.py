@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 SCRIPT_PATH = os.path.join(
     os.path.dirname(__file__), "..", "..", "cf_batch_activate.py"
@@ -187,6 +188,30 @@ class TestAccountSelection(unittest.TestCase):
         self.assertEqual(batch.pick_cf_account(accounts, "1")["name"], "cfz1")
         with self.assertRaises(ValueError):
             batch.pick_cf_account(accounts, "missing")
+
+
+class TestSsConfigResolution(unittest.TestCase):
+    def test_explicit_wins(self):
+        self.assertEqual(batch.resolve_ss_config("explicit.csv"), "explicit.csv")
+
+    def test_csv_then_fallback_then_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            standard = os.path.join(tmp, "spaceship_config.csv")
+            fallback_dir = os.path.join(tmp, "domain_accounts")
+            os.makedirs(fallback_dir)
+            fallback = os.path.join(fallback_dir, "spaceship.csv")
+            json_path = os.path.join(tmp, "spaceship_config.json")
+            for path in (standard, fallback, json_path):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("")
+            with mock.patch.dict(
+                os.environ, {"DEPLOY_CONFIGS": tmp, "SP_CONFIG_PATH": ""}
+            ):
+                self.assertEqual(batch.resolve_ss_config(""), standard)
+                os.unlink(standard)
+                self.assertEqual(batch.resolve_ss_config(""), fallback)
+                os.unlink(fallback)
+                self.assertEqual(batch.resolve_ss_config(""), json_path)
 
 
 class TestBatchFlow(unittest.TestCase):

@@ -127,9 +127,43 @@ VERSION = "2.3.0"
 # 跨平台 home 目录(不依赖 pathlib,保持与旧脚本一致的行为)
 HOME = os.environ.get("USERPROFILE") or os.environ.get("HOME") or os.path.expanduser("~")
 DESKTOP = os.path.join(HOME, "Desktop")
-DEPLOY_CONFIGS = os.path.join(DESKTOP, "deploy_configs")
-#: 默认配置文件名:优先 CSV,找不到时回退 JSON(见 ``resolve_default_config_path``)。
+_DESKTOP_DEPLOY_CONFIGS = os.path.join(DESKTOP, "deploy_configs")
+_REPO_DEPLOY_CONFIGS = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "..",
+        "..",
+        "..",
+        "..",
+        "..",
+        "configs",
+        "deploy_configs",
+    )
+)
+
+
+def _resolve_deploy_configs() -> str:
+    """选择配置目录：环境变量 > 任一目录的 CSV > 备用 CSV > JSON > 桌面默认。"""
+    env = os.environ.get("DEPLOY_CONFIGS")
+    if env:
+        return env
+    bases = (_DESKTOP_DEPLOY_CONFIGS, _REPO_DEPLOY_CONFIGS)
+    for relative in (
+        "spaceship_config.csv",
+        os.path.join("domain_accounts", "spaceship.csv"),
+        "spaceship_config.json",
+    ):
+        for base in bases:
+            if os.path.exists(os.path.join(base, relative)):
+                return base
+    return _DESKTOP_DEPLOY_CONFIGS
+
+
+DEPLOY_CONFIGS = _resolve_deploy_configs()
+#: 默认配置文件名:优先 CSV,其次备用路径 domain_accounts/spaceship.csv,最后回退 JSON。
 _DEFAULT_CONFIG_FILENAMES = ("spaceship_config.csv", "spaceship_config.json")
+_DEFAULT_CONFIG_FALLBACK = os.path.join("domain_accounts", "spaceship.csv")
 DEFAULT_CONFIG_PATH = os.path.join(DEPLOY_CONFIGS, _DEFAULT_CONFIG_FILENAMES[0])
 
 BASE_URL = "https://spaceship.dev/api/v1"
@@ -3148,13 +3182,20 @@ def load_config(config_path: str) -> dict[str, Any]:
 
 
 def resolve_default_config_path() -> str:
-    """解析默认配置文件路径:优先 CSV,其次 JSON。
+    """解析默认配置文件路径:CSV 优先,兼容 domain_accounts 备用路径。
 
-    只检查 ``DEPLOY_CONFIGS`` 下的标准文件名;两者都不存在时返回 CSV 路径,
-    让后续的"配置文件不存在"错误直接指向推荐格式。
+    检查顺序:
+    1. ``DEPLOY_CONFIGS/spaceship_config.csv``
+    2. ``DEPLOY_CONFIGS/domain_accounts/spaceship.csv``
+    3. ``DEPLOY_CONFIGS/spaceship_config.json``
+
+    都不存在时返回标准 CSV 路径,让后续的“配置文件不存在”错误直接指向推荐格式。
+    ``DEPLOY_CONFIGS`` 可用同名环境变量覆盖。
     """
     candidates = [
-        os.path.join(DEPLOY_CONFIGS, name) for name in _DEFAULT_CONFIG_FILENAMES
+        os.path.join(DEPLOY_CONFIGS, _DEFAULT_CONFIG_FILENAMES[0]),
+        os.path.join(DEPLOY_CONFIGS, _DEFAULT_CONFIG_FALLBACK),
+        os.path.join(DEPLOY_CONFIGS, _DEFAULT_CONFIG_FILENAMES[1]),
     ]
     for path in candidates:
         if os.path.exists(path):
