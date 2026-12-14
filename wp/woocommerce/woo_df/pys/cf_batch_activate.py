@@ -172,7 +172,12 @@ def pick_cf_account(accounts: Sequence[dict], selector: str) -> dict:
     raise ValueError(f"未找到 CF 账号 {selector!r}；可用账号: {names}")
 
 
-def make_cf_updater(cf_config: str, cf_account: str, threads: int) -> CloudflareDNSUpdater:
+def make_cf_updater(
+    cf_config: str,
+    cf_account: str,
+    threads: int,
+    cf_interval: float = CF_RATE_INTERVAL,
+) -> CloudflareDNSUpdater:
     accounts = get_cf_accounts(cf_config)
     if not accounts:
         raise ValueError(f"CF 配置中没有可用账号: {cf_config}")
@@ -184,7 +189,7 @@ def make_cf_updater(cf_config: str, cf_account: str, threads: int) -> Cloudflare
         api_key=account.get("key"),
         max_workers=max(1, threads),
         account_name=str(account.get("name") or "unknown"),
-        rate_limiter=ApiRateLimiter(min_interval=CF_RATE_INTERVAL),
+        rate_limiter=ApiRateLimiter(min_interval=max(0.0, cf_interval)),
     )
 
 
@@ -330,16 +335,32 @@ def refresh_zone_rows(updater: Any, rows: Sequence[Row]) -> None:
             row.add_error("zone: 未返回两条 name_servers")
 
 
-def fetch_current_nameservers(client: Any, domain: str) -> Any:
-    """读取域名当前 NS；当前账号未命中时回查所有 Spaceship 账号。"""
+def fetch_current_nameservers(
+    client: Any,
+    domain: str,
+    owner_cache: dict[str, str] | None = None,
+) -> tuple[Any, str]:
+    """读取域名当前 NS，并返回归属账号；缓存归属避免重复全账号扫描。"""
+    owner_cache = owner_cache if owner_cache is not None else {}
+    cached = owner_cache.get(domain, "")
+    if cached:
+        return client.for_account(cached).get_nameservers(domain), cached
+
     current = client.get_nameservers(domain)
     if current is not None:
-        return current
-    owner = client.get_domain_from_all_accounts(domain)
-    if not owner:
+        owner = str(getattr(client, "account", "") or "")
+        if owner:
+            owner_cache[domain] = owner
+        return current, owner
+
+    owner_info = client.get_domain_from_all_accounts(domain)
+    if not owner_info:
         raise ValueError("域名不在任何 Spaceship 账号中")
-    info = owner.get("domain_info") or {}
-    return info.get("nameservers")
+    owner = str(owner_info.get("account") or "")
+    if owner:
+        owner_cache[domain] = owner
+    info = owner_info.get("domain_info") or {}
+    return info.get("nameservers"), owner
 
 
 def update_nameservers_for_rows(
@@ -359,10 +380,14 @@ def update_nameservers_for_rows(
         return
     log(f"[ns] 待检查/更新 {total} 个域名的 NS...")
 
+    owner_cache: dict[str, str] = {}
+
     def process(row: Row) -> None:
         target = [row.nameserver1, row.nameserver2]
         try:
-            current = fetch_current_nameservers(client, row.domain)
+            current, owner_account = fetch_current_nameservers(
+                client, row.domain, owner_cache
+            )
             hosts = current.get("hosts") if isinstance(current, dict) else current
             if nameservers_equal(hosts or [], target):
                 row.ns_action = "unchanged"
@@ -370,7 +395,12 @@ def update_nameservers_for_rows(
             if not apply:
                 row.ns_action = "would-update"
                 return
-            client.update_nameservers(row.domain, "custom", target)
+            client.update_nameservers(
+                row.domain,
+                "custom",
+                target,
+                account=owner_account or None,
+            )
             row.ns_action = "updated"
         except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
             row.ns_action = "error"
@@ -517,14 +547,19 @@ def run_batch(
     )
     log(
         f"[并发] 批量线程={options.threads}；"
-        f"CF 最小请求间隔={CF_RATE_INTERVAL}s；"
+        f"CF 最小请求间隔={options.cf_interval}s；"
         "Spaceship 账号探测=最多 16 路"
     )
     if options.wait:
         log(f"[并发] 激活轮询间隔={options.poll_interval}s")
 
     if updater is None:
-        updater = make_cf_updater(options.cf_config, options.cf_account, options.threads)
+        updater = make_cf_updater(
+            options.cf_config,
+            options.cf_account,
+            options.threads,
+            options.cf_interval,
+        )
     options.resolved_cf_account = getattr(updater, "account_name", options.cf_account)
 
     rows = [Row(domain=domain) for domain in domains]
@@ -662,6 +697,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--offset", type=int, default=0, help="跳过前 N 个域名；默认 0")
     parser.add_argument("--limit", type=int, default=0, help="最多处理多少个域名；0 为不限")
     parser.add_argument("--threads", type=int, default=5, help="CF 建 zone / NS 更新并发数，默认 5")
+    parser.add_argument(
+        "--cf-interval",
+        type=float,
+        default=CF_RATE_INTERVAL,
+        help="CF API 最小请求间隔（秒），默认 0.5",
+    )
     parser.add_argument("--verbose", action="store_true", help="输出每个域名的处理结果")
     return parser
 
@@ -676,6 +717,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--offset 不能为负数")
     if args.threads < 1 or args.threads > 20:
         parser.error("--threads 必须在 1 到 20 之间")
+    if args.cf_interval < 0:
+        parser.error("--cf-interval 不能为负数")
     if args.activation_timeout < 0:
         parser.error("--activation-timeout 不能为负数")
     if args.poll_interval <= 0:

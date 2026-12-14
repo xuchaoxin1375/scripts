@@ -2662,19 +2662,31 @@ class APIClient:
     def update_nameservers(
         self, domain: str, provider: str, hosts: Sequence[str] | None = None,
         auth: Mapping[str, Any] | None = None,
+        account: str | None = None,
     ) -> Any:
         """更新域名 nameservers。
 
-        会先定位域名所属账号,再用**该账号的独立客户端**提交,不修改 self 的凭证,
+        默认先定位域名所属账号,再用**该账号的独立客户端**提交,不修改 self 的凭证,
         因此可安全地在多线程中共享同一个 client 调用。
+        调用方已知归属账号时传 ``account``,可跳过全账号归属扫描。
         """
-        owner = self.get_domain_from_all_accounts(domain, auth)
-        if not owner:
-            raise DomainNotFoundError(
-                f"域名 {domain} 不在任何已配置账号下(检查账号配置或代理设置)"
-            )
-        account = str(owner.get("account") or "")
-        target = self.for_account(account) if account in self.accounts else self
+        if account:
+            owner_account = account
+        else:
+            owner = self.get_domain_from_all_accounts(domain, auth)
+            if not owner:
+                raise DomainNotFoundError(
+                    f"域名 {domain} 不在任何已配置账号下(检查账号配置或代理设置)"
+                )
+            owner_account = str(owner.get("account") or "")
+        return self.update_nameservers_in_account(domain, provider, hosts, owner_account)
+
+    def update_nameservers_in_account(
+        self, domain: str, provider: str, hosts: Sequence[str] | None = None,
+        account: str = "",
+    ) -> Any:
+        """向已知归属账号提交 nameservers 更新，跳过全账号扫描。"""
+        target = self.for_account(account) if account else self
         LOG.debug("域名 %s 归属账号 %s", domain, account or "-")
 
         payload: dict[str, Any] = {"provider": provider}

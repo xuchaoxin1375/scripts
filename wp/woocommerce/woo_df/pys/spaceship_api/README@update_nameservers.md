@@ -22,6 +22,8 @@ json中配置spaceship的密钥,以及你的常用或默认域名服务器,比�
 
 `--config` 也支持 CSV/XLSX，每行一个账号，表头 `account,api_key,api_secret`，第一行数据为默认账号；表格配置只提供账号凭证，`nameserver1`/`nameserver2` 默认值仍需写在域名表格中，或继续使用 JSON 配置。本脚本的 `-c/--config` 现在按 CSV 优先解析：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；`DEPLOY_CONFIGS` 环境变量可覆盖配置目录。详见主 README 的「配置文件格式」。
 
+库层 `APIClient.update_nameservers(..., account=...)` 在已知归属账号时会跳过全账号扫描；`cf_batch_activate.py` 已使用该模式，批量脚本可减少一次账号探测。
+
 ### 配置需要更改域名服务器的文件
 
 这种文件(表格形式的数据)可以采用多种格式,比如excel,csv,conf,txt甚至可以省略后缀名

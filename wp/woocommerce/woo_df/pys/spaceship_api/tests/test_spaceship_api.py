@@ -713,6 +713,39 @@ class TestDomainOps(unittest.TestCase):
         self.assertEqual(client.api_key, "ka")  # 自身凭证未被改写
         self.assertEqual(client.account, "a")
 
+    def test_update_nameservers_known_account_skips_owner_scan(self):
+        auth = {
+            "account": "a",
+            "accounts": [
+                {"account": "a", "api_key": "ka", "api_secret": "sa"},
+                {"account": "b", "api_key": "kb", "api_secret": "sb"},
+            ],
+        }
+        client = ss.APIClient("ka", "sa", account="a", auth=auth)
+        with (
+            mock.patch.object(
+                client,
+                "get_domain_from_all_accounts",
+                side_effect=AssertionError("不应再次扫描归属"),
+            ) as scan,
+            mock.patch.object(ss.APIClient, "_request", autospec=True) as request,
+        ):
+            request.return_value = {"ok": True}
+            result = client.update_nameservers(
+                "example.com",
+                "custom",
+                ["ns1.x.com", "ns2.x.com"],
+                account="b",
+            )
+        self.assertEqual(result, {"ok": True})
+        scan.assert_not_called()
+        request.assert_called_once()
+        target, method, url = request.call_args.args[:3]
+        self.assertEqual(method, "PUT")
+        self.assertTrue(url.endswith("/domains/example.com/nameservers"))
+        self.assertEqual(target.account, "b")
+        self.assertEqual(target.api_key, "kb")
+
     def test_update_nameservers_requires_two_hosts(self):
         client = _client(lambda m, u, k: _ok({"name": "x.com"}))
         with self.assertRaises(ValueError):

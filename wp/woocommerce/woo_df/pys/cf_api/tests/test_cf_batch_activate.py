@@ -75,9 +75,11 @@ class FakeUpdater:
 
 class FakeSSClient:
     def __init__(self, current=None, fail=None):
+        self.account = "ss-test"
         self.current = current or {}
         self.fail = set(fail or [])
         self.updated: list[tuple[str, str, list[str]]] = []
+        self.updated_accounts: list[str | None] = []
 
     def get_nameservers(self, domain):
         if domain in self.fail:
@@ -90,8 +92,9 @@ class FakeSSClient:
             "domain_info": {"nameservers": self.current.get(domain)},
         }
 
-    def update_nameservers(self, domain, provider, hosts):
+    def update_nameservers(self, domain, provider, hosts, account=None):
         self.updated.append((domain, provider, list(hosts)))
+        self.updated_accounts.append(account)
 
 
 def make_options(domains_path, **overrides):
@@ -111,6 +114,7 @@ def make_options(domains_path, **overrides):
         "offset": 0,
         "limit": 0,
         "threads": 1,
+        "cf_interval": 0.5,
         "verbose": False,
     }
     base.update(overrides)
@@ -232,6 +236,9 @@ class TestParser(unittest.TestCase):
         self.assertTrue(parser.parse_args(base + ["--what-if"]).what_if)
         self.assertTrue(parser.parse_args(base + ["--dry-run"]).what_if)
         self.assertEqual(parser.parse_args(base + ["--offset", "5"]).offset, 5)
+        self.assertEqual(
+            parser.parse_args(base + ["--cf-interval", "0.2"]).cf_interval, 0.2
+        )
 
 
 class TestBatchFlow(unittest.TestCase):
@@ -355,6 +362,82 @@ class TestBatchFlow(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(client.updated, [])
         self.assertEqual(rows[0].ns_action, "unchanged")
+
+    def test_update_uses_known_owner_without_scan(self):
+        class CountingClient(FakeSSClient):
+            def __init__(self, current=None):
+                super().__init__(current=current)
+                self.scan_count = 0
+
+            def get_domain_from_all_accounts(self, domain):
+                self.scan_count += 1
+                return super().get_domain_from_all_accounts(domain)
+
+        path = write_domains("owner.com\n")
+        updater = FakeUpdater(
+            zones=[
+                {
+                    "id": "id-owner.com",
+                    "name": "owner.com",
+                    "status": "pending",
+                    "name_servers": ["ns1.owner.com", "ns2.owner.com"],
+                }
+            ]
+        )
+        client = CountingClient(
+            current={"owner.com": {"hosts": ["old1.example.com", "old2.example.com"]}}
+        )
+        options = make_options(path, apply=True)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(rows[0].ns_action, "updated")
+        self.assertEqual(client.scan_count, 0)
+        self.assertEqual(client.updated_accounts, ["ss-test"])
+
+    def test_update_fallback_scans_once_and_uses_owner(self):
+        class OwnerClient(FakeSSClient):
+            def __init__(self):
+                super().__init__()
+                self.scan_count = 0
+
+            def get_nameservers(self, domain):
+                return None
+
+            def get_domain_from_all_accounts(self, domain):
+                self.scan_count += 1
+                return {
+                    "account": "other",
+                    "domain_info": {
+                        "nameservers": {
+                            "hosts": ["old1.example.com", "old2.example.com"]
+                        }
+                    },
+                }
+
+        path = write_domains("other.com\n")
+        updater = FakeUpdater(
+            zones=[
+                {
+                    "id": "id-other.com",
+                    "name": "other.com",
+                    "status": "pending",
+                    "name_servers": ["ns1.other.com", "ns2.other.com"],
+                }
+            ]
+        )
+        client = OwnerClient()
+        options = make_options(path, apply=True)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(rows[0].ns_action, "updated")
+        self.assertEqual(client.scan_count, 1)
+        self.assertEqual(client.updated_accounts, ["other"])
 
     def test_wait_timeout_triggers_and_exits_2(self):
         path = write_domains("pending.com\n")

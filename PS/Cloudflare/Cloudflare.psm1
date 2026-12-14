@@ -622,6 +622,9 @@ function Invoke-CFBatchActivate
     .PARAMETER Threads
     CF 建 zone / NS 更新并发数，默认 5。
 
+    .PARAMETER CfInterval
+    CF API 最小请求间隔（秒），默认 0.5。
+
     .PARAMETER Detailed
     输出每个域名的处理结果。
 
@@ -666,6 +669,7 @@ function Invoke-CFBatchActivate
         [int]$Offset = 0,
         [int]$Limit = 0,
         [int]$Threads = 5,
+        [double]$CfInterval = 0.5,
         [switch]$Detailed
     )
 
@@ -701,6 +705,10 @@ function Invoke-CFBatchActivate
     {
         throw "-Threads 必须在 1 到 20 之间"
     }
+    if ($CfInterval -lt 0)
+    {
+        throw "-CfInterval 不能为负数"
+    }
     if (!(Get-Command python -ErrorAction SilentlyContinue))
     {
         throw "找不到 python 命令"
@@ -733,14 +741,15 @@ function Invoke-CFBatchActivate
         "--poll-interval", "$PollInterval",
         "--offset", "$Offset",
         "--limit", "$Limit",
-        "--threads", "$Threads"
+        "--threads", "$Threads",
+        "--cf-interval", "$CfInterval"
     )
     if (![string]::IsNullOrWhiteSpace($SsConfig)) { $pythonArgs += @("--ss-config", $SsConfig) }
     if (![string]::IsNullOrWhiteSpace($SsAccount)) { $pythonArgs += @("--ss-account", $SsAccount) }
     if (![string]::IsNullOrWhiteSpace($Output)) { $pythonArgs += @("--output", $Output) }
     $preview = $Preview -or $WhatIfPreference
     $modeLabel = if ($preview) { 'preview' } else { 'write' }
-    Write-Host ("[批量] 模式={0}；Threads={1}；Offset={2}；Limit={3}；Wait={4}" -f $modeLabel, $Threads, $Offset, $Limit, [bool]$Wait)
+    Write-Host ("[批量] 模式={0}；Threads={1}；CfInterval={2}s；Offset={3}；Limit={4}；Wait={5}" -f $modeLabel, $Threads, $CfInterval, $Offset, $Limit, [bool]$Wait)
     if ($Wait)
     {
         Write-Host ("[批量] 激活超时={0}s；轮询间隔={1}s" -f $ActivationTimeout, $PollInterval)

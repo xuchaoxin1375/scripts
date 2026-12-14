@@ -246,7 +246,7 @@ python $pys/cf_batch_activate.py `
 ```
 
 - 默认真实写入；`--what-if`/`--dry-run` 只预览；`--apply` 仅为兼容旧命令保留，不改变行为。
-- 控制台会打印 `[并发]`：批量线程、CF 最小请求间隔、Spaceship 账号探测并发；`--wait` 时还会打印轮询间隔。
+- 控制台会打印 `[并发]`：批量线程、CF 最小请求间隔、Spaceship 账号探测并发；`--cf-interval` 可调 CF 间隔（默认 0.5 秒），`--wait` 时还会打印轮询间隔。
 - Spaceship 配置默认按 CSV 优先查找：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；`--ss-config` 显式指定优先。
 - `--skip-ns` 只建 zone 并取 NS，不碰注册商。
 - `--wait` 才轮询激活；默认只查询一次状态并写入 CSV。
@@ -272,11 +272,13 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/t
 不加 `-Limit` 时处理表内全部域名；已有 zone 会复用，已 `active` 的不会重复触发激活检查。只跑前 N 条时加 `-Limit N`；要从第 N 条之后继续，加 `-Offset N`。
 
 - 默认真实写入；`-WhatIf`/`-Preview` 只预览；`-Apply` 仅为兼容旧命令保留，不改变行为。
-- 控制台先打印模式、`-Threads`、`-Offset`、`-Limit`、`-Wait`，再输出 Python 的 `[并发]` 与分阶段进度。
+- 控制台先打印模式、`-Threads`、`-CfInterval`、`-Offset`、`-Limit`、`-Wait`，再输出 Python 的 `[并发]` 与分阶段进度；CF 间隔用 `-CfInterval` 调整。
 - `-CfConfig` 默认取 `$cf_config`；`-SsConfig` 默认按 CSV 优先查找 `$deploy_configs/spaceship_config.csv` → `$deploy_configs/domain_accounts/spaceship.csv` → `$deploy_configs/spaceship_config.json`。本机 `cf_config.json` 不存在时显式传 `-CfConfig C:/repos/configs/deploy_configs/cf_config.csv`；`-SsConfig` 显式指定优先。
 - 返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
 
 不修补 `Add-CFZoneDNSRecords`：它仍保持单步 zone/DNS 语义，避免影响 `Deploy-WpSitesOnline`；批量编排统一走 `Invoke-CFBatchActivate`。
+
+效率说明：脚本在本次运行内缓存域名→Spaceship 账号归属，更新 NS 时直接向归属账号提交，避免第二次全账号扫描；CF 侧用共享限速器，`--cf-interval`/`-CfInterval` 可把默认 0.5 秒调到 0.2～0.3 秒（遇到 429 会自动重试并自适应放大间隔）。
 
 ## 八、与完整部署的关系
 
