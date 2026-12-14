@@ -258,6 +258,8 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/t
 Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Wait -TriggerCheck
 ```
 
+不加 `-Limit` 时处理表内全部域名；已有 zone 会复用，已 `active` 的不会重复触发激活检查。只跑前 N 条时加 `-Limit N`。
+
 - 默认 dry-run；`-Apply` 才创建 zone、修改 NS。
 - `-CfConfig` 默认取 `$cf_config`；`-SsConfig` 默认按 CSV 优先查找 `$deploy_configs/spaceship_config.csv` → `$deploy_configs/domain_accounts/spaceship.csv` → `$deploy_configs/spaceship_config.json`。本机 `cf_config.json` 不存在时显式传 `-CfConfig C:/repos/configs/deploy_configs/cf_config.csv`；`-SsConfig` 显式指定优先。
 - 返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
