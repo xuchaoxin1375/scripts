@@ -1,0 +1,418 @@
+"""cf_batch_activate 的离线测试（标准库 unittest，不发起网络请求）。
+
+运行：
+    python -m unittest discover -s wp/woocommerce/woo_df/pys/cf_api/tests -p "test_cf_batch_activate.py" -v
+"""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import importlib.util
+import io
+import os
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+SCRIPT_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "..", "cf_batch_activate.py"
+)
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("cf_batch_activate", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cf_batch_activate"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+batch = load_script()
+
+
+class FakeUpdater:
+    def __init__(self, zones=None, fail_create=None):
+        self.account_name = "cf-test"
+        self.zones = {
+            str(zone["name"]).lower(): dict(zone) for zone in (zones or [])
+        }
+        self.created: list[str] = []
+        self.triggered: list[str] = []
+        self.fail_create = set(fail_create or [])
+
+    def get_all_zones(self):
+        return [dict(zone) for zone in self.zones.values()]
+
+    def create_zone(self, domain):
+        self.created.append(domain)
+        if domain in self.fail_create:
+            raise RuntimeError("create failed")
+        zone = {
+            "id": f"id-{domain}",
+            "name": domain,
+            "status": "pending",
+            "name_servers": [f"ns1.{domain}", f"ns2.{domain}"],
+        }
+        self.zones[domain] = zone
+        return {"result": zone}
+
+    def get_zone_by_name(self, domain):
+        return self.zones.get(domain)
+
+    def get_zone(self, zone_id):
+        for zone in self.zones.values():
+            if zone["id"] == zone_id:
+                return {"result": dict(zone)}
+        raise KeyError(zone_id)
+
+    def trigger_activation_check(self, zone_id):
+        self.triggered.append(zone_id)
+
+
+class FakeSSClient:
+    def __init__(self, current=None, fail=None):
+        self.current = current or {}
+        self.fail = set(fail or [])
+        self.updated: list[tuple[str, str, list[str]]] = []
+
+    def get_nameservers(self, domain):
+        if domain in self.fail:
+            raise RuntimeError("domain not found")
+        return self.current.get(domain)
+
+    def get_domain_from_all_accounts(self, domain):
+        return {
+            "account": "ss-test",
+            "domain_info": {"nameservers": self.current.get(domain)},
+        }
+
+    def update_nameservers(self, domain, provider, hosts):
+        self.updated.append((domain, provider, list(hosts)))
+
+
+def make_options(domains_path, **overrides):
+    base = {
+        "cf_config": "unused",
+        "cf_account": "cf-test",
+        "domains": domains_path,
+        "ss_config": "",
+        "ss_account": "",
+        "output": "",
+        "apply": False,
+        "skip_ns": False,
+        "wait": False,
+        "trigger_check": False,
+        "activation_timeout": 0,
+        "poll_interval": 1,
+        "limit": 0,
+        "threads": 1,
+        "verbose": False,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def write_domains(text: str) -> str:
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".conf", delete=False, encoding="utf-8"
+    ) as handle:
+        handle.write(text)
+        return handle.name
+
+
+def run_quiet(options, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return batch.run_batch(options, **kwargs)
+
+
+class TestDomainLoading(unittest.TestCase):
+    def test_load_conf_normalizes_and_dedupes(self):
+        path = write_domains(
+            "# comment\n"
+            "https://www.Example.com\t张三\t7.es\n"
+            "example.org\n"
+            "example.com\n"
+            "\n"
+        )
+        try:
+            self.assertEqual(
+                batch.load_domains(path), ["example.com", "example.org"]
+            )
+        finally:
+            os.unlink(path)
+
+    def test_load_limit(self):
+        path = write_domains("a.com\nb.com\nc.com\n")
+        try:
+            self.assertEqual(batch.load_domains(path, limit=2), ["a.com", "b.com"])
+        finally:
+            os.unlink(path)
+
+
+class TestNameserverComparison(unittest.TestCase):
+    def test_normalize_and_equal(self):
+        self.assertEqual(
+            batch.normalize_nameservers(
+                ["NS1.Example.com.", "ns2.example.com", "ns1.example.com"]
+            ),
+            ("ns1.example.com", "ns2.example.com"),
+        )
+        self.assertTrue(
+            batch.nameservers_equal(
+                ["NS2.Example.com.", "ns1.example.com"],
+                ["ns1.example.com", "ns2.example.com"],
+            )
+        )
+        self.assertFalse(
+            batch.nameservers_equal(
+                ["ns1.example.com", "old.example.com"],
+                ["ns1.example.com", "ns2.example.com"],
+            )
+        )
+
+
+class TestAccountSelection(unittest.TestCase):
+    def test_by_name_email_and_index(self):
+        accounts = [
+            {"name": "cfz1", "email": "one@example.com"},
+            {"name": "cfz2", "email": "two@example.com"},
+        ]
+        self.assertEqual(batch.pick_cf_account(accounts, "cfz2")["name"], "cfz2")
+        self.assertEqual(
+            batch.pick_cf_account(accounts, "one@example.com")["name"], "cfz1"
+        )
+        self.assertEqual(batch.pick_cf_account(accounts, "1")["name"], "cfz1")
+        with self.assertRaises(ValueError):
+            batch.pick_cf_account(accounts, "missing")
+
+
+class TestBatchFlow(unittest.TestCase):
+    def test_dry_run_plan_does_not_create_or_update(self):
+        path = write_domains("new.com\nexisting.com\n")
+        updater = FakeUpdater(
+            zones=[
+                {
+                    "id": "id-existing.com",
+                    "name": "existing.com",
+                    "status": "active",
+                    "name_servers": ["ns1.existing.com", "ns2.existing.com"],
+                }
+            ]
+        )
+        client = FakeSSClient(
+            current={
+                "existing.com": {
+                    "provider": "custom",
+                    "hosts": ["NS1.existing.com.", "ns2.existing.com"],
+                }
+            }
+        )
+        options = make_options(path, apply=False)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(updater.created, [])
+        self.assertEqual(client.updated, [])
+        by_domain = {row.domain: row for row in rows}
+        self.assertEqual(by_domain["new.com"].zone_action, "would-create")
+        self.assertEqual(by_domain["new.com"].ns_action, "skipped")
+        self.assertEqual(by_domain["existing.com"].zone_action, "reused")
+        self.assertEqual(by_domain["existing.com"].ns_action, "unchanged")
+        self.assertEqual(by_domain["existing.com"].activation, "skipped")
+
+    def test_apply_creates_updates_and_snapshots(self):
+        path = write_domains("new.com\n")
+        updater = FakeUpdater()
+        client = FakeSSClient()
+        options = make_options(path, apply=True)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(updater.created, ["new.com"])
+        self.assertEqual(
+            client.updated,
+            [("new.com", "custom", ["ns1.new.com", "ns2.new.com"])],
+        )
+        self.assertEqual(rows[0].zone_action, "created")
+        self.assertEqual(rows[0].ns_action, "updated")
+        self.assertEqual(rows[0].activation, "pending:pending")
+
+    def test_ns_unchanged_skips_update(self):
+        path = write_domains("same.com\n")
+        updater = FakeUpdater(
+            zones=[
+                {
+                    "id": "id-same.com",
+                    "name": "same.com",
+                    "status": "active",
+                    "name_servers": ["ns1.same.com", "ns2.same.com"],
+                }
+            ]
+        )
+        client = FakeSSClient(
+            current={
+                "same.com": {
+                    "provider": "custom",
+                    "hosts": ["NS2.same.com.", "ns1.same.com"],
+                }
+            }
+        )
+        options = make_options(path, apply=True)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(client.updated, [])
+        self.assertEqual(rows[0].ns_action, "unchanged")
+        self.assertEqual(rows[0].activation, "active")
+
+    def test_cross_account_nameserver_fallback(self):
+        class CrossAccountClient(FakeSSClient):
+            def get_nameservers(self, domain):
+                return None
+
+            def get_domain_from_all_accounts(self, domain):
+                return {
+                    "account": "other",
+                    "domain_info": {
+                        "nameservers": {
+                            "provider": "custom",
+                            "hosts": ["ns2.same.com.", "ns1.same.com"],
+                        }
+                    },
+                }
+
+        path = write_domains("same.com\n")
+        updater = FakeUpdater(
+            zones=[
+                {
+                    "id": "id-same.com",
+                    "name": "same.com",
+                    "status": "active",
+                    "name_servers": ["ns1.same.com", "ns2.same.com"],
+                }
+            ]
+        )
+        client = CrossAccountClient()
+        options = make_options(path, apply=True)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(client.updated, [])
+        self.assertEqual(rows[0].ns_action, "unchanged")
+
+    def test_wait_timeout_triggers_and_exits_2(self):
+        path = write_domains("pending.com\n")
+        updater = FakeUpdater(
+            zones=[
+                {
+                    "id": "id-pending.com",
+                    "name": "pending.com",
+                    "status": "pending",
+                    "name_servers": ["ns1.pending.com", "ns2.pending.com"],
+                }
+            ]
+        )
+        client = FakeSSClient(
+            current={
+                "pending.com": {
+                    "provider": "custom",
+                    "hosts": ["ns1.pending.com", "ns2.pending.com"],
+                }
+            }
+        )
+        options = make_options(
+            path,
+            apply=True,
+            wait=True,
+            trigger_check=True,
+            activation_timeout=0,
+        )
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(updater.triggered, ["id-pending.com"])
+        self.assertEqual(rows[0].activation, "pending:pending")
+
+    def test_create_error_does_not_stop_batch(self):
+        path = write_domains("bad.com\ngood.com\n")
+        updater = FakeUpdater(fail_create={"bad.com"})
+        client = FakeSSClient()
+        options = make_options(path, apply=True)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 1)
+        by_domain = {row.domain: row for row in rows}
+        self.assertEqual(by_domain["bad.com"].zone_action, "error")
+        self.assertTrue(by_domain["bad.com"].errors)
+        self.assertEqual(by_domain["good.com"].zone_action, "created")
+        self.assertEqual(by_domain["good.com"].ns_action, "updated")
+
+    def test_parallel_creation(self):
+        path = write_domains("a.com\nb.com\nc.com\n")
+        updater = FakeUpdater()
+        client = FakeSSClient()
+        options = make_options(path, apply=True, threads=2)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater, ss_client=client)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(sorted(updater.created), ["a.com", "b.com", "c.com"])
+        self.assertEqual({row.zone_action for row in rows}, {"created"})
+        self.assertEqual({row.ns_action for row in rows}, {"updated"})
+
+    def test_skip_ns_only_creates(self):
+        path = write_domains("only.com\n")
+        updater = FakeUpdater()
+        options = make_options(path, apply=True, skip_ns=True)
+        try:
+            rows, exit_code = run_quiet(options, updater=updater)
+        finally:
+            os.unlink(path)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(updater.created, ["only.com"])
+        self.assertEqual(rows[0].zone_action, "created")
+        self.assertEqual(rows[0].ns_action, "skipped")
+        self.assertEqual(rows[0].activation, "pending:pending")
+
+
+class TestCsvOutput(unittest.TestCase):
+    def test_write_csv_has_bom_and_fields(self):
+        path = write_domains("example.com\n")
+        with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as handle:
+            output = handle.name
+        row = batch.Row(domain="example.com", zone_action="reused")
+        row.add_error("ns: failed")
+        try:
+            batch.write_result_csv(output, [row], "cf-test")
+            with open(output, "rb") as file_obj:
+                self.assertTrue(file_obj.read(3) == b"\xef\xbb\xbf")
+            with open(output, "r", encoding="utf-8-sig", newline="") as file_obj:
+                reader = csv.DictReader(file_obj)
+                self.assertEqual(reader.fieldnames, batch.CSV_FIELDNAMES)
+                record = next(reader)
+                self.assertEqual(record["domain"], "example.com")
+                self.assertEqual(record["account"], "cf-test")
+                self.assertEqual(record["error"], "ns: failed")
+        finally:
+            os.unlink(path)
+            os.unlink(output)
+
+
+if __name__ == "__main__":
+    unittest.main()

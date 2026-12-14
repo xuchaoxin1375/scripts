@@ -104,7 +104,7 @@ Set-CFCredentials -CfConfig $cf_config -Account account1
 Add-CFZoneDNSRecords -Domains /path/to/domains.conf
 ```
 
-激活还需要取 NS、在注册商改 NS 并等待 CF 状态变为 `active`；这些步骤、状态含义与失败处理都在专文中。
+激活还需要取 NS、在注册商改 NS 并等待 CF 状态变为 `active`；这些步骤、状态含义与失败处理都在专文中。批量或重复执行使用 `cf_batch_activate.py`：默认 dry-run，`--apply` 才写入，用法见专文第七节。
 
 ## FAQ
 

@@ -215,15 +215,42 @@ python $pys/cf_api/cloudflare_dns_tool.py --provision `
 - `.conf` 或 `.txt` 表格按每行第一个 token 取域名；`.csv` 需要 `domain` 列。
 - 省略 `--select-account` 时使用配置中的全部账号，未找到的 zone 会创建在第一个账号。
 
-## 七、与完整部署的关系
+## 七、批量脚本（cf_batch_activate.py）
 
-`Deploy-WpSitesOnline` 的 CF 步骤调用 `Add-CFZoneDNSRecords -AddRecordAtOnce`，并假定本批 zone 尚未创建。若先按本文单独建好 zone，再跑完整部署，CF 步骤仍会尝试 `--add-domain`，对已存在 zone 逐个报错；按当前实现，后续 `Add-CFZoneConfig` 的 `--provision` 默认会补 DNS 记录，但日志会出现失败噪音。需要严格幂等时，先按第六节执行 Python 模式，或给 `Add-CFZoneDNSRecords` 增加“已存在则改用 `-z`”的分支。
+手动步骤适合少量域名或排查；批量和重复执行使用：
+
+```powershell
+python $pys/cf_batch_activate.py --help
+```
+
+典型调用：
+
+```powershell
+python $pys/cf_batch_activate.py `
+  --cf-config C:/repos/configs/deploy_configs/cf_config.csv `
+  --cf-account cfz1 `
+  --domains /path/to/batch.conf `
+  --ss-config C:/repos/configs/deploy_configs/spaceship_config.json `
+  --ss-account dezhe `
+  --output /path/to/result.csv `
+  --apply --wait --trigger-check
+```
+
+- 默认 dry-run；`--apply` 才创建 zone、修改 NS。
+- `--skip-ns` 只建 zone 并取 NS，不碰注册商。
+- `--wait` 才轮询激活；默认只查询一次状态并写入 CSV。
+- 结果 CSV 字段：`account,domain,zone_id,zone_action,zone_status,nameserver1,nameserver2,ns_action,activation,error,timestamp`。
+- 失败重跑是幂等的：已有 zone 复用、NS 一致跳过、已 `active` 的 zone 不再触发检查。
+
+## 八、与完整部署的关系
+
+`Deploy-WpSitesOnline` 的 CF 步骤调用 `Add-CFZoneDNSRecords -AddRecordAtOnce`，并假定本批 zone 尚未创建。若先按本文单独建好 zone，再跑完整部署，CF 步骤仍会尝试 `--add-domain`，对已存在 zone 逐个报错；按当前实现，后续 `Add-CFZoneConfig` 的 `--provision` 默认会补 DNS 记录，但日志会出现失败噪音。需要严格幂等时，先按第六节的 `--provision` 或第七节的 `cf_batch_activate.py` 处理，或给 `Add-CFZoneDNSRecords` 增加“已存在则改用 `-z`”的分支。
 
 完整部署中的宝塔建站、nginx 更新与网站初始化不在本文范围。
 
-## 八、失败与边界
+## 九、失败与边界
 
-- **域名已存在**：输出 `[ERR] 添加域名失败 <domain>: ...`，当前域名结束，后续域名继续。重复跑前先用 `Get-CFZoneInfoFromTable` 排除已存在域名。
+- **域名已存在**：`Add-CFZoneDNSRecords` 的仅建 zone 模式会输出 `[ERR] 添加域名失败 <domain>: ...`，当前域名结束，后续域名继续；`cf_batch_activate.py` 会复用已存在 zone，不报错。重复跑前先用 `Get-CFZoneInfoFromTable` 排除已存在域名。
 - **新 zone 为 `pending`**：不是失败；注册商 NS 尚未生效或 CF 尚未完成验证。
 - **`-Common` 不适用于批量文件**：当前实现不会按行拆分多行域名文件；请使用默认的 DF 表解析。
 - **申请人映射缺失**：表中有申请人列且名字不在 `SpiderTeam.json` 时，旧解析函数可能 `Pause` 并 `exit`；先用纯域名单列或补齐映射。
@@ -236,14 +263,14 @@ python $pys/cf_api/cloudflare_dns_tool.py --provision `
 - **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。
 - **限流**：CF API 返回 429 时，底层工具按限流与重试策略处理；仍失败时缩小单批域名数量或降低轮询频率。
 
-## 九、验收
+## 十、验收
 
 - `Get-CFZoneInfoFromTable -Table <表>` 能列出本批域名；新建域名从 `pending` 变为 `active`。
 - `Get-CFZoneNameServersTable -FromTable <表> -ToTable <csv>` 生成两条 NS，且与 CF 面板一致。
 - 注册商侧用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 查询，返回的 NS 与 CSV 一致。
 - 不需要的副作用没有发生：没有写入 DNS 记录、没有建宝塔站点、没有配置 SSL/邮箱/安全（按本文范围执行时）。
 
-## 十、相关文档
+## 十一、相关文档
 
 - [建站命令行说明](Readme@建站命令行说明.md)
 - [Cloudflare DNS 工具说明](cf_api/ReadMe.md)
