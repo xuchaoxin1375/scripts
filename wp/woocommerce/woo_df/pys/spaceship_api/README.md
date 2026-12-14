@@ -2,6 +2,14 @@
 
 本程序用于通过命令行管理 Spaceship 域名、DNS、联系人等。
 
+## v2.3 变更
+
+- `list-domains --export-csv` 默认列补充派生状态与 API 原始字段：
+  - 派生列：`isExpired`、`daysUntilExpiry`、`isSuspended`、`lockStatus`、`exportedAt`；
+  - 原始字段：`privacyContactForm`、`registrantContactId`、`adminContactId`、`techContactId`、`billingContactId`、`contactAttributes`。
+- 派生状态按**同一导出时刻**计算，`exportedAt` 记录该时刻；`daysUntilExpiry` 负值表示已过期天数。
+- 原有 15 列保持不变并排在前面；`--csv-fields` 可直接选用新增列。
+
 ## v2.2 变更
 
 - 新增 `unlock-domains`：按 CSV 清单或账号扫描批量关闭转移锁；默认 dry-run，加 `--apply` 才执行。
@@ -696,10 +704,26 @@ python spaceship_api.py list-domains --all --status normal --export-csv mini.csv
 python spaceship_api.py list-domains --all --status normal --export-csv normal.csv --output normal.json
 ```
 
-默认 CSV 列（顺序即列顺序）：`account,name,unicodeName,registrationDate,expirationDate,autoRenew,isPremium,lifecycleStatus,verificationStatus,eppStatuses,suspensions,nsProvider,nameservers,privacyLevel,problems`。CSV 为 `utf-8-sig` 编码，Excel 可直接打开。
+默认 CSV 列（顺序即列顺序）：`account,name,unicodeName,registrationDate,expirationDate,autoRenew,isPremium,lifecycleStatus,verificationStatus,eppStatuses,suspensions,nsProvider,nameservers,privacyLevel,problems,isExpired,daysUntilExpiry,isSuspended,lockStatus,privacyContactForm,registrantContactId,adminContactId,techContactId,billingContactId,contactAttributes,exportedAt`。CSV 为 `utf-8-sig` 编码，Excel 可直接打开。
 
 其中 `problems` 是**不可用原因**（`suspended` / `expired`，可用则为空），多标签用 `;` 连接，例如 `suspended;expired`。
 具体到期时间看 `expirationDate`，过期阶段（宽限期/赎回期）看 `lifecycleStatus`。
+
+新增列说明：
+
+| 列 | 含义 |
+|----|------|
+| `isExpired` | 按导出时刻判断是否已过期（`TRUE`/`FALSE`；缺失或无法解析日期时为 `FALSE`，此时 `daysUntilExpiry` 为空） |
+| `daysUntilExpiry` | 距到期天数：正数=剩余天数，`0`=今天到期，负数=已过期天数；无日期时为空 |
+| `isSuspended` | 是否被停用（`suspensions` 非空） |
+| `lockStatus` | 转移锁状态：`locked` / `unlocked` / `unknown`（由 `eppStatuses` 判断） |
+| `privacyContactForm` | 隐私保护的联系表单开关（`privacyProtection.contactForm`） |
+| `registrantContactId` / `adminContactId` / `techContactId` / `billingContactId` | 各角色联系人 ID |
+| `contactAttributes` | 联系人属性 ID，多个用 `;` 连接 |
+| `exportedAt` | 导出快照时间（UTC ISO-8601），同一次导出所有行相同 |
+
+> `isExpired` / `daysUntilExpiry` / `problems` 都基于 `exportedAt` 这一次快照计算，不会逐行重新取时间。
+> 判断规则与 `--status normal` / `--status expired` 一致：缺失或无法解析 `expirationDate` 时按“未过期”保留，并用空的 `daysUntilExpiry` 标记数据缺失。
 
 注意：`--take` 为过滤前获取数量（默认 12），要过滤或导出全部域名请使用 `--all`；单账号按状态/原因/生命周期过滤同理。
 
@@ -792,7 +816,8 @@ python -m pytest tests/test_spaceship_api.py -q
 覆盖:分页与 skip/take 语义、204/错误码映射、重试策略(POST 不重试)、
 健康状态分类(healthy / 401 / 403+探测 / 429 / 超时 / 全量停用)、
 停用原因过滤(子串/大小写/多原因/CSV 原因列)、生命周期过滤(grace1/grace2/redemption)、
-配置优先级与旧格式兼容、`update_nameservers` 不污染自身凭证、CSV 导出、CLI 退出码、
+配置优先级与旧格式兼容、`update_nameservers` 不污染自身凭证、CSV 导出(含派生状态列与
+API 原始字段补充、同次导出时间戳一致)、CLI 退出码、
 日志子系统(幂等、级别过滤、NOTICE 默认级别、`-v`/`-vv` 阶梯、按模块覆盖、JSON、
 颜色、滚动文件、降噪)、写文件后的绝对路径提示。
 

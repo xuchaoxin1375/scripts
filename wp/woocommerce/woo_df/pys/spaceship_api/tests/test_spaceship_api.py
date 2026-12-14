@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 from collections import Counter
+from datetime import UTC, datetime
 from typing import ClassVar
 from unittest import mock
 
@@ -1898,6 +1899,119 @@ class TestAbnormalStatus(unittest.TestCase):
     def test_problems_column_is_allowed_by_default(self):
         self.assertIn("problems", ss.DEFAULT_CSV_FIELDS)
         self.assertIn("problems", ss.resolve_csv_fields("name,problems"))
+
+
+# ---------------------------------------------------------------- 导出字段增强
+
+
+class TestDomainCsvEnrichment(unittest.TestCase):
+    """默认 CSV 的派生状态列与 API 原始字段补充。"""
+
+    NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+    DOMAIN: ClassVar[dict] = {
+        "name": "active.com",
+        "expirationDate": "2026-01-10T00:00:00Z",
+        "eppStatuses": ["clientTransferProhibited"],
+        "suspensions": [],
+        "privacyProtection": {"level": "high", "contactForm": True},
+        "contacts": {
+            "registrant": "r1",
+            "admin": "a1",
+            "tech": "t1",
+            "billing": "b1",
+            "attributes": ["attr1", "attr2"],
+        },
+    }
+
+    def test_default_csv_fields_include_enrichment(self):
+        for name in (
+            "isExpired",
+            "daysUntilExpiry",
+            "isSuspended",
+            "lockStatus",
+            "privacyContactForm",
+            "registrantContactId",
+            "adminContactId",
+            "techContactId",
+            "billingContactId",
+            "contactAttributes",
+            "exportedAt",
+        ):
+            self.assertIn(name, ss.DEFAULT_CSV_FIELDS)
+            self.assertIn(name, ss.resolve_csv_fields(f"name,{name}"))
+
+    def test_derived_columns_use_fixed_now(self):
+        row = ss.domain_to_csv_row(
+            self.DOMAIN, now=self.NOW, exported_at="2026-01-01T00:00:00+00:00"
+        )
+        self.assertEqual(row["isExpired"], "FALSE")
+        self.assertEqual(row["daysUntilExpiry"], 9)
+        self.assertEqual(row["isSuspended"], "FALSE")
+        self.assertEqual(row["lockStatus"], "locked")
+        self.assertEqual(row["privacyContactForm"], "TRUE")
+        self.assertEqual(row["registrantContactId"], "r1")
+        self.assertEqual(row["adminContactId"], "a1")
+        self.assertEqual(row["techContactId"], "t1")
+        self.assertEqual(row["billingContactId"], "b1")
+        self.assertEqual(row["contactAttributes"], "attr1;attr2")
+        self.assertEqual(row["exportedAt"], "2026-01-01T00:00:00+00:00")
+
+    def test_expired_and_suspended_columns(self):
+        domain = dict(self.DOMAIN)
+        domain.update(
+            {
+                "name": "old.com",
+                "expirationDate": "2025-12-30T12:00:00Z",
+                "suspensions": [{"reasonCode": "abuse"}],
+                "eppStatuses": [],
+            }
+        )
+        row = ss.domain_to_csv_row(domain, now=self.NOW)
+        self.assertEqual(row["isExpired"], "TRUE")
+        self.assertEqual(row["daysUntilExpiry"], -2)  # 过期 1.5 天向下取整
+        self.assertEqual(row["isSuspended"], "TRUE")
+        self.assertEqual(row["lockStatus"], "unlocked")
+        self.assertEqual(row["problems"], "suspended;expired")
+
+    def test_missing_expiration_date(self):
+        row = ss.domain_to_csv_row({"name": "unknown.com"}, now=self.NOW)
+        self.assertEqual(row["isExpired"], "FALSE")
+        self.assertIsNone(row["daysUntilExpiry"])
+        self.assertEqual(row["lockStatus"], "unknown")
+
+    def test_days_until_expiration_rounding(self):
+        def domain(value):
+            return {"name": "x.com", "expirationDate": value}
+
+        self.assertEqual(
+            ss.days_until_expiration(domain("2026-01-01T06:00:00Z"), now=self.NOW), 1
+        )
+        self.assertEqual(
+            ss.days_until_expiration(domain("2026-01-02T00:00:00Z"), now=self.NOW), 1
+        )
+        self.assertEqual(
+            ss.days_until_expiration(domain("2025-12-31T12:00:00Z"), now=self.NOW), -1
+        )
+        self.assertIsNone(ss.days_until_expiration(domain("not-a-date"), now=self.NOW))
+
+    def test_export_uses_single_timestamp(self):
+        domains = [
+            {"account": "a", "name": "x.com", "expirationDate": "2030-01-01T00:00:00Z"},
+            {"account": "a", "name": "y.com", "expirationDate": "2020-01-01T00:00:00Z"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "d.csv")
+            ss.export_domains_to_csv(domains, path)
+            with open(path, encoding="utf-8-sig") as fh:
+                rows = list(csv.DictReader(fh))
+        self.assertEqual({r["exportedAt"] for r in rows}, {rows[0]["exportedAt"]})
+        self.assertTrue(rows[0]["exportedAt"])
+        by_name = {r["name"]: r for r in rows}
+        self.assertEqual(by_name["x.com"]["isExpired"], "FALSE")
+        self.assertGreater(int(by_name["x.com"]["daysUntilExpiry"]), 0)
+        self.assertEqual(by_name["y.com"]["isExpired"], "TRUE")
+        self.assertLess(int(by_name["y.com"]["daysUntilExpiry"]), 0)
 
 
 # ---------------------------------------------------------------- 生命周期过滤

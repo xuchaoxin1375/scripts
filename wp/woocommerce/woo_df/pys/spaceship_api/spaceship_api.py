@@ -45,6 +45,7 @@ import copy
 import csv
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -91,6 +92,7 @@ __all__ = [
     "SpaceshipForbiddenError",
     "SpaceshipNotFoundError",
     "SpaceshipRateLimitError",
+    "days_until_expiration",
     "default_transfer_csv_path",
     "default_unlock_csv_path",
     "domain_problems",
@@ -118,7 +120,7 @@ __all__ = [
     "setup_logging",
 ]
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 # ---------------------------------------------------------------- 常量与路径
 
@@ -170,6 +172,19 @@ DEFAULT_CSV_FIELDS = [
     "nameservers",
     "privacyLevel",
     "problems",
+    # 派生状态:按导出时刻计算,便于在 Excel 里直接筛选
+    "isExpired",
+    "daysUntilExpiry",
+    "isSuspended",
+    "lockStatus",
+    # API 原始字段中此前未落表的补充
+    "privacyContactForm",
+    "registrantContactId",
+    "adminContactId",
+    "techContactId",
+    "billingContactId",
+    "contactAttributes",
+    "exportedAt",
 ]
 ALLOWED_CSV_FIELDS = frozenset(DEFAULT_CSV_FIELDS)
 
@@ -777,14 +792,18 @@ def is_suspended_domain(domain: Any) -> bool:
     return bool(domain.get("suspensions"))
 
 
-def is_normal_domain(domain: Any) -> bool:
+def is_normal_domain(domain: Any, *, now: datetime | None = None) -> bool:
     """域名是否正常(未停用且未过期),即具备建站的基本条件。
 
     过期域名即使仍处于宽限期、解析暂时还在,也不归入正常范畴;
     只判断是否被停用请用 :func:`is_suspended_domain`。
     这里只判断域名状态,不检查 DNS 解析、nameserver 或站点是否已部署。
+
+    Args:
+        domain: 域名对象
+        now: 判定基准时间(默认当前 UTC 时间;测试或批量判定时可统一传入)
     """
-    return not is_abnormal_domain(domain)
+    return not is_abnormal_domain(domain, now=now)
 
 
 def domain_transfer_lock_status(domain: Any) -> str:
@@ -897,6 +916,34 @@ def is_expired_domain(domain: Any, now: datetime | None = None) -> bool:
     return expired_at <= current
 
 
+def days_until_expiration(domain: Any, now: datetime | None = None) -> int | None:
+    """距离到期还有多少天;已过期返回负数,缺少/无法解析日期返回 None。
+
+    取整规则保证结果与 :func:`is_expired_domain` 的判定一致:
+
+    - 未到期:向上取整(还剩不足 1 天算 1 天);
+    - 已过期:向下取整(过期不足 1 天算 -1 天);
+    - 恰好到期:0。
+
+    Args:
+        domain: 域名对象
+        now: 判定基准时间(默认当前 UTC 时间)
+
+    Returns:
+        天数整数,或 None(无 expirationDate / 无法解析)
+    """
+    if not isinstance(domain, dict):
+        return None
+    expired_at = parse_expiration_date(domain.get("expirationDate", ""))
+    if expired_at is None:
+        return None
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    delta_days = (expired_at - current).total_seconds() / 86400.0
+    return math.ceil(delta_days) if delta_days >= 0 else math.floor(delta_days)
+
+
 def filter_out_expired(
     items: Iterable[Any], now: datetime | None = None
 ) -> tuple[list[Any], list[Any]]:
@@ -965,7 +1012,7 @@ def domain_matches_reasons(domain: Any, tokens: Sequence[str]) -> bool:
     )
 
 
-def domain_problems(domain: Any) -> list[str]:
+def domain_problems(domain: Any, *, now: datetime | None = None) -> list[str]:
     """列出域名**不可用**的原因;空列表表示域名状态正常(未停用且未过期)。
 
     判定只看域名状态:**它现在还能不能用于建站**;DNS 解析与站点部署不在检查范围。
@@ -982,6 +1029,7 @@ def domain_problems(domain: Any) -> list[str]:
 
     Args:
         domain: 域名对象
+        now: 过期判定的基准时间(默认当前 UTC 时间)
 
     Returns:
         形如 ``["suspended"]`` / ``["expired"]`` / ``["suspended", "expired"]`` 的列表
@@ -991,14 +1039,14 @@ def domain_problems(domain: Any) -> list[str]:
     problems: list[str] = []
     if is_suspended_domain(domain):
         problems.append("suspended")
-    if is_expired_domain(domain):
+    if is_expired_domain(domain, now=now):
         problems.append("expired")
     return problems
 
 
-def is_abnormal_domain(domain: Any) -> bool:
+def is_abnormal_domain(domain: Any, *, now: datetime | None = None) -> bool:
     """域名是否异常(= 不可用,见 :func:`domain_problems`)。"""
-    return bool(domain_problems(domain))
+    return bool(domain_problems(domain, now=now))
 
 
 def summarize_problems(items: Iterable[Any]) -> dict[str, int]:
@@ -1135,22 +1183,62 @@ def _format_list_field(value: Any) -> str:
     return str(value)
 
 
+def _format_bool(value: Any) -> str:
+    """布尔值统一写成 ``TRUE`` / ``FALSE``;缺失或空值返回空串。
+
+    兼容 API 返回真正的 bool 与表格/JSON 里偶尔出现的字符串形式。
+    """
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if lowered in {"false", "0", "no", "off"}:
+        return "FALSE"
+    if lowered in {"true", "1", "yes", "on"}:
+        return "TRUE"
+    return text
+
+
 def domain_to_csv_row(
-    domain: Any, account: str = "", fields: Sequence[str] | None = None
+    domain: Any,
+    account: str = "",
+    fields: Sequence[str] | None = None,
+    *,
+    now: datetime | None = None,
+    exported_at: str = "",
 ) -> dict[str, Any]:
-    """把单个域名对象转换为 CSV 行字典(键顺序与 fields 一致)。"""
+    """把单个域名对象转换为 CSV 行字典(键顺序与 fields 一致)。
+
+    Args:
+        domain: 域名对象(或纯域名字符串)
+        account: 账号名;为空时尝试读取域名对象里的 account
+        fields: 输出列;空值使用 :data:`DEFAULT_CSV_FIELDS`
+        now: 派生状态(isExpired / daysUntilExpiry / problems)的判定基准时间
+        exported_at: 导出快照时间;空值使用当前 UTC 时间
+
+    Returns:
+        按 ``fields`` 顺序排列的行字典
+    """
     cols = list(fields) if fields else list(DEFAULT_CSV_FIELDS)
     if isinstance(domain, str):
         domain = {"name": domain}
     if not isinstance(domain, dict):
         domain = {"name": str(domain)}
 
+    current = now or datetime.now(UTC)
     nameservers = domain.get("nameservers") or {}
     if not isinstance(nameservers, dict):
         nameservers = {}
     privacy = domain.get("privacyProtection") or {}
     if not isinstance(privacy, dict):
         privacy = {}
+    contacts = domain.get("contacts") or {}
+    if not isinstance(contacts, dict):
+        contacts = {}
 
     full_row: dict[str, Any] = {
         "account": account or domain.get("account") or domain.get("_account") or "",
@@ -1168,7 +1256,20 @@ def domain_to_csv_row(
         "nameservers": _format_list_field(nameservers.get("hosts")),
         "privacyLevel": privacy.get("level", ""),
         # 综合异常标签:一行看出"为什么这条不正常"(正常则空)
-        "problems": ";".join(domain_problems(domain)),
+        "problems": ";".join(domain_problems(domain, now=current)),
+        # 派生状态:与 problems 使用同一基准时间,避免边界时刻自相矛盾
+        "isExpired": _format_bool(is_expired_domain(domain, now=current)),
+        "daysUntilExpiry": days_until_expiration(domain, now=current),
+        "isSuspended": _format_bool(is_suspended_domain(domain)),
+        "lockStatus": domain_transfer_lock_status(domain),
+        # API 原始字段补充
+        "privacyContactForm": _format_bool(privacy.get("contactForm")),
+        "registrantContactId": contacts.get("registrant", ""),
+        "adminContactId": contacts.get("admin", ""),
+        "techContactId": contacts.get("tech", ""),
+        "billingContactId": contacts.get("billing", ""),
+        "contactAttributes": _format_list_field(contacts.get("attributes")),
+        "exportedAt": exported_at or _now_iso(),
     }
     return {key: full_row.get(key, "") for key in cols}
 
@@ -1285,6 +1386,9 @@ def export_domains_to_csv(
 ) -> tuple[str, int]:
     """把域名查询结果导出为 CSV(调用前自行过滤)。
 
+    所有行共用同一个导出时刻:``exportedAt`` 相同,``isExpired`` /
+    ``daysUntilExpiry`` / ``problems`` 也按同一基准时间计算,避免跨行不一致。
+
     Returns:
         (绝对路径, 写入行数)
     """
@@ -1298,11 +1402,21 @@ def export_domains_to_csv(
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    now = datetime.now(UTC)
+    exported_at = now.replace(microsecond=0).isoformat()
     with open(target, "w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         writer.writeheader()
         for account, domain in rows:
-            writer.writerow(domain_to_csv_row(domain, account=account, fields=cols))
+            writer.writerow(
+                domain_to_csv_row(
+                    domain,
+                    account=account,
+                    fields=cols,
+                    now=now,
+                    exported_at=exported_at,
+                )
+            )
     return target, len(rows)
 
 
@@ -4722,7 +4836,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  # 正常域名 = 未停用且未过期,具备建站的基本条件\n"
             "  spaceship_api.py list-domains --all --status normal --export-csv normal.csv\n\n"
             "  # 正常域名,并额外保存 JSON\n"
-            "  spaceship_api.py list-domains --all --status normal --output normal.json\n"
+            "  spaceship_api.py list-domains --all --status normal --output normal.json\n\n"
+            "  # 只导出到期相关派生列,便于做续费计划\n"
+            "  spaceship_api.py list-domains --all-accounts --export-csv expiry.csv \\\n"
+            "      --csv-fields account,name,expirationDate,daysUntilExpiry,isExpired,autoRenew\n"
         ),
     )
     p.add_argument(
@@ -4776,7 +4893,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="保留没有命中域名的账号(默认省略,避免结果被空账号淹没)",
     )
     p.add_argument("--export-csv", "--csv", dest="export_csv", type=str, default="", help="导出 CSV 路径")
-    p.add_argument("--csv-fields", type=str, default="", help="自定义 CSV 列,逗号分隔")
+    p.add_argument(
+        "--csv-fields",
+        type=str,
+        default="",
+        help="自定义 CSV 列,逗号分隔;默认含派生列 isExpired/daysUntilExpiry/"
+        "isSuspended/lockStatus 与 privacyContactForm/联系人 ID/exportedAt",
+    )
     p.add_argument("--output", "-o", type=str, default="", help="保存 JSON 的路径")
     p.add_argument(
         "--list-suspended-domains", nargs="+", default=[], metavar=("MODE", "OUT"),
