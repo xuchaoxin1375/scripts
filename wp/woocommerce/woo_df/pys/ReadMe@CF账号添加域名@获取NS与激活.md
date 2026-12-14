@@ -241,6 +241,28 @@ python $pys/cf_batch_activate.py `
 - `--wait` 才轮询激活；默认只查询一次状态并写入 CSV。
 - 结果 CSV 字段：`account,domain,zone_id,zone_action,zone_status,nameserver1,nameserver2,ns_action,activation,error,timestamp`。
 - 失败重跑是幂等的：已有 zone 复用、NS 一致跳过、已 `active` 的 zone 不再触发检查。
+- 写入顺序是先建 zone、再改 NS；若域名不在 Spaceship 账号中，zone 会保留但 NS 不会改，CSV 记 `ns: 域名不在任何 Spaceship 账号中`，需要手动改 NS 或补上对应注册商账号后重跑。
+
+### PowerShell 入口
+
+[Cloudflare.psm1](../../../../PS/Cloudflare/Cloudflare.psm1) 提供薄包装 `Invoke-CFBatchActivate`，参数与 Python 脚本一一对应：
+
+```powershell
+# 只读预览：cf10、桌面 table.conf、默认 Spaceship 账号
+Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe
+
+# 小批写入：先处理 5 个
+Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Limit 5
+
+# 全量写入并等待激活
+Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Wait -TriggerCheck
+```
+
+- 默认 dry-run；`-Apply` 才创建 zone、修改 NS。
+- `-CfConfig` 与 `-SsConfig` 默认取当前会话的 `$cf_config` 与 `$spaceship_config`；本机 `cf_config.json` 不存在时显式传 `-CfConfig C:/repos/configs/deploy_configs/cf_config.csv`。
+- 返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
+
+不修补 `Add-CFZoneDNSRecords`：它仍保持单步 zone/DNS 语义，避免影响 `Deploy-WpSitesOnline`；批量编排统一走 `Invoke-CFBatchActivate`。
 
 ## 八、与完整部署的关系
 
@@ -259,6 +281,7 @@ python $pys/cf_batch_activate.py `
 - **API Token 账号的提示**：当前 `Set-CFCredentials` 在 token 模式下设置完环境变量后，仍可能输出一条“请提供 API Token 或 API Key + Email”的非终止错误。token 环境变量已设置，通常可以继续；需要无噪音时改用 Python `--config` 路线。
 - **`Add-CFZoneCheckActivation` 的默认账号**：`-Account` 默认是 `account2`，不是当前会话已选的账号；调用时会重新 `Set-CFCredentials` 并切换凭据。必须显式传入目标账号，否则会查到另一个账号，或查不到本批域名。
 - **跨账号**：同一域名只能存在于一个 CF 账号；在另一个账号执行 `--add-domain` 会报已存在，工具不会自动迁移。
+- **域名不在 Spaceship 账号中**：`cf_batch_activate.py` 会先创建 zone，随后 NS 阶段报 `ns: 域名不在任何 Spaceship 账号中`；需确认注册商并手动改 NS，或把对应账号加入 Spaceship 配置后重跑。
 - **注册商 NS 未保存**：`Update-SSNameServers` 成功只代表 API 调用成功，仍需用 `Resolve-DnsName` 或注册商面板复核。
 - **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。
 - **限流**：CF API 返回 429 时，底层工具按限流与重试策略处理；仍失败时缩小单批域名数量或降低轮询频率。
@@ -269,6 +292,8 @@ python $pys/cf_batch_activate.py `
 - `Get-CFZoneNameServersTable -FromTable <表> -ToTable <csv>` 生成两条 NS，且与 CF 面板一致。
 - 注册商侧用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 查询，返回的 NS 与 CSV 一致。
 - 不需要的副作用没有发生：没有写入 DNS 记录、没有建宝塔站点、没有配置 SSL/邮箱/安全（按本文范围执行时）。
+
+实战观察：NS 已在注册商生效时，公共解析器可能立即返回 CF 分配的 NS，CF zone 也可能在数分钟内变为 `active`；刚跑完的 `pending` 不代表失败，应先等待并复核，不要重复创建 zone。
 
 ## 十一、相关文档
 

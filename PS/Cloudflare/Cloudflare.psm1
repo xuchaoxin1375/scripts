@@ -236,6 +236,7 @@ function Add-CFZoneDNSRecords
     本命令只处理 zone 与 DNS 记录，不修改注册商 nameservers，不在宝塔面板建站，不配置 SSL、邮箱转发、安全与加速，也不等待 zone 激活。新建 zone 通常为 pending，注册商 NS 生效后才会变为 active。
     Parallel 参数（-Parallel）保留以兼容旧调用，但实现为串行调用 Python 工具（工具自带限流与重试）。
     Cloudflare 推荐使用 API Token；若使用 API Key，需在 Cloudflare 控制台的 API Tokens 页面确认该认证方式是否启用：https://dash.cloudflare.com/profile/api-tokens
+    批量建 zone、改注册商 NS 与等待激活的完整编排使用 Invoke-CFBatchActivate；本命令保持单步 zone/DNS 语义。
     完整批量部署流程见 wp/woocommerce/woo_df/pys/Readme@建站命令行说明.md；“在 Cloudflare 账号中添加域名并激活”专文见 wp/woocommerce/woo_df/pys/ReadMe@CF账号添加域名@获取NS与激活.md。
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -496,4 +497,186 @@ function Get-CFDNSDomains
         
     )
     
+}
+
+function Invoke-CFBatchActivate
+{
+    <# 
+    .SYNOPSIS
+    批量把域名加入指定 Cloudflare 账号，并按需更新 Spaceship NS、等待激活。
+
+    .DESCRIPTION
+    本命令是 cf_batch_activate.py 的 PowerShell 入口。默认 dry-run：只读取 CF zone 与 Spaceship 当前 NS，生成计划 CSV，不修改任何账号。
+    传入 -Apply 才创建 zone、修改 NS；传入 -Wait 才轮询到 active 或超时。
+    本命令只处理 zone、NS 与激活，不写 DNS 记录、不在宝塔建站、不配置 SSL/邮箱/安全。
+
+    .PARAMETER Domains
+    域名表路径。conf/txt 取每行首列；csv 需要 domain 列。
+
+    .PARAMETER CfAccount
+    目标 CF 账号名、邮箱或序号（cf_config 中的 accounts 键）。
+
+    .PARAMETER CfConfig
+    CF 配置路径，支持 JSON/CSV/Excel。默认使用当前会话的 $cf_config。
+
+    .PARAMETER SsConfig
+    Spaceship 配置路径，支持 JSON/CSV/Excel。默认使用当前会话的 $spaceship_config。
+    使用 -SkipNs 时可不提供。
+
+    .PARAMETER SsAccount
+    Spaceship 账号名；默认使用配置中的 account。脚本会在当前账号未命中时回查所有账号。
+
+    .PARAMETER Output
+    结果 CSV 路径；默认由脚本按域名表目录与运行时间生成。
+
+    .PARAMETER Apply
+    实际创建 zone、修改 NS；不传则 dry-run。
+
+    .PARAMETER SkipNs
+    只建 zone 并取 NS，不更新注册商。
+
+    .PARAMETER Wait
+    更新 NS 后轮询到 active 或超时；默认只查询一次状态。
+
+    .PARAMETER TriggerCheck
+    -Wait 时首次发现 pending 就触发一次激活检查。
+
+    .PARAMETER ActivationTimeout
+    等待激活的总预算（秒），默认 1800。
+
+    .PARAMETER PollInterval
+    轮询间隔（秒），默认 30。
+
+    .PARAMETER Limit
+    最多处理多少个域名；0 为不限。
+
+    .PARAMETER Threads
+    CF 建 zone / NS 更新并发数，默认 5。
+
+    .PARAMETER Detailed
+    输出每个域名的处理结果。
+
+    .EXAMPLE
+    # 只读预览：cf10、桌面 table.conf、默认 Spaceship 账号
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe
+
+    .EXAMPLE
+    # 小批写入：先处理 5 个
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Limit 5
+
+    .EXAMPLE
+    # 全量写入并等待激活
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Apply -Wait -TriggerCheck
+
+    .NOTES
+    脚本入口：wp/woocommerce/woo_df/pys/cf_batch_activate.py
+    文档：wp/woocommerce/woo_df/pys/ReadMe@CF账号添加域名@获取NS与激活.md
+    返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
+
+    .LINK
+    https://github.com/xuchaoxin1375/scripts
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Domains,
+        [Parameter(Mandatory = $true)]
+        [string]$CfAccount,
+        [string]$CfConfig = $cf_config,
+        [string]$SsConfig = $spaceship_config,
+        [string]$SsAccount = "",
+        [string]$Output = "",
+        [switch]$Apply,
+        [switch]$SkipNs,
+        [switch]$Wait,
+        [switch]$TriggerCheck,
+        [double]$ActivationTimeout = 1800,
+        [double]$PollInterval = 30,
+        [int]$Limit = 0,
+        [int]$Threads = 5,
+        [switch]$Detailed
+    )
+
+    $env:PYTHONUTF8 = 1
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+
+    if (!(Test-Path -LiteralPath $Domains))
+    {
+        throw "域名表不存在: $Domains"
+    }
+    if ([string]::IsNullOrWhiteSpace($CfConfig) -or !(Test-Path -LiteralPath $CfConfig))
+    {
+        throw "CF 配置不存在: $CfConfig；请指定 -CfConfig（本机可用 cf_config.csv）"
+    }
+    if (!$SkipNs -and ([string]::IsNullOrWhiteSpace($SsConfig) -or !(Test-Path -LiteralPath $SsConfig)))
+    {
+        throw "Spaceship 配置不存在: $SsConfig；只建 zone 时加 -SkipNs"
+    }
+    if ($Limit -lt 0)
+    {
+        throw "-Limit 不能为负数"
+    }
+    if ($Threads -lt 1 -or $Threads -gt 20)
+    {
+        throw "-Threads 必须在 1 到 20 之间"
+    }
+    if (!(Get-Command python -ErrorAction SilentlyContinue))
+    {
+        throw "找不到 python 命令"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($pys))
+    {
+        $candidate = Join-Path $PSScriptRoot "../../wp/woocommerce/woo_df/pys"
+        if (Test-Path -LiteralPath $candidate)
+        {
+            $pys = (Resolve-Path -LiteralPath $candidate).Path
+        }
+        else
+        {
+            throw "找不到 pys 目录: $candidate；请先加载 PwshVar 或检查仓库结构"
+        }
+    }
+    $script = Join-Path $pys "cf_batch_activate.py"
+    if (!(Test-Path -LiteralPath $script))
+    {
+        throw "找不到批量脚本: $script"
+    }
+
+    $pythonArgs = @(
+        "-X", "utf8", $script,
+        "--cf-config", $CfConfig,
+        "--cf-account", $CfAccount,
+        "--domains", $Domains,
+        "--activation-timeout", "$ActivationTimeout",
+        "--poll-interval", "$PollInterval",
+        "--limit", "$Limit",
+        "--threads", "$Threads"
+    )
+    if (![string]::IsNullOrWhiteSpace($SsConfig)) { $pythonArgs += @("--ss-config", $SsConfig) }
+    if (![string]::IsNullOrWhiteSpace($SsAccount)) { $pythonArgs += @("--ss-account", $SsAccount) }
+    if (![string]::IsNullOrWhiteSpace($Output)) { $pythonArgs += @("--output", $Output) }
+    if ($Apply) { $pythonArgs += "--apply" }
+    if ($SkipNs) { $pythonArgs += "--skip-ns" }
+    if ($Wait) { $pythonArgs += "--wait" }
+    if ($TriggerCheck) { $pythonArgs += "--trigger-check" }
+    if ($Detailed) { $pythonArgs += "--verbose" }
+
+    Write-Verbose ("python " + ($pythonArgs -join " "))
+    & python @pythonArgs | Out-Host
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -eq 0)
+    {
+        Write-Verbose "批量任务完成。"
+    }
+    elseif ($exitCode -eq 2 -and $Wait)
+    {
+        Write-Warning "存在未激活域名，已到等待预算；可稍后重跑或查状态。"
+    }
+    else
+    {
+        Write-Warning "批量任务存在失败项或参数错误；查看结果 CSV 与上方输出。"
+    }
+    return $exitCode
 }

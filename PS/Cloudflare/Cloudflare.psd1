@@ -14,7 +14,8 @@
         'Add-CFZoneCheckActivation',
         'Get-CFZoneInfoFromTable',
         'Get-CFZoneNameServersTable',
-        'Get-CFDNSDomains'
+        'Get-CFDNSDomains',
+        'Invoke-CFBatchActivate'
     )
     CmdletsToExport = @()
     VariablesToExport = @()
