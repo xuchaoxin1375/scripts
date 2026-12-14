@@ -101,11 +101,20 @@ Get-CFZoneNameServersTable -FromTable /path/to/domains.conf -ToTable /path/to/do
 输出三列 `domain,nameserver1,nameserver2`，每行是该 zone 专属的两条 NS。也可以先预览：
 
 ```powershell
+# 未设置单账号凭据时：查询配置文件中的全部账号
 Get-CFZoneInfoFromTable -Table /path/to/domains.conf |
+    Format-Table Zone, status, 'Name Servers'
+
+# 单账号：直接指定账号代号
+Get-CFZoneInfoFromTable -Account cf10 -Table /path/to/domains.conf |
     Format-Table Zone, status, 'Name Servers'
 ```
 
 注意：NS 是 **按 zone 分配** 的，不能把某个域名的 NS 套给另一个域名；新建 zone 后应以其实际返回值为准。
+
+`Get-CFZoneInfoFromTable` 在终端输出开始计划（目标数量、来源、查询范围、zone 与账号并发）、各账号读取进度和结束汇总（匹配、缺失、耗时）；结果对象仍只写入成功流，可直接管道处理。默认沿用 Python 工具的 `--speed eco` 档位；需要显式控制时用 `-ThrottleLimit`（单账号内 zone 并发）与 `-AccountWorkers`（账号级并发），两者取值均为 0 到 20，0 表示沿用工具档位，显式控制时填 1 到 20。查询完成后，未出现在结果中的目标域名会以警告列出，便于区分“账号中确实没有该域名”与“凭据、网络或拼写问题”。
+
+只查一个账号时，优先给 `Get-CFZoneInfoFromTable` 传 `-Account <账号代号>`（需要时用 `-CfConfig` 指定配置文件），或在当前会话先运行 `Set-CFCredentials -CfAccount <账号代号>`，让函数复用环境变量凭据。`Get-CFZoneNameServersTable` 同样支持 `-Account` 与 `-CfConfig`。两者都没有时，函数会查询配置文件中的全部账号，并在开始处提示耗时；账号较多时，单账号查询通常快一个数量级。
 
 ### 4.4 在注册商侧修改 NS
 

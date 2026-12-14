@@ -396,64 +396,253 @@ function Add-CFZoneCheckActivation
 }
 function Get-CFZoneInfoFromTable
 {
-    <# 
+    <#
     .SYNOPSIS
-    查询cloudflare中的域名信息
-    从表格(或 -Domains 传入的域名)获取域名列表,调用 cloudflare_dns_tool.py --list-zones 获取信息,
-    返回对象含 Zone / status / ID / 'Name Servers' 字段(兼容旧的 flarectl 输出形状)。
+    查询 Cloudflare 账号中的域名信息。
+
+    .DESCRIPTION
+    从表格或 -Domains 读取待查询域名，调用 cloudflare_dns_tool.py --list-zones 并发读取凭据可访问账号的 zone，
+    返回对象含 Zone / status / ID / 'Name Servers' 字段（兼容旧的 flarectl 输出形状）。
+    运行期间在终端输出目标数量、认证来源、并发设置、各账号读取进度与结束汇总；结果对象只写入成功流，可直接管道处理。
+    未出现在查询结果中的目标域名会以警告列出，便于区分“域名不在账号中”与“账号读取失败或域名拼写错误”。
+
+    .PARAMETER Table
+    域名表路径，默认桌面 table.conf。每行取第一列作为域名，空行与 # 开头的注释行会被忽略；传入非路径文本时按多行表格解析。
+
+    .PARAMETER Domains
+    直接指定待查询域名列表，给出时忽略 -Table。
+
+    .PARAMETER Json
+    以 JSON 字符串返回结果；没有匹配时返回 []。
+
+    .PARAMETER Account
+    指定配置文件中的一个 CF 账号代号（兼容 -CfAccount），给出时只查询该账号。优先级高于环境变量凭据；不指定时优先使用 Set-CFCredentials 写入的环境变量凭据（单账号），两者都没有才查询配置文件中的全部账号。
+
+    .PARAMETER CfConfig
+    与 -Account 配合使用的 CF 配置文件路径（JSON、CSV 或 Excel）。省略时优先使用已存在的 $cf_config，否则沿用 Python 工具的默认配置文件。
+
+    .PARAMETER ThrottleLimit
+    单账号内 zone 并发数，范围 0 到 20；0（默认）表示沿用 Python 工具的 --speed eco 档位。别名 Threads。
+
+    .PARAMETER AccountWorkers
+    账号级并发数，范围 0 到 20；0（默认）表示沿用 Python 工具的 --speed eco 档位。
+
+    .PARAMETER Script
+    cloudflare_dns_tool.py 路径。默认取 $pys/cf_api/cloudflare_dns_tool.py；$pys 未设置时回退仓库相对路径。
+
+    .EXAMPLE
+    Get-CFZoneInfoFromTable -Table /path/to/domains.conf | Format-Table Zone, status, ID, 'Name Servers'
+
+    .EXAMPLE
+    Get-CFZoneInfoFromTable -Account cf10 -Table /path/to/domains.conf
+
+    .EXAMPLE
+    Set-CFCredentials -CfAccount cf10
+    Get-CFZoneInfoFromTable -Domains example.com, example.org
+
+    .EXAMPLE
+    Get-CFZoneInfoFromTable -Table /path/to/domains.conf -ThrottleLimit 4 -AccountWorkers 2 -Json
     #>
     [CmdletBinding()]
     param(
         [alias('Domain')]$Table = "$home/desktop/table.conf",
         [string[]]$Domains,
         [switch]$Json,
-        [alias('Threads')]$ThrottleLimit = 5,
+        [alias('CfAccount')][string]$Account,
+        [string]$CfConfig = '',
+        [alias('Threads')]
+        [ValidateRange(0, 20)]
+        [int]$ThrottleLimit = 0,
+        [ValidateRange(0, 20)]
+        [int]$AccountWorkers = 0,
         $script = "$pys/cf_api/cloudflare_dns_tool.py"
     )
-    $targets = @()
+
+    # 解析目标域名：支持文件路径、多行文本与 -Domains 列表，统一转为小写根域名并去重。
+    $sourceLabel = ''
+    $rawLines = @()
     if ($Domains)
     {
-        $targets = @($Domains)
+        $rawLines = @($Domains)
+        $sourceLabel = '-Domains 参数'
+    }
+    elseif (Test-Path -LiteralPath $Table)
+    {
+        $Table = (Resolve-Path -LiteralPath $Table).Path
+        $rawLines = @(Get-Content -LiteralPath $Table -Encoding UTF8)
+        $sourceLabel = "表格 $Table"
     }
     else
     {
-        $targets = @(Get-DomainUserDictFromTable -Table $Table | ForEach-Object { $_.domain })
+        if ("$Table" -match '[\\/]' -or "$Table" -match '\.(conf|csv|txt)$')
+        {
+            throw "域名表不存在: $Table；请检查路径，或用 -Domains 直接传入域名。"
+        }
+        $rawLines = @("$Table" -split "`r?`n")
+        $sourceLabel = '多行表格文本'
+    }
+
+    $targetNames = [System.Collections.Generic.List[string]]::new()
+    $targetSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($raw in $rawLines)
+    {
+        foreach ($line in ("$raw" -split "`r?`n"))
+        {
+            $text = "$line".Trim()
+            if (!$text -or $text.StartsWith('#')) { continue }
+            $token = ($text -split '[\s,;]+' | Where-Object { $_ } | Select-Object -First 1)
+            if (!$token) { continue }
+            if ($token -match '^[a-z][a-z0-9+.-]*://')
+            {
+                try { $token = ([Uri]$token).Host } catch { continue }
+            }
+            else
+            {
+                $token = ($token -split '/')[0]
+            }
+            $token = $token.Trim().TrimEnd('.').ToLowerInvariant()
+            if ($token.StartsWith('www.')) { $token = $token.Substring(4) }
+            if ($token.StartsWith('*.')) { $token = $token.Substring(2) }
+            if ($token -notmatch '\.')
+            {
+                Write-Warning "忽略无法识别的域名行: $text"
+                continue
+            }
+            if ($targetSet.Add($token)) { $targetNames.Add($token) }
+        }
+    }
+    if ($targetNames.Count -eq 0)
+    {
+        throw "未从 $sourceLabel 解析到任何域名；请检查文件内容或用 -Domains 直接传入域名。"
+    }
+
+    if (!(Get-Command python -ErrorAction SilentlyContinue))
+    {
+        throw "找不到 python 命令；请先安装 Python 并确保 PATH 可用。"
+    }
+    if ([string]::IsNullOrWhiteSpace($script) -or !(Test-Path -LiteralPath $script))
+    {
+        $candidate = Join-Path $PSScriptRoot "../../wp/woocommerce/woo_df/pys/cf_api/cloudflare_dns_tool.py"
+        if (Test-Path -LiteralPath $candidate)
+        {
+            $script = (Resolve-Path -LiteralPath $candidate).Path
+        }
+        else
+        {
+            throw "找不到 cloudflare_dns_tool.py: $script；请加载 PwshVar 设置 `$pys，或用 -Script 指定。"
+        }
     }
 
     $authArgs = @()
-    if ($env:CF_API_TOKEN) { $authArgs = @('-t', $env:CF_API_TOKEN) }
-    elseif ($env:CF_API_EMAIL -and $env:CF_API_KEY) { $authArgs = @('-e', $env:CF_API_EMAIL, '-k', $env:CF_API_KEY) }
+    $scopeLabel = ''
+    if ($Account)
+    {
+        if (!$CfConfig -and $cf_config -and (Test-Path -LiteralPath "$cf_config"))
+        {
+            $CfConfig = "$cf_config"
+        }
+        if ($CfConfig -and !(Test-Path -LiteralPath $CfConfig))
+        {
+            throw "CF 配置文件不存在: $CfConfig；请检查 -CfConfig，或省略该参数以使用 Python 工具的默认配置。"
+        }
+        if ($CfConfig) { $authArgs += @('--config', $CfConfig) }
+        $authArgs += @('--select-account', $Account)
+        $scopeLabel = if ($CfConfig) { "单账号 $Account（配置 $CfConfig）" } else { "单账号 $Account（Python 默认配置）" }
+    }
+    elseif ($env:CF_API_TOKEN)
+    {
+        $authArgs = @('-t', $env:CF_API_TOKEN)
+        $scopeLabel = '单账号（环境变量 CF_API_TOKEN）'
+    }
+    elseif ($env:CF_API_EMAIL -and $env:CF_API_KEY)
+    {
+        $authArgs = @('-e', $env:CF_API_EMAIL, '-k', $env:CF_API_KEY)
+        $scopeLabel = '单账号（环境变量 CF_API_EMAIL/CF_API_KEY）'
+    }
+    else
+    {
+        $scopeLabel = '全部账号（Python 默认配置）'
+        if ($env:CF_API_EMAIL -or $env:CF_API_KEY)
+        {
+            Write-Warning "Cloudflare 环境变量凭据不完整（需要 CF_API_EMAIL 与 CF_API_KEY 同时存在）；本次将查询配置文件中的全部账号。"
+        }
+        Write-Host "[CF] 未指定 -Account 且无完整环境变量凭据：本次查询配置中的全部账号；账号多时较慢，可用 -Account <账号名> 或 Set-CFCredentials 限定单账号。"
+    }
+
+    $zoneWorkerLabel = if ($ThrottleLimit -gt 0) { "$ThrottleLimit（-ThrottleLimit）" } else { '默认档位' }
+    $accountWorkerLabel = if ($AccountWorkers -gt 0) { "$AccountWorkers（-AccountWorkers）" } else { '默认档位' }
+
+    $pythonArgs = @('-u', '-X', 'utf8', $script, '--list-zones', '--zone-status', 'all')
+    if ($authArgs.Count -gt 0) { $pythonArgs += $authArgs }
+    if ($ThrottleLimit -gt 0) { $pythonArgs += @('--workers', "$ThrottleLimit") }
+    if ($AccountWorkers -gt 0) { $pythonArgs += @('--account-workers', "$AccountWorkers") }
+
+    $startedAt = Get-Date
+    Write-Host ("[CF] {0:HH:mm:ss} 开始查询 zone：目标 {1} 个；来源 {2}；范围 {3}。" -f $startedAt, $targetNames.Count, $sourceLabel, $scopeLabel)
+    Write-Host ("[CF] zone 并发={0}；账号并发={1}。" -f $zoneWorkerLabel, $accountWorkerLabel)
 
     $tmp = [IO.Path]::GetTempFileName()
+    $pythonArgs += @('--zones-output', $tmp)
+    $previousPythonUtf8 = $env:PYTHONUTF8
+    try { $previousOutputEncoding = [Console]::OutputEncoding } catch { $previousOutputEncoding = $null }
     try
     {
-        python $script --list-zones --zone-status all --zones-output $tmp @authArgs | Out-Null
-        $rows = @(Import-Csv -Path $tmp)
+        $env:PYTHONUTF8 = '1'
+        try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { Write-Debug "设置控制台输出编码失败: $($_.Exception.Message)" }
+        & python @pythonArgs | ForEach-Object { Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $_) }
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0)
+        {
+            throw "cloudflare_dns_tool.py --list-zones 退出码为 $exitCode，未能完整读取账号与 zone；请查看上方输出，修正后重试。"
+        }
+        if (!(Test-Path -LiteralPath $tmp))
+        {
+            throw "cloudflare_dns_tool.py 未生成 zone 结果文件: $tmp；请查看上方输出。"
+        }
+        $rows = @(Import-Csv -LiteralPath $tmp -Encoding UTF8)
     }
     finally
     {
+        if ($null -eq $previousPythonUtf8)
+        {
+            Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue
+        }
+        else
+        {
+            $env:PYTHONUTF8 = $previousPythonUtf8
+        }
+        if ($previousOutputEncoding) { try { [Console]::OutputEncoding = $previousOutputEncoding } catch { Write-Debug "恢复控制台输出编码失败: $($_.Exception.Message)" } }
         Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
     }
 
-    $targetSet = @{}
-    foreach ($d in $targets) { $targetSet["$d".Trim().ToLower()] = $true }
-
-    $res = @()
-    foreach ($row in $rows)
+    $matchedKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $res = @(foreach ($row in $rows)
     {
-        if (!$targetSet.ContainsKey("$($row.name)".Trim().ToLower())) { continue }
-        $res += [pscustomobject]@{
+        $rowName = "$($row.name)".Trim()
+        if (!$targetSet.Contains($rowName)) { continue }
+        [void]$matchedKeys.Add($rowName)
+        [pscustomobject]@{
             Zone           = $row.name
             status         = $row.status
             ID             = $row.zone_id
             'Name Servers' = ($row.nameservers -replace ';', ',')
         }
+    })
+
+    $missing = @($targetNames | Where-Object { !$matchedKeys.Contains($_) })
+    $elapsedSeconds = ((Get-Date) - $startedAt).TotalSeconds
+    Write-Host ("[CF] {0:HH:mm:ss} 查询完成：目标 {1} 个，匹配 {2} 个，缺失 {3} 个，耗时 {4:N1} 秒。" -f (Get-Date), $targetNames.Count, $matchedKeys.Count, $missing.Count, $elapsedSeconds)
+    if ($missing.Count -gt 0)
+    {
+        $preview = ($missing | Select-Object -First 20) -join ', '
+        if ($missing.Count -gt 20) { $preview += " 等共 $($missing.Count) 个" }
+        Write-Warning "以下目标域名未出现在查询结果中：$preview。请核对域名拼写，或确认它们属于当前认证可访问的账号。"
     }
 
     if ($Json)
     {
-        if ($res.Count -eq 0) { return '[]' }
-        return ($res | ConvertTo-Json)
+        if (@($res).Count -eq 0) { return '[]' }
+        return (@($res) | ConvertTo-Json)
     }
     return $res
 }
@@ -463,15 +652,27 @@ function Get-CFZoneNameServersTable
     .SYNOPSIS
     读取域名信息并提取 name servers,保存到 3 列(domain,nameserver1,nameserver2)的 csv 文件中
     该格式可与配套的 spaceship_api 脚本配合使用,实现精准的域名服务器更改
+
+    .PARAMETER Threads
+    单账号内 zone 并发数，范围 0 到 20；0（默认）表示沿用 cloudflare_dns_tool.py 的 --speed eco 档位。
+
+    .PARAMETER Account
+    指定配置文件中的 CF 账号代号，只查询该账号；省略时沿用环境变量凭据，或查询配置文件中的全部账号。
+
+    .PARAMETER CfConfig
+    与 -Account 配合使用的 CF 配置文件路径；省略时沿用 Get-CFZoneInfoFromTable 的默认解析。
     #>
     [CmdletBinding()]
     param (
         $FromTable = "$Desktop\table.conf",
         $ToTable = "$Desktop\domains_nameservers.csv",
-        $Threads = 5
+        # 0 表示沿用 cloudflare_dns_tool.py 的 --speed eco 档位并发。
+        $Threads = 0,
+        [string]$Account = '',
+        [string]$CfConfig = ''
     )
     Write-Debug "CF account:[$env:CF_API_EMAIL]"
-    $j = @(Get-CFZoneInfoFromTable -Table $FromTable -Threads $Threads)
+    $j = @(Get-CFZoneInfoFromTable -Table $FromTable -Threads $Threads -Account $Account -CfConfig $CfConfig)
     $core = foreach ($zoneInfo in $j)
     {
         $nameservers = "$($zoneInfo.'Name Servers')" -split ','
