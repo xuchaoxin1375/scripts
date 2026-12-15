@@ -73,7 +73,7 @@ function Set-CFCredentials
         curl.exe "https://api.cloudflare.com/client/v4/user/tokens/verify" -H "Authorization: Bearer $ApiToken" 
     
     }
-    if ($ApiKey -and $ApiEmail)
+    elseif ($ApiKey -and $ApiEmail)
     {
         # 切换为 key/email 认证时清理可能残留的 token,避免认证参数取值歧义
         Remove-Item Env:CF_API_TOKEN -ErrorAction SilentlyContinue
@@ -93,7 +93,7 @@ function Set-CFCredentials
 
         # 测试配置信息是否能成功获取信息(统一走 curl,不再依赖 flarectl)
         Write-Host "Testing curl command..."
-        $userInfo = curl https://api.cloudflare.com/client/v4/user -H "X-Auth-Email: $CLOUDFLARE_EMAIL" -H "X-Auth-Key: $CLOUDFLARE_API_KEY"
+        $userInfo = curl.exe https://api.cloudflare.com/client/v4/user -H "X-Auth-Email: $CLOUDFLARE_EMAIL" -H "X-Auth-Key: $CLOUDFLARE_API_KEY"
         $userID = ($userInfo | ConvertFrom-Json).result.id
 
         
