@@ -1,0 +1,83 @@
+"""结果 CSV 与控制台汇总。"""
+
+from __future__ import annotations
+
+import time
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from .errors import StageError
+from .logging_utils import StageLogger
+from .models import ZoneState
+from .tables import write_result_csv
+
+
+def write_report(
+    *,
+    states: Sequence[ZoneState],
+    result_csv: Path | None,
+    logger: StageLogger,
+) -> Path | None:
+    if result_csv is None:
+        logger.warning("未启用结果 CSV（--no-result-csv）")
+        return None
+    try:
+        output = write_result_csv(result_csv, states)
+    except OSError as exc:
+        raise StageError(f"写入结果 CSV 失败：{result_csv}（{exc}）") from exc
+    logger.info("结果 CSV：%s（%d 行）", output, len(states))
+    return output
+
+
+def print_summary(
+    *,
+    states: Sequence[ZoneState],
+    stage_errors: Mapping[str, str],
+    activation_timeout: bool,
+    ns_table: Path | None,
+    result_csv: Path | None,
+    logger: StageLogger,
+    elapsed: float,
+) -> None:
+    zone_actions = Counter(state.zone_action for state in states)
+    ns_actions = Counter(state.ns_action for state in states)
+    bt_actions = Counter(state.bt_status for state in states)
+    active = sum(1 for state in states if state.activation == "active")
+    pending = sum(
+        1 for state in states if state.zone_id and state.activation != "active"
+    )
+    failed = [state for state in states if state.errors]
+
+    logger.info("========== 部署汇总 ==========")
+    logger.info(
+        "域名=%d；zone=%s；NS=%s；宝塔=%s；激活 active=%d pending=%d",
+        len(states),
+        dict(zone_actions),
+        dict(ns_actions),
+        dict(bt_actions),
+        active,
+        pending,
+    )
+    if ns_table is not None:
+        logger.info("NS 表：%s", ns_table)
+    if result_csv is not None:
+        logger.info("结果 CSV：%s", result_csv)
+    logger.info("总耗时：%.1f 秒", elapsed)
+    if stage_errors:
+        logger.error("阶段失败：%s", "；".join(f"{k}={v}" for k, v in stage_errors.items()))
+    if failed:
+        logger.error("失败域名：%d 个", len(failed))
+        for state in failed[:10]:
+            logger.error("  %s：%s", state.domain, state.error_text())
+        if len(failed) > 10:
+            logger.error("  ... 其余 %d 个见结果 CSV", len(failed) - 10)
+    if activation_timeout:
+        logger.warning(
+            "存在未激活域名，已达到等待上限；可稍后重跑，或仅用 --no-wait 查看当前状态。"
+        )
+    logger.info("================================")
+
+
+def timestamp() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())

@@ -3,11 +3,13 @@
 import time
 import hashlib
 import json
+import logging
 import requests
 import urllib3
 import os
 
 urllib3.disable_warnings()
+LOGGER = logging.getLogger(__name__)
 TIME_OUT = 30
 DEFAULT_RETRIES = 3
 DEFAULT_BACKOFF = 1
@@ -107,22 +109,22 @@ class BTApi:
         如果失败则抛出异常停止后续操作!
         """
         info = self.get_systeminfo()
-        # type(res)
-        print(info)
+        LOGGER.debug("宝塔系统信息: %s", info)
 
         # 如果获取成功,可能没有'status'字段,如果失败,则有status:False
         version = info.get("version")
         if version:
-            print(f"获取服务器信息成功,配置正确,宝塔版本:{version}")
+            LOGGER.info("宝塔连接成功，版本: %s", version)
         else:
 
             # status = res.get("status")
             # if getattr(res, "status") and status is False:
-            print(
-                "获取服务器信息失败,请检查错误,或者ip配置(白名单是否配置了当前ip或者是否使用了多余的代理导致白名单ip失效)"
+            LOGGER.warning(
+                "获取服务器信息失败，请检查错误、IP 白名单或代理设置；"
+                "HTTP_PROXY=%s HTTPS_PROXY=%s",
+                os.environ.get("HTTP_PROXY"),
+                os.environ.get("HTTPS_PROXY"),
             )
-            print(f"HTTP_PROXY:{os.environ.get('HTTP_PROXY')}")
-            print(f"HTTPS_PROXY:{os.environ.get('HTTPS_PROXY')}")
             raise ConnectionError("获取服务器信息失败,请检查错误")
 
     def get_logs(self):
@@ -353,11 +355,12 @@ class BTApi:
         requests_data["codeing"] = codeing
         requests_data["datauser"] = datauser
         requests_data["datapassword"] = datapassword
-        # print(f"数据库开关:{sql}")
+        # 数据库开关:{sql}
         result = self.__http_post(url, requests_data, timeout=time_out)
-        print(json.loads(result))
+        result_data = json.loads(result)
+        LOGGER.debug("宝塔添加站点响应: %s", result_data)
 
-        return json.loads(result)
+        return result_data
 
     def del_site(self, site_id, webname, path, database, ftp):
         """

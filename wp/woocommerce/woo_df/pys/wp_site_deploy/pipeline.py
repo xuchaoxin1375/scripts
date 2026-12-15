@@ -1,0 +1,612 @@
+"""部署编排。
+
+阶段顺序（与现有 PowerShell 流程对齐，并修正两处明显问题）：
+
+1. 读取配置/域名表，生成本地 routes.map；
+2. 预检 SSH、宝塔、Spaceship 配置；
+3. 读取 CF 现有 zone（同时验证凭据）；
+4. 后台上传/合并 routes.map；
+5. 并发创建缺失 zone 并补齐 DNS；
+6. 写 domains_nameservers.csv；
+7. 并发执行 Spaceship NS 更新、CF provision、宝塔建站；
+8. 上传站点表并维护目标机 nginx vhost；
+9. 轮询 CF 激活状态；
+10. 写结果 CSV 与汇总。
+
+PowerShell 版本在激活循环里只对未激活域名重复查询，且 `-WaitTimeBasic`
+实际没有等待；Python 版本按总预算/轮询间隔显式等待，并输出每轮进度。
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from . import config as config_loader
+from . import report, tables
+from .errors import ConfigError, DeployError, PreflightError
+from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
+from .logging_utils import StageLogger
+from .models import DomainRow, ServerInfo, VpsInfo, ZoneState
+from .options import DeployOptions
+from .remote import SshTarget, check_ssh, require_command
+from .stages import activation, bt, cloudflare, nginx, routes, spaceship
+
+
+class Deployment:
+    def __init__(self, options: DeployOptions, logger: Any):
+        self.options = options
+        self.logger = logger
+        self.main = StageLogger(logger, "MAIN")
+        self.stop_event = threading.Event()
+        self.started = time.monotonic()
+        self.rows: list[DomainRow] = []
+        self.states: list[ZoneState] = []
+        self.stage_errors: dict[str, str] = {}
+        self.activation_timeout = False
+        self.server: ServerInfo | None = None
+        self.vps: VpsInfo | None = None
+        self.team_mapping: dict[str, str] = {}
+        self.server_config: dict[str, Any] = {}
+        self.cf_context: cloudflare.CloudflareContext | None = None
+        self.bt_client: Any = None
+        self.ss_client: Any = None
+        self.local_map: Path | None = None
+        self.ns_count = 0
+        self.routes_thread: threading.Thread | None = None
+        self.result_csv: Path | None = None
+        self.reported = False
+
+    # ------------------------------------------------------------------ 入口
+    def run(self) -> int:
+        try:
+            return self._run()
+        except KeyboardInterrupt:
+            self.stop_event.set()
+            self.main.warning("收到 Ctrl+C，已停止；已完成的远端写入保留")
+            self._finish_report()
+            return EXIT_INTERRUPTED
+        except DeployError as exc:
+            self.main.error("%s", exc)
+            self._finish_report()
+            return EXIT_FAILED
+        except Exception as exc:  # noqa: BLE001 - CLI 顶层统一兜底
+            self.main.exception("部署失败：%s", exc)
+            self._finish_report()
+            return EXIT_FAILED
+
+    def _run(self) -> int:
+        self.main.info("Deploy-WpSitesOnline Python 开始")
+        self._load_local()
+        self._prepare_local_map()
+
+        if self.options.local_debug:
+            self._print_plan()
+            return 0
+
+        self._validate_full_run()
+        self._preflight()
+        self._run_cloudflare()
+        if not self.options.skip_cf and self.cf_context is None:
+            self.main.error("Cloudflare 准备阶段失败，中止后续写入阶段")
+            self._finish_report()
+            return 1
+        self._write_ns_table()
+        self._run_parallel_stages()
+        self._join_routes()
+        self._run_nginx()
+        self._run_activation()
+        self._finish_report()
+        return self._exit_code()
+
+    # -------------------------------------------------------------- 本地准备
+    def _load_local(self) -> None:
+        self.server_config = config_loader.load_json(
+            self.options.server_config, label="服务器配置文件"
+        )
+        self.server = config_loader.resolve_server(
+            self.server_config, self.options.server_name
+        )
+        self.vps = config_loader.find_vps_for_ip(
+            self.server_config, self.server.reverse_ip
+        )
+        self.rows, warnings = tables.parse_domain_table(self.options.table)
+        for message in warnings:
+            self.main.warning(message)
+        self.team_mapping = config_loader.load_team_mapping(self.options.team_json)
+        self.main.info(
+            "服务器=%s，部署 IP=%s，反代 IP=%s",
+            self.server.name,
+            self.server.ip,
+            self.server.reverse_ip,
+        )
+        if self.vps is None:
+            self.main.warning(
+                "反代 IP %s 未出现在 vps.vps_set 中；"
+                "请确认 server_config.json 或使用 --reverse-nginx-conf-dir。",
+                self.server.reverse_ip,
+            )
+        else:
+            self.main.info(
+                "反代 VPS=%s，nginx.prefix=%s",
+                self.vps.name,
+                self.vps.nginx_prefix or "(空)",
+            )
+        self.main.info("域名表=%s，目标域名=%d", self.options.table, len(self.rows))
+
+    def _prepare_local_map(self) -> None:
+        routes_config = self._routes_config(skip_upload=True)
+        self.local_map = routes.write_local_map(
+            rows=self.rows,
+            reverse_ip=self._reverse_ip(),
+            config=routes_config,
+            logger=StageLogger(self.logger, "ROUTES"),
+        )
+
+    def _print_plan(self) -> None:
+        self.main.info("========== [LocalDebug] 本地计划 ==========")
+        self.main.info("代理/反代 IP：%s", self._reverse_ip())
+        self.main.info("本地 routes.map：%s", self.local_map)
+        try:
+            remote_map = routes.remote_routes_path(
+                reverse_mode=self.options.reverse_mode,
+                nginx_prefix=(
+                    self.options.reverse_nginx_conf_dir
+                    or (self.vps.nginx_prefix if self.vps else "")
+                ),
+                admin_id=self.options.admin_id,
+            )
+            self.main.info("远端 routes.map：%s", remote_map)
+        except ConfigError as exc:
+            self.main.warning("远端 routes.map 路径未解析：%s", exc)
+        self.main.info(
+            "CF 账号=%s，配置=%s",
+            self.options.cf_account,
+            self.options.cf_config or "(未指定)",
+        )
+        self.main.info(
+            "并发：全局=%d，CF=%d，Spaceship=%d，宝塔=%d，激活=%d",
+            self.options.workers,
+            self.options.cf_workers,
+            self.options.ss_workers,
+            self.options.bt_workers,
+            self.options.activation_workers,
+        )
+        self.main.info(
+            "跳过：routes=%s cf=%s ns=%s provision=%s bt=%s nginx=%s activation=%s",
+            self.options.skip_routes,
+            self.options.skip_cf,
+            self.options.skip_ns,
+            self.options.skip_provision,
+            self.options.skip_bt,
+            self.options.skip_nginx,
+            self.options.skip_activation,
+        )
+        preview = tables.build_routes_map_lines(
+            self.rows,
+            reverse_ip=self._reverse_ip(),
+            scheme=self.options.scheme,
+            reverse_mode=self.options.reverse_mode,
+        )[0][:5]
+        for line in preview:
+            self.main.info("  routes.map: %s", line)
+        self.main.info("==========================================")
+
+    def _validate_full_run(self) -> None:
+        if self.options.skip_cf:
+            if not self.options.skip_ns:
+                self.main.warning("skip-cf 已生效，自动跳过 Spaceship NS 更新")
+                self.options.skip_ns = True
+            if not self.options.skip_provision:
+                self.main.warning("skip-cf 已生效，自动跳过 CF provision")
+                self.options.skip_provision = True
+            if not self.options.skip_activation:
+                self.main.warning("skip-cf 已生效，自动跳过激活等待")
+                self.options.skip_activation = True
+        if not self.options.skip_ns and self.options.spaceship_config is None:
+            raise ConfigError("执行 NS 更新需要 --spaceship-config 或可解析的默认配置。")
+        if not self.options.skip_cf and self.options.cf_config is None:
+            raise ConfigError("执行 Cloudflare 阶段需要 --cf-config 或默认配置文件。")
+        if (
+            self.options.reverse_mode == "tenants"
+            and not self.options.admin_id
+            and not self.options.skip_routes
+        ):
+            raise ConfigError(
+                "reverse_mode=tenants 需要管理员 ID；请设置 SERVER_ADMIN_ID "
+                "或用 --admin-id 指定。"
+            )
+        if not self.options.skip_routes:
+            prefix = (
+                self.options.reverse_nginx_conf_dir
+                or (self.vps.nginx_prefix if self.vps else "")
+            )
+            if not prefix:
+                raise ConfigError(
+                    "未找到反代服务器的 nginx.prefix；请检查 server_config.json 的 "
+                    "vps.vps_set，或用 --reverse-nginx-conf-dir 指定。"
+                )
+        self._validate_ip_and_record_type()
+        if (
+            self.options.skip_routes
+            and self.options.skip_cf
+            and self.options.skip_bt
+            and self.options.skip_nginx
+            and self.options.skip_activation
+        ):
+            raise ConfigError("所有阶段都被跳过，没有可执行的工作。")
+
+    def _validate_ip_and_record_type(self) -> None:
+        reverse = self._reverse_ip()
+        try:
+            address = ipaddress.ip_address(reverse)
+        except ValueError as exc:
+            raise ConfigError(
+                f"反代 IP 不是合法 IP：{reverse}；请检查 server_config.json 的 ip_reverse。"
+            ) from exc
+        requested = self.options.record_type.upper()
+        if requested == "A" and address.version == 6:
+            raise ConfigError("--record-type A 不能用于 IPv6 反代 IP。")
+        if requested == "AAAA" and address.version == 4:
+            raise ConfigError("--record-type AAAA 不能用于 IPv4 反代 IP。")
+
+    def _preflight(self) -> None:
+        need_routes = not self.options.skip_routes
+        need_nginx = not self.options.skip_nginx
+        if need_routes or need_nginx:
+            require_command("ssh")
+            require_command("scp")
+        if self.options.no_preflight:
+            self.main.warning("已按 --no-preflight 跳过 SSH 连通性预检")
+        else:
+            if need_nginx and self.server is not None:
+                target = self._ssh_target(self.server)
+                self.main.info("SSH 预检：%s", target.label)
+                check_ssh(target, StageLogger(self.logger, "PREFLIGHT"))
+            if need_routes:
+                reverse_target = self._routes_ssh_target()
+                self.main.info("SSH 预检（反代）：%s", reverse_target.label)
+                check_ssh(reverse_target, StageLogger(self.logger, "PREFLIGHT"))
+
+        # 宝塔和 Spaceship 客户端只做只读连接/配置检查，尽量在写入前暴露配置问题。
+        if not self.options.skip_bt and self.server is not None:
+            bt_config = bt.BtConfig(
+                server=self.server,
+                sites_home=self.options.sites_home,
+                workers=self.options.bt_workers,
+                team_mapping=self.team_mapping,
+            )
+            try:
+                self.bt_client = bt.make_client(bt_config)
+            except Exception as exc:
+                raise PreflightError(
+                    f"宝塔预检失败（{self.server.name}）：{exc}"
+                ) from exc
+        if not self.options.skip_ns and self.options.spaceship_config is not None:
+            ss_config = spaceship.SpaceshipConfig(
+                config_path=self.options.spaceship_config,
+                account=self.options.metadata.get("ss_account", ""),
+                workers=self.options.ss_workers,
+            )
+            try:
+                self.ss_client = spaceship.load_client(ss_config)
+            except Exception as exc:
+                raise PreflightError(f"Spaceship 预检失败：{exc}") from exc
+
+    # --------------------------------------------------------------- CF 阶段
+    def _run_cloudflare(self) -> None:
+        if self.options.skip_cf:
+            self.main.warning("已按 --skip-cf 跳过 Cloudflare 阶段")
+            self.states = [
+                ZoneState(domain=row.domain, user=row.user) for row in self.rows
+            ]
+            return
+
+        assert self.options.cf_config is not None
+        cf_config = cloudflare.CloudflareConfig(
+            config_path=self.options.cf_config,
+            account_selector=self.options.cf_account,
+            workers=self.options.cf_workers,
+            rate_interval=self.options.cf_rate_interval,
+            record_type=self.options.record_type,
+            proxied=self.options.proxied,
+            ttl=self.options.ttl,
+            verbose=self.options.verbose,
+        )
+        cf_logger = StageLogger(self.logger, "CF")
+        try:
+            self.cf_context = cloudflare.prepare(
+                self.rows, cf_config, self.stop_event, cf_logger
+            )
+        except Exception as exc:  # noqa: BLE001 - 凭据/网络失败直接中止后续写入
+            self._record_stage_error("CF", exc)
+            self.states = [
+                ZoneState(domain=row.domain, user=row.user) for row in self.rows
+            ]
+            return
+
+        self.states = self.cf_context.states
+        # 认证通过后再开始 routes 上传，避免凭据错误时先改反代配置。
+        self._start_routes_thread()
+        try:
+            cloudflare.apply(
+                self.cf_context,
+                reverse_ip=self._reverse_ip(),
+                config=cf_config,
+                logger=cf_logger,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._record_stage_error("CF", exc)
+            cf_logger.error("zone/DNS 阶段失败：%s", exc)
+
+    def _start_routes_thread(self) -> None:
+        if self.options.skip_routes:
+            self.main.warning("已按 --skip-routes 跳过 routes.map 远端更新")
+            return
+        routes_config = self._routes_config(skip_upload=False)
+
+        def _worker() -> None:
+            try:
+                assert self.local_map is not None
+                routes.push_map(
+                    map_path=self.local_map,
+                    reverse_ip=self._reverse_ip(),
+                    vps=self.vps,
+                    config=routes_config,
+                    logger=StageLogger(self.logger, "ROUTES"),
+                )
+            except Exception as exc:  # noqa: BLE001 - 路由更新失败不阻断后续阶段
+                self._record_stage_error("ROUTES", exc)
+                self.logger.error("[ROUTES] 更新失败：%s", exc)
+
+        self.routes_thread = threading.Thread(
+            target=_worker,
+            name="routes-map",
+            daemon=True,
+        )
+        self.routes_thread.start()
+        self.main.info("routes.map 上传/合并已在后台启动")
+
+    def _join_routes(self) -> None:
+        if self.routes_thread is not None:
+            self.routes_thread.join()
+            self.main.info("routes.map 后台任务已结束")
+
+    def _write_ns_table(self) -> None:
+        if self.options.skip_cf:
+            self.main.warning("已跳过 Cloudflare 阶段，保留现有 NS 表不覆盖")
+            return
+        try:
+            count, missing = tables.write_nameservers_csv(
+                self.options.ns_table, self.states
+            )
+            self.ns_count = count
+            self.main.info("NS 表已写入：%s（%d 行）", self.options.ns_table, count)
+            if missing:
+                self.main.warning(
+                    "%d 个域名缺少完整 NS，未写入 NS 表：%s",
+                    len(missing),
+                    "、".join(missing[:10]),
+                )
+        except OSError as exc:
+            self._record_stage_error("NS_TABLE", exc)
+            self.main.error("写 NS 表失败：%s", exc)
+
+    # ----------------------------------------------------------- 并发执行阶段
+    def _run_parallel_stages(self) -> None:
+        tasks: dict[str, Future[Any]] = {}
+        stage_logger = StageLogger(self.logger, "STAGES")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            if not self.options.skip_ns and self.cf_context is not None:
+                assert self.options.spaceship_config is not None
+                ss_config = spaceship.SpaceshipConfig(
+                    config_path=self.options.spaceship_config,
+                    account=self.options.metadata.get("ss_account", ""),
+                    workers=self.options.ss_workers,
+                )
+                if self.ss_client is None:
+                    try:
+                        self.ss_client = spaceship.load_client(ss_config)
+                    except Exception as exc:  # noqa: BLE001
+                        self._record_stage_error("NS", exc)
+                if self.ss_client is not None:
+                    tasks["NS"] = pool.submit(
+                        spaceship.update_nameservers,
+                        client=self.ss_client,
+                        states=self.states,
+                        config=ss_config,
+                        logger=StageLogger(self.logger, "NS"),
+                    )
+            elif not self.options.skip_ns:
+                self.main.warning("没有 CF zone 上下文，跳过 NS 更新")
+
+            if (
+                not self.options.skip_provision
+                and self.cf_context is not None
+                and self.options.cf_config is not None
+            ):
+                cf_config = cloudflare.CloudflareConfig(
+                    config_path=self.options.cf_config,
+                    account_selector=self.options.cf_account,
+                    workers=self.options.cf_workers,
+                    rate_interval=self.options.cf_rate_interval,
+                    record_type=self.options.record_type,
+                    proxied=self.options.proxied,
+                    ttl=self.options.ttl,
+                    verbose=self.options.verbose,
+                )
+                tasks["PROVISION"] = pool.submit(
+                    cloudflare.provision_with_updater,
+                    updater=self.cf_context.updater,
+                    states=self.states,
+                    config=cf_config,
+                    reverse_ip=self._reverse_ip(),
+                    logger=StageLogger(self.logger, "PROVISION"),
+                )
+
+            if not self.options.skip_bt and self.server is not None:
+                bt_config = bt.BtConfig(
+                    server=self.server,
+                    sites_home=self.options.sites_home,
+                    workers=self.options.bt_workers,
+                    team_mapping=self.team_mapping,
+                )
+                if self.bt_client is None:
+                    try:
+                        self.bt_client = bt.make_client(bt_config)
+                    except Exception as exc:  # noqa: BLE001
+                        self._record_stage_error("BT", exc)
+                if self.bt_client is not None:
+                    tasks["BT"] = pool.submit(
+                        bt.create_sites,
+                        client=self.bt_client,
+                        states=self.states,
+                        config=bt_config,
+                        logger=StageLogger(self.logger, "BT"),
+                    )
+
+            if not tasks:
+                stage_logger.warning("没有可执行的并行阶段")
+                return
+
+            stage_logger.info("并行阶段开始：%s", "、".join(tasks.keys()))
+            for name, future in tasks.items():
+                try:
+                    future.result()
+                except KeyboardInterrupt:
+                    self.stop_event.set()
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 单阶段失败不阻断其他阶段
+                    self._record_stage_error(name, exc)
+                    stage_logger.error("%s 阶段失败：%s", name, exc)
+            stage_logger.info("并行阶段结束")
+
+    # --------------------------------------------------------------- 后续阶段
+    def _run_nginx(self) -> None:
+        if self.options.skip_nginx:
+            self.main.warning("已按 --skip-nginx 跳过 nginx vhost 维护")
+            return
+        if self.server is None:
+            return
+        nginx_config = nginx.NginxConfig(
+            server=self.server,
+            remote_site_table=self.options.remote_site_table,
+            force=self.options.force_nginx,
+        )
+        try:
+            nginx.update_nginx_vhosts(
+                local_table=self.options.table,
+                config=nginx_config,
+                logger=StageLogger(self.logger, "NGINX"),
+            )
+        except KeyboardInterrupt:
+            self.stop_event.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 - 继续等待激活，最后统一报错
+            self._record_stage_error("NGINX", exc)
+            self.logger.error("[NGINX] 失败：%s", exc)
+
+    def _run_activation(self) -> None:
+        if self.options.skip_activation or self.options.no_wait:
+            self.main.warning("已跳过激活等待")
+            return
+        if self.cf_context is None:
+            self.main.warning("没有 CF 上下文，跳过激活等待")
+            return
+        activation_config = activation.ActivationConfig(
+            retry_gap=self.options.retry_gap,
+            max_retries=self.options.max_retries,
+            wait_basic=self.options.wait_basic,
+            trigger_check=self.options.trigger_check,
+            workers=self.options.activation_workers,
+        )
+        try:
+            ok = activation.wait_for_activation(
+                updater=self.cf_context.updater,
+                states=self.states,
+                config=activation_config,
+                logger=StageLogger(self.logger, "ACTIVATE"),
+                stop_event=self.stop_event,
+            )
+            self.activation_timeout = not ok
+        except KeyboardInterrupt:
+            self.stop_event.set()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._record_stage_error("ACTIVATE", exc)
+            self.logger.error("[ACTIVATE] 等待失败：%s", exc)
+            self.activation_timeout = True
+
+    # ------------------------------------------------------------------ 汇总
+    def _finish_report(self) -> None:
+        if self.reported:
+            return
+        self.reported = True
+        if self.options.result_csv is not None:
+            try:
+                self.result_csv = report.write_report(
+                    states=self.states,
+                    result_csv=self.options.result_csv,
+                    logger=StageLogger(self.logger, "REPORT"),
+                )
+            except DeployError as exc:
+                self._record_stage_error("REPORT", exc)
+        report.print_summary(
+            states=self.states,
+            stage_errors=self.stage_errors,
+            activation_timeout=self.activation_timeout,
+            ns_table=(
+                self.options.ns_table
+                if self.options.skip_cf is False and self.cf_context is not None
+                else None
+            ),
+            result_csv=self.result_csv,
+            logger=StageLogger(self.logger, "SUMMARY"),
+            elapsed=time.monotonic() - self.started,
+        )
+
+    def _exit_code(self) -> int:
+        has_errors = any(state.errors for state in self.states) or bool(
+            self.stage_errors
+        )
+        if has_errors:
+            return EXIT_FAILED
+        if self.activation_timeout:
+            return EXIT_ACTIVATION_TIMEOUT
+        return 0
+
+    # -------------------------------------------------------------- 小工具
+    def _record_stage_error(self, stage: str, exc: BaseException) -> None:
+        message = str(exc).strip() or exc.__class__.__name__
+        existing = self.stage_errors.get(stage, "")
+        self.stage_errors[stage] = (
+            f"{existing}；{message}" if existing and message not in existing else message
+        )
+        self.logger.error("[%s] %s", stage, message)
+
+    def _reverse_ip(self) -> str:
+        if self.server is None:
+            raise PreflightError("服务器尚未解析")
+        return self.server.reverse_ip
+
+    def _routes_config(self, *, skip_upload: bool) -> routes.RoutesConfig:
+        return routes.RoutesConfig(
+            map_path=self.options.routes_map,
+            scheme=self.options.scheme,
+            reverse_mode=self.options.reverse_mode,
+            admin_id=self.options.admin_id,
+            reverse_nginx_conf_dir=self.options.reverse_nginx_conf_dir,
+            skip_upload=skip_upload,
+        )
+
+    def _ssh_target(self, server: ServerInfo) -> SshTarget:
+        return SshTarget(host=server.ip, user=server.ssh_user, port=server.ssh_port)
+
+    def _routes_ssh_target(self) -> SshTarget:
+        user = self.vps.ssh_user if self.vps else "root"
+        port = self.vps.ssh_port if self.vps else 22
+        return SshTarget(host=self._reverse_ip(), user=user, port=port)

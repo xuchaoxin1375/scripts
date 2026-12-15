@@ -24,24 +24,25 @@
 
 - 域名供应商中的域名dns修改(以spaceship为例,此环节可以通过脚本调用api实现配置),就是利用前面cf中查询到的`nameservers`组合,然后稍等几分钟(少数情况会更久),cloudflare就可以验证你对域名的所有权,从而激活cf代理保护,隐藏服务器的真实ip
 
-部署经过累次迭代,上述的流程简化为一条powershell命令
+部署经过累次迭代,上述的流程已经收敛为一条命令。当前推荐使用 Python 主实现,它不依赖 PowerShell,并支持并发、阶段跳过、日志文件与结果 CSV:
 
-> ```powershell
-> Deploy-WpSitesOnline
-> 
-> ```
-
-但是为了支持多服务器多cloudflare账号,且为了准确添加站点到指定服务器上,现在需要用户指定服务器和cloudflare账户
-
-为了支持多服务器之间的灵活选择和切换,请在相关的配置文件(cf_config.json和server_config.json)中填写必要的信息(账号名,密钥,api key等)
-
-例如
-
-```powershell
-Deploy-WpSitesOnline -HostName server2 -CfAccount account2 
+```bash
+python C:/repos/scripts/wp/woocommerce/woo_df/pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf
 ```
 
-此命令依赖于如下配置
+PowerShell 的 `Deploy-WpSitesOnline` 仍保留为薄包装,参数名不变,实际调用同一个 Python 入口:
+
+```powershell
+Deploy-WpSitesOnline -HostName server2 -CfAccount account2
+```
+
+完整参数、默认值、退出码与阶段说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
+
+为了支持多服务器多 Cloudflare 账号,且为了准确添加站点到指定服务器上,需要用户指定服务器和 Cloudflare 账户。
+
+为了支持多服务器之间的灵活选择和切换,请在相关的配置文件(cf_config 和 server_config)中填写必要的信息(账号名,密钥,api key等)。
+
+此命令依赖于如下配置。
 
 ### 代码下载或克隆
 

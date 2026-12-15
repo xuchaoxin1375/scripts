@@ -6,398 +6,255 @@ WpOnline 模块:WordPress 线上运维(建站上线/插件/订单/远程更新)�
 
 function Deploy-WpSitesOnline
 {
-    <# 
+    <#
     .SYNOPSIS
-    部署空网站到宝塔面板服务器线上环境
+    部署空网站到宝塔面板服务器线上环境（Python 主实现的 PowerShell 包装）。
     .DESCRIPTION
-    核心步骤是调用python脚本来执行部署
+    实际部署逻辑由 Python 包 wp_site_deploy 执行；本函数只把原有参数映射为
+    deploy_wpsitesonline.py 的命令行参数。需要并发、跳过阶段、日志文件或结果 CSV
+    等更完整的选项时，请直接运行 Python 入口。
+
+    退出码：0=完成；1=存在失败项；3=激活等待超时；130=用户中断。
+    .PARAMETER HostName
+    服务器名称，例如 server1、server2（对应 server_config.json 的 servers）。
+    .PARAMETER CfAccount
+    Cloudflare 账号名称或序号，默认 account1。
+    .PARAMETER SitesHome
+    宝塔站点总目录，默认 /www/wwwroot。
+    .PARAMETER FromTable
+    本批次域名表；默认桌面 table.conf。
+    .PARAMETER RemoteSiteTable
+    上传到目标服务器的站点表路径，默认 /www/site_table.conf。
+    .PARAMETER ToTable
+    Cloudflare 返回的 NS 结果 CSV；默认桌面 domains_nameservers.csv。
+    .PARAMETER Scheme
+    routes.map 的 proxy_pass 协议：http、https、auto 或空字符串。
+    .PARAMETER ReverseMode
+    反代模式：base 或 tenants，默认 tenants。
+    .PARAMETER AdminId
+    tenants 模式的管理员 ID；默认读取环境变量 SERVER_ADMIN_ID。
+    .PARAMETER RoutesMap
+    本地 routes.map 路径；默认桌面 routes.map.conf。
+    .PARAMETER ReverseNginxConfDir
+    反代服务器 nginx 配置前缀；缺省时从 server_config.json 的 vps.nginx.prefix 读取。
+    .PARAMETER SpaceshipConfig
+    Spaceship 配置文件路径；缺省时按 Python 默认查找规则解析。
+    .PARAMETER CfConfig
+    Cloudflare 配置文件路径；缺省时按 Python 默认查找规则解析。
+    .PARAMETER ServerConfig
+    服务器配置文件路径；缺省时按 Python 默认查找规则解析。
+    .PARAMETER WaitTimeBasic
+    首轮激活检查前的基础等待秒数，默认 0。
+    .PARAMETER MaxRetryTimes
+    激活轮询最大轮数，默认 20。
+    .PARAMETER RetryGap
+    激活轮询间隔秒数，默认 30。
+    .PARAMETER Onebyone
+    各阶段串行执行（等价于 Python 的 --one-by-one）。
+    .PARAMETER LocalDebug
+    只做本地解析与 routes.map 生成，不联网、不写入远端。
     .NOTES
-    注意,使用前请配置各个服务器的ssh免密登录 
-    
+    使用前请配置目标服务器与反代服务器的 SSH 免密登录。Python 解释器默认使用
+    python，可用环境变量 PYTHON 覆盖；包目录默认取环境变量 PYS，未设置时按
+    模块位置回退到仓库的 wp/woocommerce/woo_df/pys。
+    .EXAMPLE
+    Deploy-WpSitesOnline -HostName server2 -CfAccount account2
+    .EXAMPLE
+    Deploy-WpSitesOnline -HostName server2 -CfAccount account2 -LocalDebug
     #>
     [CmdletBinding()]
     param(
-        # 解析当前批次域名要部署到的服务器(使用定义在配置文件中的服务器名称来指定,比如server1,server2,...)
+        # 解析当前批次域名要部署到的服务器（server_config.json 中的服务器名称）
         [alias('Host', 'Server', 'Ip')]
         $HostName ,
-        # 当前批次域名要绑定到哪个cloudflare账号(账号名字定义在)
+        # 当前批次域名要绑定到哪个 Cloudflare 账号
         [alias('Account')]
         $CfAccount = "account1",
-
-        # 要部署的网站在宝塔中的总目录(宝塔总目录,默认为/www/wwwroot)
+        # 要部署的网站在宝塔中的总目录
         [alias('wwwroot')]
         $SitesHome = "/www/wwwroot",
-
         # 本批次要部署的网站域名表
-        [alias('Table')]$FromTable = "$Desktop/table.conf",
+        [alias('Table')]$FromTable,
         # 网站域名表在服务器上的路径
         $RemoteSiteTable = '/www/site_table.conf',
-
-        # 域名绑定cf后解析cf返回的查询结果来传递给spaceship更新域名的nameservers的中间表格
-        [alias('DomainTable')]$ToTable = "$Desktop/domains_nameservers.csv",
-        # proxy_pass 的风格,是否带上协议名
+        # CF 分配的 NS 结果 CSV
+        [alias('DomainTable')]$ToTable,
+        # proxy_pass 的风格，是否带上协议名
         [ValidateSet('http', 'https', 'auto', '')]
         $Scheme = 'auto',
-        # 反代模式,关乎反代服务器上的routes.map的路径构造.(base对应的Scheme为'http',而tenants对应于'')
+        # 反代模式，决定反代服务器上 routes.map 的路径构造
         [ValidateSet('base', 'tenants')]
         $ReverseMode = 'tenants',
-        # 服务器管理员id (注意要和反代服务器上的配置一致,否则无法正确写入routes.map)
-        # 配置方式: Set-EnvVar -EnvVar SERVER_ADMIN_ID -NewValue xcx # 此处xcx为管理员id
+        # 服务器管理员 ID（需与反代服务器上的配置一致）
         $AdminId = $env:SERVER_ADMIN_ID,
-        # 适用于反代的hostmap
-        [alias('HostMap')]$RoutesMap = "$Desktop/routes.map.conf",
-        $ReverseNginxConfDir = "",# 例如/etc/nginx,缺失将尝试从配置文件中获取.
-        # 记录spaceship账号信息的配置文件路径
+        # 适用于反代的 hostmap
+        [alias('HostMap')]$RoutesMap,
+        # 例如 /etc/nginx；缺失时尝试从配置文件获取
+        $ReverseNginxConfDir = "",
+        # 记录 Spaceship 账号信息的配置文件路径
         $SpaceshipConfig = "$spaceship_config",
-        # 记录cf账号和密钥信息的配置文件路径
+        # 记录 CF 账号和密钥信息的配置文件路径
         $CfConfig = "$cf_config",
         # 记录服务器账号信息的配置文件路径
         $ServerConfig = "$server_config",
-        # 基础等待时间(秒),默认0秒
+        # 首轮激活检查前的基础等待秒数
         $WaitTimeBasic = 0,
-        # 最大重试次数,默认20
+        # 激活轮询最大轮数
         $MaxRetryTimes = 20,
-        # 重试间隔时间(秒),默认30秒
+        # 激活轮询间隔秒数
         $RetryGap = 30,
         [switch]$Onebyone,
-        # 本地调试模式:跳过所有联网操作(scp/ssh/CF API/宝塔 API/激活等待循环),
-        # 只跑本地逻辑(配置解析/routes.map 生成/路径计算)并列出本来要执行的操作,适合排查本地处理逻辑和效果
+        # 本地调试：跳过所有联网操作，只跑本地逻辑并列出计划
         [switch]$LocalDebug
-
-    
     )
-    # 让python使用utf-8编码,防止在powershell后台作业中(由receive-job接收的)输出非英文字符乱码
+
+    if (-not $HostName)
+    {
+        throw "HostName 不能为空；请指定 server_config.json 中的服务器名称，例如 server2。"
+    }
+
+    # 统一编码，避免中文路径与日志在管道或重定向中乱码。
     $env:PYTHONUTF8 = 1
     $OutputEncoding = [System.Text.Encoding]::UTF8
-    # 设置控制台输出编码为 UTF-8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-  
-    # 解析服务器配置
-    $serversConfig = Get-Content $ServerConfig | ConvertFrom-Json
-    $servers = $serversConfig.servers
-    Write-Verbose "Get Server $servers"
-    $server = $HostName # 例如 server1
-    # server name -> server ip
-    $serverObj = $servers."$HostName"
-    $HostName = $serverObj.ip
 
-    # 计算反代服务器的ip(如果有的话,没有则发出警告,并设置为普通ip)
-    $reverse = $serverObj.ip_reverse
-    if (!$reverse)
+    $pysDir = if ($env:PYS)
     {
-        Write-Warning "No reverse server ip found,use normal ip instead!"
-        $reverse = $HostName
-    }
-    Write-Verbose "Deploy to server: $server,IP:$HostName [IP reverse:$reverse]"
-    # 计算域名-ip映射表(适用于nginx反代map上下文)
-    # $hostmap=
-    $items = Get-DomainUserDictFromTableLite -Table $FromTable
-    Write-Verbose "Get domain-ip mapping table from table.conf,save result to $RoutesMap"
-    # proxy_pass 前缀修正(注意:不要回写 $Scheme 形参,其 ValidateSet 只认 http/https/auto/'',派生值 'http://' 会触发 MetadataError;用 $SchemePrefix)
-    Write-Verbose "Scheme initial value: [$Scheme]."
-    if ($Scheme -ne 'auto')
-    {
-        if ($Scheme)
-        {
-            $SchemePrefix = $Scheme + "://"
-        }
-        else
-        {
-            $SchemePrefix = ""
-        }
+        $env:PYS
     }
     else
     {
-        if ($ReverseMode -eq 'base')
-        {
-            $SchemePrefix = "http://"
-        }
-        else
-        {
-            $SchemePrefix = ""
-        }
+        Join-Path $PSScriptRoot '../../wp/woocommerce/woo_df/pys'
     }
-    Write-Verbose "Scheme prefix for proxy_pass: [$SchemePrefix]"
-    # 先清空旧文件
-    Write-Output "" > $RoutesMap 
-    foreach ($item in $items)
+    if (-not (Test-Path -LiteralPath $pysDir))
     {
-        # 检查ip是否合法
-        if (!(Test-IsIPAddress -IP $item.ip))
-        {
-            Write-Error "Invalid ip address: $($item.ip)" -ErrorAction Stop
-            # continue
-        }
-        $line = ".$($item.domain) ${SchemePrefix}$($item.ip);"
-        $line | Tee-Object -Append -FilePath $RoutesMap 
+        throw "找不到 Python 包目录：$pysDir；请设置环境变量 PYS。"
     }
-    Convert-CRLF -InputObject $RoutesMap -To LF -Replace
-    $vps = Get-ServerList -Vps | Where-Object { $reverse -in $_.ips }
-    # 计算远程vps的routes.maps.conf的路径
+    $cli = Join-Path $pysDir 'deploy_wpsitesonline.py'
+    if (-not (Test-Path -LiteralPath $cli))
+    {
+        throw "找不到 Python 入口：$cli"
+    }
+    $pythonExe = if ($env:PYTHON)
+    {
+        $env:PYTHON
+    }
+    else
+    {
+        'python'
+    }
+    $python = Get-Command $pythonExe -ErrorAction SilentlyContinue
+    if (-not $python)
+    {
+        throw "找不到 Python 解释器：$pythonExe；请安装 Python 或设置环境变量 PYTHON。"
+    }
+
+    # 原有默认路径依赖 $Desktop；未加载 init 时退回系统桌面目录。
+    $desktopDir = if ($Desktop)
+    {
+        $Desktop
+    }
+    else
+    {
+        [Environment]::GetFolderPath('Desktop')
+    }
+    $tablePath = if ($FromTable)
+    {
+        $FromTable
+    }
+    else
+    {
+        Join-Path $desktopDir 'table.conf'
+    }
+    $nsTablePath = if ($ToTable)
+    {
+        $ToTable
+    }
+    else
+    {
+        Join-Path $desktopDir 'domains_nameservers.csv'
+    }
+    $routesMapPath = if ($RoutesMap)
+    {
+        $RoutesMap
+    }
+    else
+    {
+        Join-Path $desktopDir 'routes.map.conf'
+    }
+
+    # 数字参数按不变文化格式化，避免区域设置使用逗号小数点时 Python 解析失败。
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+    $waitBasicArg = ([double]$WaitTimeBasic).ToString($invariant)
+    $retryGapArg = ([double]$RetryGap).ToString($invariant)
+
+    $arguments = @(
+        $cli,
+        '--server', $HostName,
+        '--cf-account', $CfAccount,
+        '--sites-home', $SitesHome,
+        '--table', $tablePath,
+        '--ns-table', $nsTablePath,
+        '--routes-map', $routesMapPath,
+        '--remote-site-table', $RemoteSiteTable,
+        '--reverse-mode', $ReverseMode,
+        '--scheme', $(if ($Scheme) { $Scheme } else { 'none' }),
+        '--wait-basic', $waitBasicArg,
+        '--max-retries', $MaxRetryTimes,
+        '--retry-gap', $retryGapArg
+    )
+    if ($AdminId)
+    {
+        $arguments += @('--admin-id', $AdminId)
+    }
     if ($ReverseNginxConfDir)
     {
-        Write-Verbose "Use $ReverseNginxConfDir specified by command line parameter."
+        $arguments += @('--reverse-nginx-conf-dir', $ReverseNginxConfDir)
     }
-    else
+    if ($SpaceshipConfig)
     {
-        $reverseNginxConfDir = $vps.nginx.prefix 
+        $arguments += @('--spaceship-config', $SpaceshipConfig)
     }
-    # 反代服务器上routes.map.conf的路径判断
-    if ($ReverseMode -eq 'base')
+    if ($CfConfig)
     {
-
-        $remoteRoutesMap = "$ReverseNginxConfDir/gateway/maps/routes.map.conf"
+        $arguments += @('--cf-config', $CfConfig)
     }
-    elseif ($ReverseMode -eq 'tenants')
+    if ($ServerConfig)
     {
-        if (!$AdminId)
-        {
-            throw "Please specify admin id for tenants mode!" 
-        }
-        $remoteRoutesMap = "$ReverseNginxConfDir/tenants/${AdminId}/routes.map"
+        $arguments += @('--server-config', $ServerConfig)
     }
-    Write-Host "Adding routes map to reverse server: $reverse on path:[$remoteRoutesMap]"
-    # 删除所有会话前面可能残留的job(调试模式不启动任何 job,也不碰会话现有 job)
-    if (-not $LocalDebug)
+    if ($Onebyone)
     {
-        Get-Job | Remove-Job -Verbose
+        $arguments += '--one-by-one'
     }
-
-    # 后台运行vps 的routes.map.conf更新合并任务.
     if ($LocalDebug)
     {
-        Write-Host "[LocalDebug] 跳过:UpdateRoutesMap(scp $RoutesMap 到 ${reverse}:~/routes.map.conf + ssh 合并到 $remoteRoutesMap + nginx -t/reload)"
+        $arguments += '--local-debug'
     }
-    else
+    if ($PSBoundParameters.ContainsKey('Verbose') -or $VerbosePreference -eq 'Continue')
     {
-        Start-ThreadJob -Name "UpdateRoutesMap" -ScriptBlock {
-            param(
-                $vps,
-                $reverse,
-                $RoutesMap,
-                $remoteRoutesMap
-            )
-            # 将域名-ip映射表上传到远程vps(内容追加到配置文件末尾)
-            ## 使用标准收入的情况下不能使用ssh的 -n
-            # Get-Content -Raw $RoutesMap| ssh -T "$($vps.ssh.user)@$reverse"  -p $vps.ssh.port "sudo tee -a $remoteRoutesMap " 
-            ## 更可靠的方式是使用编写合适的脚本,放在服务器上,调用其脚本不冗余且安全的将map文件并入到原map中.
-            $vpsUser = $vps.ssh.user
-            $vpsPort = $vps.ssh.port
-            Write-Verbose "从配置文件中获取vps的登录用户名和端口号: [vpsUser=($vpsUser), vpsPort=($vpsPort)]" -Verbose
-            # 容错处理
-            if (!$vpsUser) { $vpsUser = "root" }
-            if (!$vpsPort) { $vpsPort = "22" }
-            Write-Verbose "本轮使用vps的登录用户名和端口号: [vpsUser=($vpsUser), vpsPort=($vpsPort)]" -Verbose
-            # 上传map文件
-            scp -P $vpsPort $RoutesMap "$vpsUser@${reverse}:~/routes.map.conf"
-            if ($LASTEXITCODE -ne 0)
-            {
-                Write-Warning "[UpdateRoutesMap] SCP 传输文件失败！退出码: $LASTEXITCODE。将跳过后续的 Nginx 配置合并。"
-                # return # 结束当前任务，不再执行后面的 ssh
-            }
-            # 将新map合并到原map中
-            ssh -Tn "$vpsUser@${reverse}" -p $vpsPort (@"
-    # 确保目标文件存在,否则创建空文件(建议在脚本中实现安全检查)
-    bash ~/sh/nginx_conf/merge_routes_map.sh -a $remoteRoutesMap -b ~/routes.map.conf --add ;
-    tail  $remoteRoutesMap |nl; 
-    nginx -t && nginx -s reload 
-"@| Convert-CRLF -To LF
-
-            )
-
-        } -ArgumentList $vps, $reverse, $RoutesMap, $remoteRoutesMap
-    } # end else(非调试模式才起 UpdateRoutesMap job)
-
-    # return "debuging"
-
-    # 读取cf配置文件,确定要使用的cf账号(根据cf账号和密钥设置当前cf相关环境变量)
-    # $config = Get-Content $CfConfig | ConvertFrom-Json
-    # $account = $config."accounts"."$CfAccount"
-    # Set-CFCredentials -ApiKey $account.cf_api_key -ApiEmail $account.cf_api_email
-    Set-CFCredentials -CfConfig $CfConfig -Account $CfAccount
-    Get-ChildItem env:cf*
-
-
-    # START SERIAL (串行,各步骤内局部并行,如果线程过多导致api错误(429),尤其是cloudflare api,则考虑降低线程数或者减少任务中的网站域名数量,分批部署)
-    if ($LocalDebug)
-    {
-        Write-Host "[LocalDebug] 跳过:Add-CFZoneDNSRecords(域名解析到 $reverse)"
-        Write-Host "[LocalDebug] 跳过:Get-CFZoneNameServersTable(写 $ToTable)"
+        $arguments += '--verbose'
     }
-    else
-    {
-        # 添加域名解析到cf(第一步执行)
-        Add-CFZoneDNSRecords -AddRecordAtOnce -IP $reverse -Parallel:(!$Onebyone) -Domains $FromTable 
-        # 从待部署域名列表更新spaceship域名的nameservers(cf添加后立即执行spaceship的nameservers更新)
-        Get-CFZoneNameServersTable -FromTable $FromTable
-    }
-    # 更新spaceship的nameservers(后续的CFZoneActivation依赖于此域名DNS配置)
-    # Update-SSNameServers -Config $SpaceshipConfig -Table $ToTable
-    # END SERIAL
 
-    # START JOBS
-    if ($LocalDebug)
-    {
-        Write-Host "[LocalDebug] 跳过:CFZoneActivation(spaceship 更新 + CF 激活检查)"
-        Write-Host "[LocalDebug] 跳过:CFZoneConfig(CF 解析/邮箱转发/代理保护)"
-        Write-Host "[LocalDebug] 跳过:DeployBTSites(宝塔建空站)"
-    }
-    else
-    {
-        # 让cf立即检查域名的激活
-        # Add-CFZoneCheckActivation -Account $CfAccount -ConfigPath $CfConfig -Table $FromTable
-        Start-ThreadJob -Name "CFZoneActivation" -ScriptBlock {
-            <# 
-        实验性局部串行,此小节包含两个任务(需要串行)
-        #>
-            param (
-                # part1
-                $Account, $ConfigPath, $Table,
-                # part2
-                $SpaceshipConfig, $ToTable, $spaceshipScript
-        
-            )
-            $OutputEncoding = [System.Text.Encoding]::UTF8
-            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-            # part1
-            Write-Host "[START TIME:$(Get-DateTime)]Update-SSNameServers..."
-            Update-SSNameServers -Config $SpaceshipConfig -Table $ToTable -script $spaceshipScript
-            Write-Host "[END TIME::$(Get-DateTime)]Update-SSNameServers done."
-            # part2
-            Write-Host "[START TIME:$(Get-DateTime)]CFZoneActivation..."
-            Add-CFZoneCheckActivation `
-                -Account $Account `
-                -ConfigPath $ConfigPath `
-                -Table $Table
-            Write-Host "[END TIME::$(Get-DateTime)]CFZoneActivation done."
-        } -ArgumentList $CfAccount, $CfConfig, $FromTable , $SpaceshipConfig, $ToTable , "$pys/spaceship_api/update_nameservers.py" -ThrottleLimit 5
+    Write-Verbose "调用 Python 部署入口：$pythonExe $($arguments -join ' ')"
+    & $python.Source @arguments | Out-Host
+    $exitCode = $LASTEXITCODE
 
-        # 配置cf域名解析,邮箱转发和代理保护(位置1)
-        # Add-CFZoneConfig -Account $CfAccount -CfConfig $CfConfig -Table $FromTable -Ip $reverse
-        Start-ThreadJob -Name "CFZoneConfig" -ScriptBlock {  
-            param ($Account, $CfConfig, $Table, $script, $Ip)
-            $OutputEncoding = [System.Text.Encoding]::UTF8
-            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-            Write-Host "[START TIME:$(Get-DateTime)]CFZoneConfig..."
-            Add-CFZoneConfig `
-                -Account $Account `
-                -CfConfig $CfConfig `
-                -Table $Table `
-                -script $Script `
-                -Ip $Ip
-            Write-Host "[END TIME::$(Get-DateTime)]CFZoneConfig done."
-        } -ArgumentList $CfAccount, $CfConfig, $FromTable, "$pys/cf_api/cloudflare_dns_tool.py", $reverse
-    
-        # 创建宝塔远程空站点创建
-        # Deploy-BatchSiteBTOnline -Server $HostName -ServerConfig $ServerConfig -Table $FromTable -SitesHome $SitesHome 
-        # 后台运行远程站点创建
-        Start-ThreadJob -ScriptBlock { 
-            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-            $server = $using:server
-            Write-Host "[START TIME:$(Get-DateTime)][$server]Deploying sites on BT online..."
-            Deploy-BatchSiteBTOnline -Script "$using:pys/bt_api/create_sites.py" -Server $server -ServerConfig $using:ServerConfig -Table $using:FromTable -SitesHome $using:SitesHome 
-            Write-Host "[END TIME::$(Get-DateTime)]Deploying sites on BT online done."
-        } -Name "DeployBTSites"
-    } # end else(非调试模式才起 CFZoneActivation/CFZoneConfig/DeployBTSites 三个 job)
-    # return "debug..."
-    # Receive-Job
-
-    # 上传本批次域名列表到对应服务器上
-    # Push-ByScp -Server $HostName -Path $FromTable -Destination $RemoteSiteTable
-   
-    if ($LocalDebug)
+    if ($LocalDebug -and $exitCode -eq 0)
     {
-        Write-Host "[LocalDebug] 跳过:job 等待/Receive-Job(无 job 启动)"
-    }
-    else
-    {
-        Write-Host "等待所有后台作业完成..."
-        $jobs = Get-Job
-        # 等待1~2秒在查看作业启动状态,看看各个任务的启动情况(这不会阻塞后台job的运行,可以放心等待)
-        Start-Sleep 2
-        Write-Host "$($jobs|Out-String)"
-
-        $jobs | Receive-Job -Wait 
-    }
-    # END JOBS
-    
-    if ($LocalDebug)
-    {
-        # 调试小结:本地产物一次看清,不碰网络直接返回
-        Write-Host "========== [LocalDebug] 本地逻辑执行完毕,以下操作均已跳过 =========="
-        Write-Host "server=$server,DeployIP=$HostName,reverseIP=$reverse"
-        Write-Host "remoteRoutesMap=$remoteRoutesMap"
-        $mapLines = @(Get-Content -LiteralPath $RoutesMap)
-        Write-Host "routes.map($RoutesMap):共 $($mapLines.Count) 行,预览前 5 行:"
-        $mapLines | Select-Object -First 5 | ForEach-Object { Write-Host "  $_" }
-        Write-Host "跳过项:UpdateRoutesMap(scp/ssh)/Set-CFCredentials 除外见上/Add-CFZoneDNSRecords/Get-CFZoneNameServersTable/CFZoneActivation/CFZoneConfig/DeployBTSites/Update-NginxVhostOnHost/激活等待循环"
-        Write-Host "======================================================================"
         return 'LocalDebugDone'
     }
-    # 重启nginx 
-    Update-NginxVhostOnHost -HostName $HostName -FromTable $FromTable
-    # 等待环节
-    Write-Warning "等待2到5分钟让cf激活域名保护(不保证成功,大多数情况下可以),后续检查是否全部激活,否则循环等待,每次$RetryGap 秒,最多等待$MaxRetryTimes 轮"
-    if($WaitTimeBasic)
+    if ($exitCode -eq 3)
     {
-        Write-Warning "基础等待时间$WaitTimeBasic 秒"
+        Write-Warning "部署完成，但仍有域名未在等待窗口内激活（退出码 3）。"
+        return $false
     }
-    # Start-SleepWithProgress -Seconds $WaitTimeBasic
-    $retryTimes = $MaxRetryTimes
-    # 记录域名检查次数(查询域名激活的次数)
-    $checkTimes = 0
-    $domainsInfo = Get-CFZoneInfoFromTable -Json -Table $FromTable | ConvertFrom-Json
-    $domainCount = $domainsInfo.Count
-    $domainTotal = $domainCount
-    # 检查域名激活状态
-    while ($True )
+    if ($exitCode -ne 0)
     {
-        $checkTimes += 1
-        Write-Verbose "Checking domain activation status($checkTimes)"
-
-        
-        $domainsInfo = $domainsInfo | ForEach-Object {
-            $item = $_
-            if ($item.status -ne "active")
-            {
-                Write-Warning "Domain $($item.Zone) is not active($($item.status)), please wait or check it."
-            }
-        }
-        $inactiveDomains = $domainsInfo.Zone
-        $inactiveCount = $domainsInfo.Count
-        $activeCount = $domainTotal - $inactiveCount
-        Write-Verbose "active: $activeCount;inactive: $inactiveCount" -Verbose
-
-        if($activeCount -eq $domainTotal)
-        {
-            Write-Host "All domains are active" -ForegroundColor Green
-            return $True
-        }
-        else
-        {
-            Write-Host "There are $inactiveCount domains is not active, please wait for $RetryGap seconds and retry" -ForegroundColor Cyan
-            
-            
-            $completed = [math]::Round($activeCount / $domainTotal * 100, 2)
-            Write-Progress -Activity "Waiting for domain activation" -Status "There are $activeCount / $domainTotal domains active  ($completed% completed)" -PercentComplete $completed 
-            if($retryTimes -eq 0)
-            {
-                Write-Error "Max retry times  exhuasted, exit"
-                return $False
-            }
-            else
-            {
-                Write-Host "Remanining retry times: $retryTimes"
-            }
-
-        }
-        # 计算下一轮需要查询的域名(本轮未激活的域名)
-        $domainsInfo = Get-CFZoneInfoFromTable -Domains $inactiveDomains -Json | ConvertFrom-Json
-        Start-SleepWithProgress $RetryGap
-        $retryTimes--
+        Write-Error "部署失败（退出码 $exitCode）。" -ErrorAction Continue
+        return $false
     }
-    # 配置cf域名解析,邮箱转发和代理保护(位置2,暂时使用位置1)
-    # Add-CFZoneConfig
+    return $true
 }
 function Update-NginxVhostOnHost
 {

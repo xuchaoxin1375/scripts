@@ -172,7 +172,7 @@ do {
 } while ((Get-Date) -lt $Deadline)
 ```
 
-激活时间的经验边界：NS 已正确时，CF 可能在几分钟内判定 `active`；NS 刚改或解析尚未传播时，可能需要数十分钟到数小时。现有 `Deploy-WpSitesOnline` 的重试窗口是 20 轮、每轮 30 秒；`$WaitTimeBasic` 默认是 0，基础等待默认不执行。该窗口不保证覆盖所有激活延迟。
+激活时间的经验边界：NS 已正确时，CF 可能在几分钟内判定 `active`；NS 刚改或解析尚未传播时，可能需要数十分钟到数小时。当前 Python 主实现用 `--max-retries`（默认 20）、`--retry-gap`（默认 30 秒）与 `--wait-basic`（默认 0）控制等待窗口；PowerShell 包装保留 `-MaxRetryTimes`、`-RetryGap`、`-WaitTimeBasic` 同名参数。该窗口不保证覆盖所有激活延迟。
 
 CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 对应 `PUT /zones/{zone_id}/activation_check`。调用成功只表示进入优先检查队列，不代表立即 `active`。当前 PowerShell 流程没有独立的触发命令；`domain_fix` 的回访逻辑会调用该端点，但它同时会做其他修复，不建议仅为催激活而运行。
 
@@ -285,13 +285,13 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/t
 - `-CfConfig` 默认取 `$cf_config`；`-SsConfig` 默认按 CSV 优先查找 `$deploy_configs/spaceship_config.csv` → `$deploy_configs/domain_accounts/spaceship.csv` → `$deploy_configs/spaceship_config.json`。本机 `cf_config.json` 不存在时显式传 `-CfConfig C:/repos/configs/deploy_configs/cf_config.csv`；`-SsConfig` 显式指定优先。
 - 返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
 
-不修补 `Add-CFZoneDNSRecords`：它仍保持单步 zone/DNS 语义，避免影响 `Deploy-WpSitesOnline`；批量编排统一走 `Invoke-CFBatchActivate`。
+不修补 `Add-CFZoneDNSRecords`：它仍保持单步 zone/DNS 语义；完整部署改由 Python 入口先读取现有 zone、复用已存在项，不再依赖该函数。
 
 效率说明：脚本在本次运行内缓存域名→Spaceship 账号归属，更新 NS 时直接向归属账号提交，避免第二次全账号扫描；CF 侧用共享限速器，`--cf-interval`/`-CfInterval` 可把默认 0.5 秒调到 0.2～0.3 秒（遇到 429 会自动重试并自适应放大间隔）。
 
 ## 八、与完整部署的关系
 
-`Deploy-WpSitesOnline` 的 CF 步骤调用 `Add-CFZoneDNSRecords -AddRecordAtOnce`，并假定本批 zone 尚未创建。若先按本文单独建好 zone，再跑完整部署，CF 步骤仍会尝试 `--add-domain`，对已存在 zone 逐个报错；按当前实现，后续 `Add-CFZoneConfig` 的 `--provision` 默认会补 DNS 记录，但日志会出现失败噪音。需要严格幂等时，先按第六节的 `--provision` 或第七节的 `cf_batch_activate.py` 处理，或给 `Add-CFZoneDNSRecords` 增加“已存在则改用 `-z`”的分支。
+`Deploy-WpSitesOnline` 的 Python 实现会先读取目标账号的现有 zone：已存在的复用并补 DNS，缺失的才创建，因此与先按本文单独建 zone 的流程可以重复执行，不会再对已存在域名逐个报错。需要严格只建 zone、不动其它配置时，仍可使用第六节的 `--provision` 或第七节的 `cf_batch_activate.py`。
 
 完整部署中的宝塔建站、nginx 更新与网站初始化不在本文范围。
 

@@ -1,0 +1,440 @@
+"""Deploy-WpSitesOnline 的 Python 命令行入口。"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+from pathlib import Path
+
+from . import config
+from .errors import ConfigError, DeployError
+from .exit_codes import EXIT_FAILED, EXIT_INTERRUPTED
+from .logging_utils import setup_logging
+from .options import DeployOptions
+from .paths import (
+    default_ns_table_path,
+    default_result_csv,
+    default_routes_map_path,
+    default_table_path,
+)
+from .pipeline import Deployment
+
+
+def _record_type(value: str) -> str:
+    text = str(value).strip()
+    if text.lower() == "auto":
+        return "auto"
+    upper = text.upper()
+    if upper not in {"A", "AAAA"}:
+        raise argparse.ArgumentTypeError("--record-type 只能是 auto、A 或 AAAA")
+    return upper
+
+
+def _scheme(value: str) -> str:
+    text = str(value).strip().lower()
+    if text in {"", "none"}:
+        return ""
+    if text not in {"auto", "http", "https"}:
+        raise argparse.ArgumentTypeError("--scheme 只能是 auto、http、https、none 或空值")
+    return text
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="deploy_wpsitesonline",
+        description=(
+            "Deploy-WpSitesOnline 的 Python 主实现：把一批域名加入指定 Cloudflare 账号、"
+            "写 NS 表、更新 Spaceship NS、在宝塔建空站、维护反代 routes.map 与 nginx，"
+            "并等待 CF 激活。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "退出码：0=完成；1=存在失败项；3=激活等待超时；130=用户中断。\n"
+            "日志与结果分流：进度写终端，结构化结果写 --result-csv；默认不打印任何密钥。\n\n"
+            "示例：\n"
+            "  # 本地调试：只解析配置、生成 routes.map，不联网\n"
+            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
+            "--table /path/to/table.conf --local-debug\n\n"
+            "  # 完整部署（默认并发 5）\n"
+            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
+            "--table /path/to/table.conf\n\n"
+            "  # 只做 CF zone/DNS + NS 表，不建站、不改 nginx\n"
+            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
+            "--table /path/to/table.conf --skip-bt --skip-nginx\n\n"
+            "  # 串行执行，便于小批量观察\n"
+            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
+            "--table /path/to/table.conf --one-by-one\n"
+        ),
+    )
+    parser.add_argument(
+        "--server",
+        "--host",
+        "--hostname",
+        "--ip",
+        dest="server",
+        required=True,
+        help="server_config.json 中的服务器名称，例如 server2。",
+    )
+    parser.add_argument(
+        "--cf-account",
+        "--account",
+        dest="cf_account",
+        default="account1",
+        help="Cloudflare 配置中的账号名/邮箱/序号；默认 account1。",
+    )
+    parser.add_argument(
+        "--table",
+        "--from-table",
+        dest="table",
+        default=str(default_table_path()),
+        help="域名表路径；默认桌面 table.conf。",
+    )
+    parser.add_argument(
+        "--ns-table",
+        "--to-table",
+        dest="ns_table",
+        default=str(default_ns_table_path()),
+        help="CF 分配的 NS 结果 CSV；默认桌面 domains_nameservers.csv。",
+    )
+    parser.add_argument(
+        "--routes-map",
+        "--hostmap",
+        dest="routes_map",
+        default=str(default_routes_map_path()),
+        help="本地 routes.map 路径；默认桌面 routes.map.conf。",
+    )
+    parser.add_argument(
+        "--server-config",
+        default="",
+        help="server_config.json 路径；默认桌面 deploy_configs/server_config.json。",
+    )
+    parser.add_argument(
+        "--cf-config",
+        default="",
+        help="Cloudflare 配置路径（JSON/CSV/Excel）；默认在 deploy_configs 中查找。",
+    )
+    parser.add_argument(
+        "--spaceship-config",
+        default="",
+        help="Spaceship 配置路径；默认按 CSV 优先规则查找。",
+    )
+    parser.add_argument(
+        "--ss-account",
+        default="",
+        help="Spaceship 账号名；默认使用配置中的 account。",
+    )
+    parser.add_argument(
+        "--team-json",
+        default="",
+        help="人员到目录名的映射 JSON；默认尝试 C:/sites/wp_sites/SpiderTeam.json。",
+    )
+    parser.add_argument(
+        "--sites-home",
+        "--wwwroot",
+        dest="sites_home",
+        default="/www/wwwroot",
+        help="宝塔站点总目录；默认 /www/wwwroot。",
+    )
+    parser.add_argument(
+        "--remote-site-table",
+        default="/www/site_table.conf",
+        help="上传到目标服务器的站点表路径；默认 /www/site_table.conf。",
+    )
+    parser.add_argument(
+        "--scheme",
+        type=_scheme,
+        default="auto",
+        help="routes.map 的 proxy_pass 协议：auto/http/https/none；默认 auto。",
+    )
+    parser.add_argument(
+        "--reverse-mode",
+        choices=("base", "tenants"),
+        default="tenants",
+        help="反代模式：base 或 tenants；默认 tenants。",
+    )
+    parser.add_argument(
+        "--admin-id",
+        default=os.environ.get("SERVER_ADMIN_ID", ""),
+        help="tenants 模式的管理员 ID；默认读 SERVER_ADMIN_ID。",
+    )
+    parser.add_argument(
+        "--reverse-nginx-conf-dir",
+        default="",
+        help="反代 nginx 配置前缀；默认从 vps.vps_set 的 nginx.prefix 读取。",
+    )
+    parser.add_argument(
+        "--record-type",
+        type=_record_type,
+        default="auto",
+        help="DNS 记录类型：auto/A/AAAA；默认按反代 IP 自动选择。",
+    )
+    parser.add_argument(
+        "--no-proxied",
+        dest="proxied",
+        action="store_false",
+        default=True,
+        help="DNS 记录不开启 Cloudflare 代理（默认开启）。",
+    )
+    parser.add_argument(
+        "--ttl",
+        type=int,
+        default=1,
+        help="DNS TTL；1 表示 Auto，默认 1。",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=5,
+        help="各阶段默认并发数（1-20），默认 5。",
+    )
+    parser.add_argument(
+        "--cf-workers",
+        type=int,
+        default=None,
+        help="Cloudflare zone/DNS 并发；默认跟随 --workers。",
+    )
+    parser.add_argument(
+        "--ss-workers",
+        type=int,
+        default=None,
+        help="Spaceship NS 并发；默认跟随 --workers。",
+    )
+    parser.add_argument(
+        "--bt-workers",
+        type=int,
+        default=None,
+        help="宝塔建站并发；默认跟随 --workers。",
+    )
+    parser.add_argument(
+        "--activation-workers",
+        type=int,
+        default=None,
+        help="激活状态查询并发；默认跟随 --workers。",
+    )
+    parser.add_argument(
+        "--cf-rate-interval",
+        type=float,
+        default=0.5,
+        help="Cloudflare API 最小请求间隔（秒），默认 0.5。",
+    )
+    parser.add_argument(
+        "--retry-gap",
+        type=float,
+        default=30.0,
+        help="激活轮询间隔（秒），默认 30。",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=20,
+        help="激活轮询最大轮数，默认 20（首轮检查 + 20 次重试）。",
+    )
+    parser.add_argument(
+        "--wait-basic",
+        type=float,
+        default=0.0,
+        help="首轮激活检查前的基础等待秒数，默认 0。",
+    )
+    parser.add_argument(
+        "--trigger-check",
+        action="store_true",
+        help="等待激活时对 pending zone 触发一次激活检查。",
+    )
+    parser.add_argument(
+        "--local-debug",
+        action="store_true",
+        help="只做本地解析与 routes.map 生成，不联网、不写入远端。",
+    )
+    parser.add_argument(
+        "--no-preflight",
+        action="store_true",
+        help="跳过 SSH 连通性预检（仍检查 ssh/scp 命令是否存在）。",
+    )
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="不等待 CF 激活，创建/更新完成后立即结束。",
+    )
+    parser.add_argument(
+        "--force-nginx",
+        action="store_true",
+        help="目标机 nginx reload 前先 pkill -9 nginx。",
+    )
+    parser.add_argument(
+        "--one-by-one",
+        action="store_true",
+        help="所有阶段串行执行（等价于各并发数=1）。",
+    )
+    parser.add_argument("--skip-routes", action="store_true", help="跳过 routes.map 远端更新。")
+    parser.add_argument("--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。")
+    parser.add_argument("--skip-ns", action="store_true", help="跳过 Spaceship NS 更新。")
+    parser.add_argument("--skip-provision", action="store_true", help="跳过 CF provision（SSL/邮箱/安全）。")
+    parser.add_argument("--skip-bt", action="store_true", help="跳过宝塔建站。")
+    parser.add_argument("--skip-nginx", action="store_true", help="跳过目标机 nginx vhost 维护。")
+    parser.add_argument("--skip-activation", action="store_true", help="跳过激活等待。")
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument("--verbose", action="store_true", help="输出逐域名/逐记录详情。")
+    verbosity.add_argument("--quiet", action="store_true", help="只输出警告与错误。")
+    parser.add_argument("--log-file", default="", help="同时写 UTF-8 日志文件。")
+    parser.add_argument(
+        "--result-csv",
+        default="",
+        help="结果 CSV 路径；默认与域名表同目录并带运行时间。",
+    )
+    parser.add_argument(
+        "--no-result-csv",
+        action="store_true",
+        help="不写结果 CSV。",
+    )
+    return parser
+
+
+def _validate_workers(args: argparse.Namespace) -> tuple[int, int, int, int, int]:
+    if not 1 <= args.workers <= 20:
+        raise ConfigError("--workers 必须在 1 到 20 之间。")
+    values = {
+        "cf": args.cf_workers if args.cf_workers is not None else args.workers,
+        "ss": args.ss_workers if args.ss_workers is not None else args.workers,
+        "bt": args.bt_workers if args.bt_workers is not None else args.workers,
+        "activation": (
+            args.activation_workers
+            if args.activation_workers is not None
+            else args.workers
+        ),
+    }
+    if args.one_by_one:
+        for key, value in values.items():
+            if value != 1:
+                logging.getLogger("wp_site_deploy").warning(
+                    "--one-by-one 已生效：%s 并发从 %d 改为 1", key, value
+                )
+        values = {key: 1 for key in values}
+    for key, value in values.items():
+        if not 1 <= value <= 20:
+            raise ConfigError(f"{key} 并发数必须在 1 到 20 之间。")
+    return (
+        args.workers if not args.one_by_one else 1,
+        values["cf"],
+        values["ss"],
+        values["bt"],
+        values["activation"],
+    )
+
+
+def build_options(args: argparse.Namespace) -> DeployOptions:
+    workers, cf_workers, ss_workers, bt_workers, activation_workers = _validate_workers(
+        args
+    )
+    if args.cf_rate_interval < 0:
+        raise ConfigError("--cf-rate-interval 不能为负数。")
+    if args.retry_gap <= 0:
+        raise ConfigError("--retry-gap 必须大于 0。")
+    if args.max_retries < 0:
+        raise ConfigError("--max-retries 不能为负数。")
+    if args.wait_basic < 0:
+        raise ConfigError("--wait-basic 不能为负数。")
+    if args.ttl < 1:
+        raise ConfigError("--ttl 必须大于等于 1。")
+
+    table = Path(args.table).expanduser()
+    if not table.exists():
+        raise ConfigError(f"域名表不存在：{table}")
+
+    server_config = config.resolve_server_config_path(args.server_config)
+    cf_config: Path | None = None
+    if args.cf_config:
+        cf_config = config.resolve_cf_config_path(args.cf_config)
+    elif not args.local_debug and not args.skip_cf:
+        cf_config = config.resolve_cf_config_path(None)
+
+    spaceship_config: Path | None = None
+    if args.spaceship_config:
+        spaceship_config = config.resolve_spaceship_config_path(args.spaceship_config)
+    elif not args.local_debug and not args.skip_ns and not args.skip_cf:
+        spaceship_config = config.resolve_spaceship_config_path(None)
+
+    team_json = config.resolve_team_json_path(args.team_json)
+
+    result_csv: Path | None
+    if args.no_result_csv:
+        result_csv = None
+    elif args.result_csv:
+        result_csv = Path(args.result_csv).expanduser()
+    else:
+        result_csv = default_result_csv(table)
+
+    metadata = {"ss_account": args.ss_account}
+    return DeployOptions(
+        server_name=args.server,
+        cf_account=args.cf_account,
+        table=table,
+        ns_table=Path(args.ns_table).expanduser(),
+        routes_map=Path(args.routes_map).expanduser(),
+        server_config=server_config,
+        cf_config=cf_config,
+        spaceship_config=spaceship_config,
+        team_json=team_json,
+        sites_home=args.sites_home,
+        remote_site_table=args.remote_site_table,
+        scheme=args.scheme,
+        reverse_mode=args.reverse_mode,
+        admin_id=args.admin_id,
+        reverse_nginx_conf_dir=args.reverse_nginx_conf_dir,
+        record_type=args.record_type,
+        proxied=args.proxied,
+        ttl=args.ttl,
+        workers=workers,
+        cf_workers=cf_workers,
+        ss_workers=ss_workers,
+        bt_workers=bt_workers,
+        activation_workers=activation_workers,
+        cf_rate_interval=args.cf_rate_interval,
+        retry_gap=args.retry_gap,
+        max_retries=args.max_retries,
+        wait_basic=args.wait_basic,
+        trigger_check=args.trigger_check,
+        local_debug=args.local_debug,
+        no_preflight=args.no_preflight,
+        no_wait=args.no_wait,
+        force_nginx=args.force_nginx,
+        one_by_one=args.one_by_one,
+        skip_routes=args.skip_routes,
+        skip_cf=args.skip_cf,
+        skip_ns=args.skip_ns,
+        skip_provision=args.skip_provision,
+        skip_bt=args.skip_bt,
+        skip_nginx=args.skip_nginx,
+        skip_activation=args.skip_activation,
+        verbose=args.verbose,
+        quiet=args.quiet,
+        log_file=args.log_file,
+        result_csv=result_csv,
+        metadata=metadata,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logger = setup_logging(
+        verbose=bool(args.verbose),
+        quiet=bool(args.quiet),
+        log_file=str(args.log_file or ""),
+    )
+    try:
+        options = build_options(args)
+        return Deployment(options, logger).run()
+    except DeployError as exc:
+        logger.error("%s", exc)
+        return EXIT_FAILED
+    except KeyboardInterrupt:
+        logger.warning("用户中断")
+        return EXIT_INTERRUPTED
+    except Exception:
+        logger.exception("部署失败")
+        return EXIT_FAILED
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

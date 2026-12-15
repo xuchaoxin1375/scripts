@@ -305,10 +305,9 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 
 ### 与 Deploy-WpSitesOnline 流程的对照
 
-上面这套步骤与 PS 侧 `Deploy-WpSitesOnline`（`PS/WpOnline/WpOnline.psm1:7`）定义的加域流程一一对应，
-底层走的是同一套 `cloudflare_dns_tool.py` 能力：
+上面这套步骤与 `Deploy-WpSitesOnline` 定义的加域流程一一对应（PowerShell 命令现在是 Python 实现的薄包装；下表保留原 PS 步骤名，便于对照历史脚本），底层走的是同一套 `cloudflare_dns_tool.py` 能力：
 
-| 标准流程               | Deploy-WpSitesOnline（PS 侧）                                                   | domain_fix（本工具）                                                                       |
+| 标准流程               | Deploy-WpSitesOnline（原 PS 流程）                                              | domain_fix（本工具）                                                                       |
 | ---------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | 域名加入 CF 账号       | `Add-CFZoneDNSRecords -AddRecordAtOnce` 建 zone                               | `create_zone`（已存在回查复用）                                                          |
 | 查 CF 分配的 NS 并落盘 | `Get-CFZoneNameServersTable` → `domains_nameservers.csv`（domain,ns1,ns2） | `fix_results.csv` 的 `nameservers` 列（`;` 连接）                                    |

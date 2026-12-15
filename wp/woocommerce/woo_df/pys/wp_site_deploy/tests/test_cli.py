@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from wp_site_deploy.cli import build_options, build_parser, main
+from wp_site_deploy.errors import ConfigError
+from wp_site_deploy.stages.routes import remote_routes_path
+
+
+def _prepare_inputs(tmp_path: Path) -> tuple[Path, Path]:
+    table = tmp_path / "table.conf"
+    table.write_text(
+        "example.com 张三 7.es 4(192.0.2.10)\nexample.org 李四 2.us\n",
+        encoding="utf-8",
+    )
+    server_config = tmp_path / "server_config.json"
+    server_config.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "server2": {
+                        "ip": "192.0.2.20",
+                        "ip_reverse": "198.51.100.30",
+                        "ssh": {"user": "root", "port": "22"},
+                    }
+                },
+                "vps": {
+                    "vps_set": {
+                        "vps1": {
+                            "ips": ["198.51.100.30"],
+                            "ssh": {"user": "root", "port": "22"},
+                            "nginx": {"prefix": "/etc/nginx"},
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return table, server_config
+
+
+def test_remote_routes_path() -> None:
+    assert (
+        remote_routes_path(
+            reverse_mode="base", nginx_prefix="/etc/nginx", admin_id=""
+        )
+        == "/etc/nginx/gateway/maps/routes.map.conf"
+    )
+    assert (
+        remote_routes_path(
+            reverse_mode="tenants", nginx_prefix="/etc/nginx", admin_id="admin1"
+        )
+        == "/etc/nginx/tenants/admin1/routes.map"
+    )
+    with pytest.raises(ConfigError):
+        remote_routes_path(reverse_mode="tenants", nginx_prefix="/etc/nginx", admin_id="")
+
+
+def test_one_by_one_forces_workers(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--one-by-one",
+            "--workers",
+            "5",
+        ]
+    )
+    options = build_options(args)
+    assert options.workers == 1
+    assert options.cf_workers == 1
+    assert options.ss_workers == 1
+    assert options.bt_workers == 1
+    assert options.activation_workers == 1
+
+
+def test_local_debug_main(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    routes_map = tmp_path / "routes.map.conf"
+    exit_code = main(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--routes-map",
+            str(routes_map),
+            "--ns-table",
+            str(tmp_path / "ns.csv"),
+            "--reverse-mode",
+            "tenants",
+            "--admin-id",
+            "admin1",
+            "--local-debug",
+            "--no-result-csv",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert routes_map.exists()
+    assert ".example.com 192.0.2.10;" in routes_map.read_text(encoding="utf-8")
+    assert ".example.org 198.51.100.30;" in routes_map.read_text(encoding="utf-8")
+    assert "LocalDebug" in captured.out
+
+
+def test_main_missing_table(tmp_path: Path) -> None:
+    _, server_config = _prepare_inputs(tmp_path)
+    exit_code = main(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(tmp_path / "missing.conf"),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+        ]
+    )
+    assert exit_code == 1
+
+
+def test_invalid_workers(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--workers",
+            "0",
+        ]
+    )
+    with pytest.raises(ConfigError):
+        build_options(args)
