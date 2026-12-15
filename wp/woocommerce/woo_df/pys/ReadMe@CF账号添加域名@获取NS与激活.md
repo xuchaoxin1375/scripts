@@ -2,6 +2,8 @@
 
 本文说明把一批域名加入指定 Cloudflare（以下简称 CF）账号，并完成取回 CF 分配的 nameservers、在注册商侧修改 NS、等待与核对激活的完整流程。它不包含 DNS 解析记录、宝塔建站、SSL、邮箱转发、安全与加速配置；这些在激活后另行处理。
 
+本文命令中的 `$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。
+
 ## 一、任务与边界
 
 ### 1.1 任务目标
@@ -15,7 +17,7 @@
 - 不设置 SSL 模式、邮箱转发、安全开关与加速选项。
 - 不等待网站可访问；激活只表示 CF 已确认域名归它托管，不等于网站已经上线。
 
-需要一次完成上述工作时，仍使用 `Deploy-WpSitesOnline`；本文把其中的“域名入 CF 账号、取 NS、改 NS、等待激活”拆开说明。
+需要一次完成上述工作时，可以直接运行 Python 主实现 `python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf`，或使用 PowerShell 包装 `Deploy-WpSitesOnline`（当前为转发到该 Python 入口的薄包装）；本文把其中的“域名入 CF 账号、取 NS、改 NS、等待激活”拆开说明。
 
 ### 1.3 适用与不适用
 
@@ -174,7 +176,7 @@ do {
 
 激活时间的经验边界：NS 已正确时，CF 可能在几分钟内判定 `active`；NS 刚改或解析尚未传播时，可能需要数十分钟到数小时。当前 Python 主实现用 `--max-retries`（默认 20）、`--retry-gap`（默认 30 秒）与 `--wait-basic`（默认 0）控制等待窗口；PowerShell 包装保留 `-MaxRetryTimes`、`-RetryGap`、`-WaitTimeBasic` 同名参数。该窗口不保证覆盖所有激活延迟。
 
-CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 对应 `PUT /zones/{zone_id}/activation_check`。调用成功只表示进入优先检查队列，不代表立即 `active`。当前 PowerShell 流程没有独立的触发命令；`domain_fix` 的回访逻辑会调用该端点，但它同时会做其他修复，不建议仅为催激活而运行。
+CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 对应 `PUT /zones/{zone_id}/activation_check`。调用成功只表示进入优先检查队列，不代表立即 `active`。Python 主实现提供 `--trigger-check`，在等待期间对 pending zone 触发检查；PowerShell 包装未暴露该参数，需要直接调用 Python。`domain_fix` 的回访逻辑也会调用该端点，但它同时会做其他修复，不建议仅为催激活而运行。
 
 状态不是 `active` 时，按以下顺序排查：
 
@@ -200,7 +202,7 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 | 建 zone 并取 NS | 上一行加 `Get-CFZoneNameServersTable` | 读取 zone 并写本地 CSV | zone 已存在 | 得到两条 NS |
 | 建 zone 并改 NS | 上一行加 `Update-SSNameServers` | 调 Spaceship API 修改 NS | NS CSV 与 Spaceship 配置可用 | 注册商 NS 改为 CF 分配值 |
 | 建 zone、改 NS 并等待激活 | 上一行加状态查询或轮询 | 只读 CF 状态 | NS 已改 | `active` 或超时 |
-| 完整部署 | `Deploy-WpSitesOnline` | 建 zone、DNS、NS、配置、宝塔建站、nginx | 完整配置 | 网站上线 |
+| 完整部署 | `python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf` 或 `Deploy-WpSitesOnline` | 建 zone、DNS、NS、配置、宝塔建站、nginx | 完整配置 | 网站上线 |
 | 幂等建 zone | Python `--provision --create-zone` 并关闭其他步骤 | 查已有 zone，缺的才创建 | CF 配置与域名表 | 已有 zone 复用，新 zone 创建，输出 CSV |
 
 ## 六、幂等建 zone（Python）

@@ -1,45 +1,69 @@
 # wp_site_deploy — Deploy-WpSitesOnline 的 Python 主实现
 
-本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 实现：读取域名表与配置，
+本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，
 把域名加入指定 Cloudflare 账号，写 NS 结果表，更新 Spaceship 的 nameservers，在宝塔创建
 空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare
 激活并输出结果 CSV。
 
-PowerShell 的 `Deploy-WpSitesOnline` 仍保留为薄包装，参数名不变；实际逻辑调用本包。
-需要并发、跳过阶段、日志文件、结果 CSV 等完整能力时，直接使用本包的 Python 入口。
+当前仓库中的 PowerShell 命令 `Deploy-WpSitesOnline` 是调用本包的薄包装，保留原命令名与
+部分参数；完整能力以 Python CLI 为准。原独立 PowerShell 实现不在当前仓库版本中；是否
+长期保留包装入口或恢复新旧实现共存，需要在验收 Python 主实现后由用户明确确认。
 
 ## 快速开始
 
-在仓库的 `wp/woocommerce/woo_df/pys` 目录下运行：
+`$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。
+`deploy_wpsitesonline.py` 会把包目录加入 `sys.path`，因此使用 `python $pys/deploy_wpsitesonline.py`
+可以从任意工作目录运行：
 
-```bash
-python deploy_wpsitesonline.py --help
-python deploy_wpsitesonline.py --server server2 --cf-account account2 \
+```powershell
+python $pys/deploy_wpsitesonline.py --help
+python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
   --table /path/to/table.conf
 
 # 只解析本地配置并生成 routes.map，不联网、不写远端
-python deploy_wpsitesonline.py --server server2 --cf-account account2 \
+python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
   --table /path/to/table.conf --local-debug
 ```
 
-也可以使用模块入口：
+在 Bash 等环境中把续行符换成 `\`，其余参数相同。模块入口 `python -m wp_site_deploy` 要求
+当前目录是 `$pys` 或已将 `$pys` 加入 `PYTHONPATH`：
 
-```bash
-python -m wp_site_deploy --server server2 --cf-account account2 \
+```powershell
+Set-Location $pys
+python -m wp_site_deploy --server server2 --cf-account account2 `
   --table /path/to/table.conf
 ```
 
+配置不在默认位置时，可直接显式传入全部路径：
+
+```powershell
+python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
+  --table /path/to/table.conf `
+  --server-config /path/to/server_config.json `
+  --cf-config /path/to/cf_config.csv `
+  --spaceship-config /path/to/spaceship_config.csv `
+  --team-json /path/to/SpiderTeam.json
+```
+
+直接调用 Python 时不读取 PowerShell 会话变量（如 `$cf_config`、`$spaceship_config`），也
+不使用 `PYS`、`PYTHON` 环境变量（这两个变量只供 PowerShell 包装定位包目录与解释器）；
+配置路径按下方“配置发现顺序”解析，或通过命令行参数显式传入。
+
 首次使用前请确认：
 
-- 已安装 Python 3.10 或更高版本，且 `requests` 可用；
-- 目标服务器与反代服务器已配置 SSH 公钥登录；
-- `server_config.json`、Cloudflare 配置、Spaceship 配置与人员映射文件可用；
+- 已安装 Python 3.11 或更高版本（`spaceship_api` 使用 `datetime.UTC` 与 `typing.Self`）；
+- 已安装 Python 依赖 `requests`；
+- Cloudflare 配置为 CSV 时需要 `pandas`；为 Excel 时还需要 pandas 对应的读取引擎（`.xlsx` 常用 `openpyxl`，`.xls` 常用 `xlrd`）；Spaceship 配置为 `.xlsx` 时需要 `openpyxl`；
+- 本机 `ssh`、`scp` 命令可用，目标服务器与反代服务器已配置 SSH 公钥登录；
+- `server_config.json`、Cloudflare 配置、Spaceship 配置可用；人员映射文件可选，缺失时保留域名表中的原始人员名并输出警告；
 - 宝塔面板 API 已开启，并允许当前出口 IP 访问。
 
 ## 配置发现顺序
 
 命令行显式路径优先；未指定时按下列位置解析。没有真实配置时会在开始写入前报错，不会带着
-空配置进入部署阶段。
+空配置进入部署阶段。上述环境变量是 Python CLI 的解析入口；直接调用 Python 时不会读取
+PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。`wp_site_deploy` 的 Cloudflare
+阶段从配置文件读取账号，不读取 `CF_API_EMAIL`、`CF_API_KEY` 等环境变量。
 
 | 配置 | 默认解析 |
 | --- | --- |
@@ -209,8 +233,9 @@ Deploy-WpSitesOnline -HostName server2 -CfAccount account2
 Deploy-WpSitesOnline -HostName server2 -CfAccount account2 -LocalDebug
 ```
 
-包装通过环境变量 `PYS` 定位本包目录，未设置时按模块位置回退到仓库路径；Python 解释器默认
-使用 `python`，可用 `PYTHON` 覆盖。包装只暴露原命令参数，完整选项请直接使用 Python 入口。
+包装通过环境变量 `PYS`（PowerShell 中为 `$env:PYS`）定位本包目录，未设置时按模块位置回退到仓库路径；Python 解释器默认
+使用 `python`，可用 `PYTHON` 环境变量覆盖。这里的 `PYS` 与命令行示例中用于简化路径的 shell 变量 `$pys` 不是同一个机制。
+包装只暴露原命令参数，完整选项请直接使用 Python 入口。
 
 ## 目录结构
 

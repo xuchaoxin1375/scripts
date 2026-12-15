@@ -24,13 +24,15 @@
 
 - 域名供应商中的域名dns修改(以spaceship为例,此环节可以通过脚本调用api实现配置),就是利用前面cf中查询到的`nameservers`组合,然后稍等几分钟(少数情况会更久),cloudflare就可以验证你对域名的所有权,从而激活cf代理保护,隐藏服务器的真实ip
 
-部署经过累次迭代,上述的流程已经收敛为一条命令。当前推荐使用 Python 主实现,它不依赖 PowerShell,并支持并发、阶段跳过、日志文件与结果 CSV:
+部署经过累次迭代，上述流程已经收敛为一条命令。当前推荐使用 Python 主实现，它不依赖 PowerShell，并支持并发、阶段跳过、日志文件与结果 CSV。`$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径：
 
-```bash
-python C:/repos/scripts/wp/woocommerce/woo_df/pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf
+```powershell
+python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf
 ```
 
-PowerShell 的 `Deploy-WpSitesOnline` 仍保留为薄包装,参数名不变,实际调用同一个 Python 入口:
+`deploy_wpsitesonline.py` 可从任意工作目录执行；使用模块入口 `python -m wp_site_deploy` 时需要先进入 `$pys` 目录或设置 `PYTHONPATH`。直接调用 Python 时不读取 PowerShell 会话变量 `$cf_config`、`$spaceship_config` 等，配置文件路径通过命令行参数或 `DESKTOP`、`DEPLOY_CONFIGS`、`SP_CONFIG_PATH`、`WP_TEAM_JSON` 环境变量指定，完整规则见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
+
+PowerShell 的 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，参数名不变，只暴露原命令参数；完整能力请直接使用 Python 入口：
 
 ```powershell
 Deploy-WpSitesOnline -HostName server2 -CfAccount account2
@@ -54,6 +56,12 @@ setx PsModulePath C:/repos/scripts/PS
 
 ```
 
+直接调用 Python 入口还需要准备以下环境：
+
+- Python 3.11 或更高版本；
+- 必需依赖 `requests`；Cloudflare 配置使用 CSV 时需要 `pandas`，使用 Excel 时还需要对应的 pandas 读取引擎（如 `openpyxl`）；Spaceship 配置为 `.xlsx` 时需要 `openpyxl`；
+- 本机 `ssh`、`scp` 命令可用，并已为部署服务器与反代服务器配置 SSH 公钥登录。
+
 详情参考: [ReadMe.md(woo_df)](..\ReadMe.md) 
 
 ### 相关配置
@@ -69,6 +77,8 @@ setx PsModulePath C:/repos/scripts/PS
       "DFTableStructure": "Domain,User"
   }
   ```
+
+  在线部署的 Python 入口默认查找位置与覆盖方式见 [wp_site_deploy/README.md](wp_site_deploy/README.md)，也可以用 `--team-json` 或 `WP_TEAM_JSON` 显式指定；人员映射文件缺失时会保留域名表中的原始人员名并输出警告。
   
   
   
@@ -76,14 +86,7 @@ setx PsModulePath C:/repos/scripts/PS
 
   - 其中宝塔和spaceship的密钥填写在各自的json配置文件中(写在配置文件中的好处是便于多账号管理和切换),务必存放在本地,不要上传到可能泄露的地方
 
-  - cloudflare的密钥配置可以用全局key(global key),相对简单,可以直接写在环境变量中,可以根据需要配置以下环境变量
-
-    ```bash
-    CF_API_EMAIL
-    CF_API_TOKEN_DNS_EDIT
-    CF_API_KEY
-    CF_ACCOUNT_ID
-    ```
+  - Cloudflare 账号凭据写入配置文件（JSON、CSV 或 Excel），由 `deploy_wpsitesonline.py` 通过 `--cf-config` 或默认配置发现顺序读取；`wp_site_deploy` 的 Cloudflare 阶段不读取 `CF_API_EMAIL`、`CF_API_KEY` 等环境变量。仓库内其它 Cloudflare 工具可能支持环境变量，使用时以对应文档为准。
 
 - 域名表(默认位置为桌面的`table.conf`文件中),最少3列,最多4列,分别是[域名/url,域名申请人,模板代号,网站标题)
 
@@ -93,6 +96,8 @@ setx PsModulePath C:/repos/scripts/PS
   ```
 
   其中网站标题是可选的,如果有,则在本地批量部署的时候会将其设置为站点标题,例如上述例子配置了2个站,第一个站域名是`domain1.com`,人员是'张三',将使用`7.es`这个模板,站点标题为`Descubre libros que ....undo`
+
+  在线部署的 `deploy_wpsitesonline.py` 使用第一列域名和第二列人员，第三列模板代号不参与在线部署；最后一列若包含 IP 则写入 `routes.map`，否则回退到反代 IP。Python 入口的域名表与配置解析细节见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
 
 ## 在 Cloudflare 账号中添加域名并激活
 
@@ -109,7 +114,7 @@ Add-CFZoneDNSRecords -Domains /path/to/domains.conf
 
 ## FAQ
 
-在环境配置正确,并且执行命令`Deploy-WpSitesOnline`顺利的理想情况下,公网(https)链接马上就能访问网站了(无论网站是不是已经有上传的网站还是默认的'站点创建成功'提示,都标明此环节部署成功)
+在环境配置正确,并且执行命令`Deploy-WpSitesOnline`或直接运行 `python $pys/deploy_wpsitesonline.py` 顺利的理想情况下,公网(https)链接马上就能访问网站了(无论网站是不是已经有上传的网站还是默认的'站点创建成功'提示,都标明此环节部署成功)
 
 但是cloudflare的证书生效有延迟(ssl加密模式目前脚本默认设置为**灵活**,如果不是(默认可能是**完全**),会要求你自己部署证书,否则访问网站的时候会**404**或其他错误,比如500系列的服务器错误);
 
