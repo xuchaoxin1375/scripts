@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import logging
 import os
 import re
 import sys
@@ -72,6 +73,33 @@ CSV_FIELDNAMES = [
 ]
 
 CF_RATE_INTERVAL = 0.5
+LOGGER = logging.getLogger("cf_batch_activate")
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+
+class _StdoutHandler(logging.StreamHandler):
+    """每次 emit 时取当前 sys.stdout，便于测试重定向捕获输出。"""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.stream = sys.stdout
+        super().emit(record)
+
+
+def configure_logging(verbose: bool = False) -> None:
+    """配置带时间戳与级别的控制台日志。"""
+    LOGGER.handlers.clear()
+    LOGGER.propagate = False
+    LOGGER.setLevel(logging.DEBUG if verbose else logging.INFO)
+    handler = _StdoutHandler()
+    handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
+    LOGGER.addHandler(handler)
+
+
+def log(message: str, *, level: int = logging.INFO) -> None:
+    if not LOGGER.handlers:
+        configure_logging()
+    LOGGER.log(level, message)
 
 
 @dataclass
@@ -85,6 +113,8 @@ class Row:
     ns_action: str = "skipped"
     activation: str = "skipped"
     errors: list[str] = field(default_factory=list)
+    position: int = 0
+    total: int = 0
 
     def add_error(self, message: str) -> None:
         if message and message not in self.errors:
@@ -110,8 +140,10 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def log(message: str) -> None:
-    print(message, flush=True)
+def row_label(row: Row) -> str:
+    if row.position and row.total:
+        return f"[{row.position}/{row.total}] {row.domain}"
+    return row.domain
 
 
 def looks_like_domain(value: str) -> bool:
@@ -269,7 +301,7 @@ def create_missing_zones(updater: Any, rows: Sequence[Row], threads: int) -> Non
     total = len(missing)
     if not missing:
         return
-    log(f"[zone] 待创建 {total} 个，开始创建...")
+    log(f"[zone] 待创建 {total} 个，开始并发创建（线程={max(1, threads)}）...")
 
     def process(row: Row) -> None:
         try:
@@ -278,6 +310,10 @@ def create_missing_zones(updater: Any, rows: Sequence[Row], threads: int) -> Non
             row.zone_id = str(zone.get("id") or "")
             row.zone_status = str(zone.get("status") or "pending")
             row.zone_action = "created"
+            log(
+                f"[zone] {row_label(row)} 创建成功（status={row.zone_status}，"
+                f"zone_id={row.zone_id}）"
+            )
         except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
             if is_zone_exists_error(exc):
                 try:
@@ -288,22 +324,23 @@ def create_missing_zones(updater: Any, rows: Sequence[Row], threads: int) -> Non
                     row.zone_id = str(zone.get("id") or "")
                     row.zone_status = str(zone.get("status") or "")
                     row.zone_action = "reused"
+                    log(
+                        f"[zone] {row_label(row)} 已存在，复用"
+                        f"（status={row.zone_status or '-'}，zone_id={row.zone_id or '-'}）"
+                    )
                     return
             row.zone_action = "error"
             row.add_error(f"zone: {exc}")
+            log(f"[zone] {row_label(row)} 创建失败：{exc}", level=logging.ERROR)
 
     if threads <= 1:
-        for index, row in enumerate(missing, 1):
+        for row in missing:
             process(row)
-            if index % 10 == 0 or index == total:
-                log(f"[zone] {index}/{total}")
         return
     with ThreadPoolExecutor(max_workers=threads) as pool:
         futures = [pool.submit(process, row) for row in missing]
-        for index, future in enumerate(as_completed(futures), 1):
+        for future in as_completed(futures):
             future.result()
-            if index % 10 == 0 or index == total:
-                log(f"[zone] {index}/{total}")
 
 
 def refresh_zone_rows(updater: Any, rows: Sequence[Row]) -> None:
@@ -325,6 +362,10 @@ def refresh_zone_rows(updater: Any, rows: Sequence[Row]) -> None:
         if not zone:
             if row.zone_action in ("created", "reused"):
                 row.add_error("zone: 刷新后未找到该 zone")
+                log(
+                    f"[zone] {row_label(row)} 刷新后未找到该 zone",
+                    level=logging.WARNING,
+                )
             continue
         row.zone_id = str(zone.get("id") or row.zone_id)
         row.zone_status = str(zone.get("status") or row.zone_status)
@@ -333,6 +374,10 @@ def refresh_zone_rows(updater: Any, rows: Sequence[Row]) -> None:
             row.nameserver1, row.nameserver2 = nameserver1, nameserver2
         elif row.zone_action in ("created", "reused"):
             row.add_error("zone: 未返回两条 name_servers")
+            log(
+                f"[zone] {row_label(row)} 未返回两条 name_servers",
+                level=logging.WARNING,
+            )
 
 
 def fetch_current_nameservers(
@@ -383,18 +428,34 @@ def update_nameservers_for_rows(
     owner_cache: dict[str, str] = {}
 
     def process(row: Row) -> None:
+        label = row_label(row)
         target = [row.nameserver1, row.nameserver2]
+        target_text = ", ".join(target)
         try:
             current, owner_account = fetch_current_nameservers(
                 client, row.domain, owner_cache
             )
             hosts = current.get("hosts") if isinstance(current, dict) else current
-            if nameservers_equal(hosts or [], target):
+            old_hosts = normalize_nameservers(hosts or [])
+            if nameservers_equal(old_hosts, target):
                 row.ns_action = "unchanged"
+                log(
+                    f"[ns] {label} 当前 NS 已一致，跳过"
+                    f"（账号={owner_account or '-'}，NS={target_text}）"
+                )
                 return
+            old_text = ", ".join(old_hosts) or "(无)"
             if not apply:
                 row.ns_action = "would-update"
+                log(
+                    f"[ns] {label} 计划更新 NS（账号={owner_account or '-'}）："
+                    f"{old_text} -> {target_text}"
+                )
                 return
+            log(
+                f"[ns] {label} 更新 NS（账号={owner_account or '-'}）："
+                f"{old_text} -> {target_text}"
+            )
             client.update_nameservers(
                 row.domain,
                 "custom",
@@ -402,28 +463,27 @@ def update_nameservers_for_rows(
                 account=owner_account or None,
             )
             row.ns_action = "updated"
+            log(f"[ns] {label} NS 已更新")
         except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
             row.ns_action = "error"
             row.add_error(f"ns: {exc}")
+            log(f"[ns] {label} NS 更新失败：{exc}", level=logging.ERROR)
 
     if threads <= 1:
-        for index, row in enumerate(targets, 1):
+        for row in targets:
             process(row)
-            if index % 10 == 0 or index == total:
-                log(f"[ns] {index}/{total}")
         return
     with ThreadPoolExecutor(max_workers=threads) as pool:
         futures = [pool.submit(process, row) for row in targets]
-        for index, future in enumerate(as_completed(futures), 1):
+        for future in as_completed(futures):
             future.result()
-            if index % 10 == 0 or index == total:
-                log(f"[ns] {index}/{total}")
 
 
 def refresh_activation(updater: Any, rows: Sequence[Row]) -> None:
     try:
         zones = updater.get_all_zones()
     except Exception as exc:  # noqa: BLE001 - 状态读取失败也要留下 CSV
+        log(f"[激活] 状态查询失败：{exc}", level=logging.WARNING)
         for row in rows:
             if row.zone_id:
                 row.activation = f"error:{exc}"
@@ -441,6 +501,10 @@ def refresh_activation(updater: Any, rows: Sequence[Row]) -> None:
         if not zone:
             row.activation = "error:zone 不在账号中"
             row.add_error("activation: 刷新后未找到该 zone")
+            log(
+                f"[激活] {row_label(row)} 刷新后未找到 zone",
+                level=logging.WARNING,
+            )
             continue
         status = str(zone.get("status") or "")
         if status:
@@ -458,34 +522,68 @@ def wait_for_activation(
 ) -> None:
     deadline = time.monotonic() + max(0.0, timeout)
     triggered: set[str] = set()
-    log("[激活] 开始轮询...")
+    zone_rows = [row for row in rows if row.zone_id]
+    previous: dict[str, str] = {row.domain: row.activation for row in rows}
+    log(
+        f"[激活] 开始轮询：目标 {len(zone_rows)} 个，总预算 {timeout:.0f}s，"
+        f"轮询间隔 {poll_interval:.0f}s，催激活={'开启' if trigger_check else '关闭'}"
+    )
+    round_no = 0
     while True:
+        round_no += 1
         refresh_activation(updater, rows)
         pending = [row for row in rows if row.zone_id and row.activation != "active"]
         active_count = sum(
             1 for row in rows if row.zone_id and row.activation == "active"
         )
+        for row in rows:
+            if not row.zone_id:
+                continue
+            before = previous.get(row.domain, "")
+            if row.activation == "active" and before != "active":
+                log(f"[激活] {row_label(row)} 已激活（status=active）")
+            elif row.activation.startswith("error:") and before != row.activation:
+                log(
+                    f"[激活] {row_label(row)} 状态异常：{row.activation}",
+                    level=logging.WARNING,
+                )
+            previous[row.domain] = row.activation
         log(
-            f"[激活] {datetime.now():%H:%M:%S} "
-            f"active={active_count} pending={len(pending)}"
+            f"[激活] 第 {round_no} 轮：active={active_count}/{len(zone_rows)} "
+            f"pending={len(pending)}"
         )
         if not pending:
+            log(f"[激活] 全部 {len(zone_rows)} 个域名已激活")
             return
+        preview = "、".join(row.domain for row in pending[:10])
+        suffix = f" 等 {len(pending)} 个" if len(pending) > 10 else ""
+        log(f"[激活] 待激活 {len(pending)} 个：{preview}{suffix}")
         if trigger_check:
-            newly_triggered = 0
-            for row in pending:
-                if row.domain in triggered:
-                    continue
+            newly = [row for row in pending if row.domain not in triggered]
+            if newly:
+                log(
+                    f"[激活] 对 {len(newly)} 个 pending 域名触发激活检查"
+                    "（每个域名本次运行只触发一次）"
+                )
+            for row in newly:
                 triggered.add(row.domain)
-                newly_triggered += 1
                 try:
                     updater.trigger_activation_check(row.zone_id)
+                    log(
+                        f"[激活] {row_label(row)} 已触发激活检查"
+                        f"（zone_id={row.zone_id}）"
+                    )
                 except Exception as exc:  # noqa: BLE001 - 触发失败只提示，不判定域名失败
-                    print(f"[WARN] {row.domain} 触发激活检查失败: {exc}", flush=True)
-            if newly_triggered:
-                log(f"[激活] 已触发 {newly_triggered} 个域名的激活检查")
+                    log(
+                        f"[激活] {row_label(row)} 触发激活检查失败：{exc}",
+                        level=logging.WARNING,
+                    )
         if time.monotonic() >= deadline:
-            log("[激活] 等待超时，保留当前状态")
+            log(
+                f"[激活] 等待超时，保留当前状态"
+                f"（active={active_count}/{len(zone_rows)} pending={len(pending)}）",
+                level=logging.WARNING,
+            )
             refresh_activation(updater, rows)
             return
         time.sleep(max(1.0, poll_interval))
@@ -518,18 +616,24 @@ def summarize(rows: Sequence[Row]) -> None:
         for row in rows
     )
     errors = [row for row in rows if row.errors]
-    print(
+    log(
         "汇总: "
         f"zone={dict(zone_counter)} "
         f"ns={dict(ns_counter)} "
         f"activation={dict(activation_counter)}"
     )
     if errors:
-        print(f"失败域名: {len(errors)}")
+        log(f"失败域名: {len(errors)}", level=logging.WARNING)
         for row in errors[:10]:
-            print(f"  {row.domain}: {'; '.join(row.errors)}")
+            log(
+                f"  {row_label(row)}: {'; '.join(row.errors)}",
+                level=logging.WARNING,
+            )
         if len(errors) > 10:
-            print(f"  ... 其余 {len(errors) - 10} 个见 CSV")
+            log(
+                f"  ... 其余 {len(errors) - 10} 个见 CSV",
+                level=logging.WARNING,
+            )
 
 
 def run_batch(
@@ -562,8 +666,12 @@ def run_batch(
         )
     options.resolved_cf_account = getattr(updater, "account_name", options.cf_account)
 
-    rows = [Row(domain=domain) for domain in domains]
-    log("[zone] 读取现有 zone...")
+    total_domains = len(domains)
+    rows = [
+        Row(domain=domain, position=index, total=total_domains)
+        for index, domain in enumerate(domains, 1)
+    ]
+    log(f"[zone] 读取现有 zone（CF 账号={options.resolved_cf_account}）...")
     existing = updater.get_all_zones()
     by_name = {
         str(zone.get("name") or "").lower(): zone
@@ -577,13 +685,22 @@ def run_batch(
             row.zone_status = str(zone.get("status") or "")
             row.zone_action = "reused"
             row.nameserver1, row.nameserver2 = zone_nameservers(zone)
+            log(
+                f"[zone] {row_label(row)} 已存在，复用"
+                f"（status={row.zone_status or '-'}）"
+            )
         else:
             row.zone_action = "would-create"
             row.zone_status = "missing"
+            if not options.apply:
+                log(f"[zone] {row_label(row)} 不存在，待创建（预览）")
 
     reused = sum(1 for row in rows if row.zone_action == "reused")
     missing = sum(1 for row in rows if row.zone_action == "would-create")
-    log(f"CF 账号 {options.resolved_cf_account}: 已有 {reused}，待创建 {missing}")
+    log(
+        f"[zone] CF 账号 {options.resolved_cf_account}: "
+        f"已有 {reused}，待创建 {missing}，目标总数 {len(rows)}"
+    )
 
     if options.apply:
         create_missing_zones(updater, rows, options.threads)
@@ -685,7 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--trigger-check",
         action="store_true",
-        help="等待时首次发现 pending 就触发一次激活检查；仅与 --wait 同用",
+        help="等待时对每个 pending 域名触发一次激活检查（PUT activation_check）；仅与 --wait 同用",
     )
     parser.add_argument(
         "--activation-timeout",
@@ -703,13 +820,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=CF_RATE_INTERVAL,
         help="CF API 最小请求间隔（秒），默认 0.5",
     )
-    parser.add_argument("--verbose", action="store_true", help="输出每个域名的处理结果")
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="输出更详细的调试信息（默认已逐域名输出 [i/n] 处理结果）",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    configure_logging(verbose=args.verbose)
 
     if args.limit < 0:
         parser.error("--limit 不能为负数")
@@ -724,20 +846,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.poll_interval <= 0:
         parser.error("--poll-interval 必须大于 0")
     if args.what_if and args.apply:
-        print("[WARN] --what-if 与 --apply 同时使用，按预览执行")
+        log("--what-if 与 --apply 同时使用，按预览执行", level=logging.WARNING)
     args.apply = not args.what_if
     if args.wait and not args.apply:
-        print("[WARN] --wait 仅在真实写入时生效；预览不等待激活")
+        log("--wait 仅在真实写入时生效；预览不等待激活", level=logging.WARNING)
     if args.trigger_check and not (args.wait and args.apply):
-        print("[WARN] --trigger-check 仅在真实写入并 --wait 时生效")
+        log("--trigger-check 仅在真实写入并 --wait 时生效", level=logging.WARNING)
 
     try:
         rows, exit_code = run_batch(args)
     except KeyboardInterrupt:
-        print("\n[INTERRUPTED] 已中止；已完成的写入仍保留。")
+        log("已中止；已完成的写入仍保留。", level=logging.WARNING)
         return 130
     except Exception as exc:  # noqa: BLE001 - CLI 顶层统一报错
-        print(f"[ERROR] {exc}")
+        log(f"部署失败：{exc}", level=logging.ERROR)
         return 1
 
     output = args.output or default_output_path(args.domains)
@@ -745,23 +867,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         write_result_csv(output, rows, account_label)
     except Exception as exc:  # noqa: BLE001
-        print(f"[ERROR] 写入结果 CSV 失败: {exc}")
+        log(f"写入结果 CSV 失败：{exc}", level=logging.ERROR)
         return 1
 
     if args.verbose:
         for row in rows:
-            print(
-                f"  {row.domain}: zone={row.zone_action}/{row.zone_status or '-'}, "
-                f"ns={row.ns_action}, activation={row.activation}"
+            log(
+                f"  {row_label(row)}: zone={row.zone_action}/{row.zone_status or '-'}, "
+                f"ns={row.ns_action}, activation={row.activation}",
+                level=logging.DEBUG,
             )
     summarize(rows)
-    print(f"结果 CSV: {output}")
+    log(f"结果 CSV: {output}")
     if exit_code == 0:
-        print("结论: 本批计划动作已完成。")
+        log("结论: 本批计划动作已完成。")
     elif exit_code == 1:
-        print("结论: 存在失败项，见 CSV 与上方汇总；修复后重跑。")
+        log("结论: 存在失败项，见 CSV 与上方汇总；修复后重跑。", level=logging.WARNING)
     else:
-        print("结论: 存在未激活域名，已到等待预算；稍后可重跑或查状态。")
+        log(
+            "结论: 存在未激活域名，已到等待预算；稍后可重跑或查状态。",
+            level=logging.WARNING,
+        )
     return exit_code
 
 

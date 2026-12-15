@@ -257,7 +257,9 @@ python $pys/cf_batch_activate.py `
 ```
 
 - 默认真实写入；`--what-if`/`--dry-run` 只预览；`--apply` 仅为兼容旧命令保留，不改变行为。
-- 控制台会打印 `[并发]`：批量线程、CF 最小请求间隔、Spaceship 账号探测并发；`--cf-interval` 可调 CF 间隔（默认 0.5 秒），`--wait` 时还会打印轮询间隔。
+- 启动时打印 `[并发]`：批量线程、CF 最小请求间隔、Spaceship 账号探测并发；`--cf-interval` 可调 CF 间隔（默认 0.5 秒），`--wait` 时还会打印激活轮询间隔与预算。
+- 控制台每行带 `YYYY-MM-DD HH:MM:SS [LEVEL]` 前缀；默认逐域名输出 `[i/n] 域名` 的处理结果，包括 zone 创建/复用、NS 检查/更新/跳过、催激活、激活状态变化、每轮 `active/pending` 汇总与待激活域名列表。`--verbose` 输出更详细的调试信息。
+- 催激活设计：`--trigger-check` 仅与 `--wait` 同用；对每个 pending 域名调用一次 Cloudflare `PUT /zones/{zone_id}/activation_check`，同一运行内每个域名最多触发一次，触发成功或失败都会逐域名提示；触发失败只记警告，不把该域名判为失败。
 - Spaceship 配置默认按 CSV 优先查找：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；`--ss-config` 显式指定优先。
 - `--skip-ns` 只建 zone 并取 NS，不碰注册商。
 - `--wait` 才轮询激活；默认只查询一次状态并写入 CSV。

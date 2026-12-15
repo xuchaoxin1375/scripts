@@ -519,6 +519,84 @@ class TestBatchFlow(unittest.TestCase):
         self.assertEqual(rows[0].activation, "pending:pending")
 
 
+class TestLoggingAndProgress(unittest.TestCase):
+    def test_log_format_has_timestamp_and_level(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            batch.configure_logging()
+            batch.log("[zone] test")
+        line = buffer.getvalue().strip()
+        self.assertRegex(
+            line,
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[INFO\] \[zone\] test$",
+        )
+
+    def test_default_output_contains_indexed_domain_events(self):
+        path = write_domains("one.com\ntwo.com\n")
+        updater = FakeUpdater()
+        client = FakeSSClient()
+        options = make_options(path, apply=True)
+        buffer = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffer):
+                _, exit_code = batch.run_batch(
+                    options, updater=updater, ss_client=client
+                )
+        finally:
+            os.unlink(path)
+        output = buffer.getvalue()
+        self.assertEqual(exit_code, 0)
+        self.assertIn("[1/2] one.com 创建成功", output)
+        self.assertIn("[2/2] two.com 创建成功", output)
+        self.assertIn("[1/2] one.com 更新 NS", output)
+        self.assertIn("[1/2] one.com NS 已更新", output)
+        self.assertRegex(
+            output.splitlines()[0],
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[INFO\] ",
+        )
+
+    def test_wait_output_shows_activation_trigger_and_result(self):
+        path = write_domains("pending.com\n")
+        updater = FakeUpdater(
+            zones=[
+                {
+                    "id": "id-pending.com",
+                    "name": "pending.com",
+                    "status": "pending",
+                    "name_servers": ["ns1.pending.com", "ns2.pending.com"],
+                }
+            ]
+        )
+        client = FakeSSClient(
+            current={
+                "pending.com": {
+                    "provider": "custom",
+                    "hosts": ["ns1.pending.com", "ns2.pending.com"],
+                }
+            }
+        )
+        options = make_options(
+            path,
+            apply=True,
+            wait=True,
+            trigger_check=True,
+            activation_timeout=0,
+        )
+        buffer = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffer):
+                _, exit_code = batch.run_batch(
+                    options, updater=updater, ss_client=client
+                )
+        finally:
+            os.unlink(path)
+        output = buffer.getvalue()
+        self.assertEqual(exit_code, 2)
+        self.assertIn("催激活=开启", output)
+        self.assertIn("[1/1] pending.com 已触发激活检查", output)
+        self.assertIn("[激活] 第 1 轮：active=0/1 pending=1", output)
+
+
 class TestCsvOutput(unittest.TestCase):
     def test_write_csv_has_bom_and_fields(self):
         path = write_domains("example.com\n")
