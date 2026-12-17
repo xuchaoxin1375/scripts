@@ -73,7 +73,7 @@ bash /path/to/get_site_pkgs.sh \
 - 建议为新的备份目标或新一轮全量重建指定独立的 `--tag-dir`，避免复用旧目标的状态标记；即时传输成功后本机包会被删除，已完成的包以标记文件为准。
 - 即时传输仍会在本机目标目录中完成暂存、`zstd -t` 校验与原子替换，之后才上传并删除；`-j` 决定同时占用的暂存空间峰值，磁盘紧张时使用 `-j 1` 或 `-j 2`，不要通过跳过 `zstd -t` 节省空间。
 - 需要配置 SSH 免密登录；实际执行前脚本会先测试 SSH 和 MySQL 连接，`--dry-run` 不连接 SSH，建议先单独确认登录和远程目录可写。
-- 中断或部分上传失败后，可保留同一 `--tag-dir` 并去掉 `--force` 重新执行：已写标记的包会跳过，未写标记的包会重新导出和上传。
+- 中断或部分上传失败后，可保留同一 `--tag-dir` 并去掉 `--force` 重新执行：已写标记的包会跳过，未写标记的包会重新导出和上传。具体排查与续跑命令见[故障排查与失败续跑](#故障排查与失败续跑)。
 
 #### 常用示例
 
@@ -195,7 +195,41 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 
 `DB_NOT_FOUND` 的失败原因会列出实际尝试的候选数据库名；`DB_CONNECT_FAILED`、`DB_ACCESS_DENIED`、`DB_PROBE_FAILED` 会附上首次非空 `mysql` 错误输出；`DB_DUMP_FAILED` 会附上失败的数据库名、`mysqldump` 退出码和首条非空错误输出。目录包和数据库包分别记录自己的错误码，因此 `full` 模式下目录包成功、数据库包失败时站点仍计为失败，原因只显示数据库包错误；CSV 日志中目录包行仍为 `success`，数据库包行为 `failed` 并带错误码与原因。
 
-数据库导出调用 `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出 InnoDB 一致性快照，避免对在线站点加表锁，并跳过与恢复无关且开销较高的 tablespace 元数据查询。`-j` 控制同时执行的站点任务数，导出脚本自身的 tar/zstd/mysqldump 客户端进程内存占用较小；数据库服务端内存峰值主要由 MySQL 的临时表、连接缓冲区和最大连接数等配置决定，避免 OOM 应优先约束这些服务端参数并监控实例内存。
+数据库导出调用 `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出 InnoDB 一致性快照，避免对在线站点加表锁，并跳过与恢复无关且开销较高的 tablespace 元数据查询。`-j` 控制同时执行的站点任务数，导出脚本自身的 tar/zstd/mysqldump 客户端进程内存占用较小；数据库服务端内存参数、连接上限和内存预算见[服务器环境配置流程和迁移指南](../Readme@服务器环境配置流程和迁移指南.md)。
+
+#### 故障排查与失败续跑
+
+数据库包失败时先根据错误码区分原因，再决定是否续跑：
+
+| 错误码或现象 | 优先检查 | 处理与恢复 |
+| --- | --- | --- |
+| `DB_CONNECT_FAILED`，错误信息包含 `ERROR 2002 ... /tmp/mysql.sock` | `ls -la /tmp/mysql.sock`、`systemctl status mysqld`、`ss -lxp \| grep mysql`、`mysql -hlocalhost -P3306 -u root -e 'SELECT 1'` | 本地 socket 缺失或实例异常；按服务器指南处理 socket 丢失与重复启动，确认命令行和 PHP `mysqli` 连接均恢复后再续跑 |
+| `DB_CONNECT_FAILED`，包含 `ERROR 2003`/`2005`/`2006`/`2013`/`2055` 等 | MySQL 服务是否运行、TCP 3306 是否可达、`--mysql-host`/`--mysql-port` 参数、防火墙与网络 | 修复服务或连接参数后重试；不要把连接故障当作数据库不存在 |
+| `DB_ACCESS_DENIED` | `--mysql-user`/`--mysql-pass`、`.my.cnf`、账号授权 | 修正凭据或授权后重试 |
+| `DB_PROBE_FAILED` | 错误详情中的首条 `mysql` 错误输出 | 按具体错误排查；若为权限或服务异常，修复后重试 |
+| `DB_NOT_FOUND` | 候选数据库名 `<username>_<domain>`、`<domain>`、`www.<domain>` 是否存在 | 确认站点确实没有对应数据库时可忽略；否则核对用户名、域名与数据库命名 |
+| `DB_DUMP_FAILED` | 错误详情中的数据库名、`mysqldump` 退出码和首条错误、磁盘剩余空间 | 处理导出错误后重试；旧包和已有成功标记不受影响 |
+
+续跑原则：
+
+- **即时传输模式**：保留原来的 `--tag-dir`、`--remote-host`、`--remote-path` 等参数，去掉 `--force` 重新执行；已写入标记的目录包和数据库包会自动跳过，失败或未写标记的包会重新导出并上传。需要只补齐数据库包时使用 `-m db`，不要使用 `--force`，否则会清除命中站点的旧标记并重新导出所有包。
+- **非即时模式**：去掉 `--force` 重新执行，目标目录中已存在且完整的包会跳过，缺失或失败的包会重试。
+- **日志**：续跑时指定新的 `--log` 文件便于与故障前日志对照；需要保留历史时不要覆盖旧 CSV 文件。
+- **完成核验**：续跑结束后核对汇总中的成功/失败数量和失败站点列表；即时传输模式可统计 `--tag-dir` 下的标记文件数量与预期包数是否一致，并对新生成的 `.zst` 包执行 `zstd -t` 校验。
+
+例如，一次使用独立状态标记目录的全量即时备份在数据库阶段因连接故障中断后，可在确认 MySQL 恢复后按以下形式续跑数据库包（路径与主机参数替换为实际值）：
+
+```bash
+bash /path/to/get_site_pkgs.sh \
+    -s /www/wwwroot -d /srv/uploads/uploader/files \
+    -m db -I -j 2 \
+    --remote-host <backup_server_ip> --remote-user root --remote-port 22 \
+    --remote-path /path/to/backup/<hostname> \
+    --tag-dir /path/to/status_tags/<hostname> \
+    --log /path/to/db_resume_progress.csv
+```
+
+上述命令不包含 `--force`，会跳过已有成功标记，仅处理上次失败的数据库包。服务端连接失败时脚本会在启动检查或首个候选库探测阶段直接报 `DB_CONNECT_FAILED` 并停止后续候选探测。
 
 ### backup_site_pkgs.sh
 

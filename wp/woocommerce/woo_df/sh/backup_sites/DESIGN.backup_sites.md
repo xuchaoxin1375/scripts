@@ -136,6 +136,15 @@ stateDiagram-v2
 
 - `-j` 控制同时执行的站点任务数；每个任务同一时刻最多运行一个 tar/zstd 或一个 `mysqldump` 客户端，三者均为流式或块处理，客户端内存占用很小，默认并发已设上限。
 - 大数据量备份的主要内存风险通常在 MySQL 服务端而非导出脚本：`tmp_table_size`、`max_heap_table_size`、`max_connections` 与每连接缓冲区(`join/sort/read_buffer_size` 等)相乘可能远超物理内存，长时间运行的实例还可能积累内存碎片或异常增长。导出期间仍应监控 MySQL RSS 并保持服务端参数处于合理范围，避免把导出脚本的并发上限当作服务端内存保护。
+- 数据库服务端配置与内存预算的完整基线、OOM 事件排查步骤和 socket 故障处置见[服务器环境配置流程和迁移指南](../Readme@服务器环境配置流程和迁移指南.md)。
+
+#### 2026-12-17 全量备份故障复盘
+
+- **OOM 终止**：2026-12-17 19:18:41，`nginx` 申请内存触发内核 OOM killer，终止自 2026-05-28 运行的 `mysqld`（PID 1142834）；内核日志记录 `anon-rss:489523128kB`。同一时刻备份相关进程 `mysqldump` 约 3 MB、`zstd` 约 5 MB、`parallel` 约 13 MB，内存膨胀位于 MySQL 服务端，不是导出脚本并发导致的客户端内存问题。旧实例配置存在明显放大项：`tmp_table_size`、`max_heap_table_size` 各为 `8G`，`max_connections` 为 `4000`，`join_buffer_size`、`sort_buffer_size`、`read_buffer_size`、`read_rnd_buffer_size` 各为 `8M`，`thread_cache_size` 为 `2048`。由于缺少事发前实例内存快照，无法把 489 GiB 占用唯一归因于某一项参数或 MySQL 5.7 长期运行积累。
+- **socket 丢失**：`mysqld` 被 OOM 终止后，`mysqld_safe` 于 19:19:31 拉起新实例，19:20:35 就绪；主机名变化后旧实例使用旧主机名 pid 文件，init 启动脚本按当前主机名查找 pid 文件失败，于 19:21:11 误判实例未运行并启动第二个 `mysqld`。第二个实例在启动过程中删除 `/tmp/mysql.sock`，随后因无法锁定 `/www/server/data/ibdata1` 重试约两分钟后退出；原实例继续监听 TCP 3306，但所有 `localhost` 连接均报 `ERROR 2002`。
+- **错误码误报**：旧版脚本丢弃 `mysql` stderr，无法区分连接失败与数据库不存在；本次运行已成功完成并保留 1,218 个目录包和 132 个数据库包标记，其余 1,086 个数据库包全部被误报为 `DB_NOT_FOUND`。修复后连接类错误报 `DB_CONNECT_FAILED`，权限类报 `DB_ACCESS_DENIED`，其他探测错误报 `DB_PROBE_FAILED`，仅三个候选库都返回 `Unknown database` 时才报 `DB_NOT_FOUND`；启动连接检查与候选库探测都会保留首条 MySQL 错误输出。
+- **恢复与防护**：停止旧实例并重新启动后 `/tmp/mysql.sock` 恢复；固定 `pid-file` 与 `log-error` 路径并在 `/etc/init.d/mysqld` 的 `start` 分支增加已运行检查，避免重复启动；按站点规模和并发上限收敛 MySQL 内存参数、调整缓冲池与表定义缓存（2026-12-18 核查为 1,218 个数据库、约 92,920 张表、约 333 GiB InnoDB 数据与索引、503 GiB 内存、PHP-FPM `pm.max_children = 200`，调整后 `innodb_buffer_pool_size = 128G`、`tmp_table_size`/`max_heap_table_size = 128M`、`max_connections = 500`、每连接缓冲区 `1M~2M`、`key_buffer_size = 128M`、`table_definition_cache = 16384`）；`mysqldump` 增加 `--single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出一致性快照并跳过 tablespace 元数据查询；已完成的包保留成功标记，剩余数据库包可沿用同一 `--tag-dir` 且不加 `--force` 续跑，步骤见[故障排查与失败续跑](README.get_site_pkgs.md#故障排查与失败续跑)。
+- **剩余风险**：参数收敛降低 OOM 概率，但无法完全排除 MySQL 5.7 长期运行内存增长或异常查询导致的超限；仍需监控 `mysqld` RSS 与错误日志，若持续上涨应安排维护窗口重启并进一步定位。导出脚本只能报告服务端连接错误，不能替代服务端内存限制与监控。此外 MySQL 5.7 已停止官方支持，长期应安排升级评估，并在升级前于副本验证数据库导出与恢复流程。
 
 ### 压缩包备份并行传输
 
