@@ -20,7 +20,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1031
+VERSION_UTILS=20261217.1047
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -38,6 +38,7 @@ MINDEPTH=2
 MAXDEPTH=3
 VALID_USERS=""
 VALID_USERS_AUTO=0 # 1 表示当前用户列表由源目录自动计算得到
+LIST_VALID_USERS=0 # 1 表示仅列出自动计算出的有效用户目录后退出
 WHITELIST_SITE=""
 STATUS_TAG_DIR=""
 ENABLE_TAG=true
@@ -89,6 +90,8 @@ version: $VERSION_UTILS
 -U, --valid-users <file|auto> 白名单文件,指定需要处理的人员目录名列表(每行一个,支持#或;注释);
                          值为 auto 时自动计算 $SRC_ROOT 下全部有效用户目录
                          (一级目录内至少包含一个匹配的 wordpress 站点目录)
+    --list-valid-users   仅输出自动计算出的有效用户目录列表(每行一个)后退出,
+                         不执行备份、不连接MySQL或SSH、不写入目标或标记目录
 -W, --whitelist-site <file> 白名单文件，指定需要处理的网站 (域名) 列表(每行一个,支持#或;注释)
 -L, --mindepth <n>       find 扫描的最小深度(相对于人员目录,默认：$MINDEPTH)
 -M, --maxdepth <n>       find 扫描的最大深度(相对于人员目录,默认：$MAXDEPTH)
@@ -124,6 +127,7 @@ version: $VERSION_UTILS
 约束:
 -u 与 -U 可同时使用(-u 优先); -W/--whitelist-site 不能与 -u/-U 同时使用;
 --site/--domain 不能与 -u/-U/-W 同时使用.
+--list-valid-users 不能与 -u/-U/-W/--site 同时使用, 可配合 -s/-L/-M 使用.
 -U 的 auto 为保留值; 若白名单文件本身名为 auto, 请写为 ./auto 或绝对路径.
 
 示例:
@@ -144,6 +148,9 @@ version: $VERSION_UTILS
 
   # 扫描白名单用户的所有站点,仅备份数据库,最大扫描深度为 2,预览执行计划
   bash $0 -U valid_users.ini -m db -j 4 -M 2 -D
+
+  # 仅列出自动计算出的有效用户目录,供核实后再执行备份
+  bash $0 -s /www/wwwroot --list-valid-users
 
   # 全量迁移: 自动计算全部有效用户目录并预览,无需手工准备 valid_users.ini
   bash $0 -s /www/wwwroot -m full -j 4 -D
@@ -207,6 +214,10 @@ parse_args() {
 			require_arg "$@"
 			WHITELIST_SITE="$2"
 			shift 2
+			;;
+		--list-valid-users)
+			LIST_VALID_USERS=1
+			shift
 			;;
 		-L | --mindepth)
 			require_arg "$@"
@@ -352,6 +363,9 @@ validate_config() {
 	fi
 	if [[ -n "$SITE_ROOT" && (-n "$WHITELIST_SITE" || -n "$FILTER_USER" || -n "$VALID_USERS") ]]; then
 		die "--site/--domain 不能与 -u/-U/-W 同时使用"
+	fi
+	if [[ "$LIST_VALID_USERS" == "1" && (-n "$FILTER_USER" || -n "$VALID_USERS" || -n "$WHITELIST_SITE" || -n "$SITE_ROOT") ]]; then
+		die "--list-valid-users 不能与 -u/-U/-W/--site 同时使用"
 	fi
 
 	if [[ "$IMMEDIATELY" == "true" ]]; then
@@ -1094,6 +1108,18 @@ collect_valid_users_from_sites() {
 	return 0
 }
 
+# 扫描源目录并按深度规则计算全部有效用户目录
+compute_all_valid_users() {
+	local out_file="$1"
+	local raw_sites="${WORK_TMP_DIR}/all_sites_for_users.raw"
+
+	: >"$raw_sites" || return 1
+	if ! find "$SRC_ROOT" -mindepth $((MINDEPTH + 1)) -maxdepth $((MAXDEPTH + 1)) \( -type d -o -type l \) -name wordpress >"$raw_sites"; then
+		log "警告: 扫描源目录计算有效用户目录时出现错误: $SRC_ROOT" >&2
+	fi
+	collect_valid_users_from_sites "$raw_sites" "$out_file"
+}
+
 log_auto_valid_users() {
 	local users_file="$1"
 	local -a users=()
@@ -1101,7 +1127,11 @@ log_auto_valid_users() {
 	if [[ ${#users[@]} -eq 0 ]]; then
 		log "自动计算出的有效用户目录: (无)"
 	else
-		log "自动计算出的有效用户目录(${#users[@]} 个): ${users[*]}"
+		log "自动计算出的有效用户目录(${#users[@]} 个):"
+		local user
+		for user in "${users[@]}"; do
+			log "  - $user"
+		done
 	fi
 }
 
@@ -1354,6 +1384,19 @@ main() {
 	fi
 
 	validate_config
+
+	if [[ "$LIST_VALID_USERS" == "1" ]]; then
+		WORK_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/get_site_pkgs.XXXXXX") || die "无法创建临时目录"
+		trap cleanup EXIT
+		trap 'exit 130' INT
+		trap 'exit 143' TERM
+		local users_file="${WORK_TMP_DIR}/valid_users.txt"
+		compute_all_valid_users "$users_file" || die "无法计算有效用户目录列表"
+		if [[ -s "$users_file" ]]; then
+			cat -- "$users_file"
+		fi
+		exit 0
+	fi
 
 	# 导出子进程需要的变量(数组无法通过export传递给并行子进程,子进程内重新构建MYSQL_ARGS)
 	export FILTER_USER DEST_ROOT FORCE DRY_RUN VALID_USERS MINDEPTH MAXDEPTH
