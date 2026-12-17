@@ -178,7 +178,10 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 | `DIR_TRANSFER_FAILED` | 目录包上传失败 | 即时模式下远程建目录或 `rsync` 上传失败 |
 | `DIR_TAG_FAILED` | 目录包状态标记写入失败 | 即时模式写入状态标记失败 |
 | `DB_PREPARE_FAILED` | 数据库包暂存准备失败 | 无法创建目标目录或临时 SQL 目录 |
-| `DB_NOT_FOUND` | 未找到可用数据库 | 三个候选库均不存在或不可用，常见于站点未完整部署、无对应数据库 |
+| `DB_NOT_FOUND` | 未找到可用数据库 | 三个候选库均返回 `Unknown database`，确认不存在对应数据库 |
+| `DB_CONNECT_FAILED` | 数据库连接失败 | `mysql` 客户端无法连接或连接中断，如 socket 丢失、服务未运行、网络异常等 |
+| `DB_ACCESS_DENIED` | 数据库访问被拒绝 | 探测候选库时账号、密码或权限不足 |
+| `DB_PROBE_FAILED` | 数据库探测失败 | 候选库探测返回除 `Unknown database` 外的其他错误 |
 | `DB_DUMP_FAILED` | 数据库导出失败 | 候选库存在但 `mysqldump` 返回非零，原因中包含退出码和首条错误信息 |
 | `DB_EMPTY` | 数据库导出结果为空 | 候选库存在但 `mysqldump` 输出为空 |
 | `DB_TAR_FAILED` | SQL 归档打包失败 | `tar` 包装 `.sql` 失败，或变更告警后归档不可读/缺少 SQL 文件 |
@@ -190,7 +193,9 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 | `DB_TRANSFER_FAILED` | 数据库包上传失败 | 即时模式下远程建目录或 `rsync` 上传失败 |
 | `DB_TAG_FAILED` | 数据库包状态标记写入失败 | 即时模式写入状态标记失败 |
 
-`DB_NOT_FOUND` 的失败原因会列出实际尝试的候选数据库名；`DB_DUMP_FAILED` 会附上失败的数据库名、`mysqldump` 退出码和首条非空错误输出。目录包和数据库包分别记录自己的错误码，因此 `full` 模式下目录包成功、数据库包失败时站点仍计为失败，原因只显示数据库包错误；CSV 日志中目录包行仍为 `success`，数据库包行为 `failed` 并带错误码与原因。
+`DB_NOT_FOUND` 的失败原因会列出实际尝试的候选数据库名；`DB_CONNECT_FAILED`、`DB_ACCESS_DENIED`、`DB_PROBE_FAILED` 会附上首次非空 `mysql` 错误输出；`DB_DUMP_FAILED` 会附上失败的数据库名、`mysqldump` 退出码和首条非空错误输出。目录包和数据库包分别记录自己的错误码，因此 `full` 模式下目录包成功、数据库包失败时站点仍计为失败，原因只显示数据库包错误；CSV 日志中目录包行仍为 `success`，数据库包行为 `failed` 并带错误码与原因。
+
+数据库导出调用 `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出 InnoDB 一致性快照，避免对在线站点加表锁，并跳过与恢复无关且开销较高的 tablespace 元数据查询。`-j` 控制同时执行的站点任务数，导出脚本自身的 tar/zstd/mysqldump 客户端进程内存占用较小；数据库服务端内存峰值主要由 MySQL 的临时表、连接缓冲区和最大连接数等配置决定，避免 OOM 应优先约束这些服务端参数并监控实例内存。
 
 ### backup_site_pkgs.sh
 

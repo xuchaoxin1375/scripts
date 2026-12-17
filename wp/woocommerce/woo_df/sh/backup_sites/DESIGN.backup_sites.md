@@ -132,6 +132,11 @@ stateDiagram-v2
 - 计划阶段在锁外完成统计，工作进程在锁内重新判断完成状态；如果其他进程已完成备份，本进程记录跳过并正常退出。
 - 系统缺少 `flock` 时给出警告，站点互斥和日志并发写入失去加锁保护；目标环境默认应安装 `flock`。
 
+### 资源与内存边界
+
+- `-j` 控制同时执行的站点任务数；每个任务同一时刻最多运行一个 tar/zstd 或一个 `mysqldump` 客户端，三者均为流式或块处理，客户端内存占用很小，默认并发已设上限。
+- 大数据量备份的主要内存风险通常在 MySQL 服务端而非导出脚本：`tmp_table_size`、`max_heap_table_size`、`max_connections` 与每连接缓冲区(`join/sort/read_buffer_size` 等)相乘可能远超物理内存，长时间运行的实例还可能积累内存碎片或异常增长。导出期间仍应监控 MySQL RSS 并保持服务端参数处于合理范围，避免把导出脚本的并发上限当作服务端内存保护。
+
 ### 压缩包备份并行传输
 
 `backup_site_pkgs.sh` 默认保持单 rsync 进程(`-j 1`)，行为与原有实现一致；仅在显式指定 `-j/--jobs > 1` 时启用按文件分片并行。默认不自动并行，因为并行只对大量小文件或高延迟链路可能有收益，同时会增加 SSH 连接数、远端目录元数据竞争和脚本复杂度；未做真实链路吞吐基准，建议按实际链路对比 `-j 2`、`-j 4` 与默认值后再选用。
@@ -169,8 +174,8 @@ stateDiagram-v2
 
 每个失败包在记录失败时写入稳定错误码与简短原因，CSV 行、过程日志、进度行和结束汇总共用同一码表。
 
-- **错误码分类**：站点准备与路径问题使用 `PATH_PARSE_FAILED`、`DEST_PREPARE_FAILED`、`LOCK_FAILED`、`TAG_REMOVE_FAILED`；目录包使用 `DIR_` 前缀(`DIR_PREPARE_FAILED`、`DIR_TAR_FAILED`、`DIR_ZSTD_FAILED`、`DIR_VERIFY_FAILED`、`DIR_CHMOD_FAILED`、`DIR_REPLACE_FAILED`、`DIR_TRANSFER_FAILED`、`DIR_TAG_FAILED`)；数据库包使用 `DB_` 前缀(`DB_PREPARE_FAILED`、`DB_NOT_FOUND`、`DB_DUMP_FAILED`、`DB_EMPTY`、`DB_TAR_FAILED`、`DB_RENAME_FAILED`、`DB_ZSTD_FAILED`、`DB_VERIFY_FAILED`、`DB_CHMOD_FAILED`、`DB_REPLACE_FAILED`、`DB_TRANSFER_FAILED`、`DB_TAG_FAILED`)。完整对照表见使用说明。
-- **数据库探测与导出原因区分**：依次探测三个候选库，全部探测失败记录 `DB_NOT_FOUND` 并在原因中列出候选库名；候选库存在但 `mysqldump` 返回非零记录 `DB_DUMP_FAILED`，原因包含数据库名、退出码和首条非空错误输出；候选库存在但导出结果为空记录 `DB_EMPTY`。`mysqldump` 的 stderr 写入站点临时目录内的错误文件，只提取首条非空行，避免把完整输出写入汇总。
+- **错误码分类**：站点准备与路径问题使用 `PATH_PARSE_FAILED`、`DEST_PREPARE_FAILED`、`LOCK_FAILED`、`TAG_REMOVE_FAILED`；目录包使用 `DIR_` 前缀(`DIR_PREPARE_FAILED`、`DIR_TAR_FAILED`、`DIR_ZSTD_FAILED`、`DIR_VERIFY_FAILED`、`DIR_CHMOD_FAILED`、`DIR_REPLACE_FAILED`、`DIR_TRANSFER_FAILED`、`DIR_TAG_FAILED`)；数据库包使用 `DB_` 前缀(`DB_PREPARE_FAILED`、`DB_NOT_FOUND`、`DB_CONNECT_FAILED`、`DB_ACCESS_DENIED`、`DB_PROBE_FAILED`、`DB_DUMP_FAILED`、`DB_EMPTY`、`DB_TAR_FAILED`、`DB_RENAME_FAILED`、`DB_ZSTD_FAILED`、`DB_VERIFY_FAILED`、`DB_CHMOD_FAILED`、`DB_REPLACE_FAILED`、`DB_TRANSFER_FAILED`、`DB_TAG_FAILED`)。完整对照表见使用说明。
+- **数据库探测与导出原因区分**：依次探测三个候选库，探测 stderr 写入临时目录内的错误文件并提取首条非空行；只有返回 `Unknown database` 才继续尝试下一个候选，全部候选确认不存在时记录 `DB_NOT_FOUND` 并列出候选库名。连接类错误记录 `DB_CONNECT_FAILED` 并立即停止后续候选探测，认证/权限类错误记录 `DB_ACCESS_DENIED`，其他探测错误记录 `DB_PROBE_FAILED`；候选库存在但 `mysqldump` 返回非零记录 `DB_DUMP_FAILED`，原因包含数据库名、退出码和首条非空错误输出；候选库存在但导出结果为空记录 `DB_EMPTY`。`mysqldump` 使用 `--single-transaction --quick --skip-lock-tables --no-tablespaces`，避免在线导出加表锁并跳过开销较高的 tablespace 元数据查询；其 stderr 同样只提取首条非空行写入汇总。
 - **包级到站点级汇总**：`backup_site_dir` 与 `backup_site_db` 失败时调用 `fail_pkg` 同时更新工作进程内的 `LAST_ERROR_CODE`/`LAST_ERROR_DETAIL` 并写入 CSV 日志；`backup_one_site` 收集各包错误并追加为站点级错误码列表与原因列表，写入失败站点列表临时文件(制表符分隔，字段含标签、错误码、原因)。站点进入包备份前的失败通过 `set_site_failure` 直接设置站点级错误码。
 - **结束汇总统计**：读取失败站点列表时按逗号拆分错误码并累计站点数，错误码按字节序排序输出；同一站点多个错误码会分别计入各自统计。
 - **字段清理与 CSV 转义**：错误详情在进入失败站点列表和 CSV 前替换换行与制表符为空格；CSV 字段含逗号或双引号时使用双引号包裹并将内部双引号转义为 `""`；旧 6 列 CSV 表头不写入错误列，保持向后兼容。
@@ -186,7 +191,7 @@ stateDiagram-v2
 | 扫描有效用户与站点(`find` 与 `wp-content` 存在性检查) | 单次约 4-6 秒 | 按 `MINDEPTH`/`MAXDEPTH` 遍历用户和站点目录，并逐个检查候选目录的 `wp-content` | 保留；有效用户与站点判定的基础，耗时随目录规模增长 |
 | 输出站点列表并生成备份计划 | 千级站点约 20-26 秒(优化前样本) | 实测版本中逐站点通过命令替换调用 `dirname`、`basename`、`extract_username`，`log` 每行调用外部 `date`；路径解析与时间戳优化实施后，完整站点列表整表写入日志和逐站点任务日志仍产生输出开销 | 筛选和计划逻辑必要；路径与时间戳优化已实施，输出收敛可选 |
 | MySQL 候选库探测 | 每个站点一次 `mysql` 连接，无匹配库时最多三次 | 按 `<username>_<domain>`、`<domain>`、`www.<domain>` 顺序执行 `USE` | 保留探测目的；可改为启动时查询一次 `SHOW DATABASES` 后在内存中匹配 |
-| 数据库导出、tar 包装与 zstd 压缩 | 随数据量增长，是运行时间主体 | `mysqldump` 导出并写盘、tar 包装、zstd 压缩 | 保留；tar 包装是包格式兼容约定，zstd 是压缩格式 |
+| 数据库导出、tar 包装与 zstd 压缩 | 随数据量增长，是运行时间主体 | `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces` 导出并写盘、tar 包装、zstd 压缩 | 保留；tar 包装是包格式兼容约定，zstd 是压缩格式 |
 | `zstd -t` 完整性校验 | 每个包一次完整读取和解压校验，随压缩包大小线性增长 | 读取并解压校验刚生成的 `.zst` 包 | 默认保留；原子替换前验证压缩流完整性的主要检查，覆盖生产备份时不要关闭 |
 
 表中耗时来自优化前版本的实测样本；优化后在同为 1216 个站点的合成目录上用相同 `--dry-run` 参数复测，总耗时从约 21.3 秒降到约 0.9 秒(本地合成目录与缓存条件，不代表生产站点导出耗时)。

@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1523
+VERSION_UTILS=20261218.0614
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -105,7 +105,7 @@ show_help() {
 
 version: $VERSION_UTILS
 运行期间每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，失败站点附带错误码；结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、打包变更告警、总耗时和平均速率。
-常见错误码: DB_NOT_FOUND(未找到可用数据库)、DB_DUMP_FAILED(数据库导出失败)、DIR_TAR_FAILED(目录打包失败)等,完整列表见 README.get_site_pkgs.md。
+常见错误码: DB_NOT_FOUND(未找到可用数据库)、DB_CONNECT_FAILED(数据库连接失败)、DB_ACCESS_DENIED(数据库访问被拒绝)、DB_PROBE_FAILED(数据库探测失败)、DB_DUMP_FAILED(数据库导出失败)、DIR_TAR_FAILED(目录打包失败)等,完整列表见 README.get_site_pkgs.md。
 打包期间文件发生变更且 tar 仅返回非致命告警(退出码 1)时按成功处理，并统计告警次数。
 
 用法：$0 [选项]
@@ -549,6 +549,9 @@ failure_code_label() {
 	DIR_TAG_FAILED) printf '目录包状态标记写入失败' ;;
 	DB_PREPARE_FAILED) printf '数据库包暂存准备失败' ;;
 	DB_NOT_FOUND) printf '未找到可用数据库' ;;
+	DB_CONNECT_FAILED) printf '数据库连接失败' ;;
+	DB_ACCESS_DENIED) printf '数据库访问被拒绝' ;;
+	DB_PROBE_FAILED) printf '数据库探测失败' ;;
 	DB_DUMP_FAILED) printf '数据库导出失败' ;;
 	DB_EMPTY) printf '数据库导出结果为空' ;;
 	DB_TAR_FAILED) printf 'SQL 归档打包失败' ;;
@@ -826,10 +829,11 @@ mysql_cmd() {
 }
 
 mysqldump_cmd() {
+	local -a safe_args=(--single-transaction --quick --skip-lock-tables --no-tablespaces)
 	if [[ -n "$MYSQL_PASS" ]]; then
-		MYSQL_PWD="$MYSQL_PASS" mysqldump "$@"
+		MYSQL_PWD="$MYSQL_PASS" mysqldump "${safe_args[@]}" "$@"
 	else
-		mysqldump "$@"
+		mysqldump "${safe_args[@]}" "$@"
 	fi
 }
 
@@ -846,6 +850,7 @@ build_mysql_args() {
 # 检查MySQL连接是否可用
 ######################################
 check_mysql_connection() {
+	local conn_err=""
 	build_mysql_args
 	log "正在检查MySQL连接 (${MYSQL_USER}@${MYSQL_HOST}:${MYSQL_PORT})..."
 
@@ -854,11 +859,12 @@ check_mysql_connection() {
 		return 0
 	fi
 
-	if mysql_cmd "${MYSQL_ARGS[@]}" -e "SELECT 1" &>/dev/null; then
+	if conn_err=$(mysql_cmd "${MYSQL_ARGS[@]}" -e "SELECT 1" 2>&1 >/dev/null); then
 		log "MySQL连接成功"
 		return 0
 	else
-		log "错误: 无法连接到MySQL服务器，请检查连接参数和服务器状态"
+		conn_err="${conn_err%%$'\n'*}"
+		log "错误: 无法连接到MySQL服务器${conn_err:+: $conn_err}，请检查连接参数和服务器状态"
 		return 1
 	fi
 }
@@ -1175,6 +1181,7 @@ backup_site_db() {
 	local -a db_candidates=("${username}_${domain}" "${domain}" "www.${domain}")
 	local dbname db_dumped=0 candidate_text=""
 	local dump_err_file="" dump_err_text="" dump_rc=0
+	local probe_err_file="" probe_err_text="" probe_error_code="" probe_error_detail=""
 	local dump_fail_detail="" empty_detail="" failure_code="" failure_detail=""
 	local tag_file
 
@@ -1201,13 +1208,41 @@ backup_site_db() {
 	sql_tar="${sql_dump_path}.tar"
 	stage_zst="${sql_dump_path}.zst"
 	dump_err_file="${stage_dir}/mysqldump.err"
+	probe_err_file="${stage_dir}/mysql_probe.err"
 
 	for dbname in "${db_candidates[@]}"; do
 		if [[ -z "$dbname" ]]; then
 			continue
 		fi
-		if ! mysql_cmd "${MYSQL_ARGS[@]}" -e "USE \`${dbname//\`/\`\`}\`;" &>/dev/null; then
-			continue
+		: >"$probe_err_file" 2>/dev/null || true
+		if ! mysql_cmd "${MYSQL_ARGS[@]}" -e "USE \`${dbname//\`/\`\`}\`;" >/dev/null 2>"$probe_err_file"; then
+			probe_err_text=""
+			read_first_line_into probe_err_text "$probe_err_file"
+			case "$probe_err_text" in
+			*"Unknown database"*)
+				continue
+				;;
+			*"Can't connect"* | *"Lost connection"* | *"server has gone away"* | *"ERROR 2002"* | *"ERROR 2003"* | *"ERROR 2005"* | *"ERROR 2006"* | *"ERROR 2013"* | *"ERROR 2055"*)
+				probe_error_code="DB_CONNECT_FAILED"
+				probe_error_detail="${probe_err_text:-mysql 客户端连接失败}"
+				log "错误[DB_CONNECT_FAILED]: 探测数据库 $dbname 时无法连接 MySQL: $probe_error_detail"
+				break
+				;;
+			*"Access denied"* | *"ERROR 1044"* | *"ERROR 1045"* | *"ERROR 1142"* | *"ERROR 1227"*)
+				if [[ -z "$probe_error_code" ]]; then
+					probe_error_code="DB_ACCESS_DENIED"
+					probe_error_detail="${probe_err_text:-数据库访问被拒绝}"
+				fi
+				continue
+				;;
+			*)
+				if [[ -z "$probe_error_code" ]]; then
+					probe_error_code="DB_PROBE_FAILED"
+					probe_error_detail="${probe_err_text:-数据库探测失败}"
+				fi
+				continue
+				;;
+			esac
 		fi
 
 		rm -f -- "$sql_dump_path" "$sql_tar" "$stage_zst" "$dump_err_file"
@@ -1296,6 +1331,13 @@ backup_site_db() {
 		elif [[ -n "$empty_detail" ]]; then
 			failure_code="DB_EMPTY"
 			failure_detail="数据库导出结果为空: $empty_detail"
+		elif [[ -n "$probe_error_code" ]]; then
+			failure_code="$probe_error_code"
+			case "$probe_error_code" in
+			DB_CONNECT_FAILED) failure_detail="无法连接 MySQL，未执行数据库导出: $probe_error_detail" ;;
+			DB_ACCESS_DENIED) failure_detail="数据库访问被拒绝: $probe_error_detail" ;;
+			*) failure_detail="数据库探测失败: $probe_error_detail" ;;
+			esac
 		else
 			failure_code="DB_NOT_FOUND"
 			failure_detail="未找到可用数据库(已尝试候选: ${candidate_text})"
