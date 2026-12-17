@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1415
+VERSION_UTILS=20261217.1438
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -96,7 +96,7 @@ show_help() {
 站点批量备份脚本.
 
 version: $VERSION_UTILS
-运行期间每完成一个站点输出累计[进度]行，结束时输出成功/失败/跳过统计、打包变更告警、总耗时、平均速率和失败站点列表。
+运行期间每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，结束时输出成功/失败/跳过统计、打包变更告警、总耗时、平均速率和失败站点列表。
 打包期间文件发生变更且 tar 仅返回非致命告警(退出码 1)时按成功处理，并统计告警次数。
 
 用法：$0 [选项]
@@ -593,7 +593,7 @@ _update_progress_locked() {
 	if ((warning_count > 0)); then
 		warning_text="，打包变更告警 ${warning_count} 次"
 	fi
-	log "[进度] 已完成 ${PROGRESS_DONE}/${total} 个站点(${percent_text})；成功 ${PROGRESS_SUCCESS}，失败 ${PROGRESS_FAILED}，跳过 ${PROGRESS_SKIPPED}；已用 ${elapsed_clock}；最近完成: ${label}(${outcome_text}，耗时 ${duration_text}${warning_text})"
+	log ">>> [进度 ${PROGRESS_DONE}/${total} | ${percent_text}] 成功 ${PROGRESS_SUCCESS} | 失败 ${PROGRESS_FAILED} | 跳过 ${PROGRESS_SKIPPED} | 已用 ${elapsed_clock} | 最近完成: ${label}(${outcome_text}，耗时 ${duration_text}${warning_text}) <<<"
 	return 0
 }
 
