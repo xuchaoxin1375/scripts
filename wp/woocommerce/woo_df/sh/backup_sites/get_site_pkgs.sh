@@ -7,6 +7,7 @@
 # 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并根据传输结果处理本机包,要求配置ssh免密);
 # 即时传输模式下,如果启用状态标记(默认启用),备份并传输成功后会在标记目录创建对应用户/包名的标记文件,便于中断后恢复判断.
 # 日志方案:可通过 --log 指定 CSV 进度日志文件,记录时间,用户,域名,模式,状态,包路径;并发写入使用 flock 加锁(系统无 flock 时退化为直接追加).
+# 进度输出:计划阶段输出站点与包任务统计;运行期间每完成一个站点输出累计[进度]行;结束时输出成功/失败/跳过统计、总耗时、平均速率与失败站点列表.
 # 标记文件方案:标记文件按用户隔离存放在 $STATUS_TAG_DIR/<username>/<包名>,只在即时传输模式下生效;普通备份以目标包是否存在判断是否完成.
 #
 # ===========
@@ -20,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1051
+VERSION_UTILS=20261217.1144
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -62,6 +63,18 @@ REMOTE_PATH_BASE=""
 SITE_COUNT=0
 SITE_EXISTING=0
 SITE_TO_BACKUP=0
+# 计划阶段的包任务数量
+DIR_TASKS=0
+DB_TASKS=0
+DIR_SKIPPED=0
+DB_SKIPPED=0
+
+# 运行进度统计状态(由并行工作进程在 flock 保护下累计)
+PROGRESS_STATE_FILE=""
+PROGRESS_FAILED_FILE=""
+PROGRESS_LOCK_FILE=""
+RUN_TOTAL=0
+SCRIPT_START_EPOCH=0
 
 # 严格模式开关
 STRICT_MODE="false"
@@ -82,6 +95,8 @@ show_help() {
 站点批量备份脚本.
 
 version: $VERSION_UTILS
+运行期间每完成一个站点输出累计[进度]行，结束时输出成功/失败/跳过统计、总耗时、平均速率和失败站点列表。
+
 用法：$0 [选项]
 -s, --src <src_root>     项目目录:网站根目录所在总目录 (默认：$SRC_ROOT)
 -d, --dest <dest_root>   备份存储基础目录 (默认：$DEST_ROOT)
@@ -450,9 +465,129 @@ isCommandInstalled() {
 log() {
 	local message="$1"
 	local dt
-	dt="$(date '+%Y-%m-%d--%H:%M:%S')"
+	printf -v dt '%(%Y-%m-%d--%H:%M:%S)T' -1
 	message="[$dt] $message"
 	echo "$message"
+}
+
+format_clock_into() {
+	local out_var="$1"
+	local total="${2:-0}"
+	local h m s
+	((total < 0)) && total=0
+	h=$((total / 3600))
+	m=$(((total % 3600) / 60))
+	s=$((total % 60))
+	printf -v "$out_var" '%02d:%02d:%02d' "$h" "$m" "$s"
+}
+
+format_duration_into() {
+	local out_var="$1"
+	local total="${2:-0}"
+	local h m s
+	((total < 0)) && total=0
+	h=$((total / 3600))
+	m=$(((total % 3600) / 60))
+	s=$((total % 60))
+	if ((h > 0)); then
+		printf -v "$out_var" '%d小时%d分%d秒' "$h" "$m" "$s"
+	elif ((m > 0)); then
+		printf -v "$out_var" '%d分%d秒' "$m" "$s"
+	else
+		printf -v "$out_var" '%d秒' "$s"
+	fi
+}
+
+load_progress_state() {
+	PROGRESS_DONE=0
+	PROGRESS_SUCCESS=0
+	PROGRESS_FAILED=0
+	PROGRESS_SKIPPED=0
+	[[ -r "$PROGRESS_STATE_FILE" ]] || return 0
+
+	local key value
+	while IFS='=' read -r key value || [[ -n "$key" ]]; do
+		value="${value%$'\r'}"
+		[[ "$value" =~ ^[0-9]+$ ]] || continue
+		case "$key" in
+		success) PROGRESS_SUCCESS="$value" ;;
+		failed) PROGRESS_FAILED="$value" ;;
+		skipped) PROGRESS_SKIPPED="$value" ;;
+		esac
+	done <"$PROGRESS_STATE_FILE"
+	PROGRESS_DONE=$((PROGRESS_SUCCESS + PROGRESS_FAILED + PROGRESS_SKIPPED))
+	return 0
+}
+
+# 在已持有进度锁的前提下更新累计计数并输出一条[进度]日志
+_update_progress_locked() {
+	local outcome="$1"
+	local label="$2"
+	local duration_seconds="$3"
+	local outcome_text
+
+	load_progress_state
+	case "$outcome" in
+	success)
+		PROGRESS_SUCCESS=$((PROGRESS_SUCCESS + 1))
+		outcome_text="成功"
+		;;
+	skipped)
+		PROGRESS_SKIPPED=$((PROGRESS_SKIPPED + 1))
+		outcome_text="跳过"
+		;;
+	*)
+		outcome="failed"
+		PROGRESS_FAILED=$((PROGRESS_FAILED + 1))
+		outcome_text="失败"
+		;;
+	esac
+	PROGRESS_DONE=$((PROGRESS_SUCCESS + PROGRESS_FAILED + PROGRESS_SKIPPED))
+
+	if ! printf 'success=%d\nfailed=%d\nskipped=%d\ndone=%d\n' \
+		"$PROGRESS_SUCCESS" "$PROGRESS_FAILED" "$PROGRESS_SKIPPED" "$PROGRESS_DONE" >"$PROGRESS_STATE_FILE"; then
+		log "警告: 无法写入进度统计文件: $PROGRESS_STATE_FILE"
+		return 0
+	fi
+	if [[ "$outcome" == "failed" ]]; then
+		if ! printf '%s\n' "$label" >>"$PROGRESS_FAILED_FILE"; then
+			log "警告: 无法写入失败站点列表: $PROGRESS_FAILED_FILE"
+		fi
+	fi
+
+	local total="${RUN_TOTAL:-0}"
+	local percent_text="0.0%"
+	if [[ "$total" =~ ^[1-9][0-9]*$ ]]; then
+		local percent_tenths=$((PROGRESS_DONE * 1000 / total))
+		printf -v percent_text '%d.%d%%' $((percent_tenths / 10)) $((percent_tenths % 10))
+	fi
+	local now elapsed elapsed_clock duration_text
+	printf -v now '%(%s)T' -1
+	elapsed=$((now - ${SCRIPT_START_EPOCH:-now}))
+	((elapsed < 0)) && elapsed=0
+	format_clock_into elapsed_clock "$elapsed"
+	format_duration_into duration_text "$duration_seconds"
+	log "[进度] 已完成 ${PROGRESS_DONE}/${total} 个站点(${percent_text})；成功 ${PROGRESS_SUCCESS}，失败 ${PROGRESS_FAILED}，跳过 ${PROGRESS_SKIPPED}；已用 ${elapsed_clock}；最近完成: ${label}(${outcome_text}，耗时 ${duration_text})"
+	return 0
+}
+
+record_site_progress() {
+	local outcome="$1"
+	local label="$2"
+	local duration_seconds="$3"
+
+	if command -v flock &>/dev/null; then
+		{
+			if ! flock -w "$LOCK_WAIT_SECONDS" 7; then
+				log "警告: 等待进度统计文件锁超时(${LOCK_WAIT_SECONDS}s): $PROGRESS_LOCK_FILE"
+				return 0
+			fi
+			_update_progress_locked "$outcome" "$label" "$duration_seconds"
+		} 7>>"$PROGRESS_LOCK_FILE" || log "警告: 无法打开进度统计锁文件: $PROGRESS_LOCK_FILE"
+	else
+		_update_progress_locked "$outcome" "$label" "$duration_seconds"
+	fi
+	return 0
 }
 
 # 从站点路径中提取用户名(相对源目录的第一级目录)
@@ -635,8 +770,9 @@ write_progress_log() {
 	local package="$5"
 	[[ -n "$LOG_FILE" ]] || return 0
 
-	local line
-	line="$(date '+%Y-%m-%d %H:%M:%S'),${username},${domain},${mode},${status},${package}"
+	local timestamp line
+	printf -v timestamp '%(%Y-%m-%d %H:%M:%S)T' -1
+	line="${timestamp},${username},${domain},${mode},${status},${package}"
 	if command -v flock &>/dev/null; then
 		if ! { flock -w 30 9 && printf '%s\n' "$line" >&9; } 9>>"$LOG_FILE"; then
 			log "警告: 写入进度日志失败: $LOG_FILE"
@@ -947,6 +1083,9 @@ backup_one_site() {
 	local username="" domain dest_dir dest_path dest_db_path
 	local do_dir=0 do_db=0 rc=0 lock_open=0
 
+	SITE_PROGRESS_OUTCOME="failed"
+	SITE_PROGRESS_LABEL="$wp_dir"
+
 	_release_site_lock() {
 		if [[ $lock_open -eq 1 ]]; then
 			exec 8>&- || true
@@ -969,6 +1108,7 @@ backup_one_site() {
 	fi
 
 	domain=$(basename -- "$(dirname -- "$wp_dir")")
+	SITE_PROGRESS_LABEL="${username}/${domain}"
 	dest_dir="${DEST_ROOT}/${username}/deployed"
 	dest_path="${dest_dir}/${domain}.zst"
 	dest_db_path="${dest_dir}/${domain}.sql.zst"
@@ -1010,6 +1150,7 @@ backup_one_site() {
 
 	if [[ $do_dir -eq 0 && $do_db -eq 0 ]]; then
 		log "[跳过[$MODE]] 站点 $domain 的备份均已完成，跳过。"
+		SITE_PROGRESS_OUTCOME="skipped"
 		_release_site_lock
 		return 0
 	fi
@@ -1047,7 +1188,32 @@ backup_one_site() {
 			rc=1
 		fi
 	fi
+	if [[ $rc -eq 0 ]]; then
+		SITE_PROGRESS_OUTCOME="success"
+	else
+		SITE_PROGRESS_OUTCOME="failed"
+	fi
 	_release_site_lock
+	return "$rc"
+}
+
+# GNU parallel 的工作进程入口: 调用单站点备份并记录运行进度与结束状态
+run_backup_one_site() {
+	local wp_dir="$1"
+	local rc=0 start_epoch end_epoch duration_seconds
+	SITE_PROGRESS_OUTCOME="failed"
+	SITE_PROGRESS_LABEL="$wp_dir"
+
+	printf -v start_epoch '%(%s)T' -1
+	if backup_one_site "$wp_dir"; then
+		rc=0
+	else
+		rc=$?
+	fi
+	printf -v end_epoch '%(%s)T' -1
+	duration_seconds=$((end_epoch - start_epoch))
+	((duration_seconds < 0)) && duration_seconds=0
+	record_site_progress "${SITE_PROGRESS_OUTCOME:-failed}" "${SITE_PROGRESS_LABEL:-$wp_dir}" "$duration_seconds"
 	return "$rc"
 }
 
@@ -1252,6 +1418,10 @@ plan_backups() {
 	SITE_COUNT=0
 	SITE_EXISTING=0
 	SITE_TO_BACKUP=0
+	DIR_TASKS=0
+	DB_TASKS=0
+	DIR_SKIPPED=0
+	DB_SKIPPED=0
 	: >"$JOBS_FILE" || die "无法创建临时任务列表文件"
 
 	local wp_dir username domain dest_dir dest_path dest_db_path need_dir need_db
@@ -1284,14 +1454,18 @@ plan_backups() {
 		if [[ "$MODE" == "dir" || "$MODE" == "full" ]]; then
 			if [[ $FORCE -eq 1 ]] || ! is_pkg_completed "$dest_path" "$username"; then
 				need_dir=1
+				((DIR_TASKS++)) || true
 			else
+				((DIR_SKIPPED++)) || true
 				log "[跳过[dir]] 发现已完成备份 $dest_path,[user: $username]"
 			fi
 		fi
 		if [[ "$MODE" == "db" || "$MODE" == "full" ]]; then
 			if [[ $FORCE -eq 1 ]] || ! is_pkg_completed "$dest_db_path" "$username"; then
 				need_db=1
+				((DB_TASKS++)) || true
 			else
+				((DB_SKIPPED++)) || true
 				log "[跳过[db]] 发现已完成备份 $dest_db_path,[user: $username]"
 			fi
 		fi
@@ -1348,7 +1522,7 @@ check_dependencies() {
 	[[ $missing -eq 0 ]] || return 1
 
 	if ! command -v flock &>/dev/null; then
-		log "警告: 未安装 flock，站点并发锁与进度日志并发写入将不可用"
+		log "警告: 未安装 flock，站点并发锁、进度日志并发写入与运行进度累计将不可靠"
 	fi
 	if [[ "$MODE" == "db" || "$MODE" == "full" ]]; then
 		if ! check_mysql_connection; then
@@ -1383,27 +1557,88 @@ init_log_file() {
 	fi
 }
 
+log_run_summary() {
+	load_progress_state
+
+	local now elapsed duration_text rate_text rate_tenths actual_parallel
+	printf -v now '%(%s)T' -1
+	elapsed=$((now - SCRIPT_START_EPOCH))
+	((elapsed < 0)) && elapsed=0
+	format_duration_into duration_text "$elapsed"
+
+	if ((elapsed > 0 && PROGRESS_DONE > 0)); then
+		rate_tenths=$((PROGRESS_DONE * 600 / elapsed))
+		printf -v rate_text '%d.%d 站点/分钟' $((rate_tenths / 10)) $((rate_tenths % 10))
+	else
+		rate_text="无法计算"
+	fi
+	actual_parallel="$PARALLEL_JOBS"
+	if ((RUN_TOTAL < actual_parallel)); then
+		actual_parallel="$RUN_TOTAL"
+	fi
+
+	log "===== 备份任务汇总 ====="
+	log "站点统计: 匹配 $SITE_COUNT 个，计划跳过(已有备份) $SITE_EXISTING 个，计划执行 $RUN_TOTAL 个"
+	log "包任务统计: 目录包 $DIR_TASKS 个，数据库包 $DB_TASKS 个"
+	log "执行结果: 成功 $PROGRESS_SUCCESS 个，失败 $PROGRESS_FAILED 个，跳过 $PROGRESS_SKIPPED 个；已处理 $PROGRESS_DONE/$RUN_TOTAL 个"
+	log "耗时: $duration_text；平均速率: $rate_text；并行任务数上限: $PARALLEL_JOBS，本次实际并发不超过: $actual_parallel"
+	if [[ -s "$PROGRESS_FAILED_FILE" ]]; then
+		local -a failed_sites=()
+		mapfile -t failed_sites <"$PROGRESS_FAILED_FILE"
+		log "失败站点列表(${#failed_sites[@]} 个):"
+		local site
+		for site in "${failed_sites[@]}"; do
+			log "  - $site"
+		done
+	else
+		log "失败站点列表: 无"
+	fi
+	if [[ -n "$LOG_FILE" ]]; then
+		log "CSV 进度日志: $LOG_FILE"
+	fi
+	return 0
+}
+
 run_jobs() {
 	if [[ ! -s "$JOBS_FILE" ]]; then
 		log "没有需要备份的站点。"
 		return 0
 	fi
 	if [[ $DRY_RUN -eq 1 ]]; then
-		log "[预览] 共 $SITE_TO_BACKUP 个站点待备份，未实际执行"
+		log "[预览] 共 $SITE_TO_BACKUP 个站点待备份，包任务 $((DIR_TASKS + DB_TASKS)) 个(目录包 $DIR_TASKS 个，数据库包 $DB_TASKS 个)，未实际执行"
 		return 0
 	fi
+
+	PROGRESS_STATE_FILE="${WORK_TMP_DIR}/run_progress.state"
+	PROGRESS_FAILED_FILE="${WORK_TMP_DIR}/failed_sites.txt"
+	PROGRESS_LOCK_FILE="${WORK_TMP_DIR}/run_progress.lock"
+	RUN_TOTAL="$SITE_TO_BACKUP"
+	if ! printf 'success=0\nfailed=0\nskipped=0\ndone=0\n' >"$PROGRESS_STATE_FILE"; then
+		log "错误: 无法初始化进度统计文件: $PROGRESS_STATE_FILE"
+		return 1
+	fi
+	: >"$PROGRESS_FAILED_FILE" || {
+		log "错误: 无法初始化失败站点列表文件: $PROGRESS_FAILED_FILE"
+		return 1
+	}
+	export PROGRESS_STATE_FILE PROGRESS_FAILED_FILE PROGRESS_LOCK_FILE RUN_TOTAL SCRIPT_START_EPOCH
 
 	export -f backup_one_site backup_site_dir backup_site_db
 	export -f extract_username normalize_path log build_mysql_args mysql_cmd mysqldump_cmd
 	export -f get_tag_file tags_enabled is_pkg_completed create_tag remove_tag
 	export -f write_progress_log shell_single_quote verify_zstd_archive atomic_replace_file rsync_pack
+	export -f run_backup_one_site record_site_progress _update_progress_locked load_progress_state
+	export -f format_clock_into format_duration_into
 
-	if ! parallel --line-buffer -j "$PARALLEL_JOBS" -a "$JOBS_FILE" backup_one_site; then
-		log "错误: 部分站点备份失败，请检查上方日志。"
-		return 1
+	local parallel_status=0
+	if ! parallel --line-buffer -j "$PARALLEL_JOBS" -a "$JOBS_FILE" run_backup_one_site; then
+		parallel_status=1
+		log "错误: 部分站点备份失败，请检查上方日志和下方失败站点列表。"
+	else
+		log "所有待备份站点任务执行完成。"
 	fi
-	log "所有待备份站点任务执行完成。"
-	return 0
+	log_run_summary
+	return "$parallel_status"
 }
 
 main() {
@@ -1415,6 +1650,7 @@ main() {
 	fi
 
 	validate_config
+	printf -v SCRIPT_START_EPOCH '%(%s)T' -1
 
 	if [[ "$LIST_VALID_USERS" == "1" ]]; then
 		WORK_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/get_site_pkgs.XXXXXX") || die "无法创建临时目录"
@@ -1483,7 +1719,8 @@ main() {
 		fi
 	else
 		log "查找完成，共匹配到 $SITE_COUNT 个站点"
-		log "其中 $SITE_EXISTING 个站点已有完成备份并跳过，$SITE_TO_BACKUP 个站点需要备份"
+		log "其中 $SITE_EXISTING 个站点无需处理(已有完成备份)，$SITE_TO_BACKUP 个站点需要备份"
+		log "待备份包任务: 共 $((DIR_TASKS + DB_TASKS)) 个(目录包 $DIR_TASKS 个，数据库包 $DB_TASKS 个；已有并跳过: 目录包 $DIR_SKIPPED 个，数据库包 $DB_SKIPPED 个)"
 		if [[ $FORCE -eq 1 ]]; then
 			log "使用 --force 选项将强制重新导出，并在新包校验成功后原子替换已有备份"
 		fi
