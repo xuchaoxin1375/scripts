@@ -157,13 +157,20 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 
 ### backup_site_pkgs.sh
 
-将本机源目录中的压缩包同步到备份服务器，保留子目录结构。
+将本机源目录中的压缩包同步到备份服务器，保留子目录结构；默认使用单个 rsync 进程串行传输，可通过 `-j` 按压缩包文件分片并行传输。
 
 ```bash
+# 默认单进程串行
 bash /path/to/backup_site_pkgs.sh -b root@192.0.2.10 -s /srv/uploads/uploader/files -d /www/wwwroot/xcx/default -p 22
+
+# 大量小压缩包按 4 个 rsync 进程并行传输
+bash /path/to/backup_site_pkgs.sh -b root@192.0.2.10 -s /srv/uploads/uploader/files -d /www/wwwroot/xcx/default -p 22 -j 4
 ```
 
 - `-b, --backup-server <user@host>` 必填。
+- `-j, --jobs <n>`：并行 rsync 进程数，默认 `1`，必须是正整数。`n > 1` 时按 `INCLUDE_PATTERNS` 匹配文件名并分片，为每个分片启动独立的 rsync/SSH 连接，保留子目录结构；适合大量小压缩包且单流受链路延迟限制的场景。文件少、单文件大或低延迟局域网通常无需并行，多连接也会增加远端写入竞争。并行模式不逐文件显示进度，按 worker 输出启动、文件数与完成/失败汇总；任一 worker 失败都会记录日志并返回非零退出码，临时分片文件随脚本退出清理。
+- 并行模式仅支持按文件名匹配的 `INCLUDE_PATTERNS`(不含 `/` 或 `**`，默认扩展名模式均满足)；需要路径规则时保持 `-j 1`，沿用 rsync 原生过滤语义。
+- 源目录必须存在；依赖 `rsync`、`ssh`，并行模式另需 `find`、`mktemp`。
 - 使用 SSH BatchMode 和超时设置，rsync 使用默认大小与修改时间检查，不再使用 `--size-only`。
 - 无效参数或缺少参数返回非零退出码。
 
