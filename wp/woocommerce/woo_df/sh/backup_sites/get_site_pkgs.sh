@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1144
+VERSION_UTILS=20261217.1310
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -75,6 +75,7 @@ PROGRESS_FAILED_FILE=""
 PROGRESS_LOCK_FILE=""
 RUN_TOTAL=0
 SCRIPT_START_EPOCH=0
+SITE_TAR_WARNINGS=0
 
 # 严格模式开关
 STRICT_MODE="false"
@@ -95,7 +96,8 @@ show_help() {
 站点批量备份脚本.
 
 version: $VERSION_UTILS
-运行期间每完成一个站点输出累计[进度]行，结束时输出成功/失败/跳过统计、总耗时、平均速率和失败站点列表。
+运行期间每完成一个站点输出累计[进度]行，结束时输出成功/失败/跳过统计、打包变更告警、总耗时、平均速率和失败站点列表。
+打包期间文件发生变更且 tar 仅返回非致命告警(退出码 1)时按成功处理，并统计告警次数。
 
 用法：$0 [选项]
 -s, --src <src_root>     项目目录:网站根目录所在总目录 (默认：$SRC_ROOT)
@@ -503,6 +505,8 @@ load_progress_state() {
 	PROGRESS_SUCCESS=0
 	PROGRESS_FAILED=0
 	PROGRESS_SKIPPED=0
+	PROGRESS_WARNINGS=0
+	PROGRESS_WARNING_SITES=0
 	[[ -r "$PROGRESS_STATE_FILE" ]] || return 0
 
 	local key value
@@ -513,6 +517,8 @@ load_progress_state() {
 		success) PROGRESS_SUCCESS="$value" ;;
 		failed) PROGRESS_FAILED="$value" ;;
 		skipped) PROGRESS_SKIPPED="$value" ;;
+		warnings) PROGRESS_WARNINGS="$value" ;;
+		warning_sites) PROGRESS_WARNING_SITES="$value" ;;
 		esac
 	done <"$PROGRESS_STATE_FILE"
 	PROGRESS_DONE=$((PROGRESS_SUCCESS + PROGRESS_FAILED + PROGRESS_SKIPPED))
@@ -524,8 +530,10 @@ _update_progress_locked() {
 	local outcome="$1"
 	local label="$2"
 	local duration_seconds="$3"
+	local warning_count="${4:-0}"
 	local outcome_text
 
+	[[ "$warning_count" =~ ^[0-9]+$ ]] || warning_count=0
 	load_progress_state
 	case "$outcome" in
 	success)
@@ -543,9 +551,13 @@ _update_progress_locked() {
 		;;
 	esac
 	PROGRESS_DONE=$((PROGRESS_SUCCESS + PROGRESS_FAILED + PROGRESS_SKIPPED))
+	PROGRESS_WARNINGS=$((PROGRESS_WARNINGS + warning_count))
+	if ((warning_count > 0)); then
+		PROGRESS_WARNING_SITES=$((PROGRESS_WARNING_SITES + 1))
+	fi
 
-	if ! printf 'success=%d\nfailed=%d\nskipped=%d\ndone=%d\n' \
-		"$PROGRESS_SUCCESS" "$PROGRESS_FAILED" "$PROGRESS_SKIPPED" "$PROGRESS_DONE" >"$PROGRESS_STATE_FILE"; then
+	if ! printf 'success=%d\nfailed=%d\nskipped=%d\nwarnings=%d\nwarning_sites=%d\ndone=%d\n' \
+		"$PROGRESS_SUCCESS" "$PROGRESS_FAILED" "$PROGRESS_SKIPPED" "$PROGRESS_WARNINGS" "$PROGRESS_WARNING_SITES" "$PROGRESS_DONE" >"$PROGRESS_STATE_FILE"; then
 		log "警告: 无法写入进度统计文件: $PROGRESS_STATE_FILE"
 		return 0
 	fi
@@ -561,13 +573,16 @@ _update_progress_locked() {
 		local percent_tenths=$((PROGRESS_DONE * 1000 / total))
 		printf -v percent_text '%d.%d%%' $((percent_tenths / 10)) $((percent_tenths % 10))
 	fi
-	local now elapsed elapsed_clock duration_text
+	local now elapsed elapsed_clock duration_text warning_text=""
 	printf -v now '%(%s)T' -1
 	elapsed=$((now - ${SCRIPT_START_EPOCH:-now}))
 	((elapsed < 0)) && elapsed=0
 	format_clock_into elapsed_clock "$elapsed"
 	format_duration_into duration_text "$duration_seconds"
-	log "[进度] 已完成 ${PROGRESS_DONE}/${total} 个站点(${percent_text})；成功 ${PROGRESS_SUCCESS}，失败 ${PROGRESS_FAILED}，跳过 ${PROGRESS_SKIPPED}；已用 ${elapsed_clock}；最近完成: ${label}(${outcome_text}，耗时 ${duration_text})"
+	if ((warning_count > 0)); then
+		warning_text="，打包变更告警 ${warning_count} 次"
+	fi
+	log "[进度] 已完成 ${PROGRESS_DONE}/${total} 个站点(${percent_text})；成功 ${PROGRESS_SUCCESS}，失败 ${PROGRESS_FAILED}，跳过 ${PROGRESS_SKIPPED}；已用 ${elapsed_clock}；最近完成: ${label}(${outcome_text}，耗时 ${duration_text}${warning_text})"
 	return 0
 }
 
@@ -575,6 +590,7 @@ record_site_progress() {
 	local outcome="$1"
 	local label="$2"
 	local duration_seconds="$3"
+	local warning_count="${4:-0}"
 
 	if command -v flock &>/dev/null; then
 		{
@@ -582,37 +598,63 @@ record_site_progress() {
 				log "警告: 等待进度统计文件锁超时(${LOCK_WAIT_SECONDS}s): $PROGRESS_LOCK_FILE"
 				return 0
 			fi
-			_update_progress_locked "$outcome" "$label" "$duration_seconds"
+			_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count"
 		} 7>>"$PROGRESS_LOCK_FILE" || log "警告: 无法打开进度统计锁文件: $PROGRESS_LOCK_FILE"
 	else
-		_update_progress_locked "$outcome" "$label" "$duration_seconds"
+		_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count"
 	fi
 	return 0
 }
 
-# 从站点路径中提取用户名(相对源目录的第一级目录)
-extract_username() {
-	local path="$1"
-	local root
-	root=$(normalize_path "$2")
-	local rel=""
+# 从站点路径中提取用户名(相对源目录的第一级目录),结果写入指定变量,避免命令替换创建子shell
+extract_username_into() {
+	local out_var="$1"
+	local path="$2"
+	local root="${3:-$SRC_ROOT}"
+	local rel="" extracted_username
+
+	while [[ "$root" != "/" && "$root" == */ ]]; do
+		root="${root%/}"
+	done
+	[[ -n "$root" ]] || root="/"
 
 	if [[ "$root" == "/" ]]; then
 		rel="${path#/}"
 	elif [[ "$path" == "$root/"* ]]; then
 		rel="${path#"$root/"}"
 	else
+		printf -v "$out_var" '%s' ""
 		log "警报: 路径 $path 不在源目录 $root 下" >&2
 		return 1
 	fi
 
-	local username="${rel%%/*}"
-	if [[ -z "$username" || "$username" == "$rel" ]]; then
+	extracted_username="${rel%%/*}"
+	if [[ -z "$extracted_username" || "$extracted_username" == "$rel" ]]; then
+		printf -v "$out_var" '%s' ""
 		log "警报: 无法从路径 $path 提取用户名" >&2
 		return 1
 	fi
 
-	printf '%s\n' "$username"
+	printf -v "$out_var" '%s' "$extracted_username"
+	return 0
+}
+
+# 从站点根目录路径中提取域名目录名,结果写入指定变量
+site_domain_from_path_into() {
+	local out_var="$1"
+	local wp_dir="$2"
+	local parent
+
+	while [[ "$wp_dir" != "/" && "$wp_dir" == */ ]]; do
+		wp_dir="${wp_dir%/}"
+	done
+	parent="${wp_dir%/*}"
+	if [[ -z "$parent" || "$parent" == "$wp_dir" ]]; then
+		printf -v "$out_var" '%s' ""
+		return 1
+	fi
+	printf -v "$out_var" '%s' "${parent##*/}"
+	return 0
 }
 
 # 检查用户是否在白名单中
@@ -684,7 +726,7 @@ check_listfile() {
 get_tag_file() {
 	local username="$1"
 	local pkg_path="$2"
-	printf '%s/%s/%s\n' "$STATUS_TAG_DIR" "$username" "$(basename -- "$pkg_path")"
+	printf '%s/%s/%s\n' "$STATUS_TAG_DIR" "$username" "${pkg_path##*/}"
 }
 
 tags_enabled() {
@@ -736,9 +778,8 @@ create_tag() {
 
 	local tag_file
 	tag_file=$(get_tag_file "$username" "$pkg_path")
-	local tag_dir
-	tag_dir=$(dirname -- "$tag_file")
-	local tmp_tag
+	local tag_dir="${tag_file%/*}"
+	local tmp_tag timestamp
 
 	if ! mkdir -p -- "$tag_dir"; then
 		log "错误: 无法创建标记目录 $tag_dir"
@@ -748,7 +789,8 @@ create_tag() {
 		log "错误: 无法创建临时标记文件: $tag_dir"
 		return 1
 	fi
-	if ! printf 'time=%s\nuser=%s\npackage=%s\nmode=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$username" "$pkg_path" "$mode" >"$tmp_tag"; then
+	printf -v timestamp '%(%Y-%m-%d %H:%M:%S)T' -1
+	if ! printf 'time=%s\nuser=%s\npackage=%s\nmode=%s\n' "$timestamp" "$username" "$pkg_path" "$mode" >"$tmp_tag"; then
 		rm -f -- "$tmp_tag"
 		log "错误: 无法写入临时标记文件: $tmp_tag"
 		return 1
@@ -818,7 +860,7 @@ rsync_pack() {
 	local username="$2"
 	local pkg_name authority remote_dir remote_full_path
 
-	pkg_name=$(basename -- "$pkg")
+	pkg_name="${pkg##*/}"
 	authority="${REMOTE_USER}@${REMOTE_HOST}"
 	remote_dir="${REMOTE_PATH_BASE}/${username}/deployed"
 	remote_full_path="${authority}:${remote_dir}"
@@ -853,7 +895,7 @@ backup_site_dir() {
 	local dest_path="$4"
 	local tar_dir dest_dir tar_path stage_zst
 
-	dest_dir=$(dirname -- "$dest_path")
+	dest_dir="${dest_path%/*}"
 	if ! mkdir -p -- "$dest_dir"; then
 		log "错误: 无法创建备份目录 $dest_dir"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
@@ -865,14 +907,15 @@ backup_site_dir() {
 		return 1
 	}
 	stage_zst="${tar_path}.zst"
-	tar_dir=$(dirname -- "$wp_dir")
+	tar_dir="${wp_dir%/*}"
 
 	log "📦 正在打包 WordPress 文件，排除缓存和日志: 打包 $wp_dir 到临时文件 $tar_path..."
 	# 每10000个文件输出一个进度信息检查点
 	# 跳过不重要的内容的轻量备份(这里打包的文件夹指定为wordpress,
 	# 其他用户如果使用此套代码要注意原本的目录结构,可能需要自行调整tar打包的命令行)
 	# !! 续行符附近要小心编辑,\后面不能有空格,只能是回车符(键),注释不要插在内部
-	if ! tar --exclude='wp-content/cache' \
+	local tar_rc=0
+	tar --exclude='wp-content/cache' \
 		--exclude='wp-content/uploads/cache' \
 		--exclude='wp-content/uploads/wpo' \
 		--exclude='wp-content/uploads/wp-rocket' \
@@ -890,8 +933,12 @@ backup_site_dir() {
 		--exclude='wp-content/debug.log' \
 		-c -h -f "$tar_path" \
 		--checkpoint=10000 \
-		-C "$tar_dir" wordpress; then
-		log "错误[tar]: 打包失败,请检查站点目录 $wp_dir 是否存在或可读"
+		-C "$tar_dir" wordpress || tar_rc=$?
+	if [[ $tar_rc -eq 1 && -s "$tar_path" ]]; then
+		SITE_TAR_WARNINGS=$((SITE_TAR_WARNINGS + 1))
+		log "警告[tar]: 打包期间检测到文件变更(退出码 1)，归档已生成，按成功继续: $wp_dir"
+	elif [[ $tar_rc -ne 0 ]]; then
+		log "错误[tar]: 打包失败(退出码 $tar_rc),请检查站点目录 $wp_dir 是否存在或可读"
 		rm -f -- "$tar_path" "$stage_zst"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
@@ -994,8 +1041,13 @@ backup_site_db() {
 		fi
 
 		log "正在将临时SQL文件打包为tar文件: $sql_dump_path"
-		if ! tar -cf "$sql_tar" -C "$stage_dir" "$(basename -- "$sql_dump_path")"; then
-			log "错误: 打包SQL文件失败: $sql_dump_path"
+		local sql_base="${sql_dump_path##*/}" tar_rc=0
+		tar -cf "$sql_tar" -C "$stage_dir" "$sql_base" || tar_rc=$?
+		if [[ $tar_rc -eq 1 ]] && tar -tf "$sql_tar" "$sql_base" >/dev/null 2>&1; then
+			SITE_TAR_WARNINGS=$((SITE_TAR_WARNINGS + 1))
+			log "警告[tar]: 打包SQL文件期间检测到文件变更(退出码 1)，归档可读，按成功继续: $sql_dump_path"
+		elif [[ $tar_rc -ne 0 ]]; then
+			log "错误: 打包SQL文件失败(退出码 $tar_rc): $sql_dump_path"
 			rm -rf -- "$stage_dir"
 			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 			return 1
@@ -1097,17 +1149,20 @@ backup_one_site() {
 	if [[ -n "$FILTER_USER" ]]; then
 		username="$FILTER_USER"
 	else
-		username=$(extract_username "$wp_dir" "$SRC_ROOT") || {
+		if ! extract_username_into username "$wp_dir" "$SRC_ROOT"; then
 			log "错误: 无法从路径 $wp_dir 提取用户名"
 			return 1
-		}
+		fi
 	fi
 	if [[ -z "$username" ]]; then
 		log "错误: 站点路径 $wp_dir 的用户名为空"
 		return 1
 	fi
 
-	domain=$(basename -- "$(dirname -- "$wp_dir")")
+	if ! site_domain_from_path_into domain "$wp_dir"; then
+		log "错误: 无法从路径 $wp_dir 提取域名"
+		return 1
+	fi
 	SITE_PROGRESS_LABEL="${username}/${domain}"
 	dest_dir="${DEST_ROOT}/${username}/deployed"
 	dest_path="${dest_dir}/${domain}.zst"
@@ -1203,6 +1258,7 @@ run_backup_one_site() {
 	local rc=0 start_epoch end_epoch duration_seconds
 	SITE_PROGRESS_OUTCOME="failed"
 	SITE_PROGRESS_LABEL="$wp_dir"
+	SITE_TAR_WARNINGS=0
 
 	printf -v start_epoch '%(%s)T' -1
 	if backup_one_site "$wp_dir"; then
@@ -1213,7 +1269,7 @@ run_backup_one_site() {
 	printf -v end_epoch '%(%s)T' -1
 	duration_seconds=$((end_epoch - start_epoch))
 	((duration_seconds < 0)) && duration_seconds=0
-	record_site_progress "${SITE_PROGRESS_OUTCOME:-failed}" "${SITE_PROGRESS_LABEL:-$wp_dir}" "$duration_seconds"
+	record_site_progress "${SITE_PROGRESS_OUTCOME:-failed}" "${SITE_PROGRESS_LABEL:-$wp_dir}" "$duration_seconds" "$SITE_TAR_WARNINGS"
 	return "$rc"
 }
 
@@ -1294,7 +1350,7 @@ collect_valid_users_from_sites() {
 	while IFS= read -r wp_dir || [[ -n "$wp_dir" ]]; do
 		wp_dir="${wp_dir%$'\r'}"
 		[[ -n "$wp_dir" ]] || continue
-		if username=$(extract_username "$wp_dir" "$SRC_ROOT"); then
+		if extract_username_into username "$wp_dir" "$SRC_ROOT"; then
 			if ! printf '%s\n' "$username" >>"$raw_users"; then
 				return 1
 			fi
@@ -1433,7 +1489,7 @@ plan_backups() {
 		if [[ -n "$FILTER_USER" ]]; then
 			username="$FILTER_USER"
 		else
-			if ! username=$(extract_username "$wp_dir" "$SRC_ROOT"); then
+			if ! extract_username_into username "$wp_dir" "$SRC_ROOT"; then
 				log "警告: 无法从路径 $wp_dir 提取用户名，跳过"
 				continue
 			fi
@@ -1443,8 +1499,11 @@ plan_backups() {
 			continue
 		fi
 
+		if ! site_domain_from_path_into domain "$wp_dir"; then
+			log "警告: 无法从路径 $wp_dir 提取域名，跳过"
+			continue
+		fi
 		((SITE_COUNT++)) || true
-		domain=$(basename -- "$(dirname -- "$wp_dir")")
 		dest_dir="${DEST_ROOT}/${username}/deployed"
 		dest_path="${dest_dir}/${domain}.zst"
 		dest_db_path="${dest_dir}/${domain}.sql.zst"
@@ -1581,6 +1640,7 @@ log_run_summary() {
 	log "站点统计: 匹配 $SITE_COUNT 个，计划跳过(已有备份) $SITE_EXISTING 个，计划执行 $RUN_TOTAL 个"
 	log "包任务统计: 目录包 $DIR_TASKS 个，数据库包 $DB_TASKS 个"
 	log "执行结果: 成功 $PROGRESS_SUCCESS 个，失败 $PROGRESS_FAILED 个，跳过 $PROGRESS_SKIPPED 个；已处理 $PROGRESS_DONE/$RUN_TOTAL 个"
+	log "打包变更告警: $PROGRESS_WARNINGS 次(涉及 $PROGRESS_WARNING_SITES 个站点，相关包按成功处理)"
 	log "耗时: $duration_text；平均速率: $rate_text；并行任务数上限: $PARALLEL_JOBS，本次实际并发不超过: $actual_parallel"
 	if [[ -s "$PROGRESS_FAILED_FILE" ]]; then
 		local -a failed_sites=()
@@ -1613,7 +1673,7 @@ run_jobs() {
 	PROGRESS_FAILED_FILE="${WORK_TMP_DIR}/failed_sites.txt"
 	PROGRESS_LOCK_FILE="${WORK_TMP_DIR}/run_progress.lock"
 	RUN_TOTAL="$SITE_TO_BACKUP"
-	if ! printf 'success=0\nfailed=0\nskipped=0\ndone=0\n' >"$PROGRESS_STATE_FILE"; then
+	if ! printf 'success=0\nfailed=0\nskipped=0\nwarnings=0\nwarning_sites=0\ndone=0\n' >"$PROGRESS_STATE_FILE"; then
 		log "错误: 无法初始化进度统计文件: $PROGRESS_STATE_FILE"
 		return 1
 	fi
@@ -1624,7 +1684,7 @@ run_jobs() {
 	export PROGRESS_STATE_FILE PROGRESS_FAILED_FILE PROGRESS_LOCK_FILE RUN_TOTAL SCRIPT_START_EPOCH
 
 	export -f backup_one_site backup_site_dir backup_site_db
-	export -f extract_username normalize_path log build_mysql_args mysql_cmd mysqldump_cmd
+	export -f extract_username_into site_domain_from_path_into normalize_path log build_mysql_args mysql_cmd mysqldump_cmd
 	export -f get_tag_file tags_enabled is_pkg_completed create_tag remove_tag
 	export -f write_progress_log shell_single_quote verify_zstd_archive atomic_replace_file rsync_pack
 	export -f run_backup_one_site record_site_progress _update_progress_locked load_progress_state
