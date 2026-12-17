@@ -27,6 +27,25 @@
 - 即时传输模式：`ssh`、`rsync`，并要求已配置 SSH 免密登录。
 - 并发控制：`flock` 用于站点备份互斥和进度日志并发写入；缺失时会给出警告，站点锁和日志加锁能力不可用。
 
+#### 推荐执行流程
+
+1. 首次全量或大范围覆盖前，先用 `--dry-run` 预览计划；预览日志已包含自动计算出的有效用户目录，只需用户名列表时可单独使用 `--list-valid-users`：
+
+   ```bash
+   bash /path/to/get_site_pkgs.sh -s /www/wwwroot -m db --force --dry-run
+   ```
+
+2. 确认站点数量和用户目录后执行实际备份，并指定 CSV 进度日志：
+
+   ```bash
+   bash /path/to/get_site_pkgs.sh -s /www/wwwroot -d /srv/uploads/uploader/files \
+       -m db --force -j 4 --log /path/to/backup_progress.csv
+   ```
+
+3. 运行期间通过进度日志和标准输出日志核对成功、失败数量；失败项按日志中的用户、域名和包路径复查。
+
+日常增量备份可跳过 `--dry-run` 直接执行实际命令。阶段耗时和各项检查的必要性分析见 [设计说明](DESIGN.backup_sites.md#执行开销与流程取舍)。
+
 #### 常用示例
 
 ```bash
