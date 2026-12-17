@@ -6,9 +6,10 @@
 
 #### 功能
 
-- 扫描 `$SRC_ROOT/<username>/<domain>/wordpress` 目录；未指定过滤条件或使用 `-U auto` 时，自动计算源目录下全部有效用户目录（`$SRC_ROOT` 下一级目录，且其 `MINDEPTH` 至 `MAXDEPTH` 深度内至少包含一个匹配的 `wordpress` 站点目录）并扫描其站点，无需手工维护用户白名单。
+- 扫描 `$SRC_ROOT/<username>/<domain>/wordpress` 目录；未指定过滤条件或使用 `-U auto` 时，自动计算源目录下全部有效用户目录（`$SRC_ROOT` 下一级目录，且其 `MINDEPTH` 至 `MAXDEPTH` 深度内至少包含一个带 `wp-content` 目录的 `wordpress` 站点目录）并扫描其站点，无需手工维护用户白名单。
 - 支持按用户、用户白名单、站点白名单或单个站点筛选待备份站点；手工白名单仍可用于只备份部分用户或排除非目标目录。
 - 支持 `--list-valid-users` 只读预览自动计算出的有效用户目录列表（每行一个），便于核实后再执行备份；该模式不执行备份、不连接 MySQL 或 SSH，也不写入目标目录、标记目录或日志。
+- 站点扫描（包括自动模式、手工用户白名单、站点白名单和单站点模式）均要求候选 `wordpress` 目录内存在 `wp-content` 目录，避免把仅同名但并非 WordPress 站点根目录的目录纳入备份。
 - 备份站点文件时以 tar 打包 `wordpress` 目录并排除常见缓存、日志和临时备份目录，再用 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.zst`。
 - 备份数据库时依次尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 三种数据库名，成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
 - 支持 `dir`、`db`、`full` 三种模式；`dir` 模式不检查也不依赖 MySQL。
@@ -102,7 +103,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 - **失败处理**：`tar`、`zstd`、`zstd -t` 校验、`mysql`、`mysqldump`、原子替换、`rsync` 或标记创建失败都会记录失败并跳过成功标记；未找到可用数据库会按失败处理。
 - **权限**：站点备份包权限设置为 `644`，SQL 备份包权限设置为 `600`，权限在原子替换前设置。
 - **临时文件**：站点 tar 临时文件位于目标目录，SQL 导出在目标目录内的临时子目录完成；任务列表等脚本内部临时目录在退出时清理，不写入固定路径 `/www/site_dirs_list.txt`。
-- **自动计算有效用户目录**：未指定 `-u`/`-U`/`-W`/`--site` 时，脚本按全部用户扫描深度自动扫描 `$SRC_ROOT`，从匹配的站点路径中提取一级目录名并去重排序，记录在日志中后继续备份；`-U auto` 显式触发同一逻辑。具体判定步骤为：先执行 `find "$SRC_ROOT" -mindepth $((MINDEPTH + 1)) -maxdepth $((MAXDEPTH + 1)) \( -type d -o -type l \) -name wordpress` 找到全部匹配站点根目录，再取每个路径相对 `$SRC_ROOT` 的第一段目录名作为用户名，最后按字节序去重排序；默认 `MINDEPTH=2`、`MAXDEPTH=3` 时对应 `$SRC_ROOT/<username>/<domain>/wordpress` 及再多一层子目录的 `wordpress` 目录。自动列表仅包含至少存在一个匹配 `wordpress` 站点的一级目录，不依据目录名格式猜测，也不读取 `[valid_users.ini](valid_users.ini)`。若需要排除某些目录或只迁移部分用户，仍可使用手工白名单。
+- **自动计算有效用户目录**：未指定 `-u`/`-U`/`-W`/`--site` 时，脚本按全部用户扫描深度自动扫描 `$SRC_ROOT`，从匹配的站点路径中提取一级目录名并去重排序，记录在日志中后继续备份；`-U auto` 显式触发同一逻辑。具体判定步骤为：先执行 `find "$SRC_ROOT" -mindepth $((MINDEPTH + 1)) -maxdepth $((MAXDEPTH + 1)) \( -type d -o -type l \) -name wordpress` 找到候选站点根目录，并逐个确认候选目录下存在 `wp-content` 目录（`$candidate/wp-content` 可为目录或指向目录的符号链接），再取每个有效路径相对 `$SRC_ROOT` 的第一段目录名作为用户名，最后按字节序去重排序；默认 `MINDEPTH=2`、`MAXDEPTH=3` 时对应 `$SRC_ROOT/<username>/<domain>/wordpress` 及再多一层子目录的 `wordpress` 目录。缺少 `wp-content` 的候选目录会跳过并在标准错误输出警告。自动列表仅包含至少存在一个有效 `wordpress` 站点的一级目录，不依据目录名格式猜测，也不读取 `[valid_users.ini](valid_users.ini)`。若需要排除某些目录或只迁移部分用户，仍可使用手工白名单。
 - **有效用户列表预览**：`--list-valid-users` 复用上述自动计算逻辑，将用户名排序后每行输出一个到标准输出并退出；错误信息输出到标准错误。预览过程不创建目标目录、标记目录或日志文件，不连接 MySQL 或 SSH，便于重定向保存或人工核实后再执行备份。使用 `-D/--dry-run` 执行正常计划预览时，日志也会逐个列出自动计算出的有效用户目录。
 
 ### backup_site_pkgs.sh

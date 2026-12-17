@@ -2,7 +2,7 @@
 # shellcheck disable=SC2329 # 这些函数会被 export -f 后由 GNU parallel 或 trap 间接调用
 # 脚本功能和设计
 # 脚本支持多个选项,满足备份指定网站(可通过网站白名单文件来指定备份哪些网站),也可以指定工作目录及其下面的需要参与备份的目录名(可能是网站所属人员的名字代号或拼写)来备份某个人员的站点;
-# 未指定任何过滤条件(或使用 -U auto)时,自动计算源目录下全部有效用户目录(至少包含一个匹配 wordpress 站点的一级目录)并扫描其站点.
+# 未指定任何过滤条件(或使用 -U auto)时,自动计算源目录下全部有效用户目录(至少包含一个含 wp-content 的 wordpress 站点目录的一级目录)并扫描其站点.
 # 无论是哪种方式,基本思路是指定的任务通过计算直接或间接(比如find扫描指定目录下的所有网站)得到需要执行打包备份的网站根目录路径列表,然后遍历这些路径调用一个网站打包函数完整站点备份;并且可选的,允许同时对多个网站进行备份.
 # 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并根据传输结果处理本机包,要求配置ssh免密);
 # 即时传输模式下,如果启用状态标记(默认启用),备份并传输成功后会在标记目录创建对应用户/包名的标记文件,便于中断后恢复判断.
@@ -20,7 +20,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1047
+VERSION_UTILS=20261217.1051
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -89,7 +89,7 @@ version: $VERSION_UTILS
 -u, --user <username>    仅备份指定人员的站点(人员专属目录名，通常是人名拼音缩写),从而仅备份指定用户的网站目录下的站点
 -U, --valid-users <file|auto> 白名单文件,指定需要处理的人员目录名列表(每行一个,支持#或;注释);
                          值为 auto 时自动计算 $SRC_ROOT 下全部有效用户目录
-                         (一级目录内至少包含一个匹配的 wordpress 站点目录)
+                         (一级目录内至少包含一个带 wp-content 目录的 wordpress 站点目录)
     --list-valid-users   仅输出自动计算出的有效用户目录列表(每行一个)后退出,
                          不执行备份、不连接MySQL或SSH、不写入目标或标记目录
 -W, --whitelist-site <file> 白名单文件，指定需要处理的网站 (域名) 列表(每行一个,支持#或;注释)
@@ -1071,19 +1071,50 @@ prepare_whitelists() {
 	fi
 }
 
+# 判断目录是否为典型 WordPress 站点根目录(至少包含 wp-content 目录,允许其本身或 wp-content 为符号链接)
+is_wordpress_root() {
+	local wp_dir="$1"
+	[[ -d "${wp_dir}/wp-content" ]]
+}
+
+# 查找指定目录下的典型 WordPress 站点根目录,将匹配路径追加到输出文件
+find_wordpress_roots() {
+	local base="$1"
+	local min_depth="$2"
+	local max_depth="$3"
+	local out_file="$4"
+	local found_file="${WORK_TMP_DIR}/find_wordpress.raw"
+	local wp_dir
+
+	: >"$found_file" || return 1
+	if ! find "$base" -mindepth "$min_depth" -maxdepth "$max_depth" \( -type d -o -type l \) -name wordpress >"$found_file"; then
+		log "警告: 扫描目录时出现错误: $base" >&2
+	fi
+
+	while IFS= read -r wp_dir || [[ -n "$wp_dir" ]]; do
+		wp_dir="${wp_dir%$'\r'}"
+		[[ -n "$wp_dir" ]] || continue
+		if is_wordpress_root "$wp_dir"; then
+			if ! printf '%s\n' "$wp_dir" >>"$out_file"; then
+				return 1
+			fi
+		else
+			log "警告: 跳过缺少 wp-content 目录的 wordpress 目录: $wp_dir" >&2
+		fi
+	done <"$found_file"
+	return 0
+}
+
 append_find_results() {
 	local base="$1"
 	local min_depth="$2"
 	local max_depth="$3"
 
 	if [[ ! -d "$base" ]]; then
-		log "警告: 目录不存在，跳过: $base"
+		log "警告: 目录不存在，跳过: $base" >&2
 		return 0
 	fi
-	if ! find "$base" -mindepth "$min_depth" -maxdepth "$max_depth" \( -type d -o -type l \) -name wordpress >>"$SITE_LIST_RAW"; then
-		log "警告: 扫描目录时出现错误: $base"
-	fi
-	return 0
+	find_wordpress_roots "$base" "$min_depth" "$max_depth" "$SITE_LIST_RAW"
 }
 
 # 从扫描出的站点路径列表中提取一级用户名目录并去重排序
@@ -1114,9 +1145,7 @@ compute_all_valid_users() {
 	local raw_sites="${WORK_TMP_DIR}/all_sites_for_users.raw"
 
 	: >"$raw_sites" || return 1
-	if ! find "$SRC_ROOT" -mindepth $((MINDEPTH + 1)) -maxdepth $((MAXDEPTH + 1)) \( -type d -o -type l \) -name wordpress >"$raw_sites"; then
-		log "警告: 扫描源目录计算有效用户目录时出现错误: $SRC_ROOT" >&2
-	fi
+	find_wordpress_roots "$SRC_ROOT" $((MINDEPTH + 1)) $((MAXDEPTH + 1)) "$raw_sites" || return 1
 	collect_valid_users_from_sites "$raw_sites" "$out_file"
 }
 
@@ -1152,7 +1181,7 @@ scan_sites() {
 		else
 			log "未指定过滤条件，自动计算源目录全部有效用户目录: $SRC_ROOT"
 		fi
-		log "将在 $SRC_ROOT 下查找深度为 $((MINDEPTH + 1))-$((MAXDEPTH + 1)) 的 wordpress 目录"
+		log "将在 $SRC_ROOT 下查找深度为 $((MINDEPTH + 1))-$((MAXDEPTH + 1)) 且包含 wp-content 的 wordpress 目录"
 		append_find_results "$SRC_ROOT" $((MINDEPTH + 1)) $((MAXDEPTH + 1))
 		VALID_USERS="${WORK_TMP_DIR}/auto_valid_users.txt"
 		collect_valid_users_from_sites "$raw" "$VALID_USERS" || die "无法计算有效用户目录列表"
@@ -1193,10 +1222,12 @@ scan_sites() {
 				continue
 			fi
 			for dir in "${matches[@]}"; do
-				if [[ -d "$dir" || -L "$dir" ]]; then
-					printf '%s\n' "$dir" >>"$raw"
-				else
+				if [[ ! -d "$dir" && ! -L "$dir" ]]; then
 					log "[警告] 站点 $dir 不是有效目录或符号链接"
+				elif ! is_wordpress_root "$dir"; then
+					log "[警告] 站点 $dir 缺少 wp-content 目录，跳过"
+				else
+					printf '%s\n' "$dir" >>"$raw"
 				fi
 			done
 		done
