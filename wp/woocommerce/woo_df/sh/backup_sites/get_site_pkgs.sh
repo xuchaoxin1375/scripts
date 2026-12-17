@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1310
+VERSION_UTILS=20261217.1316
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -174,6 +174,10 @@ version: $VERSION_UTILS
 
   # 显式使用自动用户目录模式
   bash $0 -U auto -m full -j 4
+
+  # 全量备份全部有效用户目录下站点的数据库,强制覆盖旧包并记录 CSV 进度日志
+  bash $0 -s /www/wwwroot -d /srv/uploads/uploader/files \\
+    -m db --force -j 4 --log /srv/uploads/uploader/files/db_backup_progress.csv
 
   # 备份单个站点(按网站名自动搜索站点根目录,可用 -s 指定项目目录,默认 /www/wwwroot)
   bash $0 --site domain.com
