@@ -6,8 +6,8 @@
 
 #### 功能
 
-- 扫描 `$SRC_ROOT/<username>/<domain>/wordpress` 目录；未指定过滤条件时扫描源目录下的全部用户。
-- 支持按用户、用户白名单、站点白名单或单个站点筛选待备份站点。
+- 扫描 `$SRC_ROOT/<username>/<domain>/wordpress` 目录；未指定过滤条件或使用 `-U auto` 时，自动计算源目录下全部有效用户目录（`$SRC_ROOT` 下一级目录，且其 `MINDEPTH` 至 `MAXDEPTH` 深度内至少包含一个匹配的 `wordpress` 站点目录）并扫描其站点，无需手工维护用户白名单。
+- 支持按用户、用户白名单、站点白名单或单个站点筛选待备份站点；手工白名单仍可用于只备份部分用户或排除非目标目录。
 - 备份站点文件时以 tar 打包 `wordpress` 目录并排除常见缓存、日志和临时备份目录，再用 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.zst`。
 - 备份数据库时依次尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 三种数据库名，成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
 - 支持 `dir`、`db`、`full` 三种模式；`dir` 模式不检查也不依赖 MySQL。
@@ -28,8 +28,11 @@
 #### 常用示例
 
 ```bash
-# 预览扫描全部用户的结果
-bash /path/to/get_site_pkgs.sh -s /www/wwwroot -d /srv/uploads/uploader/files --dry-run
+# 全量迁移：自动计算全部有效用户目录并预览扫描结果（无需手工准备 valid_users.ini）
+bash /path/to/get_site_pkgs.sh -s /www/wwwroot -d /srv/uploads/uploader/files -m full -j 4 --dry-run
+
+# 显式使用自动用户目录模式
+bash /path/to/get_site_pkgs.sh -U auto -m full -j 4
 
 # 备份指定用户的站点(同时备份文件和数据库)
 bash /path/to/get_site_pkgs.sh -u xcx -j 4
@@ -59,7 +62,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 - `-d, --dest <dir>`：备份存储基础目录，默认 `/srv/uploads/uploader/files`。
 - `-m, --mode <dir|db|full>`：备份模式，默认 `full`。
 - `-u, --user <username>`：只备份指定用户的站点。
-- `-U, --valid-users <file>`：用户目录名白名单文件，每行一个，支持 `#` 或 `;` 注释；可与 `-u` 同时使用且 `-u` 优先。
+- `-U, --valid-users <file|auto>`：用户目录名白名单文件，每行一个，支持 `#` 或 `;` 注释；值为 `auto` 时自动计算 `$SRC_ROOT` 下全部有效用户目录；可与 `-u` 同时使用且 `-u` 优先。`auto` 为保留值，若白名单文件本身名为 `auto`，请写为 `./auto` 或绝对路径。
 - `-W, --whitelist-site <file>`：站点域名白名单文件，每行一个域名，支持 `#` 或 `;` 注释；不能与 `-u`/`-U` 同时使用。
 - `--site, --domain <domain>`：备份单个站点；不能与 `-u`/`-U`/`-W` 同时使用。
 - `-L, --mindepth`、`-M, --maxdepth`：find 扫描深度(相对于单个用户目录)，默认 `2` 到 `3`；扫描全部用户时自动各加一层。
@@ -94,6 +97,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 - **失败处理**：`tar`、`zstd`、`zstd -t` 校验、`mysql`、`mysqldump`、原子替换、`rsync` 或标记创建失败都会记录失败并跳过成功标记；未找到可用数据库会按失败处理。
 - **权限**：站点备份包权限设置为 `644`，SQL 备份包权限设置为 `600`，权限在原子替换前设置。
 - **临时文件**：站点 tar 临时文件位于目标目录，SQL 导出在目标目录内的临时子目录完成；任务列表等脚本内部临时目录在退出时清理，不写入固定路径 `/www/site_dirs_list.txt`。
+- **自动计算有效用户目录**：未指定 `-u`/`-U`/`-W`/`--site` 时，脚本按全部用户扫描深度自动扫描 `$SRC_ROOT`，从匹配的站点路径中提取一级目录名并去重排序，记录在日志中后继续备份；`-U auto` 显式触发同一逻辑。自动列表仅包含至少存在一个匹配 `wordpress` 站点的一级目录，不依据目录名格式猜测，也不读取 `[valid_users.ini](valid_users.ini)`。若需要排除某些目录或只迁移部分用户，仍可使用手工白名单。
 
 ### backup_site_pkgs.sh
 

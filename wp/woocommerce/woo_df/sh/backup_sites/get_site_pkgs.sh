@@ -2,7 +2,7 @@
 # shellcheck disable=SC2329 # 这些函数会被 export -f 后由 GNU parallel 或 trap 间接调用
 # 脚本功能和设计
 # 脚本支持多个选项,满足备份指定网站(可通过网站白名单文件来指定备份哪些网站),也可以指定工作目录及其下面的需要参与备份的目录名(可能是网站所属人员的名字代号或拼写)来备份某个人员的站点;
-# 未指定任何过滤条件时,扫描源目录下全部用户的站点.
+# 未指定任何过滤条件(或使用 -U auto)时,自动计算源目录下全部有效用户目录(至少包含一个匹配 wordpress 站点的一级目录)并扫描其站点.
 # 无论是哪种方式,基本思路是指定的任务通过计算直接或间接(比如find扫描指定目录下的所有网站)得到需要执行打包备份的网站根目录路径列表,然后遍历这些路径调用一个网站打包函数完整站点备份;并且可选的,允许同时对多个网站进行备份.
 # 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并根据传输结果处理本机包,要求配置ssh免密);
 # 即时传输模式下,如果启用状态标记(默认启用),备份并传输成功后会在标记目录创建对应用户/包名的标记文件,便于中断后恢复判断.
@@ -20,7 +20,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1009
+VERSION_UTILS=20261217.1031
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -37,6 +37,7 @@ FILTER_USER="" # 仅备份指定人员的站点.
 MINDEPTH=2
 MAXDEPTH=3
 VALID_USERS=""
+VALID_USERS_AUTO=0 # 1 表示当前用户列表由源目录自动计算得到
 WHITELIST_SITE=""
 STATUS_TAG_DIR=""
 ENABLE_TAG=true
@@ -85,12 +86,14 @@ version: $VERSION_UTILS
 -d, --dest <dest_root>   备份存储基础目录 (默认：$DEST_ROOT)
 -m, --mode <mode>        备份模式，dir表示仅备份文件，db表示仅备份数据库，full表示同时备份文件和数据库 (默认：$MODE)
 -u, --user <username>    仅备份指定人员的站点(人员专属目录名，通常是人名拼音缩写),从而仅备份指定用户的网站目录下的站点
--U, --valid-users <file> 白名单文件,指定需要处理的人员目录名列表(每行一个,支持#或;注释)
+-U, --valid-users <file|auto> 白名单文件,指定需要处理的人员目录名列表(每行一个,支持#或;注释);
+                         值为 auto 时自动计算 $SRC_ROOT 下全部有效用户目录
+                         (一级目录内至少包含一个匹配的 wordpress 站点目录)
 -W, --whitelist-site <file> 白名单文件，指定需要处理的网站 (域名) 列表(每行一个,支持#或;注释)
 -L, --mindepth <n>       find 扫描的最小深度(相对于人员目录,默认：$MINDEPTH)
 -M, --maxdepth <n>       find 扫描的最大深度(相对于人员目录,默认：$MAXDEPTH)
 --site, --domain <site_name or domain> 备份指定的单个网站(指定域名(网站名),而不是网站根目录)
-                         不指定 -u/-U/-W/--site 时扫描源目录下全部用户的站点.
+                         不指定 -u/-U/-W/--site 时自动计算源目录下全部有效用户目录并扫描其站点.
 
 -I, --immediately        网站文件导出后立即传输到备份服务器并删除本机包(本机磁盘紧张的情况下使用)
     --remote-user <user> 远程服务器SSH登录用户名 (默认：$REMOTE_USER)
@@ -121,6 +124,7 @@ version: $VERSION_UTILS
 约束:
 -u 与 -U 可同时使用(-u 优先); -W/--whitelist-site 不能与 -u/-U 同时使用;
 --site/--domain 不能与 -u/-U/-W 同时使用.
+-U 的 auto 为保留值; 若白名单文件本身名为 auto, 请写为 ./auto 或绝对路径.
 
 示例:
   # 指定 MySQL 主机和端口
@@ -140,6 +144,12 @@ version: $VERSION_UTILS
 
   # 扫描白名单用户的所有站点,仅备份数据库,最大扫描深度为 2,预览执行计划
   bash $0 -U valid_users.ini -m db -j 4 -M 2 -D
+
+  # 全量迁移: 自动计算全部有效用户目录并预览,无需手工准备 valid_users.ini
+  bash $0 -s /www/wwwroot -m full -j 4 -D
+
+  # 显式使用自动用户目录模式
+  bash $0 -U auto -m full -j 4
 
   # 备份单个站点(按网站名自动搜索站点根目录,可用 -s 指定项目目录,默认 /www/wwwroot)
   bash $0 --site domain.com
@@ -516,7 +526,7 @@ check_mysql_connection() {
 # 检查白名单文件是否存在
 check_listfile() {
 	local listfile="$1"
-	if [[ -n "$listfile" && ! -r "$listfile" ]]; then
+	if [[ -n "$listfile" && "$listfile" != "auto" && ! -r "$listfile" ]]; then
 		log "错误: 列表文件(白名单) $listfile 不存在或不可读"
 		exit 1
 	fi
@@ -1062,12 +1072,62 @@ append_find_results() {
 	return 0
 }
 
+# 从扫描出的站点路径列表中提取一级用户名目录并去重排序
+collect_valid_users_from_sites() {
+	local sites_file="$1"
+	local out_file="$2"
+	local raw_users="${WORK_TMP_DIR}/auto_valid_users.raw"
+	local wp_dir username
+
+	: >"$raw_users" || return 1
+	while IFS= read -r wp_dir || [[ -n "$wp_dir" ]]; do
+		wp_dir="${wp_dir%$'\r'}"
+		[[ -n "$wp_dir" ]] || continue
+		if username=$(extract_username "$wp_dir" "$SRC_ROOT"); then
+			if ! printf '%s\n' "$username" >>"$raw_users"; then
+				return 1
+			fi
+		fi
+	done <"$sites_file"
+
+	LC_ALL=C sort -u -- "$raw_users" >"$out_file" || return 1
+	return 0
+}
+
+log_auto_valid_users() {
+	local users_file="$1"
+	local -a users=()
+	mapfile -t users <"$users_file"
+	if [[ ${#users[@]} -eq 0 ]]; then
+		log "自动计算出的有效用户目录: (无)"
+	else
+		log "自动计算出的有效用户目录(${#users[@]} 个): ${users[*]}"
+	fi
+}
+
 scan_sites() {
 	local raw="" target="${WORK_TMP_DIR}/sites.txt"
 	raw="$SITE_LIST_RAW"
 	: >"$raw" || die "无法创建临时站点列表文件"
 
-	if [[ -n "$VALID_USERS" ]]; then
+	local auto_users=0
+	if [[ "$VALID_USERS" == "auto" || (-z "$VALID_USERS" && -z "$FILTER_USER" && -z "$WHITELIST_SITE" && -z "$SITE_ROOT") ]]; then
+		auto_users=1
+	fi
+
+	if [[ $auto_users -eq 1 ]]; then
+		VALID_USERS_AUTO=1
+		if [[ "$VALID_USERS" == "auto" ]]; then
+			log "使用自动计算用户目录模式(-U auto): $SRC_ROOT"
+		else
+			log "未指定过滤条件，自动计算源目录全部有效用户目录: $SRC_ROOT"
+		fi
+		log "将在 $SRC_ROOT 下查找深度为 $((MINDEPTH + 1))-$((MAXDEPTH + 1)) 的 wordpress 目录"
+		append_find_results "$SRC_ROOT" $((MINDEPTH + 1)) $((MAXDEPTH + 1))
+		VALID_USERS="${WORK_TMP_DIR}/auto_valid_users.txt"
+		collect_valid_users_from_sites "$raw" "$VALID_USERS" || die "无法计算有效用户目录列表"
+		log_auto_valid_users "$VALID_USERS"
+	elif [[ -n "$VALID_USERS" ]]; then
 		log "使用人员名白名单: $VALID_USERS"
 		local -a valid_users=()
 		mapfile -t valid_users < <(tr -d '\r' <"$VALID_USERS")
@@ -1114,7 +1174,7 @@ scan_sites() {
 			shopt -u nullglob
 		fi
 	else
-		log "未指定过滤条件，扫描源目录全部用户: $SRC_ROOT"
+		log "未指定已知筛选模式，扫描源目录全部站点: $SRC_ROOT"
 		append_find_results "$SRC_ROOT" $((MINDEPTH + 1)) $((MAXDEPTH + 1))
 	fi
 
@@ -1147,7 +1207,7 @@ plan_backups() {
 				continue
 			fi
 		fi
-		if [[ -z "$FILTER_USER" && -n "$VALID_USERS" ]] && ! is_user_in_whitelist "$username"; then
+		if [[ -z "$FILTER_USER" && -n "$VALID_USERS" && "$VALID_USERS_AUTO" != "1" ]] && ! is_user_in_whitelist "$username"; then
 			log "[跳过] 用户 $username 不在白名单中，跳过处理"
 			continue
 		fi
@@ -1338,6 +1398,8 @@ main() {
 	if [[ $SITE_COUNT -eq 0 ]]; then
 		if [[ -n "$FILTER_USER" ]]; then
 			log "未找到用户 $FILTER_USER 的 wordpress 站点"
+		elif [[ "$VALID_USERS_AUTO" == "1" ]]; then
+			log "自动计算的有效用户目录中未找到需要处理的 wordpress 站点"
 		elif [[ -n "$VALID_USERS" ]]; then
 			log "根据用户目录白名单文件 $VALID_USERS 未找到需要处理的 wordpress 站点"
 		elif [[ -n "$WHITELIST_SITE" ]]; then
