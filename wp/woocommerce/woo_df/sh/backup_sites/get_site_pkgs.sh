@@ -27,8 +27,9 @@ DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
 SITE_ROOT=""                            # 单个站点备份
 DRY_RUN=0
 FORCE=0
-PARALLEL_JOBS=4 #不要过多
-ZSTD_THREADS=1  # 每个zstd进程使用的线程数,避免与并行任务叠加后占满CPU
+PARALLEL_JOBS=4      #不要过多
+ZSTD_THREADS=1       # 每个zstd进程使用的线程数,避免与并行任务叠加后占满CPU
+LOCK_WAIT_SECONDS=60 # 并发站点锁等待秒数
 
 # 并发子进程内部需要访问的变量
 LOG_FILE=""    # 备份进度日志文件路径(可选,建议加锁机制)
@@ -99,7 +100,7 @@ version: $VERSION_UTILS
     --remote-path <path> 远程服务器上的存储路径基础目录 (默认：$remote_path_default)
 
 -D, --dry-run            预览模式，仅显示将执行的操作，不创建目录或连接服务
-    --force              强制覆盖已存在的备份
+    --force              强制重新导出，新包校验成功后原子替换已存在的备份(失败保留旧包)
 -j, --jobs <n>           并行任务数 (默认：$PARALLEL_JOBS)
     --zstd-threads <n>   每个zstd进程使用的线程数 (默认：$ZSTD_THREADS)
 -h, --help               显示本帮助信息
@@ -541,9 +542,28 @@ is_pkg_completed() {
 	fi
 }
 
+remove_tag() {
+	local pkg_path="$1"
+	local username="$2"
+	if ! tags_enabled; then
+		return 0
+	fi
+	local tag_file
+	tag_file=$(get_tag_file "$username" "$pkg_path")
+	if [[ -e "$tag_file" ]]; then
+		if ! rm -f -- "$tag_file"; then
+			log "错误: 无法清除旧标记文件 $tag_file"
+			return 1
+		fi
+		log "已清除旧标记文件 $tag_file"
+	fi
+	return 0
+}
+
 create_tag() {
 	local pkg_path="$1"
 	local username="$2"
+	local mode="${3:-}"
 	if ! tags_enabled; then
 		return 0
 	fi
@@ -552,13 +572,24 @@ create_tag() {
 	tag_file=$(get_tag_file "$username" "$pkg_path")
 	local tag_dir
 	tag_dir=$(dirname -- "$tag_file")
+	local tmp_tag
 
 	if ! mkdir -p -- "$tag_dir"; then
 		log "错误: 无法创建标记目录 $tag_dir"
 		return 1
 	fi
-	if ! touch -- "$tag_file"; then
-		log "错误: 无法创建标记文件 $tag_file"
+	if ! tmp_tag=$(mktemp "${tag_dir}/.tag.XXXXXX"); then
+		log "错误: 无法创建临时标记文件: $tag_dir"
+		return 1
+	fi
+	if ! printf 'time=%s\nuser=%s\npackage=%s\nmode=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$username" "$pkg_path" "$mode" >"$tmp_tag"; then
+		rm -f -- "$tmp_tag"
+		log "错误: 无法写入临时标记文件: $tmp_tag"
+		return 1
+	fi
+	if ! mv -fT -- "$tmp_tag" "$tag_file"; then
+		rm -f -- "$tmp_tag"
+		log "错误: 无法更新标记文件 $tag_file"
 		return 1
 	fi
 	log "已创建标记文件 $tag_file 来标识备份完成"
@@ -592,6 +623,29 @@ shell_single_quote() {
 	printf "'%s'" "${s//\'/\'\\\'\'}"
 }
 
+verify_zstd_archive() {
+	local path="$1"
+	if [[ ! -s "$path" ]]; then
+		log "错误: 归档文件为空或不存在: $path"
+		return 1
+	fi
+	if ! zstd -t "$path" >/dev/null 2>&1; then
+		log "错误: zstd 完整性校验失败: $path"
+		return 1
+	fi
+	return 0
+}
+
+atomic_replace_file() {
+	local src="$1"
+	local dest="$2"
+	if [[ -d "$dest" && ! -L "$dest" ]]; then
+		log "错误: 目标路径是目录，无法替换为备份文件: $dest"
+		return 1
+	fi
+	mv -fT -- "$src" "$dest"
+}
+
 rsync_pack() {
 	local pkg="$1"
 	local username="$2"
@@ -608,7 +662,12 @@ rsync_pack() {
 		return 1
 	fi
 
-	if rsync -aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10 -p $REMOTE_PORT" --remove-source-files "$pkg" "${remote_full_path}/"; then
+	local -a rsync_opts=(-aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10 -p $REMOTE_PORT" --remove-source-files)
+	if [[ $FORCE -eq 1 ]]; then
+		# 强制覆盖时绕过 rsync 默认的大小/时间快速检查，确保内容确实重新传输
+		rsync_opts+=(--ignore-times)
+	fi
+	if rsync "${rsync_opts[@]}" "$pkg" "${remote_full_path}/"; then
 		if ! rm -f -- "$pkg"; then
 			log "警告: 传输成功但删除本地包失败: $pkg"
 		fi
@@ -625,18 +684,23 @@ backup_site_dir() {
 	local username="$2"
 	local domain="$3"
 	local dest_path="$4"
-	local tar_dir tar_path tmp_base
+	local tar_dir dest_dir tar_path stage_zst
 
-	tmp_base="${TMPDIR:-/tmp}"
-	[[ -d "$tmp_base" ]] || tmp_base="/tmp"
-	tar_path=$(mktemp "${tmp_base}/${domain}.XXXXXX") || {
-		log "错误: 无法创建临时tar文件"
+	dest_dir=$(dirname -- "$dest_path")
+	if ! mkdir -p -- "$dest_dir"; then
+		log "错误: 无法创建备份目录 $dest_dir"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+	tar_path=$(mktemp "${dest_dir}/.${domain}.tar.XXXXXX") || {
+		log "错误: 无法在目标目录创建临时tar文件: $dest_dir"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	}
+	stage_zst="${tar_path}.zst"
 	tar_dir=$(dirname -- "$wp_dir")
 
-	log "📦 正在打包 WordPress 文件，排除缓存和日志: 打包 $wp_dir 到 $tar_path..."
+	log "📦 正在打包 WordPress 文件，排除缓存和日志: 打包 $wp_dir 到临时文件 $tar_path..."
 	# 每10000个文件输出一个进度信息检查点
 	# 跳过不重要的内容的轻量备份(这里打包的文件夹指定为wordpress,
 	# 其他用户如果使用此套代码要注意原本的目录结构,可能需要自行调整tar打包的命令行)
@@ -661,43 +725,39 @@ backup_site_dir() {
 		--checkpoint=10000 \
 		-C "$tar_dir" wordpress; then
 		log "错误[tar]: 打包失败,请检查站点目录 $wp_dir 是否存在或可读"
-		rm -f -- "$tar_path"
+		rm -f -- "$tar_path" "$stage_zst"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	fi
 	log "[tar]: ✅打包成功"
 
-	log "使用 zstd -T${ZSTD_THREADS} --rm 压缩 $tar_path"
+	log "使用 zstd -T${ZSTD_THREADS} --rm 压缩临时文件 $tar_path"
 	if ! zstd -T"$ZSTD_THREADS" --rm -f "$tar_path"; then
 		log "错误[zstd]: 压缩失败: $tar_path"
-		rm -f -- "$tar_path" "${tar_path}.zst"
+		rm -f -- "$tar_path" "$stage_zst"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	fi
-	if [[ ! -f "${tar_path}.zst" ]]; then
-		log "错误[zstd]: 未生成预期的压缩文件: ${tar_path}.zst"
-		rm -f -- "$tar_path" "${tar_path}.zst"
+	if [[ ! -f "$stage_zst" ]]; then
+		log "错误[zstd]: 未生成预期的压缩文件: $stage_zst"
+		rm -f -- "$tar_path" "$stage_zst"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	fi
-	if ! chmod 644 -- "${tar_path}.zst"; then
-		log "错误: 设置文件权限失败: ${tar_path}.zst"
-		rm -f -- "${tar_path}.zst"
+	if ! verify_zstd_archive "$stage_zst"; then
+		rm -f -- "$stage_zst"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	fi
-
-	local dest_dir
-	dest_dir=$(dirname -- "$dest_path")
-	if ! mkdir -p -- "$dest_dir"; then
-		log "错误: 无法创建备份目录 $dest_dir"
-		rm -f -- "${tar_path}.zst"
+	if ! chmod 644 -- "$stage_zst"; then
+		log "错误: 设置文件权限失败: $stage_zst"
+		rm -f -- "$stage_zst"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	fi
-	if ! mv -f -- "${tar_path}.zst" "$dest_path"; then
-		log "错误: 移动压缩包失败: ${tar_path}.zst -> $dest_path"
-		rm -f -- "${tar_path}.zst"
+	if ! atomic_replace_file "$stage_zst" "$dest_path"; then
+		log "错误: 替换备份包失败: $stage_zst -> $dest_path"
+		rm -f -- "$stage_zst"
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	fi
@@ -712,7 +772,7 @@ backup_site_dir() {
 		log "站点文件已备份到: $dest_path"
 	fi
 
-	if ! create_tag "$dest_path" "$username"; then
+	if ! create_tag "$dest_path" "$username" "dir"; then
 		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
 		return 1
 	fi
@@ -725,15 +785,27 @@ backup_site_db() {
 	local domain="$2"
 	local dest_dir="$3"
 	local zst_sql_path="$4"
-	local sql_dump_path="${dest_dir}/${domain}.sql"
-	local sql_tar="${sql_dump_path}.tar"
+	local stage_dir="" sql_dump_path="" sql_tar="" stage_zst=""
 	local -a db_candidates=("${username}_${domain}" "${domain}" "www.${domain}")
 	local dbname db_dumped=0
 
 	build_mysql_args
 	log "将尝试导出数据库: ${db_candidates[*]}，并用 zstd 压缩"
 
-	rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+	if ! mkdir -p -- "$dest_dir"; then
+		log "错误: 无法创建备份目录 $dest_dir"
+		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		return 1
+	fi
+	if ! stage_dir=$(mktemp -d "${dest_dir}/.${domain}.sql.XXXXXX"); then
+		log "错误: 无法在目标目录创建SQL临时目录: $dest_dir"
+		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		return 1
+	fi
+	sql_dump_path="${stage_dir}/${domain}.sql"
+	sql_tar="${sql_dump_path}.tar"
+	stage_zst="${sql_dump_path}.zst"
+
 	for dbname in "${db_candidates[@]}"; do
 		if [[ -z "$dbname" ]]; then
 			continue
@@ -742,7 +814,7 @@ backup_site_db() {
 			continue
 		fi
 
-		rm -f -- "$sql_dump_path"
+		rm -f -- "$sql_dump_path" "$sql_tar" "$stage_zst"
 		if ! mysqldump_cmd "${MYSQL_ARGS[@]}" "$dbname" >"$sql_dump_path"; then
 			log "警告: mysqldump 导出数据库 $dbname 失败"
 			rm -f -- "$sql_dump_path"
@@ -754,40 +826,52 @@ backup_site_db() {
 			continue
 		fi
 
-		log "正在将 $sql_dump_path 打包为tar文件,然后更名回 $sql_dump_path"
-		if ! tar -cf "$sql_tar" -C "$dest_dir" "$(basename -- "$sql_dump_path")"; then
+		log "正在将临时SQL文件打包为tar文件: $sql_dump_path"
+		if ! tar -cf "$sql_tar" -C "$stage_dir" "$(basename -- "$sql_dump_path")"; then
 			log "错误: 打包SQL文件失败: $sql_dump_path"
-			rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+			rm -rf -- "$stage_dir"
 			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 			return 1
 		fi
 		if ! mv -f -- "$sql_tar" "$sql_dump_path"; then
 			log "错误: 重命名SQL归档失败: $sql_tar"
-			rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+			rm -rf -- "$stage_dir"
 			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 			return 1
 		fi
 
-		log "将 $sql_dump_path 压缩为 $zst_sql_path"
+		log "将临时SQL归档压缩为: $stage_zst"
 		if ! zstd -T"$ZSTD_THREADS" --rm -f "$sql_dump_path"; then
 			log "错误: 压缩SQL文件失败: $sql_dump_path"
-			rm -f -- "$sql_dump_path" "$zst_sql_path"
+			rm -rf -- "$stage_dir"
 			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 			return 1
 		fi
-		if [[ ! -f "$zst_sql_path" ]]; then
-			log "错误: 未生成预期的SQL压缩文件: $zst_sql_path"
-			rm -f -- "$zst_sql_path"
+		if [[ ! -f "$stage_zst" ]]; then
+			log "错误: 未生成预期的SQL压缩文件: $stage_zst"
+			rm -rf -- "$stage_dir"
 			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 			return 1
 		fi
-		if ! chmod 600 -- "$zst_sql_path"; then
-			log "错误: 设置SQL备份文件权限失败: $zst_sql_path"
-			rm -f -- "$zst_sql_path"
+		if ! verify_zstd_archive "$stage_zst"; then
+			rm -rf -- "$stage_dir"
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+		if ! chmod 600 -- "$stage_zst"; then
+			log "错误: 设置SQL备份文件权限失败: $stage_zst"
+			rm -rf -- "$stage_dir"
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+		if ! atomic_replace_file "$stage_zst" "$zst_sql_path"; then
+			log "错误: 替换SQL备份包失败: $stage_zst -> $zst_sql_path"
+			rm -rf -- "$stage_dir"
 			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 			return 1
 		fi
 
+		rm -rf -- "$stage_dir"
 		db_dumped=1
 		log "数据库 $dbname 已导出并压缩到: $zst_sql_path"
 		break
@@ -795,7 +879,7 @@ backup_site_db() {
 
 	if [[ $db_dumped -eq 0 ]]; then
 		log "[警告] 未找到可用数据库，站点 $domain (用户 $username) 未进行数据库备份。"
-		rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+		rm -rf -- "$stage_dir"
 		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 		return 1
 	fi
@@ -810,7 +894,7 @@ backup_site_db() {
 		log "数据库备份已保存到: $zst_sql_path"
 	fi
 
-	if ! create_tag "$zst_sql_path" "$username"; then
+	if ! create_tag "$zst_sql_path" "$username" "db"; then
 		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
 		return 1
 	fi
@@ -830,7 +914,15 @@ backup_site_db() {
 backup_one_site() {
 	local wp_dir="$1"
 	local username="" domain dest_dir dest_path dest_db_path
-	local do_dir=0 do_db=0 rc=0
+	local do_dir=0 do_db=0 rc=0 lock_open=0
+
+	_release_site_lock() {
+		if [[ $lock_open -eq 1 ]]; then
+			exec 8>&- || true
+			lock_open=0
+		fi
+		return 0
+	}
 
 	if [[ -n "$FILTER_USER" ]]; then
 		username="$FILTER_USER"
@@ -850,6 +942,26 @@ backup_one_site() {
 	dest_path="${dest_dir}/${domain}.zst"
 	dest_db_path="${dest_dir}/${domain}.sql.zst"
 
+	# 同一站点(目录包+数据库包)跨进程互斥，避免并发普通/强制备份相互覆盖
+	if command -v flock &>/dev/null; then
+		local lock_dir="${DEST_ROOT}/.locks/${username}"
+		local lock_file="${lock_dir}/${domain}.lock"
+		if ! mkdir -p -- "$lock_dir"; then
+			log "错误: 无法创建站点锁目录 $lock_dir"
+			return 1
+		fi
+		if ! exec 8>>"$lock_file"; then
+			log "错误: 无法打开站点锁文件 $lock_file"
+			return 1
+		fi
+		if ! flock -w "$LOCK_WAIT_SECONDS" 8; then
+			log "错误: 等待站点锁超时(${LOCK_WAIT_SECONDS}s): $lock_file"
+			exec 8>&- || true
+			return 1
+		fi
+		lock_open=1
+	fi
+
 	if [[ "$MODE" == "dir" || "$MODE" == "full" ]]; then
 		if [[ $FORCE -eq 1 ]] || ! is_pkg_completed "$dest_path" "$username"; then
 			do_dir=1
@@ -867,12 +979,30 @@ backup_one_site() {
 
 	if [[ $do_dir -eq 0 && $do_db -eq 0 ]]; then
 		log "[跳过[$MODE]] 站点 $domain 的备份均已完成，跳过。"
+		_release_site_lock
 		return 0
+	fi
+
+	# 强制重新导出前先使旧成功标记失效，避免失败后普通运行仍按旧标记跳过
+	if [[ $FORCE -eq 1 ]] && tags_enabled; then
+		if [[ $do_dir -eq 1 ]]; then
+			if ! remove_tag "$dest_path" "$username"; then
+				_release_site_lock
+				return 1
+			fi
+		fi
+		if [[ $do_db -eq 1 ]]; then
+			if ! remove_tag "$dest_db_path" "$username"; then
+				_release_site_lock
+				return 1
+			fi
+		fi
 	fi
 
 	log "正在备份站点[根目录]: $wp_dir，用户 $username，域名 $domain; [$MODE]..."
 	if ! mkdir -p -- "$dest_dir"; then
 		log "错误: 无法创建备份目录 $dest_dir"
+		_release_site_lock
 		return 1
 	fi
 
@@ -886,6 +1016,7 @@ backup_one_site() {
 			rc=1
 		fi
 	fi
+	_release_site_lock
 	return "$rc"
 }
 
@@ -1042,13 +1173,21 @@ plan_backups() {
 			printf '%s\n' "$wp_dir" >>"$JOBS_FILE"
 			if [[ $need_dir -eq 1 ]]; then
 				if [[ $FORCE -eq 1 ]]; then
-					log " 将强制覆盖已存在的压缩包 $dest_path"
+					if [[ -e "$dest_path" ]] || { tags_enabled && [[ -f "$(get_tag_file "$username" "$dest_path")" ]]; }; then
+						log " 将强制覆盖已存在的压缩包 $dest_path"
+					else
+						log " 将强制重新导出压缩包 $dest_path"
+					fi
 				fi
 				log "[任务[dir]] 将为站点 $domain 创建备份归档任务[$dest_path],请耐心等待"
 			fi
 			if [[ $need_db -eq 1 ]]; then
 				if [[ $FORCE -eq 1 ]]; then
-					log " 将强制覆盖已存在的压缩包 $dest_db_path"
+					if [[ -e "$dest_db_path" ]] || { tags_enabled && [[ -f "$(get_tag_file "$username" "$dest_db_path")" ]]; }; then
+						log " 将强制覆盖已存在的压缩包 $dest_db_path"
+					else
+						log " 将强制重新导出压缩包 $dest_db_path"
+					fi
 				fi
 				log "[任务[db]] 将为站点 $domain 创建备份归档任务[$dest_db_path],请耐心等待"
 			fi
@@ -1080,12 +1219,8 @@ check_dependencies() {
 	done
 	[[ $missing -eq 0 ]] || return 1
 
-	if [[ -n "$LOG_FILE" ]]; then
-		if command -v flock &>/dev/null; then
-			:
-		else
-			log "警告: 未安装 flock，进度日志并发写入将不做加锁保护"
-		fi
+	if ! command -v flock &>/dev/null; then
+		log "警告: 未安装 flock，站点并发锁与进度日志并发写入将不可用"
 	fi
 	if [[ "$MODE" == "db" || "$MODE" == "full" ]]; then
 		if ! check_mysql_connection; then
@@ -1132,8 +1267,8 @@ run_jobs() {
 
 	export -f backup_one_site backup_site_dir backup_site_db
 	export -f extract_username normalize_path log build_mysql_args mysql_cmd mysqldump_cmd
-	export -f get_tag_file tags_enabled is_pkg_completed create_tag
-	export -f write_progress_log shell_single_quote rsync_pack
+	export -f get_tag_file tags_enabled is_pkg_completed create_tag remove_tag
+	export -f write_progress_log shell_single_quote verify_zstd_archive atomic_replace_file rsync_pack
 
 	if ! parallel --line-buffer -j "$PARALLEL_JOBS" -a "$JOBS_FILE" backup_one_site; then
 		log "错误: 部分站点备份失败，请检查上方日志。"
@@ -1155,7 +1290,7 @@ main() {
 
 	# 导出子进程需要的变量(数组无法通过export传递给并行子进程,子进程内重新构建MYSQL_ARGS)
 	export FILTER_USER DEST_ROOT FORCE DRY_RUN VALID_USERS MINDEPTH MAXDEPTH
-	export MODE IMMEDIATELY ENABLE_TAG STATUS_TAG_DIR LOG_FILE SRC_ROOT ZSTD_THREADS
+	export MODE IMMEDIATELY ENABLE_TAG STATUS_TAG_DIR LOG_FILE SRC_ROOT ZSTD_THREADS LOCK_WAIT_SECONDS
 	export HOSTNAME REMOTE_HOST REMOTE_USER REMOTE_PORT REMOTE_ADMINER_NAME REMOTE_PATH_BASE
 	export MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_PASS
 
@@ -1205,9 +1340,9 @@ main() {
 		fi
 	else
 		log "查找完成，共匹配到 $SITE_COUNT 个站点"
-		log "其中 $SITE_EXISTING 个站点已存在备份(或--force条件下被保留)，$SITE_TO_BACKUP 个站点需要备份(或--force条件覆盖)"
+		log "其中 $SITE_EXISTING 个站点已有完成备份并跳过，$SITE_TO_BACKUP 个站点需要备份"
 		if [[ $FORCE -eq 1 ]]; then
-			log "使用 --force 选项将强制覆盖所有已存在的备份"
+			log "使用 --force 选项将强制重新导出，并在新包校验成功后原子替换已有备份"
 		fi
 	fi
 
