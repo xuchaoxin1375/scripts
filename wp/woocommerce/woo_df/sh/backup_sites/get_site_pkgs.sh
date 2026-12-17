@@ -6,8 +6,8 @@
 # 无论是哪种方式,基本思路是指定的任务通过计算直接或间接(比如find扫描指定目录下的所有网站)得到需要执行打包备份的网站根目录路径列表,然后遍历这些路径调用一个网站打包函数完整站点备份;并且可选的,允许同时对多个网站进行备份.
 # 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并根据传输结果处理本机包,要求配置ssh免密);
 # 即时传输模式下,如果启用状态标记(默认启用),备份并传输成功后会在标记目录创建对应用户/包名的标记文件,便于中断后恢复判断.
-# 日志方案:可通过 --log 指定 CSV 进度日志文件,记录时间,用户,域名,模式,状态,包路径;并发写入使用 flock 加锁(系统无 flock 时退化为直接追加).
-# 进度输出:计划阶段输出站点与包任务统计;运行期间每完成一个站点输出累计[进度]行;结束时输出成功/失败/跳过统计、总耗时、平均速率与失败站点列表.
+# 日志方案:可通过 --log 指定 CSV 进度日志文件,记录时间,用户,域名,模式,状态,包路径,失败错误码与失败原因;并发写入使用 flock 加锁(系统无 flock 时退化为直接追加).
+# 进度输出:计划阶段输出站点与包任务统计;运行期间每完成一个站点输出累计[进度]行;结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、总耗时与平均速率.
 # 标记文件方案:标记文件按用户隔离存放在 $STATUS_TAG_DIR/<username>/<包名>,只在即时传输模式下生效;普通备份以目标包是否存在判断是否完成.
 #
 # ===========
@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1438
+VERSION_UTILS=20261217.1523
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -76,6 +76,14 @@ PROGRESS_LOCK_FILE=""
 RUN_TOTAL=0
 SCRIPT_START_EPOCH=0
 SITE_TAR_WARNINGS=0
+# 当前包/站点的失败错误码与原因(由各工作进程维护)
+LAST_ERROR_CODE=""
+LAST_ERROR_DETAIL=""
+SITE_PROGRESS_ERROR_CODE=""
+SITE_PROGRESS_ERROR_DETAIL=""
+VERIFY_FAILURE_REASON=""
+RSYNC_FAILURE_REASON=""
+LOG_HAS_ERROR_COLUMNS=0
 
 # 严格模式开关
 STRICT_MODE="false"
@@ -96,7 +104,8 @@ show_help() {
 站点批量备份脚本.
 
 version: $VERSION_UTILS
-运行期间每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，结束时输出成功/失败/跳过统计、打包变更告警、总耗时、平均速率和失败站点列表。
+运行期间每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，失败站点附带错误码；结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、打包变更告警、总耗时和平均速率。
+常见错误码: DB_NOT_FOUND(未找到可用数据库)、DB_DUMP_FAILED(数据库导出失败)、DIR_TAR_FAILED(目录打包失败)等,完整列表见 README.get_site_pkgs.md。
 打包期间文件发生变更且 tar 仅返回非致命告警(退出码 1)时按成功处理，并统计告警次数。
 
 用法：$0 [选项]
@@ -135,6 +144,8 @@ version: $VERSION_UTILS
 -E, --strict-mode        使用 set -euo pipefail 严格模式(调试用)
 
     --log <file>         备份进度CSV日志文件路径(默认：不记录),不存在的文件会自动创建表头
+                         新建日志表头为 time,user,domain,mode,status,package,error_code,error_detail；
+                         已有旧 6 列表头文件继续按原格式追加，不写入失败原因列
 
     --mysql-host <host>  MySQL 主机地址 (默认：$MYSQL_HOST)
     --mysql-port <port>  MySQL 端口 (默认：$MYSQL_PORT)
@@ -511,6 +522,123 @@ format_duration_into() {
 	fi
 }
 
+# 清理错误详情中的换行与制表符,避免破坏日志和制表符分隔的失败列表
+sanitize_detail_into() {
+	local out_var="$1"
+	local value="${2:-}"
+	value="${value//$'\r'/ }"
+	value="${value//$'\n'/ }"
+	value="${value//$'\t'/ }"
+	printf -v "$out_var" '%s' "$value"
+}
+
+# 失败错误码对应的简短中文说明,用于结束汇总与统计
+failure_code_label() {
+	case "$1" in
+	PATH_PARSE_FAILED) printf '路径解析失败' ;;
+	DEST_PREPARE_FAILED) printf '目标目录准备失败' ;;
+	LOCK_FAILED) printf '站点锁失败' ;;
+	TAG_REMOVE_FAILED) printf '清除旧状态标记失败' ;;
+	DIR_PREPARE_FAILED) printf '目录包暂存准备失败' ;;
+	DIR_TAR_FAILED) printf '目录打包失败' ;;
+	DIR_ZSTD_FAILED) printf '目录包压缩失败' ;;
+	DIR_VERIFY_FAILED) printf '目录包校验失败' ;;
+	DIR_CHMOD_FAILED) printf '目录包权限设置失败' ;;
+	DIR_REPLACE_FAILED) printf '目录包替换失败' ;;
+	DIR_TRANSFER_FAILED) printf '目录包上传失败' ;;
+	DIR_TAG_FAILED) printf '目录包状态标记写入失败' ;;
+	DB_PREPARE_FAILED) printf '数据库包暂存准备失败' ;;
+	DB_NOT_FOUND) printf '未找到可用数据库' ;;
+	DB_DUMP_FAILED) printf '数据库导出失败' ;;
+	DB_EMPTY) printf '数据库导出结果为空' ;;
+	DB_TAR_FAILED) printf 'SQL 归档打包失败' ;;
+	DB_RENAME_FAILED) printf 'SQL 归档重命名失败' ;;
+	DB_ZSTD_FAILED) printf '数据库包压缩失败' ;;
+	DB_VERIFY_FAILED) printf '数据库包校验失败' ;;
+	DB_CHMOD_FAILED) printf '数据库包权限设置失败' ;;
+	DB_REPLACE_FAILED) printf '数据库包替换失败' ;;
+	DB_TRANSFER_FAILED) printf '数据库包上传失败' ;;
+	DB_TAG_FAILED) printf '数据库包状态标记写入失败' ;;
+	*) printf '未知错误' ;;
+	esac
+}
+
+# 将错误详情转义为单个 CSV 字段(包含逗号或引号时加双引号)
+csv_escape_into() {
+	local out_var="$1"
+	local value="${2:-}"
+	value="${value//$'\r'/ }"
+	value="${value//$'\n'/ }"
+	if [[ "$value" == *','* || "$value" == *'"'* ]]; then
+		value="${value//\"/\"\"}"
+		value="\"${value}\""
+	fi
+	printf -v "$out_var" '%s' "$value"
+}
+
+# 读取文本文件的第一条非空行,用于提取 mysqldump 等命令的错误摘要
+read_first_line_into() {
+	local out_var="$1"
+	local file="$2"
+	local line=""
+	if [[ -r "$file" ]]; then
+		while IFS= read -r line || [[ -n "$line" ]]; do
+			line="${line%$'\r'}"
+			if [[ -n "${line//[[:space:]]/}" ]]; then
+				break
+			fi
+			line=""
+		done <"$file"
+	fi
+	printf -v "$out_var" '%s' "$line"
+}
+
+# 记录当前包失败的错误码与原因,供站点级汇总与 CSV 日志使用
+fail_pkg() {
+	local username="$1"
+	local domain="$2"
+	local mode="$3"
+	local package="$4"
+	local code="$5"
+	local detail="${6:-}"
+	local clean_detail=""
+	sanitize_detail_into clean_detail "$detail"
+	LAST_ERROR_CODE="$code"
+	LAST_ERROR_DETAIL="$clean_detail"
+	write_progress_log "failed" "$username" "$domain" "$mode" "$package" "$code" "$clean_detail"
+	return 0
+}
+
+# 记录站点在进入包备份前的失败原因
+set_site_failure() {
+	local code="$1"
+	local detail="${2:-}"
+	local clean_detail=""
+	sanitize_detail_into clean_detail "$detail"
+	SITE_PROGRESS_ERROR_CODE="$code"
+	SITE_PROGRESS_ERROR_DETAIL="$clean_detail"
+	return 0
+}
+
+# 追加包级失败原因到站点级汇总(同一站点可能目录包与数据库包同时失败)
+append_site_failure() {
+	local code="$1"
+	local detail="${2:-}"
+	local clean_detail=""
+	sanitize_detail_into clean_detail "$detail"
+	if [[ -n "$SITE_PROGRESS_ERROR_CODE" ]]; then
+		SITE_PROGRESS_ERROR_CODE="${SITE_PROGRESS_ERROR_CODE},${code}"
+	else
+		SITE_PROGRESS_ERROR_CODE="$code"
+	fi
+	if [[ -n "$SITE_PROGRESS_ERROR_DETAIL" ]]; then
+		SITE_PROGRESS_ERROR_DETAIL="${SITE_PROGRESS_ERROR_DETAIL}；${clean_detail}"
+	else
+		SITE_PROGRESS_ERROR_DETAIL="$clean_detail"
+	fi
+	return 0
+}
+
 load_progress_state() {
 	PROGRESS_DONE=0
 	PROGRESS_SUCCESS=0
@@ -542,9 +670,14 @@ _update_progress_locked() {
 	local label="$2"
 	local duration_seconds="$3"
 	local warning_count="${4:-0}"
+	local error_code="${5:-}"
+	local error_detail="${6:-}"
 	local outcome_text
+	local clean_code="" clean_detail=""
 
 	[[ "$warning_count" =~ ^[0-9]+$ ]] || warning_count=0
+	sanitize_detail_into clean_code "$error_code"
+	sanitize_detail_into clean_detail "$error_detail"
 	load_progress_state
 	case "$outcome" in
 	success)
@@ -559,6 +692,9 @@ _update_progress_locked() {
 		outcome="failed"
 		PROGRESS_FAILED=$((PROGRESS_FAILED + 1))
 		outcome_text="失败"
+		if [[ -n "$clean_code" ]]; then
+			outcome_text="失败[${clean_code}]"
+		fi
 		;;
 	esac
 	PROGRESS_DONE=$((PROGRESS_SUCCESS + PROGRESS_FAILED + PROGRESS_SKIPPED))
@@ -573,7 +709,7 @@ _update_progress_locked() {
 		return 0
 	fi
 	if [[ "$outcome" == "failed" ]]; then
-		if ! printf '%s\n' "$label" >>"$PROGRESS_FAILED_FILE"; then
+		if ! printf '%s\t%s\t%s\n' "$label" "$clean_code" "$clean_detail" >>"$PROGRESS_FAILED_FILE"; then
 			log "警告: 无法写入失败站点列表: $PROGRESS_FAILED_FILE"
 		fi
 	fi
@@ -602,6 +738,8 @@ record_site_progress() {
 	local label="$2"
 	local duration_seconds="$3"
 	local warning_count="${4:-0}"
+	local error_code="${5:-}"
+	local error_detail="${6:-}"
 
 	if command -v flock &>/dev/null; then
 		{
@@ -609,10 +747,10 @@ record_site_progress() {
 				log "警告: 等待进度统计文件锁超时(${LOCK_WAIT_SECONDS}s): $PROGRESS_LOCK_FILE"
 				return 0
 			fi
-			_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count"
+			_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count" "$error_code" "$error_detail"
 		} 7>>"$PROGRESS_LOCK_FILE" || log "警告: 无法打开进度统计锁文件: $PROGRESS_LOCK_FILE"
 	else
-		_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count"
+		_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count" "$error_code" "$error_detail"
 	fi
 	return 0
 }
@@ -821,11 +959,18 @@ write_progress_log() {
 	local domain="$3"
 	local mode="$4"
 	local package="$5"
+	local error_code="${6:-}"
+	local error_detail="${7:-}"
 	[[ -n "$LOG_FILE" ]] || return 0
 
-	local timestamp line
+	local timestamp line escaped_detail=""
 	printf -v timestamp '%(%Y-%m-%d %H:%M:%S)T' -1
-	line="${timestamp},${username},${domain},${mode},${status},${package}"
+	if [[ "$LOG_HAS_ERROR_COLUMNS" == "1" ]]; then
+		csv_escape_into escaped_detail "$error_detail"
+		line="${timestamp},${username},${domain},${mode},${status},${package},${error_code},${escaped_detail}"
+	else
+		line="${timestamp},${username},${domain},${mode},${status},${package}"
+	fi
 	if command -v flock &>/dev/null; then
 		if ! { flock -w 30 9 && printf '%s\n' "$line" >&9; } 9>>"$LOG_FILE"; then
 			log "警告: 写入进度日志失败: $LOG_FILE"
@@ -845,12 +990,15 @@ shell_single_quote() {
 
 verify_zstd_archive() {
 	local path="$1"
+	VERIFY_FAILURE_REASON=""
 	if [[ ! -s "$path" ]]; then
-		log "错误: 归档文件为空或不存在: $path"
+		VERIFY_FAILURE_REASON="归档文件为空或不存在"
+		log "错误[VERIFY_FAILED]: 归档文件为空或不存在: $path"
 		return 1
 	fi
 	if ! zstd -t "$path" >/dev/null 2>&1; then
-		log "错误: zstd 完整性校验失败: $path"
+		VERIFY_FAILURE_REASON="zstd -t 完整性校验失败"
+		log "错误[VERIFY_FAILED]: zstd 完整性校验失败: $path"
 		return 1
 	fi
 	return 0
@@ -871,6 +1019,7 @@ rsync_pack() {
 	local username="$2"
 	local pkg_name authority remote_dir remote_full_path
 
+	RSYNC_FAILURE_REASON=""
 	pkg_name="${pkg##*/}"
 	authority="${REMOTE_USER}@${REMOTE_HOST}"
 	remote_dir="${REMOTE_PATH_BASE}/${username}/deployed"
@@ -878,7 +1027,8 @@ rsync_pack() {
 	log "使用 rsync 将 $pkg 传输到远程服务器 ${remote_full_path} 并删除本地文件"
 
 	if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$REMOTE_PORT" "$authority" "mkdir -p -- $(shell_single_quote "$remote_dir")"; then
-		log "错误: 无法在远程服务器创建目录 $remote_dir"
+		RSYNC_FAILURE_REASON="无法在远程服务器创建目录: $remote_dir"
+		log "错误[RSYNC_FAILED]: 无法在远程服务器创建目录 $remote_dir"
 		return 1
 	fi
 
@@ -894,7 +1044,8 @@ rsync_pack() {
 		log "✅ rsync 传输 $pkg ($pkg_name) 到远程服务器成功"
 		return 0
 	else
-		log "错误: rsync 传输 $pkg 到远程服务器失败!"
+		RSYNC_FAILURE_REASON="rsync 上传失败: ${remote_full_path}/${pkg_name}"
+		log "错误[RSYNC_FAILED]: rsync 传输 $pkg 到远程服务器失败!"
 		return 1
 	fi
 }
@@ -904,17 +1055,19 @@ backup_site_dir() {
 	local username="$2"
 	local domain="$3"
 	local dest_path="$4"
-	local tar_dir dest_dir tar_path stage_zst
+	local tar_dir dest_dir tar_path stage_zst tar_rc=0 tar_fail_detail tag_file
 
+	LAST_ERROR_CODE=""
+	LAST_ERROR_DETAIL=""
 	dest_dir="${dest_path%/*}"
 	if ! mkdir -p -- "$dest_dir"; then
-		log "错误: 无法创建备份目录 $dest_dir"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		log "错误[DIR_PREPARE_FAILED]: 无法创建备份目录 $dest_dir"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_PREPARE_FAILED" "无法创建备份目录: $dest_dir"
 		return 1
 	fi
 	tar_path=$(mktemp "${dest_dir}/.${domain}.tar.XXXXXX") || {
-		log "错误: 无法在目标目录创建临时tar文件: $dest_dir"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		log "错误[DIR_PREPARE_FAILED]: 无法在目标目录创建临时tar文件: $dest_dir"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_PREPARE_FAILED" "无法在目标目录创建临时tar文件: $dest_dir"
 		return 1
 	}
 	stage_zst="${tar_path}.zst"
@@ -925,7 +1078,6 @@ backup_site_dir() {
 	# 跳过不重要的内容的轻量备份(这里打包的文件夹指定为wordpress,
 	# 其他用户如果使用此套代码要注意原本的目录结构,可能需要自行调整tar打包的命令行)
 	# !! 续行符附近要小心编辑,\后面不能有空格,只能是回车符(键),注释不要插在内部
-	local tar_rc=0
 	tar --exclude='wp-content/cache' \
 		--exclude='wp-content/uploads/cache' \
 		--exclude='wp-content/uploads/wpo' \
@@ -949,47 +1101,54 @@ backup_site_dir() {
 		SITE_TAR_WARNINGS=$((SITE_TAR_WARNINGS + 1))
 		log "警告[tar]: 打包期间检测到文件变更(退出码 1)，归档已生成，按成功继续: $wp_dir"
 	elif [[ $tar_rc -ne 0 ]]; then
-		log "错误[tar]: 打包失败(退出码 $tar_rc),请检查站点目录 $wp_dir 是否存在或可读"
+		if [[ $tar_rc -eq 1 ]]; then
+			tar_fail_detail="tar 打包返回退出码 1 但归档为空: $wp_dir"
+		else
+			tar_fail_detail="tar 打包失败(退出码 $tar_rc): $wp_dir"
+		fi
+		log "错误[DIR_TAR_FAILED]: $tar_fail_detail"
 		rm -f -- "$tar_path" "$stage_zst"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_TAR_FAILED" "$tar_fail_detail"
 		return 1
 	fi
 	log "[tar]: ✅打包成功"
 
 	log "使用 zstd -T${ZSTD_THREADS} --rm 压缩临时文件 $tar_path"
 	if ! zstd -T"$ZSTD_THREADS" --rm -f "$tar_path"; then
-		log "错误[zstd]: 压缩失败: $tar_path"
+		log "错误[DIR_ZSTD_FAILED]: 压缩失败: $tar_path"
 		rm -f -- "$tar_path" "$stage_zst"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_ZSTD_FAILED" "zstd 压缩失败"
 		return 1
 	fi
 	if [[ ! -f "$stage_zst" ]]; then
-		log "错误[zstd]: 未生成预期的压缩文件: $stage_zst"
+		log "错误[DIR_ZSTD_FAILED]: 未生成预期的压缩文件: $stage_zst"
 		rm -f -- "$tar_path" "$stage_zst"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_ZSTD_FAILED" "zstd 未生成预期压缩文件"
 		return 1
 	fi
 	if ! verify_zstd_archive "$stage_zst"; then
 		rm -f -- "$stage_zst"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_VERIFY_FAILED" "${VERIFY_FAILURE_REASON:-zstd 完整性校验失败}"
 		return 1
 	fi
 	if ! chmod 644 -- "$stage_zst"; then
-		log "错误: 设置文件权限失败: $stage_zst"
+		log "错误[DIR_CHMOD_FAILED]: 设置文件权限失败: $stage_zst"
 		rm -f -- "$stage_zst"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_CHMOD_FAILED" "设置目录包权限失败"
 		return 1
 	fi
 	if ! atomic_replace_file "$stage_zst" "$dest_path"; then
-		log "错误: 替换备份包失败: $stage_zst -> $dest_path"
+		log "错误[DIR_REPLACE_FAILED]: 替换备份包失败: $stage_zst -> $dest_path"
 		rm -f -- "$stage_zst"
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_REPLACE_FAILED" "替换目录包失败: $dest_path"
 		return 1
 	fi
 
 	if [[ "$IMMEDIATELY" == "true" ]]; then
 		if ! rsync_pack "$dest_path" "$username"; then
-			write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+			local transfer_detail="${RSYNC_FAILURE_REASON:-rsync 上传失败}"
+			log "错误[DIR_TRANSFER_FAILED]: 目录包上传失败: $transfer_detail"
+			fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_TRANSFER_FAILED" "$transfer_detail"
 			return 1
 		fi
 		log "站点文件已传输到远程服务器: ${REMOTE_PATH_BASE}/${username}/deployed"
@@ -998,7 +1157,9 @@ backup_site_dir() {
 	fi
 
 	if ! create_tag "$dest_path" "$username" "dir"; then
-		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		tag_file=$(get_tag_file "$username" "$dest_path")
+		log "错误[DIR_TAG_FAILED]: 写入状态标记失败: $tag_file"
+		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_TAG_FAILED" "写入状态标记失败: $tag_file"
 		return 1
 	fi
 	write_progress_log "success" "$username" "$domain" "dir" "$dest_path"
@@ -1012,24 +1173,34 @@ backup_site_db() {
 	local zst_sql_path="$4"
 	local stage_dir="" sql_dump_path="" sql_tar="" stage_zst=""
 	local -a db_candidates=("${username}_${domain}" "${domain}" "www.${domain}")
-	local dbname db_dumped=0
+	local dbname db_dumped=0 candidate_text=""
+	local dump_err_file="" dump_err_text="" dump_rc=0
+	local dump_fail_detail="" empty_detail="" failure_code="" failure_detail=""
+	local tag_file
 
+	LAST_ERROR_CODE=""
+	LAST_ERROR_DETAIL=""
 	build_mysql_args
-	log "将尝试导出数据库: ${db_candidates[*]}，并用 zstd 压缩"
+	for dbname in "${db_candidates[@]}"; do
+		[[ -n "$dbname" ]] || continue
+		candidate_text="${candidate_text:+$candidate_text、}${dbname}"
+	done
+	log "将尝试导出数据库: ${candidate_text}，并用 zstd 压缩"
 
 	if ! mkdir -p -- "$dest_dir"; then
-		log "错误: 无法创建备份目录 $dest_dir"
-		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		log "错误[DB_PREPARE_FAILED]: 无法创建备份目录 $dest_dir"
+		fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_PREPARE_FAILED" "无法创建备份目录: $dest_dir"
 		return 1
 	fi
 	if ! stage_dir=$(mktemp -d "${dest_dir}/.${domain}.sql.XXXXXX"); then
-		log "错误: 无法在目标目录创建SQL临时目录: $dest_dir"
-		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		log "错误[DB_PREPARE_FAILED]: 无法在目标目录创建SQL临时目录: $dest_dir"
+		fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_PREPARE_FAILED" "无法在目标目录创建SQL临时目录: $dest_dir"
 		return 1
 	fi
 	sql_dump_path="${stage_dir}/${domain}.sql"
 	sql_tar="${sql_dump_path}.tar"
 	stage_zst="${sql_dump_path}.zst"
+	dump_err_file="${stage_dir}/mysqldump.err"
 
 	for dbname in "${db_candidates[@]}"; do
 		if [[ -z "$dbname" ]]; then
@@ -1039,14 +1210,20 @@ backup_site_db() {
 			continue
 		fi
 
-		rm -f -- "$sql_dump_path" "$sql_tar" "$stage_zst"
-		if ! mysqldump_cmd "${MYSQL_ARGS[@]}" "$dbname" >"$sql_dump_path"; then
-			log "警告: mysqldump 导出数据库 $dbname 失败"
-			rm -f -- "$sql_dump_path"
+		rm -f -- "$sql_dump_path" "$sql_tar" "$stage_zst" "$dump_err_file"
+		dump_rc=0
+		mysqldump_cmd "${MYSQL_ARGS[@]}" "$dbname" >"$sql_dump_path" 2>"$dump_err_file" || dump_rc=$?
+		if [[ $dump_rc -ne 0 ]]; then
+			dump_err_text=""
+			read_first_line_into dump_err_text "$dump_err_file"
+			log "警告[DB_DUMP_FAILED]: mysqldump 导出数据库 $dbname 失败(退出码 $dump_rc)${dump_err_text:+: $dump_err_text}"
+			dump_fail_detail="${dump_fail_detail:+$dump_fail_detail；}${dbname}(退出码 ${dump_rc}${dump_err_text:+: $dump_err_text})"
+			rm -f -- "$sql_dump_path" "$dump_err_file"
 			continue
 		fi
 		if [[ ! -s "$sql_dump_path" ]]; then
-			log "警告: 数据库 $dbname 导出结果为空"
+			log "警告[DB_EMPTY]: 数据库 $dbname 导出结果为空"
+			empty_detail="${empty_detail:+$empty_detail；}${dbname}"
 			rm -f -- "$sql_dump_path"
 			continue
 		fi
@@ -1057,47 +1234,52 @@ backup_site_db() {
 		if [[ $tar_rc -eq 1 ]] && tar -tf "$sql_tar" "$sql_base" >/dev/null 2>&1; then
 			SITE_TAR_WARNINGS=$((SITE_TAR_WARNINGS + 1))
 			log "警告[tar]: 打包SQL文件期间检测到文件变更(退出码 1)，归档可读，按成功继续: $sql_dump_path"
-		elif [[ $tar_rc -ne 0 ]]; then
-			log "错误: 打包SQL文件失败(退出码 $tar_rc): $sql_dump_path"
+		elif [[ $tar_rc -eq 1 ]]; then
+			log "错误[DB_TAR_FAILED]: 打包SQL文件返回退出码 1，但归档不可读或缺少 SQL 文件: $sql_dump_path"
 			rm -rf -- "$stage_dir"
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_TAR_FAILED" "SQL 文件打包告警后归档不可读或缺少 SQL 文件"
+			return 1
+		elif [[ $tar_rc -ne 0 ]]; then
+			log "错误[DB_TAR_FAILED]: 打包SQL文件失败(退出码 $tar_rc): $sql_dump_path"
+			rm -rf -- "$stage_dir"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_TAR_FAILED" "SQL 文件打包失败(退出码 $tar_rc)"
 			return 1
 		fi
 		if ! mv -f -- "$sql_tar" "$sql_dump_path"; then
-			log "错误: 重命名SQL归档失败: $sql_tar"
+			log "错误[DB_RENAME_FAILED]: 重命名SQL归档失败: $sql_tar"
 			rm -rf -- "$stage_dir"
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_RENAME_FAILED" "重命名SQL归档失败"
 			return 1
 		fi
 
 		log "将临时SQL归档压缩为: $stage_zst"
 		if ! zstd -T"$ZSTD_THREADS" --rm -f "$sql_dump_path"; then
-			log "错误: 压缩SQL文件失败: $sql_dump_path"
+			log "错误[DB_ZSTD_FAILED]: 压缩SQL文件失败: $sql_dump_path"
 			rm -rf -- "$stage_dir"
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_ZSTD_FAILED" "zstd 压缩SQL文件失败"
 			return 1
 		fi
 		if [[ ! -f "$stage_zst" ]]; then
-			log "错误: 未生成预期的SQL压缩文件: $stage_zst"
+			log "错误[DB_ZSTD_FAILED]: 未生成预期的SQL压缩文件: $stage_zst"
 			rm -rf -- "$stage_dir"
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_ZSTD_FAILED" "zstd 未生成预期SQL压缩文件"
 			return 1
 		fi
 		if ! verify_zstd_archive "$stage_zst"; then
 			rm -rf -- "$stage_dir"
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_VERIFY_FAILED" "${VERIFY_FAILURE_REASON:-zstd 完整性校验失败}"
 			return 1
 		fi
 		if ! chmod 600 -- "$stage_zst"; then
-			log "错误: 设置SQL备份文件权限失败: $stage_zst"
+			log "错误[DB_CHMOD_FAILED]: 设置SQL备份文件权限失败: $stage_zst"
 			rm -rf -- "$stage_dir"
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_CHMOD_FAILED" "设置数据库包权限失败"
 			return 1
 		fi
 		if ! atomic_replace_file "$stage_zst" "$zst_sql_path"; then
-			log "错误: 替换SQL备份包失败: $stage_zst -> $zst_sql_path"
+			log "错误[DB_REPLACE_FAILED]: 替换SQL备份包失败: $stage_zst -> $zst_sql_path"
 			rm -rf -- "$stage_dir"
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_REPLACE_FAILED" "替换数据库包失败: $zst_sql_path"
 			return 1
 		fi
 
@@ -1108,15 +1290,27 @@ backup_site_db() {
 	done
 
 	if [[ $db_dumped -eq 0 ]]; then
-		log "[警告] 未找到可用数据库，站点 $domain (用户 $username) 未进行数据库备份。"
+		if [[ -n "$dump_fail_detail" ]]; then
+			failure_code="DB_DUMP_FAILED"
+			failure_detail="mysqldump 导出失败: $dump_fail_detail"
+		elif [[ -n "$empty_detail" ]]; then
+			failure_code="DB_EMPTY"
+			failure_detail="数据库导出结果为空: $empty_detail"
+		else
+			failure_code="DB_NOT_FOUND"
+			failure_detail="未找到可用数据库(已尝试候选: ${candidate_text})"
+		fi
+		log "错误[${failure_code}]: 站点 $domain (用户 $username) 未完成数据库备份: $failure_detail"
 		rm -rf -- "$stage_dir"
-		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		fail_pkg "$username" "$domain" "db" "$zst_sql_path" "$failure_code" "$failure_detail"
 		return 1
 	fi
 
 	if [[ "$IMMEDIATELY" == "true" ]]; then
 		if ! rsync_pack "$zst_sql_path" "$username"; then
-			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			local transfer_detail="${RSYNC_FAILURE_REASON:-rsync 上传失败}"
+			log "错误[DB_TRANSFER_FAILED]: 数据库包上传失败: $transfer_detail"
+			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_TRANSFER_FAILED" "$transfer_detail"
 			return 1
 		fi
 		log "数据库备份已传输到远程服务器: ${REMOTE_PATH_BASE}/${username}/deployed"
@@ -1125,7 +1319,9 @@ backup_site_db() {
 	fi
 
 	if ! create_tag "$zst_sql_path" "$username" "db"; then
-		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		tag_file=$(get_tag_file "$username" "$zst_sql_path")
+		log "错误[DB_TAG_FAILED]: 写入状态标记失败: $tag_file"
+		fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_TAG_FAILED" "写入状态标记失败: $tag_file"
 		return 1
 	fi
 	write_progress_log "success" "$username" "$domain" "db" "$zst_sql_path"
@@ -1145,9 +1341,12 @@ backup_one_site() {
 	local wp_dir="$1"
 	local username="" domain dest_dir dest_path dest_db_path
 	local do_dir=0 do_db=0 rc=0 lock_open=0
+	local pkg_error_code pkg_error_detail
 
 	SITE_PROGRESS_OUTCOME="failed"
 	SITE_PROGRESS_LABEL="$wp_dir"
+	SITE_PROGRESS_ERROR_CODE=""
+	SITE_PROGRESS_ERROR_DETAIL=""
 
 	_release_site_lock() {
 		if [[ $lock_open -eq 1 ]]; then
@@ -1161,17 +1360,20 @@ backup_one_site() {
 		username="$FILTER_USER"
 	else
 		if ! extract_username_into username "$wp_dir" "$SRC_ROOT"; then
-			log "错误: 无法从路径 $wp_dir 提取用户名"
+			set_site_failure "PATH_PARSE_FAILED" "无法从路径提取用户名: $wp_dir"
+			log "错误[PATH_PARSE_FAILED]: 无法从路径 $wp_dir 提取用户名"
 			return 1
 		fi
 	fi
 	if [[ -z "$username" ]]; then
-		log "错误: 站点路径 $wp_dir 的用户名为空"
+		set_site_failure "PATH_PARSE_FAILED" "站点路径用户名为空: $wp_dir"
+		log "错误[PATH_PARSE_FAILED]: 站点路径 $wp_dir 的用户名为空"
 		return 1
 	fi
 
 	if ! site_domain_from_path_into domain "$wp_dir"; then
-		log "错误: 无法从路径 $wp_dir 提取域名"
+		set_site_failure "PATH_PARSE_FAILED" "无法从路径提取域名: $wp_dir"
+		log "错误[PATH_PARSE_FAILED]: 无法从路径 $wp_dir 提取域名"
 		return 1
 	fi
 	SITE_PROGRESS_LABEL="${username}/${domain}"
@@ -1184,15 +1386,18 @@ backup_one_site() {
 		local lock_dir="${DEST_ROOT}/.locks/${username}"
 		local lock_file="${lock_dir}/${domain}.lock"
 		if ! mkdir -p -- "$lock_dir"; then
-			log "错误: 无法创建站点锁目录 $lock_dir"
+			set_site_failure "LOCK_FAILED" "无法创建站点锁目录: $lock_dir"
+			log "错误[LOCK_FAILED]: 无法创建站点锁目录 $lock_dir"
 			return 1
 		fi
 		if ! exec 8>>"$lock_file"; then
-			log "错误: 无法打开站点锁文件 $lock_file"
+			set_site_failure "LOCK_FAILED" "无法打开站点锁文件: $lock_file"
+			log "错误[LOCK_FAILED]: 无法打开站点锁文件 $lock_file"
 			return 1
 		fi
 		if ! flock -w "$LOCK_WAIT_SECONDS" 8; then
-			log "错误: 等待站点锁超时(${LOCK_WAIT_SECONDS}s): $lock_file"
+			set_site_failure "LOCK_FAILED" "等待站点锁超时(${LOCK_WAIT_SECONDS}s): $lock_file"
+			log "错误[LOCK_FAILED]: 等待站点锁超时(${LOCK_WAIT_SECONDS}s): $lock_file"
 			exec 8>&- || true
 			return 1
 		fi
@@ -1225,12 +1430,16 @@ backup_one_site() {
 	if [[ $FORCE -eq 1 ]] && tags_enabled; then
 		if [[ $do_dir -eq 1 ]]; then
 			if ! remove_tag "$dest_path" "$username"; then
+				set_site_failure "TAG_REMOVE_FAILED" "清除目录包旧状态标记失败: $dest_path"
+				log "错误[TAG_REMOVE_FAILED]: 清除目录包旧状态标记失败: $dest_path"
 				_release_site_lock
 				return 1
 			fi
 		fi
 		if [[ $do_db -eq 1 ]]; then
 			if ! remove_tag "$dest_db_path" "$username"; then
+				set_site_failure "TAG_REMOVE_FAILED" "清除数据库包旧状态标记失败: $dest_db_path"
+				log "错误[TAG_REMOVE_FAILED]: 清除数据库包旧状态标记失败: $dest_db_path"
 				_release_site_lock
 				return 1
 			fi
@@ -1239,7 +1448,8 @@ backup_one_site() {
 
 	log "正在备份站点[根目录]: $wp_dir，用户 $username，域名 $domain; [$MODE]..."
 	if ! mkdir -p -- "$dest_dir"; then
-		log "错误: 无法创建备份目录 $dest_dir"
+		set_site_failure "DEST_PREPARE_FAILED" "无法创建备份目录: $dest_dir"
+		log "错误[DEST_PREPARE_FAILED]: 无法创建备份目录 $dest_dir"
 		_release_site_lock
 		return 1
 	fi
@@ -1247,11 +1457,17 @@ backup_one_site() {
 	if [[ $do_dir -eq 1 ]]; then
 		if ! backup_site_dir "$wp_dir" "$username" "$domain" "$dest_path"; then
 			rc=1
+			pkg_error_code="${LAST_ERROR_CODE:-DIR_UNKNOWN}"
+			pkg_error_detail="${LAST_ERROR_DETAIL:-目录包备份失败}"
+			append_site_failure "$pkg_error_code" "目录包: $pkg_error_detail"
 		fi
 	fi
 	if [[ $do_db -eq 1 ]]; then
 		if ! backup_site_db "$username" "$domain" "$dest_dir" "$dest_db_path"; then
 			rc=1
+			pkg_error_code="${LAST_ERROR_CODE:-DB_UNKNOWN}"
+			pkg_error_detail="${LAST_ERROR_DETAIL:-数据库包备份失败}"
+			append_site_failure "$pkg_error_code" "数据库包: $pkg_error_detail"
 		fi
 	fi
 	if [[ $rc -eq 0 ]]; then
@@ -1269,6 +1485,8 @@ run_backup_one_site() {
 	local rc=0 start_epoch end_epoch duration_seconds
 	SITE_PROGRESS_OUTCOME="failed"
 	SITE_PROGRESS_LABEL="$wp_dir"
+	SITE_PROGRESS_ERROR_CODE=""
+	SITE_PROGRESS_ERROR_DETAIL=""
 	SITE_TAR_WARNINGS=0
 
 	printf -v start_epoch '%(%s)T' -1
@@ -1280,7 +1498,7 @@ run_backup_one_site() {
 	printf -v end_epoch '%(%s)T' -1
 	duration_seconds=$((end_epoch - start_epoch))
 	((duration_seconds < 0)) && duration_seconds=0
-	record_site_progress "${SITE_PROGRESS_OUTCOME:-failed}" "${SITE_PROGRESS_LABEL:-$wp_dir}" "$duration_seconds" "$SITE_TAR_WARNINGS"
+	record_site_progress "${SITE_PROGRESS_OUTCOME:-failed}" "${SITE_PROGRESS_LABEL:-$wp_dir}" "$duration_seconds" "$SITE_TAR_WARNINGS" "${SITE_PROGRESS_ERROR_CODE:-}" "${SITE_PROGRESS_ERROR_DETAIL:-}"
 	return "$rc"
 }
 
@@ -1613,18 +1831,29 @@ init_log_file() {
 	[[ $DRY_RUN -eq 0 ]] || return 0
 	[[ -n "$LOG_FILE" ]] || return 0
 
-	local log_dir
+	local log_dir header=""
 	log_dir=$(dirname -- "$LOG_FILE")
 	if ! mkdir -p -- "$log_dir"; then
 		log "错误: 无法创建日志目录 $log_dir"
 		exit 1
 	fi
+	LOG_HAS_ERROR_COLUMNS=0
 	if [[ ! -s "$LOG_FILE" ]]; then
-		if ! printf 'time,user,domain,mode,status,package\n' >>"$LOG_FILE"; then
+		if ! printf 'time,user,domain,mode,status,package,error_code,error_detail\n' >>"$LOG_FILE"; then
 			log "错误: 无法写入日志文件 $LOG_FILE"
 			exit 1
 		fi
+		LOG_HAS_ERROR_COLUMNS=1
+	else
+		IFS= read -r header <"$LOG_FILE" || true
+		header="${header%$'\r'}"
+		if [[ "$header" == *",error_code,error_detail" ]]; then
+			LOG_HAS_ERROR_COLUMNS=1
+		else
+			log "提示: 已有 CSV 日志使用旧表头，本次继续按原 6 列格式追加，不写入失败原因列"
+		fi
 	fi
+	return 0
 }
 
 log_run_summary() {
@@ -1656,10 +1885,38 @@ log_run_summary() {
 	if [[ -s "$PROGRESS_FAILED_FILE" ]]; then
 		local -a failed_sites=()
 		mapfile -t failed_sites <"$PROGRESS_FAILED_FILE"
+		local -A failure_counts=()
+		local line site code detail c label
+		local -a codes=()
+		for line in "${failed_sites[@]}"; do
+			IFS=$'\t' read -r site code detail <<<"$line"
+			[[ -n "$code" ]] || continue
+			IFS=',' read -ra codes <<<"$code"
+			for c in "${codes[@]}"; do
+				[[ -n "$c" ]] || continue
+				failure_counts["$c"]=$((${failure_counts["$c"]:-0} + 1))
+			done
+		done
+		if ((${#failure_counts[@]} > 0)); then
+			log "失败原因统计:"
+			while IFS= read -r c; do
+				[[ -n "$c" ]] || continue
+				label=$(failure_code_label "$c")
+				log "  - $c(${label}): ${failure_counts[$c]} 个站点"
+			done < <(printf '%s\n' "${!failure_counts[@]}" | LC_ALL=C sort)
+		fi
 		log "失败站点列表(${#failed_sites[@]} 个):"
-		local site
-		for site in "${failed_sites[@]}"; do
-			log "  - $site"
+		for line in "${failed_sites[@]}"; do
+			IFS=$'\t' read -r site code detail <<<"$line"
+			if [[ -n "$code" && -n "$detail" ]]; then
+				log "  - $site [$code] $detail"
+			elif [[ -n "$code" ]]; then
+				log "  - $site [$code]"
+			elif [[ -n "$detail" ]]; then
+				log "  - $site $detail"
+			else
+				log "  - $site"
+			fi
 		done
 	else
 		log "失败站点列表: 无"
@@ -1700,6 +1957,8 @@ run_jobs() {
 	export -f write_progress_log shell_single_quote verify_zstd_archive atomic_replace_file rsync_pack
 	export -f run_backup_one_site record_site_progress _update_progress_locked load_progress_state
 	export -f format_clock_into format_duration_into
+	export -f sanitize_detail_into failure_code_label csv_escape_into read_first_line_into
+	export -f fail_pkg set_site_failure append_site_failure
 
 	local parallel_status=0
 	if ! parallel --line-buffer -j "$PARALLEL_JOBS" -a "$JOBS_FILE" run_backup_one_site; then
@@ -1740,7 +1999,7 @@ main() {
 	export FILTER_USER DEST_ROOT FORCE DRY_RUN VALID_USERS MINDEPTH MAXDEPTH
 	export MODE IMMEDIATELY ENABLE_TAG STATUS_TAG_DIR LOG_FILE SRC_ROOT ZSTD_THREADS LOCK_WAIT_SECONDS
 	export HOSTNAME REMOTE_HOST REMOTE_USER REMOTE_PORT REMOTE_ADMINER_NAME REMOTE_PATH_BASE
-	export MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_PASS
+	export MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_PASS LOG_HAS_ERROR_COLUMNS
 
 	log "脚本版本: $VERSION_UTILS"
 	log "备份模式: $MODE"
