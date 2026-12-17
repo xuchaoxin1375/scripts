@@ -3,7 +3,7 @@
     ModuleVersion = '1.0.4'
     GUID = 'c94f5682-ac5f-46b1-929a-b6468fcbef25'
     Author = 'cxxu'
-    Description = '网络发现/共享 + 连通性/IP网卡/图床上传'
+    Description = '网络发现/共享 + 连通性/IP网卡/公网出口 IP 查询/图床上传'
     PowerShellVersion = '5.1' # B档兼容集:5.1 可用(其余模块保持 7.0)
     FunctionsToExport = @(
         'Set-NetworkDiscovery',
@@ -21,7 +21,8 @@
         'Get-IPAddressMainInfo',
         'Get-IPAddressOfPhysicalAdapter',
         'Get-NetAdapterMainInfo',
-        'code_proxy'
+        'code_proxy',
+        'Get-PublicIPInfo'
     )
     CmdletsToExport = @()
     VariablesToExport = @()
