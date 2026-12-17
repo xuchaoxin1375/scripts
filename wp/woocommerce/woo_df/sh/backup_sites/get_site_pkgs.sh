@@ -20,7 +20,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.0920
+VERSION_UTILS=20261217.1009
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -101,7 +101,7 @@ version: $VERSION_UTILS
 
 -D, --dry-run            预览模式，仅显示将执行的操作，不创建目录或连接服务
     --force              强制重新导出，新包校验成功后原子替换已存在的备份(失败保留旧包)
--j, --jobs <n>           并行任务数 (默认：$PARALLEL_JOBS)
+-j, --jobs <n>           并行备份的站点数 (默认：$PARALLEL_JOBS;仅多站点任务时生效)
     --zstd-threads <n>   每个zstd进程使用的线程数 (默认：$ZSTD_THREADS)
 -h, --help               显示本帮助信息
 
@@ -122,28 +122,35 @@ version: $VERSION_UTILS
 -u 与 -U 可同时使用(-u 优先); -W/--whitelist-site 不能与 -u/-U 同时使用;
 --site/--domain 不能与 -u/-U/-W 同时使用.
 
-examples:
-	# 指定MySQL主机和端口
-	$0 --mysql-host 192.168.1.100 --mysql-port 3306
+示例:
+  # 指定 MySQL 主机和端口
+  bash $0 --mysql-host 192.168.1.100 --mysql-port 3306
 
-	# 指定MySQL用户名和密码
-	$0 --mysql-user myuser --mysql-pass '<mysql-pass>'
-	bash $0 --jobs 2 --valid-users valid_users.ini -u xcx --mysql-user myusername --mysql-pass '<mysql-pass>'
+  # 指定 MySQL 用户名和密码
+  bash $0 --mysql-user myuser --mysql-pass '<mysql-pass>'
 
-	# 组合使用mysql的所有参数
-	$0 -d /srv/uploads/uploader/files --mysql-host localhost --mysql-port 3306 --mysql-user root --mysql-pass '<mysql-pass>'
+  # 组合使用 MySQL 参数并指定备份存储目录
+  bash $0 -d /srv/uploads/uploader/files \\
+    --mysql-host localhost --mysql-port 3306 \\
+    --mysql-user root --mysql-pass '<mysql-pass>'
 
-    # 扫描白名单用户的所有网站,并备份数据库(不备份目录文件),最大扫描深度限制为2
-    bash $0 -U valid_users.ini -m db -j 4 -M 2 -D # -D预览操作.
+  # 用户白名单中仅备份指定用户,并指定 MySQL 用户名和密码
+  bash $0 --valid-users valid_users.ini -u xcx --jobs 2 \\
+    --mysql-user myuser --mysql-pass '<mysql-pass>'
 
-	# 备份单个站点(指定网站名字,自动搜索网站根路径),可用-s 指定项目目录,默认为/www/wwwroot
-	bash $0 --site domain.com --jobs 1
+  # 扫描白名单用户的所有站点,仅备份数据库,最大扫描深度为 2,预览执行计划
+  bash $0 -U valid_users.ini -m db -j 4 -M 2 -D
 
-    # 直接指定网站白名单(域名列表)
-    bash $0 -m db -j 4 -M 2 -D -W w.txt # W选项和u/U选项不要同时使用.
+  # 备份单个站点(按网站名自动搜索站点根目录,可用 -s 指定项目目录,默认 /www/wwwroot)
+  bash $0 --site domain.com
 
-    # 即时传输
-    bash $0 -u xcx -m db -j 4 -M 2 -I --remote-host <your_server_b_ip> --remote-path /www/wwwroot/服务器管理员名/建站人员名/ # 例如 /www/wwwroot/xcx/s1/
+  # 直接指定站点白名单
+  bash $0 -m db -j 4 -M 2 -D -W w.txt
+
+  # 按用户即时传输到远程服务器
+  bash $0 -u xcx -m db -j 4 -M 2 -I \\
+    --remote-host <your_server_b_ip> \\
+    --remote-path /www/wwwroot/<adminer>/<hostname>/
 
 EOF
 }
