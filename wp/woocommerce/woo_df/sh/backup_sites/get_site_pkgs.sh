@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261217.1316
+VERSION_UTILS=20261217.1415
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -115,7 +115,7 @@ version: $VERSION_UTILS
 --site, --domain <site_name or domain> 备份指定的单个网站(指定域名(网站名),而不是网站根目录)
                          不指定 -u/-U/-W/--site 时自动计算源目录下全部有效用户目录并扫描其站点.
 
--I, --immediately        网站文件导出后立即传输到备份服务器并删除本机包(本机磁盘紧张的情况下使用)
+-I, --immediately        目录包或数据库包导出并校验后立即传输到备份服务器并删除本机包(本机磁盘紧张时使用)
     --remote-user <user> 远程服务器SSH登录用户名 (默认：$REMOTE_USER)
     --remote-host <host> 远程服务器SSH登录主机地址 (-I 时必填)
     --remote-port <port> 远程服务器SSH登录端口 (默认：$REMOTE_PORT)
@@ -178,6 +178,13 @@ version: $VERSION_UTILS
   # 全量备份全部有效用户目录下站点的数据库,强制覆盖旧包并记录 CSV 进度日志
   bash $0 -s /www/wwwroot -d /srv/uploads/uploader/files \\
     -m db --force -j 4 --log /srv/uploads/uploader/files/db_backup_progress.csv
+
+  # 全量重建并即时传输: 打包校验后立即上传到备份服务器并删除本机包(磁盘紧张时建议降低 -j)
+  bash $0 -s /www/wwwroot -d /srv/uploads/uploader/files \\
+    -m full --force -I -j 2 \\
+    --remote-host <backup_server_ip> --remote-path /path/to/backup/<hostname> \\
+    --tag-dir /path/to/status_tags/<hostname> \\
+    --log /srv/uploads/uploader/files/full_immediate_progress.csv
 
   # 备份单个站点(按网站名自动搜索站点根目录,可用 -s 指定项目目录,默认 /www/wwwroot)
   bash $0 --site domain.com

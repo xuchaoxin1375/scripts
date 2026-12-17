@@ -14,7 +14,7 @@
 - 备份数据库时依次尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 三种数据库名，成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
 - 支持 `dir`、`db`、`full` 三种模式；`dir` 模式不检查也不依赖 MySQL。
 - 支持 `--dry-run` 预览模式，不创建目标目录和标记目录，不连接 MySQL 或 SSH，不执行实际备份。
-- 支持 `--immediately` 即时传输模式：打包完成后通过 rsync 传输到远程服务器并删除本机包，传输前自动创建远程目录。
+- 支持 `--immediately` 即时传输模式：目录包或数据库包导出、校验并原子替换完成后，立即通过 rsync 传输到远程服务器并删除本机包，传输前自动创建远程目录；成功上传后写入状态标记，上传失败时保留本机新包以便重试。
 - 支持状态标记与 CSV 进度日志；标记文件仅在即时传输模式下生效，按用户名隔离存放，内容包含完成时间、用户、包路径和模式。
 - 输出计划阶段统计、逐站点累计进度与结束汇总：计划阶段给出待备份站点数及目录包/数据库包任务数；运行期间每完成一个站点输出 `[进度]` 行，包含完成比例、成功/失败/跳过计数、已用时间和最近完成站点；结束后汇总成功/失败/跳过数量、总耗时、平均速率，并列出失败站点。
 - 支持 `--force` 强制重新导出：新包在目标目录内生成并校验通过后原子替换旧包；失败保留旧包，不创建成功标记。
@@ -47,6 +47,33 @@
 3. 运行期间通过标准输出中的 `[进度]` 行查看已完成站点数、成功/失败/跳过计数和已用时间；结束后核对汇总中的执行结果、总耗时和失败站点列表，必要时结合 `--log` CSV 进度日志按用户、域名和包路径复查。
 
 日常增量备份可跳过 `--dry-run` 直接执行实际命令。阶段耗时和各项检查的必要性分析见 [设计说明](DESIGN.backup_sites.md#执行开销与流程取舍)。
+
+#### 全量重建并即时传输(磁盘空间紧张)
+
+需要在其他服务器上完整重建备份，或本机磁盘空间不足以同时保留全部新包时，可组合 `-m full --force -I`，在单个包校验成功后立即上传并从本机删除，再继续下一个包：
+
+```bash
+STAMP=$(date +%Y%m%d_%H%M%S)
+
+bash /path/to/get_site_pkgs.sh \
+    -s /www/wwwroot \
+    -d /srv/uploads/uploader/files \
+    -m full --force -I -j 2 \
+    --remote-host <backup_server_ip> --remote-user root --remote-port 22 \
+    --remote-path /path/to/backup/<hostname> \
+    --tag-dir /path/to/status_tags/<hostname> \
+    --log "/srv/uploads/uploader/files/full_immediate_${STAMP}.csv" \
+    > "/srv/uploads/uploader/files/full_immediate_${STAMP}.log" 2>&1 &
+```
+
+要点：
+
+- `--remote-path` 是远程存储基础目录，远程包路径为 `<remote-path>/<username>/deployed/<domain>.zst` 和 `<domain>.sql.zst`，与 `backup_site_pkgs.sh` 的目录结构一致；多台源服务器应使用不同基础目录或 `<hostname>` 子目录。
+- `--force` 会重新导出所有命中的目录包和数据库包，并在即时传输时通过 rsync `--ignore-times` 覆盖远程同名包；旧远端包若不在此次站点集合内不会被删除，需要清空历史时可指定新的空 `--remote-path` 或在执行前单独清理。
+- 建议为新的备份目标或新一轮全量重建指定独立的 `--tag-dir`，避免复用旧目标的状态标记；即时传输成功后本机包会被删除，已完成的包以标记文件为准。
+- 即时传输仍会在本机目标目录中完成暂存、`zstd -t` 校验与原子替换，之后才上传并删除；`-j` 决定同时占用的暂存空间峰值，磁盘紧张时使用 `-j 1` 或 `-j 2`，不要通过跳过 `zstd -t` 节省空间。
+- 需要配置 SSH 免密登录；实际执行前脚本会先测试 SSH 和 MySQL 连接，`--dry-run` 不连接 SSH，建议先单独确认登录和远程目录可写。
+- 中断或部分上传失败后，可保留同一 `--tag-dir` 并去掉 `--force` 重新执行：已写标记的包会跳过，未写标记的包会重新导出和上传。
 
 #### 常用示例
 
@@ -97,7 +124,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 - `--zstd-threads <n>`：每个 zstd 进程使用的线程数，默认 `1`。
 - `-D, --dry-run`：仅预览将执行的扫描与任务计划。
 - `--force`：强制重新导出备份包；新包成功生成并通过校验后原子替换旧包，失败保留旧包。即时传输时强制重新上传并先清除旧成功标记。
-- `-I, --immediately`：启用即时传输模式；需要同时指定 `--remote-host`。
+- `-I, --immediately`：启用即时传输模式；需要同时指定 `--remote-host`。每个成功上传的包会写入状态标记，并在上传成功后删除本机包；全量重建与覆盖场景应与 `--force` 组合使用。
 - `--remote-user`：SSH 用户，默认 `root`。
 - `--remote-host`：SSH 主机，即时传输模式必填。
 - `--remote-port`：SSH 端口，默认 `22`，同时用于连通性检查、远程建目录和 rsync。
