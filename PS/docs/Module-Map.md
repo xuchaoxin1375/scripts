@@ -39,7 +39,7 @@
 |---|---|---|
 | `Web` | 1498/21 | HTTP 服务、nginx 站点、域名、下载（`Tools` 拆出）；SSH 远程 3 函数已迁 `SSH`（2026-09-22，`Update-SSNameServers` 是 Spaceship 域名、留 Web） |
 | `Text` | 914/14 | 文本/编码/markdown/格式化（`Tools` 拆出） |
-| `NetWork` | 895/25 | 网络发现/共享/SMB 会话 + 连通性/IP 网卡/图床上传 + 公网出口 IP 查询（`Get-PublicIPInfo`：多数据源并发竞速与故障转移，默认 `Auto` 地址族、`-GraceMs` 控制完整字段等待，支持指定 IP、IPv4/IPv6、JSON 输出；用法见 [NetWork/readme.md](../NetWork/readme.md)）（2026-09-22 从 `Basic` 迁入 13 函数；顺手把 2 处三元改 `if`，psd1 降 5.1 进 B 档，补 BOM） |
+| `NetWork` | 1474/34 | 网络发现/共享/SMB 会话 + 连通性/IP 网卡/图床上传 + 公网出口 IP 查询（`Get-PublicIPInfo`：多数据源并发竞速，`-Strategy Fast/Balanced/Full`、`-Source` 筛选、`-AddressFamily Auto/IPv4/IPv6`、代理环境变量自动识别与 `-Proxy/-UseEnvProxy/-NoProxy` 控制、`-ShowAll` 逐来源诊断，输出含 `ProxyMode/Proxy/ProxyEnv/ProxyHint` 提示；用法见 [NetWork/readme.md](../NetWork/readme.md)）（2026-09-22 从 `Basic` 迁入 13 函数；顺手把 2 处三元改 `if`，psd1 降 5.1 进 B 档，补 BOM） |
 | `NetInfo` | 213/4 | 网络连接/IP 信息：连接名、`Get-IpAddressFormated/ForPrompt`（2026-09-22 从 `Info` 迁入，留 7；曾短暂进 `NetWork`，Json 运行时依赖会顶掉 5.1 垫片，遂独立） |
 | `Hardware` | 438/11 | 本机硬件与系统信息：CPU/主板/内存/BIOS/磁盘/显示（2026-09-22 从 `Info` 迁入；B 档 5.1，`$IsWindows` 分支加 `PSEdition` 兜底） |
 | `WIFI` | 77/6 | WiFi 连接/重连/测试（B 档 5.1） |
