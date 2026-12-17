@@ -1,12 +1,13 @@
 #!/bin/bash
+# shellcheck disable=SC2329 # 这些函数会被 export -f 后由 GNU parallel 或 trap 间接调用
 # 脚本功能和设计
-# 脚本支持多个选项,满足备份指定网站(可通过网站白名单文件来指定备份哪些网站),也可以指定工作目录及其下面的需要参与备份的目录名(可能是网站所属人员的名字代号或拼写)来备份某个人员的站点
+# 脚本支持多个选项,满足备份指定网站(可通过网站白名单文件来指定备份哪些网站),也可以指定工作目录及其下面的需要参与备份的目录名(可能是网站所属人员的名字代号或拼写)来备份某个人员的站点;
+# 未指定任何过滤条件时,扫描源目录下全部用户的站点.
 # 无论是哪种方式,基本思路是指定的任务通过计算直接或间接(比如find扫描指定目录下的所有网站)得到需要执行打包备份的网站根目录路径列表,然后遍历这些路径调用一个网站打包函数完整站点备份;并且可选的,允许同时对多个网站进行备份.
-# 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并删除本机包,但暂时要求配置ssh免密);
-# 并且注意,使用即时传输的情况下,如果中断后重新运行,将会因为备份目录中缺少相应的包而再次出发备份,需要额外的机制来来辅助判断上一轮是否备份过:(多种方案,简单期间,这里使用标记文件方案)
-## 日志方案:(日志中包含字段:网站名(域名),备份模式(db/dir/full),上一次备份日期时间,是否成功备份),日志使用csv的方式记录,但是注意并发需要锁机制(例如flock),否则写操作可能会导致文件错乱,影响阅读和解析.
-## 标记文件方案:比较简单,并发操作创建文件不用担心错乱问题.
-#
+# 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并根据传输结果处理本机包,要求配置ssh免密);
+# 即时传输模式下,如果启用状态标记(默认启用),备份并传输成功后会在标记目录创建对应用户/包名的标记文件,便于中断后恢复判断.
+# 日志方案:可通过 --log 指定 CSV 进度日志文件,记录时间,用户,域名,模式,状态,包路径;并发写入使用 flock 加锁(系统无 flock 时退化为直接追加).
+# 标记文件方案:标记文件按用户隔离存放在 $STATUS_TAG_DIR/<username>/<包名>,只在即时传输模式下生效;普通备份以目标包是否存在判断是否完成.
 #
 # ===========
 # 注意事项:
@@ -19,287 +20,379 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20260703.1002
+VERSION_UTILS=20261217.0920
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
 SITE_ROOT=""                            # 单个站点备份
-# OWNER="uploader"
 DRY_RUN=0
 FORCE=0
 PARALLEL_JOBS=4 #不要过多
+ZSTD_THREADS=1  # 每个zstd进程使用的线程数,避免与并行任务叠加后占满CPU
 
 # 并发子进程内部需要访问的变量
-LOG_FILE="" # 备份进度日志文件路径(可选,建议加锁机制)
-USER=""     # 仅备份指定人员的站点.
+LOG_FILE=""    # 备份进度日志文件路径(可选,建议加锁机制)
+FILTER_USER="" # 仅备份指定人员的站点.
 MINDEPTH=2
 MAXDEPTH=3
 VALID_USERS=""
 WHITELIST_SITE=""
-export STATUS_TAG_DIR="$DEST_ROOT/../bak_status_tags" # 即时备份模式在,备份并传输一个包后,就创建对应的名字的空文件.
-export ENABLE_TAG=true                                # 是否启用状态标记
-
-export MODE="full"       # db,dir,full.分被表示:仅备份数据库,仅备份文件,还是两者都备份(默认)
-export IMMEDIATELY=false # 网站文件导出后立即传输到备份服务器并删除本机包
-export HOSTNAME
+STATUS_TAG_DIR=""
+ENABLE_TAG=true
+MODE="full"       # db,dir,full.分别表示:仅备份数据库,仅备份文件,还是两者都备份(默认)
+IMMEDIATELY=false # 网站文件导出后立即传输到备份服务器并删除本机包
 HOSTNAME=$(hostname)
 # mysql链接参数
-declare -a MYSQL_ARGS
+declare -a MYSQL_ARGS=()
 MYSQL_HOST="localhost"
 MYSQL_PORT="3306"
 MYSQL_USER="root"
 MYSQL_PASS=""
 
-# 传输相关参数(需要导出)
+# 传输相关参数
 REMOTE_USER="root"
 REMOTE_HOST=""
 REMOTE_PORT="22"
 REMOTE_ADMINER_NAME=""
-# 远程服务器上的存储路径(基础路径,请务必自行指定跟具体的目录防止混乱.)
-# 参考路径结构: /www/wwwroot/$adminer/$HOSTNAME/$userx/deployed/
-REMOTE_PATH_BASE="/www/wwwroot/$REMOTE_ADMINER_NAME/$HOSTNAME"
+REMOTE_PATH_BASE=""
 # 统计量:本轮运行扫描并备份所有匹配的站点(数量)
 SITE_COUNT=0
 SITE_EXISTING=0
 SITE_TO_BACKUP=0
 
-# 导出变量
-export USER DEST_ROOT FORCE DRY_RUN VALID_USERS MINDEPTH MAXDEPTH
-export REMOTE_HOST REMOTE_USER REMOTE_PORT REMOTE_ADMINER_NAME REMOTE_PATH_BASE
-export MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_PASS
-export SITE_COUNT SITE_EXISTING SITE_TO_BACKUP
-# 严格模式开关.
+# 严格模式开关
 STRICT_MODE="false"
-# export 让并发子进程能够访问相关变量🎈
-# export MODE IMMEDIATELY REMOTE_HOST REMOTE_USER REMOTE_PORT REMOTE_PATH
+WORK_TMP_DIR=""
+SITE_LIST_RAW=""
+SITE_LIST_FILE=""
+JOBS_FILE=""
+
+die() {
+	echo "错误: $*" >&2
+	exit 2
+}
 
 show_help() {
-    cat << EOF
+	local remote_path_default="${REMOTE_PATH_BASE:-/www/wwwroot/<adminer>/<hostname>}"
+	cat <<EOF
 
 站点批量备份脚本.
 
 version: $VERSION_UTILS
-用法：$0 [选项] 
+用法：$0 [选项]
 -s, --src <src_root>     项目目录:网站根目录所在总目录 (默认：$SRC_ROOT)
 -d, --dest <dest_root>   备份存储基础目录 (默认：$DEST_ROOT)
--m, --mode <mode>        备份模式，dir表示仅备份文件，db表示仅备份数据库，full表示同时备份文件和数据库 (默认：full)
+-m, --mode <mode>        备份模式，dir表示仅备份文件，db表示仅备份数据库，full表示同时备份文件和数据库 (默认：$MODE)
 -u, --user <username>    仅备份指定人员的站点(人员专属目录名，通常是人名拼音缩写),从而仅备份指定用户的网站目录下的站点
-
--U, --valid-users <file>    白名单文件,指定需要处理的人员目录名列表
--W, --whitelist-site <file>   白名单文件，指定需要处理的网站 (域名) 列表
--L, --mindepth <n>       find 扫描的最小深度 (默认：$MINDEPTH)
--M, --maxdepth <n>       find 扫描的最大深度 (默认：$MAXDEPTH)
-
---site,--domain <site_name or domain> 备份指定的单个网站(指定域名(网站名),而不是网站根目录)
+-U, --valid-users <file> 白名单文件,指定需要处理的人员目录名列表(每行一个,支持#或;注释)
+-W, --whitelist-site <file> 白名单文件，指定需要处理的网站 (域名) 列表(每行一个,支持#或;注释)
+-L, --mindepth <n>       find 扫描的最小深度(相对于人员目录,默认：$MINDEPTH)
+-M, --maxdepth <n>       find 扫描的最大深度(相对于人员目录,默认：$MAXDEPTH)
+--site, --domain <site_name or domain> 备份指定的单个网站(指定域名(网站名),而不是网站根目录)
+                         不指定 -u/-U/-W/--site 时扫描源目录下全部用户的站点.
 
 -I, --immediately        网站文件导出后立即传输到备份服务器并删除本机包(本机磁盘紧张的情况下使用)
     --remote-user <user> 远程服务器SSH登录用户名 (默认：$REMOTE_USER)
-    --remote-host <host> 远程服务器SSH登录主机地址 (必填)
+    --remote-host <host> 远程服务器SSH登录主机地址 (-I 时必填)
     --remote-port <port> 远程服务器SSH登录端口 (默认：$REMOTE_PORT)
-    --remote-path <path> 远程服务器上的存储路径基础目录 (默认：$REMOTE_PATH_BASE)
+    --remote-adminer <name> 远程存储目录中的管理员目录名(可选)
+    --remote-path <path> 远程服务器上的存储路径基础目录 (默认：$remote_path_default)
 
--D, --dry-run            预览模式，仅显示将执行的操作
+-D, --dry-run            预览模式，仅显示将执行的操作，不创建目录或连接服务
     --force              强制覆盖已存在的备份
 -j, --jobs <n>           并行任务数 (默认：$PARALLEL_JOBS)
+    --zstd-threads <n>   每个zstd进程使用的线程数 (默认：$ZSTD_THREADS)
 -h, --help               显示本帮助信息
 
---tag-dir                即时备份模式在,备份并传输一个包后,就创建对应的名字的空文件,
-                         实现简单的进度恢复,此参数指定标记文件保存目录.
--T, --enable-tag  [true|false]  是否启用状态标记模式
+--tag-dir                即时备份模式的状态标记文件保存目录
+                         (默认：<dest_root>/../bak_status_tags)
+-T, --enable-tag <true|false> 是否启用状态标记模式 (默认：$ENABLE_TAG)
+                         仅在 -I/--immediately 即时传输模式下生效
+-E, --strict-mode        使用 set -euo pipefail 严格模式(调试用)
 
---log                    备份进度日志文件路径 (默认：$LOG_FILE),如果需要忽略备份历史,请删除此文件.
+    --log <file>         备份进度CSV日志文件路径(默认：不记录),不存在的文件会自动创建表头
 
-    --mysql-host <host>  MySQL 主机地址
-    --mysql-port <port>  MySQL 端口
-    --mysql-user <user>  MySQL 用户名
-    --mysql-pass <pass>  MySQL 密码
+    --mysql-host <host>  MySQL 主机地址 (默认：$MYSQL_HOST)
+    --mysql-port <port>  MySQL 端口 (默认：$MYSQL_PORT)
+    --mysql-user <user>  MySQL 用户名 (默认：$MYSQL_USER)
+    --mysql-pass <pass>  MySQL 密码 (默认：无;通过 MYSQL_PWD 环境变量传给客户端)
+
+约束:
+-u 与 -U 可同时使用(-u 优先); -W/--whitelist-site 不能与 -u/-U 同时使用;
+--site/--domain 不能与 -u/-U/-W 同时使用.
 
 examples:
 	# 指定MySQL主机和端口
 	$0 --mysql-host 192.168.1.100 --mysql-port 3306
 
 	# 指定MySQL用户名和密码
-	$0 --mysql-user myuser --mysql-pass mypassword
-	bash $0  --jobs 2 --valid-users  valid_users.ini -u xcx --mysql-user myusername --mysql-pass password123
+	$0 --mysql-user myuser --mysql-pass '<mysql-pass>'
+	bash $0 --jobs 2 --valid-users valid_users.ini -u xcx --mysql-user myusername --mysql-pass '<mysql-pass>'
 
 	# 组合使用mysql的所有参数
-	$0 -d /srv/uploads/uploader/files --mysql-host localhost --mysql-port 3306 --mysql-user root --mysql-pass password123
-    
+	$0 -d /srv/uploads/uploader/files --mysql-host localhost --mysql-port 3306 --mysql-user root --mysql-pass '<mysql-pass>'
+
     # 扫描白名单用户的所有网站,并备份数据库(不备份目录文件),最大扫描深度限制为2
-    bash $0 -U valid_users.ini -m db -j 4  -M 2 -D # -D预览操作.
+    bash $0 -U valid_users.ini -m db -j 4 -M 2 -D # -D预览操作.
 
 	# 备份单个站点(指定网站名字,自动搜索网站根路径),可用-s 指定项目目录,默认为/www/wwwroot
-	bash $0  --site domain.com  --jobs 1
+	bash $0 --site domain.com --jobs 1
 
-    
     # 直接指定网站白名单(域名列表)
-    bash $0  -m db -j 4 -M 2 -D -W w.txt # W选项和U选项不要同时使用.
+    bash $0 -m db -j 4 -M 2 -D -W w.txt # W选项和u/U选项不要同时使用.
 
     # 即时传输
-    bash $0 -u xcx  -m db -j 4 -M 2 -I --remote-host <your_server_b_ip> --remote-path /www/wwwroot/服务器管理员名/建站人员名/ # 例如 /www/wwwroot/xcx/s1/
+    bash $0 -u xcx -m db -j 4 -M 2 -I --remote-host <your_server_b_ip> --remote-path /www/wwwroot/服务器管理员名/建站人员名/ # 例如 /www/wwwroot/xcx/s1/
 
 EOF
 }
 
+require_arg() {
+	[[ $# -ge 2 && -n "$2" ]] || die "选项 $1 需要一个非空参数"
+}
+
 # 参数解析
 parse_args() {
-
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            -s | --src)
-                SRC_ROOT="$2"
-                shift 2
-                ;;
-            -d | --dest)
-                DEST_ROOT="$2"
-                shift 2
-                ;;
-            -u | --user)
-                USER="$2"
-                shift 2
-                ;;
-            -U | --valid-users)
-                VALID_USERS="$2"
-                shift 2
-                ;;
-            -m | --mode)
-                MODE="$2"
-                shift 2
-                ;;
-            --domain | --site)
-                SITE_ROOT="$2"
-                shift 2
-                ;;
-            -W | --whitelist-site)
-                WHITELIST_SITE="$2"
-                shift 2
-                ;;
-            -L | --mindepth)
-                MINDEPTH="$2"
-                shift 2
-                ;;
-            -M | --maxdepth)
-                MAXDEPTH="$2"
-                shift 2
-                ;;
-            -I | --immediately)
-                IMMEDIATELY=true
-                shift
-                ;;
-
-            -D | --dry-run)
-                DRY_RUN=1
-                shift
-                ;;
-
-            -j | --jobs)
-                PARALLEL_JOBS="$2"
-                shift 2
-                ;;
-            -h | --help)
-                show_help
-                shift
-                exit 0
-                ;;
-            --remote-user)
-                REMOTE_USER="$2"
-                shift 2
-                ;;
-            --remote-host)
-                REMOTE_HOST="$2"
-                shift 2
-                ;;
-            --remote-port)
-                REMOTE_PORT="$2"
-                shift 2
-                ;;
-            --remote-path)
-                REMOTE_PATH_BASE="$2"
-                shift 2
-                ;;
-            --mysql-host)
-                MYSQL_HOST="$2"
-                shift 2
-                ;;
-            --mysql-port)
-                MYSQL_PORT="$2"
-                shift 2
-                ;;
-            --mysql-user)
-                MYSQL_USER="$2"
-                shift 2
-                ;;
-            --mysql-pass)
-                MYSQL_PASS="$2"
-                shift 2
-                ;;
-            --force)
-                FORCE=1
-                shift
-                ;;
-            --tag-dir)
-                STATUS_TAG_DIR="$2"
-                shift 2
-                ;;
-            -T | --enable-tag)
-                ENABLE_TAG="$2"
-                shift 2
-                ;;
-            -E | --strict-mode)
-                STRICT_MODE="true"
-                shift 1
-                ;;
-            --log)
-                LOG_FILE="$2"
-                shift 2
-                ;;
-            *)
-                echo "未知参数: $1"
-                show_help
-                shift
-                exit 1
-                ;;
-        esac
-    done
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		-s | --src)
+			require_arg "$@"
+			SRC_ROOT="$2"
+			shift 2
+			;;
+		-d | --dest)
+			require_arg "$@"
+			DEST_ROOT="$2"
+			shift 2
+			;;
+		-u | --user)
+			require_arg "$@"
+			FILTER_USER="$2"
+			shift 2
+			;;
+		-U | --valid-users)
+			require_arg "$@"
+			VALID_USERS="$2"
+			shift 2
+			;;
+		-m | --mode)
+			require_arg "$@"
+			MODE="$2"
+			shift 2
+			;;
+		--domain | --site)
+			require_arg "$@"
+			SITE_ROOT="$2"
+			shift 2
+			;;
+		-W | --whitelist-site)
+			require_arg "$@"
+			WHITELIST_SITE="$2"
+			shift 2
+			;;
+		-L | --mindepth)
+			require_arg "$@"
+			MINDEPTH="$2"
+			shift 2
+			;;
+		-M | --maxdepth)
+			require_arg "$@"
+			MAXDEPTH="$2"
+			shift 2
+			;;
+		-I | --immediately)
+			IMMEDIATELY=true
+			shift
+			;;
+		-D | --dry-run)
+			DRY_RUN=1
+			shift
+			;;
+		-j | --jobs)
+			require_arg "$@"
+			PARALLEL_JOBS="$2"
+			shift 2
+			;;
+		--zstd-threads)
+			require_arg "$@"
+			ZSTD_THREADS="$2"
+			shift 2
+			;;
+		-h | --help)
+			show_help
+			exit 0
+			;;
+		--remote-user)
+			require_arg "$@"
+			REMOTE_USER="$2"
+			shift 2
+			;;
+		--remote-host)
+			require_arg "$@"
+			REMOTE_HOST="$2"
+			shift 2
+			;;
+		--remote-port)
+			require_arg "$@"
+			REMOTE_PORT="$2"
+			shift 2
+			;;
+		--remote-adminer)
+			require_arg "$@"
+			REMOTE_ADMINER_NAME="$2"
+			shift 2
+			;;
+		--remote-path)
+			require_arg "$@"
+			REMOTE_PATH_BASE="$2"
+			shift 2
+			;;
+		--mysql-host)
+			require_arg "$@"
+			MYSQL_HOST="$2"
+			shift 2
+			;;
+		--mysql-port)
+			require_arg "$@"
+			MYSQL_PORT="$2"
+			shift 2
+			;;
+		--mysql-user)
+			require_arg "$@"
+			MYSQL_USER="$2"
+			shift 2
+			;;
+		--mysql-pass)
+			require_arg "$@"
+			MYSQL_PASS="$2"
+			shift 2
+			;;
+		--force)
+			FORCE=1
+			shift
+			;;
+		--tag-dir)
+			require_arg "$@"
+			STATUS_TAG_DIR="$2"
+			shift 2
+			;;
+		-T | --enable-tag)
+			require_arg "$@"
+			ENABLE_TAG="$2"
+			shift 2
+			;;
+		-E | --strict-mode)
+			STRICT_MODE="true"
+			shift
+			;;
+		--log)
+			require_arg "$@"
+			LOG_FILE="$2"
+			shift 2
+			;;
+		--)
+			shift
+			break
+			;;
+		*)
+			echo "未知参数: $1" >&2
+			show_help >&2
+			exit 2
+			;;
+		esac
+	done
+	[[ $# -eq 0 ]] || die "存在无法识别的参数: $*"
 }
-parse_args "$@"
-mkdir -pv "$STATUS_TAG_DIR" # 确保标记文件目录存在
-# 严格模式(也可以用于调试(DEBUG)和故障排查,改进代码质量)
-# [[ $STRICT_MODE == "true" ]] && set -euo pipefail
-[[ $STRICT_MODE == "true" ]] && set -eu -o pipefail
-# 定义trap提供更具体的错误位置信息(代替x产生的过多的冗余信息)
-trap 'echo "Error: 命令在行 $LINENO 执行失败 (退出码:$?)." >&2' ERR
+
+normalize_path() {
+	local path="$1"
+	while [[ "$path" != "/" && "$path" == */ ]]; do
+		path="${path%/}"
+	done
+	printf '%s' "${path:-/}"
+}
+
+validate_config() {
+	[[ "$MODE" == "dir" || "$MODE" == "db" || "$MODE" == "full" ]] || die "无效的备份模式: $MODE (可选: dir, db, full)"
+	[[ "$PARALLEL_JOBS" =~ ^[1-9][0-9]*$ ]] || die "并行任务数必须是正整数: $PARALLEL_JOBS"
+	[[ "$ZSTD_THREADS" =~ ^[0-9]+$ ]] || die "zstd线程数必须是非负整数: $ZSTD_THREADS"
+	[[ "$MINDEPTH" =~ ^[0-9]+$ && "$MAXDEPTH" =~ ^[0-9]+$ ]] || die "扫描深度必须是非负整数: mindepth=$MINDEPTH maxdepth=$MAXDEPTH"
+	((MINDEPTH <= MAXDEPTH)) || die "mindepth($MINDEPTH) 不能大于 maxdepth($MAXDEPTH)"
+	[[ "$ENABLE_TAG" == "true" || "$ENABLE_TAG" == "false" ]] || die "enable-tag 只能是 true 或 false: $ENABLE_TAG"
+	if ! [[ "$REMOTE_PORT" =~ ^[0-9]+$ ]] || ((REMOTE_PORT < 1 || REMOTE_PORT > 65535)); then
+		die "远程端口无效: $REMOTE_PORT"
+	fi
+	[[ "$DRY_RUN" == "0" || "$DRY_RUN" == "1" ]] || die "dry-run 状态无效"
+	[[ "$FORCE" == "0" || "$FORCE" == "1" ]] || die "force 状态无效"
+
+	SRC_ROOT=$(normalize_path "$SRC_ROOT")
+	DEST_ROOT=$(normalize_path "$DEST_ROOT")
+	[[ -d "$SRC_ROOT" ]] || die "源目录不存在: $SRC_ROOT"
+
+	if [[ -n "$WHITELIST_SITE" && (-n "$FILTER_USER" || -n "$VALID_USERS") ]]; then
+		die "-W/--whitelist-site 不能与 -u/-U 同时使用"
+	fi
+	if [[ -n "$SITE_ROOT" && (-n "$WHITELIST_SITE" || -n "$FILTER_USER" || -n "$VALID_USERS") ]]; then
+		die "--site/--domain 不能与 -u/-U/-W 同时使用"
+	fi
+
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		[[ -n "$REMOTE_HOST" ]] || die "-I/--immediately 需要指定 --remote-host"
+		[[ -n "$REMOTE_USER" ]] || die "-I/--immediately 需要指定非空的 --remote-user"
+		if [[ -z "$REMOTE_PATH_BASE" ]]; then
+			if [[ -n "$REMOTE_ADMINER_NAME" ]]; then
+				REMOTE_PATH_BASE="/www/wwwroot/${REMOTE_ADMINER_NAME}/${HOSTNAME}"
+			else
+				REMOTE_PATH_BASE="/www/wwwroot/${HOSTNAME}"
+			fi
+		fi
+		REMOTE_PATH_BASE=$(normalize_path "$REMOTE_PATH_BASE")
+		if [[ "$REMOTE_PATH_BASE" == *"'"* || "$REMOTE_PATH_BASE" == *$'\n'* ]]; then
+			die "远程路径不能包含单引号或换行符: $REMOTE_PATH_BASE"
+		fi
+	else
+		if [[ -n "$REMOTE_PATH_BASE" ]]; then
+			REMOTE_PATH_BASE=$(normalize_path "$REMOTE_PATH_BASE")
+		fi
+	fi
+
+	if [[ -z "$STATUS_TAG_DIR" ]]; then
+		STATUS_TAG_DIR="${DEST_ROOT}/../bak_status_tags"
+	fi
+	STATUS_TAG_DIR=$(normalize_path "$STATUS_TAG_DIR")
+}
 
 # 移除字符串边缘空白字符
 trim() {
-    local var="$*"
-    # 移除开头空格
-    var="${var#"${var%%[![:space:]]*}"}"
-    # 移除结尾空格
-    var="${var%"${var##*[![:space:]]}"}"
-    printf '%s' "$var"
+	local var="$*"
+	# 移除开头空格
+	var="${var#"${var%%[![:space:]]*}"}"
+	# 移除结尾空格
+	var="${var%"${var##*[![:space:]]}"}"
+	printf '%s' "$var"
 }
+
 # 测试SSH连接是否成功的函数
 ssh_test() {
-    local host="$1"
-    local user="${2:-root}"
-    local port="${3:-22}"
+	local host="$1"
+	local user="${2:-root}"
+	local port="${3:-22}"
 
-    ssh \
-        -o BatchMode=yes \
-        -o ConnectTimeout=5 \
-        -p "$port" \
-        "${user}@${host}" exit
+	ssh \
+		-o BatchMode=yes \
+		-o ConnectTimeout=5 \
+		-p "$port" \
+		"${user}@${host}" exit
 
-    local status=$?
+	local status=$?
 
-    if [ $status -eq 0 ]; then
-        echo "✅ SSH connection success: ${user}@${host}:${port}"
-    else
-        echo "❌ SSH connection failed: ${user}@${host}:${port}"
-    fi
+	if [ $status -eq 0 ]; then
+		echo "✅ SSH connection success: ${user}@${host}:${port}"
+	else
+		echo "❌ SSH connection failed: ${user}@${host}:${port}"
+	fi
 
-    return $status
+	return $status
 }
 
 #Function: isCommandInstalled()
@@ -308,679 +401,826 @@ ssh_test() {
 #
 #Argument 1($1): command to test if it's installed
 #Usage example :
-#  if ! isCommandInstalled  ls ; then echo "You can install it with \"sudo dnf install tree\""; fi
+#  if ! isCommandInstalled ls ; then echo "You can install it with \"sudo dnf install tree\""; fi
 isCommandInstalled() {
-    if [ $# -ne 1 ]; then
-        echo "Invalid number of parameters provided "
-    fi
-    if ! command -v "$1" &> /dev/null; then
-        echo "$1 is not installed"
-        return 1
-    fi
+	if [ $# -ne 1 ]; then
+		echo "Invalid number of parameters provided" >&2
+		return 1
+	fi
+	if ! command -v "$1" &>/dev/null; then
+		echo "$1 is not installed" >&2
+		return 1
+	fi
+	return 0
 }
 
 # 定义日志函数
 log() {
-    local message="$1"
-    local dt
-    dt="$(date '+%Y-%m-%d--%H:%M:%S')"
-    message="[$dt] $message"
-    echo "$message"
+	local message="$1"
+	local dt
+	dt="$(date '+%Y-%m-%d--%H:%M:%S')"
+	message="[$dt] $message"
+	echo "$message"
 }
-######################################
-# 从路径中提取用户名的函数
-#
-# Arguments:
-#   $1 - 路径
-# Returns:
-#   0 on success, non-zero on error
-######################################
+
+# 从站点路径中提取用户名(相对源目录的第一级目录)
 extract_username() {
-    local path="$1"
+	local path="$1"
+	local root
+	root=$(normalize_path "$2")
+	local rel=""
 
-    # 使用 IFS 按 '/' 分割路径
-    IFS='/' read -ra parts <<< "$path"
+	if [[ "$root" == "/" ]]; then
+		rel="${path#/}"
+	elif [[ "$path" == "$root/"* ]]; then
+		rel="${path#"$root/"}"
+	else
+		log "警报: 路径 $path 不在源目录 $root 下" >&2
+		return 1
+	fi
 
-    # 检查是否有至少 4 个部分（因为开头是 /，所以数组第一个元素为空）
-    # 例如：/www/wwwroot/xcx/ → ['', 'www', 'wwwroot', 'xcx', '']
-    # 我们需要第 4 个元素（索引为 3）作为“第三部分”
-    if [[ ${#parts[@]} -lt 4 ]]; then
-        log "警报: 路径${path} 中不存在第三部分" >&2
-        echo ""
-        return 1
-    fi
+	local username="${rel%%/*}"
+	if [[ -z "$username" || "$username" == "$rel" ]]; then
+		log "警报: 无法从路径 $path 提取用户名" >&2
+		return 1
+	fi
 
-    # 提取第三部分（索引为 3）
-    third_part="${parts[3]}"
-
-    # 检查第三部分是否为空
-    if [[ -z "$third_part" ]]; then
-        log "警报: 第三部分为空" >&2
-        echo ""
-        return 1
-    fi
-
-    echo "$third_part"
+	printf '%s\n' "$username"
 }
 
-# 定义检查用户是否在白名单中的函数
+# 检查用户是否在白名单中
 is_user_in_whitelist() {
-    local username="$1"
+	local username="$1"
 
-    # 如果没有指定白名单文件，则所有用户都在白名单中
-    if [[ -z "$VALID_USERS" ]]; then
-        return 0
-    fi
+	if [[ -z "$VALID_USERS" ]]; then
+		return 0
+	fi
 
-    # 检查用户是否在白名单中
-    if grep -q "^${username}$" "$VALID_USERS"; then
-        return 0
-    else
-        return 1
-    fi
+	grep -Fxq -- "$username" <(tr -d '\r' <"$VALID_USERS")
+}
+
+mysql_cmd() {
+	if [[ -n "$MYSQL_PASS" ]]; then
+		MYSQL_PWD="$MYSQL_PASS" mysql "$@"
+	else
+		mysql "$@"
+	fi
+}
+
+mysqldump_cmd() {
+	if [[ -n "$MYSQL_PASS" ]]; then
+		MYSQL_PWD="$MYSQL_PASS" mysqldump "$@"
+	else
+		mysqldump "$@"
+	fi
+}
+
+build_mysql_args() {
+	MYSQL_ARGS=()
+	[[ -n "$MYSQL_HOST" ]] && MYSQL_ARGS+=("-h" "$MYSQL_HOST")
+	[[ -n "$MYSQL_PORT" ]] && MYSQL_ARGS+=("-P" "$MYSQL_PORT")
+	[[ -n "$MYSQL_USER" ]] && MYSQL_ARGS+=("-u" "$MYSQL_USER")
+	return 0
 }
 
 ######################################
 # Description:
 # 检查MySQL连接是否可用
-# Globals:
-#   MYSQL_ARGS - mysql连接参数
-# Arguments:
-#
-# Outputs:
-# Returns:
-#   0 on success, non-zero on error
-# Example:
-#
 ######################################
 check_mysql_connection() {
-    log "正在检查MySQL连接..."
-    isCommandInstalled mysql || exit 1
-    # 构建mysql连接参数(使用数组比较合适)
+	build_mysql_args
+	log "正在检查MySQL连接 (${MYSQL_USER}@${MYSQL_HOST}:${MYSQL_PORT})..."
 
-    [[ -n "$MYSQL_HOST" ]] && MYSQL_ARGS+=("-h" "$MYSQL_HOST")
-    [[ -n "$MYSQL_PORT" ]] && MYSQL_ARGS+=("-P" "$MYSQL_PORT")
-    [[ -n "$MYSQL_USER" ]] && MYSQL_ARGS+=("-u" "$MYSQL_USER")
-    # 密码的拼接比较特殊,需要与选项合并到一起
-    [[ -n "$MYSQL_PASS" ]] && MYSQL_ARGS+=("-p$MYSQL_PASS")
+	if [[ $DRY_RUN -eq 1 ]]; then
+		log "[预览] 将测试MySQL连接"
+		return 0
+	fi
 
-    echo "mysql 最终的链接参数: ${MYSQL_ARGS[*]}"
-    # 在dry-run模式下，仅显示将要执行的检查命令
-    if [[ $DRY_RUN -eq 1 ]]; then
-        if [[ -n "${MYSQL_ARGS[*]}" ]]; then
-            log "[预览] 将测试MySQL连接: mysqlshow $MYSQL_ARGS"
-        else
-            log "[预览] 将测试MySQL连接: mysqlshow (使用系统默认配置)"
-        fi
-        return 0
-    fi
-
-    # 实际测试MySQL连接
-    log "正在检查MySQL连接..."
-    # mysqlshow 命令用于检查MySQL连接,但是系统不一定自带,建议使用mysql命令直接测试.
-    # 如果MYSQL_ARGS是字符串直接拼接的,并且使用了引号包裹变量,将会导致mysqlshow 接受的参数只有一个而不会正确解析,去掉引号虽然可以解析,但是存在空格分割错误的风险
-    # mysqlshow "$MYSQL_ARGS"
-
-    # 使用数组的方式传递参数比较好.
-    # declare -p MYSQL_ARGS
-    # mysqlshow "${MYSQL_ARGS[@]}"
-
-    # if mysqlshow "$MYSQL_ARGS" >/dev/null 2>&1; then
-    if mysql "${MYSQL_ARGS[@]}" -e "SELECT 1" &> /dev/null; then
-        log "MySQL连接成功"
-        return 0
-    else
-        log "错误: 无法连接到MySQL服务器，请检查连接参数和服务器状态"
-        return 1
-    fi
+	if mysql_cmd "${MYSQL_ARGS[@]}" -e "SELECT 1" &>/dev/null; then
+		log "MySQL连接成功"
+		return 0
+	else
+		log "错误: 无法连接到MySQL服务器，请检查连接参数和服务器状态"
+		return 1
+	fi
 }
+
 # 检查白名单文件是否存在
 check_listfile() {
-    listfile="$1"
-    if [[ -n "$listfile" && ! -f "$listfile" ]]; then
-        log "错误: 列表文件(白名单) $listfile 不存在"
-        exit 1
-    fi
+	local listfile="$1"
+	if [[ -n "$listfile" && ! -r "$listfile" ]]; then
+		log "错误: 列表文件(白名单) $listfile 不存在或不可读"
+		exit 1
+	fi
+}
+
+get_tag_file() {
+	local username="$1"
+	local pkg_path="$2"
+	printf '%s/%s/%s\n' "$STATUS_TAG_DIR" "$username" "$(basename -- "$pkg_path")"
+}
+
+tags_enabled() {
+	[[ "$ENABLE_TAG" == "true" && "$IMMEDIATELY" == "true" ]]
+}
+
+# 判断包是否已完成(返回0表示已完成可跳过,返回1表示需要备份)
+is_pkg_completed() {
+	local pkg_path="$1"
+	local username="$2"
+
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		if tags_enabled; then
+			[[ -f "$(get_tag_file "$username" "$pkg_path")" ]]
+		else
+			# 即时传输且未启用标记时: 本机包已删除视为传输完成; 残留的本机包视为未完成以便重试
+			[[ ! -f "$pkg_path" ]]
+		fi
+	else
+		[[ -f "$pkg_path" ]]
+	fi
+}
+
+create_tag() {
+	local pkg_path="$1"
+	local username="$2"
+	if ! tags_enabled; then
+		return 0
+	fi
+
+	local tag_file
+	tag_file=$(get_tag_file "$username" "$pkg_path")
+	local tag_dir
+	tag_dir=$(dirname -- "$tag_file")
+
+	if ! mkdir -p -- "$tag_dir"; then
+		log "错误: 无法创建标记目录 $tag_dir"
+		return 1
+	fi
+	if ! touch -- "$tag_file"; then
+		log "错误: 无法创建标记文件 $tag_file"
+		return 1
+	fi
+	log "已创建标记文件 $tag_file 来标识备份完成"
+	return 0
+}
+
+write_progress_log() {
+	local status="$1"
+	local username="$2"
+	local domain="$3"
+	local mode="$4"
+	local package="$5"
+	[[ -n "$LOG_FILE" ]] || return 0
+
+	local line
+	line="$(date '+%Y-%m-%d %H:%M:%S'),${username},${domain},${mode},${status},${package}"
+	if command -v flock &>/dev/null; then
+		if ! { flock -w 30 9 && printf '%s\n' "$line" >&9; } 9>>"$LOG_FILE"; then
+			log "警告: 写入进度日志失败: $LOG_FILE"
+		fi
+	else
+		if ! printf '%s\n' "$line" >>"$LOG_FILE"; then
+			log "警告: 写入进度日志失败: $LOG_FILE"
+		fi
+	fi
+	return 0
+}
+
+shell_single_quote() {
+	local s="$1"
+	printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+rsync_pack() {
+	local pkg="$1"
+	local username="$2"
+	local pkg_name authority remote_dir remote_full_path
+
+	pkg_name=$(basename -- "$pkg")
+	authority="${REMOTE_USER}@${REMOTE_HOST}"
+	remote_dir="${REMOTE_PATH_BASE}/${username}/deployed"
+	remote_full_path="${authority}:${remote_dir}"
+	log "使用 rsync 将 $pkg 传输到远程服务器 ${remote_full_path} 并删除本地文件"
+
+	if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$REMOTE_PORT" "$authority" "mkdir -p -- $(shell_single_quote "$remote_dir")"; then
+		log "错误: 无法在远程服务器创建目录 $remote_dir"
+		return 1
+	fi
+
+	if rsync -aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10 -p $REMOTE_PORT" --remove-source-files "$pkg" "${remote_full_path}/"; then
+		if ! rm -f -- "$pkg"; then
+			log "警告: 传输成功但删除本地包失败: $pkg"
+		fi
+		log "✅ rsync 传输 $pkg ($pkg_name) 到远程服务器成功"
+		return 0
+	else
+		log "错误: rsync 传输 $pkg 到远程服务器失败!"
+		return 1
+	fi
+}
+
+backup_site_dir() {
+	local wp_dir="$1"
+	local username="$2"
+	local domain="$3"
+	local dest_path="$4"
+	local tar_dir tar_path tmp_base
+
+	tmp_base="${TMPDIR:-/tmp}"
+	[[ -d "$tmp_base" ]] || tmp_base="/tmp"
+	tar_path=$(mktemp "${tmp_base}/${domain}.XXXXXX") || {
+		log "错误: 无法创建临时tar文件"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	}
+	tar_dir=$(dirname -- "$wp_dir")
+
+	log "📦 正在打包 WordPress 文件，排除缓存和日志: 打包 $wp_dir 到 $tar_path..."
+	# 每10000个文件输出一个进度信息检查点
+	# 跳过不重要的内容的轻量备份(这里打包的文件夹指定为wordpress,
+	# 其他用户如果使用此套代码要注意原本的目录结构,可能需要自行调整tar打包的命令行)
+	# !! 续行符附近要小心编辑,\后面不能有空格,只能是回车符(键),注释不要插在内部
+	if ! tar --exclude='wp-content/cache' \
+		--exclude='wp-content/uploads/cache' \
+		--exclude='wp-content/uploads/wpo' \
+		--exclude='wp-content/uploads/wp-rocket' \
+		--exclude='wp-content/uploads/backupbuddy_temp' \
+		--exclude='wp-content/uploads/*-cache' \
+		--exclude='wp-content/updraft' \
+		--exclude='wp-content/ai1wm-backups' \
+		--exclude='wp-content/backups' \
+		--exclude='wp-content/tmp' \
+		--exclude='wp-content/upgrade' \
+		--exclude='wp-content/*.log' \
+		--exclude='wp-content/*.sql' \
+		--exclude='wp-content/*.zip' \
+		--exclude='wp-content/*.tar.gz' \
+		--exclude='wp-content/debug.log' \
+		-c -h -f "$tar_path" \
+		--checkpoint=10000 \
+		-C "$tar_dir" wordpress; then
+		log "错误[tar]: 打包失败,请检查站点目录 $wp_dir 是否存在或可读"
+		rm -f -- "$tar_path"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+	log "[tar]: ✅打包成功"
+
+	log "使用 zstd -T${ZSTD_THREADS} --rm 压缩 $tar_path"
+	if ! zstd -T"$ZSTD_THREADS" --rm -f "$tar_path"; then
+		log "错误[zstd]: 压缩失败: $tar_path"
+		rm -f -- "$tar_path" "${tar_path}.zst"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+	if [[ ! -f "${tar_path}.zst" ]]; then
+		log "错误[zstd]: 未生成预期的压缩文件: ${tar_path}.zst"
+		rm -f -- "$tar_path" "${tar_path}.zst"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+	if ! chmod 644 -- "${tar_path}.zst"; then
+		log "错误: 设置文件权限失败: ${tar_path}.zst"
+		rm -f -- "${tar_path}.zst"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+
+	local dest_dir
+	dest_dir=$(dirname -- "$dest_path")
+	if ! mkdir -p -- "$dest_dir"; then
+		log "错误: 无法创建备份目录 $dest_dir"
+		rm -f -- "${tar_path}.zst"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+	if ! mv -f -- "${tar_path}.zst" "$dest_path"; then
+		log "错误: 移动压缩包失败: ${tar_path}.zst -> $dest_path"
+		rm -f -- "${tar_path}.zst"
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		if ! rsync_pack "$dest_path" "$username"; then
+			write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+			return 1
+		fi
+		log "站点文件已传输到远程服务器: ${REMOTE_PATH_BASE}/${username}/deployed"
+	else
+		log "站点文件已备份到: $dest_path"
+	fi
+
+	if ! create_tag "$dest_path" "$username"; then
+		write_progress_log "failed" "$username" "$domain" "dir" "$dest_path"
+		return 1
+	fi
+	write_progress_log "success" "$username" "$domain" "dir" "$dest_path"
+	return 0
+}
+
+backup_site_db() {
+	local username="$1"
+	local domain="$2"
+	local dest_dir="$3"
+	local zst_sql_path="$4"
+	local sql_dump_path="${dest_dir}/${domain}.sql"
+	local sql_tar="${sql_dump_path}.tar"
+	local -a db_candidates=("${username}_${domain}" "${domain}" "www.${domain}")
+	local dbname db_dumped=0
+
+	build_mysql_args
+	log "将尝试导出数据库: ${db_candidates[*]}，并用 zstd 压缩"
+
+	rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+	for dbname in "${db_candidates[@]}"; do
+		if [[ -z "$dbname" ]]; then
+			continue
+		fi
+		if ! mysql_cmd "${MYSQL_ARGS[@]}" -e "USE \`${dbname//\`/\`\`}\`;" &>/dev/null; then
+			continue
+		fi
+
+		rm -f -- "$sql_dump_path"
+		if ! mysqldump_cmd "${MYSQL_ARGS[@]}" "$dbname" >"$sql_dump_path"; then
+			log "警告: mysqldump 导出数据库 $dbname 失败"
+			rm -f -- "$sql_dump_path"
+			continue
+		fi
+		if [[ ! -s "$sql_dump_path" ]]; then
+			log "警告: 数据库 $dbname 导出结果为空"
+			rm -f -- "$sql_dump_path"
+			continue
+		fi
+
+		log "正在将 $sql_dump_path 打包为tar文件,然后更名回 $sql_dump_path"
+		if ! tar -cf "$sql_tar" -C "$dest_dir" "$(basename -- "$sql_dump_path")"; then
+			log "错误: 打包SQL文件失败: $sql_dump_path"
+			rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+		if ! mv -f -- "$sql_tar" "$sql_dump_path"; then
+			log "错误: 重命名SQL归档失败: $sql_tar"
+			rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+
+		log "将 $sql_dump_path 压缩为 $zst_sql_path"
+		if ! zstd -T"$ZSTD_THREADS" --rm -f "$sql_dump_path"; then
+			log "错误: 压缩SQL文件失败: $sql_dump_path"
+			rm -f -- "$sql_dump_path" "$zst_sql_path"
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+		if [[ ! -f "$zst_sql_path" ]]; then
+			log "错误: 未生成预期的SQL压缩文件: $zst_sql_path"
+			rm -f -- "$zst_sql_path"
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+		if ! chmod 600 -- "$zst_sql_path"; then
+			log "错误: 设置SQL备份文件权限失败: $zst_sql_path"
+			rm -f -- "$zst_sql_path"
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+
+		db_dumped=1
+		log "数据库 $dbname 已导出并压缩到: $zst_sql_path"
+		break
+	done
+
+	if [[ $db_dumped -eq 0 ]]; then
+		log "[警告] 未找到可用数据库，站点 $domain (用户 $username) 未进行数据库备份。"
+		rm -f -- "$sql_dump_path" "$sql_tar" "$zst_sql_path"
+		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		return 1
+	fi
+
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		if ! rsync_pack "$zst_sql_path" "$username"; then
+			write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+			return 1
+		fi
+		log "数据库备份已传输到远程服务器: ${REMOTE_PATH_BASE}/${username}/deployed"
+	else
+		log "数据库备份已保存到: $zst_sql_path"
+	fi
+
+	if ! create_tag "$zst_sql_path" "$username"; then
+		write_progress_log "failed" "$username" "$domain" "db" "$zst_sql_path"
+		return 1
+	fi
+	write_progress_log "success" "$username" "$domain" "db" "$zst_sql_path"
+	return 0
 }
 
 ######################################
 # Description:
-# 	备份单个站点的函数
+# 	备份单个站点
 # 函数会分析传入的站点根目录路径,按照约定的规则提取网站域名,构造合适的网站压缩包路径(包名和域名相关)
 # 例如计算得出的域名为domain.com,那么会压缩得到domain.com.zst以及domain.com.sql.zst
-#
 # 注意,为了解压时流程的一致性等因素,这里的包在压缩成.zst文件之前都会先压缩成.tar文件,即便是当文件的.sql
 # 不仅如此,作为过渡包到tar文件名中不会保留.tar,但是不要因为没有.tar就忽略了这个中间格式,在解压时不要漏掉用tar解压.
 # tar包在zstd打包结束后,会自动移除,以节约空间.
-# Globals:
-# 	USER
-# 	DEST_ROOT
-# Arguments:
-# 	$1:WP_DIR: 站点根目录
-#
-# Outputs:
-#   Writes output description to stdout
-# Returns:
-#   0 on success, non-zero on error
-# Example:
-#
 ######################################
 backup_one_site() {
-    WP_DIR="$1"
-    USERNAME=""
-    # 根据是否指定了用户过滤器来确定用户名提取方式
-    if [[ -n "$USER" ]]; then
-        USERNAME="$USER"
-    else
-        USERNAME=$(extract_username "$WP_DIR")
-    fi
+	local wp_dir="$1"
+	local username="" domain dest_dir dest_path dest_db_path
+	local do_dir=0 do_db=0 rc=0
 
-    # 计算当前网站的域名.
-    # 计算并构造压缩包要保存的完整路径.
-    _get_pack_names() {
-        DOMAIN=$(basename "$(dirname "$WP_DIR")")
+	if [[ -n "$FILTER_USER" ]]; then
+		username="$FILTER_USER"
+	else
+		username=$(extract_username "$wp_dir" "$SRC_ROOT") || {
+			log "错误: 无法从路径 $wp_dir 提取用户名"
+			return 1
+		}
+	fi
+	if [[ -z "$username" ]]; then
+		log "错误: 站点路径 $wp_dir 的用户名为空"
+		return 1
+	fi
 
-        DEST_DIR="${DEST_ROOT}/${USERNAME}/deployed"
-        ZST_NAME="${DOMAIN}.zst"
+	domain=$(basename -- "$(dirname -- "$wp_dir")")
+	dest_dir="${DEST_ROOT}/${username}/deployed"
+	dest_path="${dest_dir}/${domain}.zst"
+	dest_db_path="${dest_dir}/${domain}.sql.zst"
 
-        DEST_DIR_PATH="${DEST_DIR}/${ZST_NAME}"
-        DEST_DB_PATH="${DEST_DIR}/${DOMAIN}.sql.zst"
-    }
-    _get_pack_names
+	if [[ "$MODE" == "dir" || "$MODE" == "full" ]]; then
+		if [[ $FORCE -eq 1 ]] || ! is_pkg_completed "$dest_path" "$username"; then
+			do_dir=1
+		else
+			log "[跳过[dir]] 发现已完成备份 $dest_path,[user: $username]"
+		fi
+	fi
+	if [[ "$MODE" == "db" || "$MODE" == "full" ]]; then
+		if [[ $FORCE -eq 1 ]] || ! is_pkg_completed "$dest_db_path" "$username"; then
+			do_db=1
+		else
+			log "[跳过[db]] 发现已完成备份 $dest_db_path,[user: $username]"
+		fi
+	fi
 
-    TAR_NAME="${DOMAIN}"
-    TAR_PATH="/tmp/${TAR_NAME}"
+	if [[ $do_dir -eq 0 && $do_db -eq 0 ]]; then
+		log "[跳过[$MODE]] 站点 $domain 的备份均已完成，跳过。"
+		return 0
+	fi
 
-    # 判断指定站点的(db或dir)包已经备份过了
-    judger() {
-        local pkg_path="$1"
+	log "正在备份站点[根目录]: $wp_dir，用户 $username，域名 $domain; [$MODE]..."
+	if ! mkdir -p -- "$dest_dir"; then
+		log "错误: 无法创建备份目录 $dest_dir"
+		return 1
+	fi
 
-        local pkg_name
-        pkg_name="$(basename "$pkg_path")"
-
-        local tag_file="$STATUS_TAG_DIR/${pkg_name}"
-        log "正在检查备份包 $pkg_path 是否已存在，或标记文件 $tag_file 是否存在..."
-
-        # if [[ -f $STATUS_TAG_DIR/"$pkg_name" ]]; then
-        #     log "[跳过[$MODE]] 发现标记文件 $STATUS_TAG_DIR/$pkg_name,之前已成功备份过 $pkg_name,将跳过站点 $DOMAIN 的备份。"
-        #     return 2 # 返回2表示跳过
-        # fi
-        if [[ -f "$pkg_path" ]] || [[ $ENABLE_TAG == true && -f "$tag_file" ]]; then
-            if [[ $FORCE -eq 0 ]]; then
-                log "发现已存在压缩包 $pkg_path,[user: $USERNAME]"
-                return 2 # 返回2表示跳过
-            else
-                log " 将强制覆盖已存在的压缩包 $pkg_path"
-            fi
-        else
-            log "[任务[$MODE]] 将为站点 $DOMAIN 创建备份归档任务[$pkg_path],请耐心等待"
-
-        fi
-
-        return 0 #表示需要执行备份
-    }
-    # 检查压缩包是否已存在(如果存在且不强制覆盖,则跳过此站的备份,即跳过后续处理,返回对应状态码)
-    if [[ $MODE == dir ]]; then
-        judger "$DEST_DIR_PATH"
-        [[ $? -eq 2 ]] && return 2
-    elif [[ $MODE == db ]]; then
-        judger "$DEST_DB_PATH"
-        [[ $? -eq 2 ]] && return 2
-    elif [[ $MODE == full ]]; then
-        judger "$DEST_DIR_PATH"
-        rc_dir=$?
-
-        judger "$DEST_DB_PATH"
-        rc_db=$?
-        # 站点的db和根目录全部已经备份过,才跳过.
-        [[ $rc_dir -eq 2 && $rc_db -eq 2 ]] && return 2
-    fi
-
-    mkdir -p "$DEST_DIR" -v # 确保存储包的目录存在
-    # 远程备份用到的字段
-    authority="$REMOTE_USER"@"$REMOTE_HOST"
-    remote_full_path="$authority":"$REMOTE_PATH_BASE/$USERNAME/deployed" # /www/wwwroot/xcx/serverx/username/deployed
-    # 创建标记文件
-    create_tag() {
-        local pkg="$1"
-        local pkg_name
-        pkg_name="$(basename "$pkg")"
-        local tag_file="$STATUS_TAG_DIR/${pkg_name}"
-        if [[ $ENABLE_TAG == true ]]; then
-            touch "$tag_file" && log "已创建标记文件 $tag_file 来标识备份完成"
-        else
-            log "未启用标记文件创建 $tag_file"
-        fi
-    }
-    # 传输指定文件到远程服务器并删除本地文件,并记录到日志的函数(使用rsync)
-    rsync_pack() {
-        pkg="$1"
-        pkg_name="$(basename "$pkg")"
-        log "使用 rsync 将 $pkg 传输到远程服务器 ${authority}:${remote_full_path} 并删除本地文件"
-        # -q (quiet) 抑制了所有文件的条目输出不会向上滚动刷屏
-        if rsync -aq --size-only --remove-source-files "$pkg" "$remote_full_path"; then
-            # rc=failed
-            log "✅ rsync 传输 $pkg 到远程服务器成功,已删除本地文件 $pkg"
-
-        else
-            # rc=success
-            log "错误: rsync 传输 $pkg 到远程服务器失败!"
-
-        fi
-        # 记录情况到进度日志(使用前要初始化表头,并且每行注意字段对齐.)
-        # echo "${DOMAIN},$MODE,$(date '+%Y-%m-%d %H:%M:%S'),$rc" >> "$LOG_FILE"
-
-    }
-
-    log "正在备份站点[根目录]: $WP_DIR，用户 $USERNAME，域名 $DOMAIN; [$MODE]..."
-    if [[ $MODE == dir || $MODE == full ]]; then
-        if [[ $DRY_RUN -eq 1 ]]; then
-            log "将打包 $WP_DIR 到 $TAR_PATH"
-            log "将使用 zstd --rm 压缩 $TAR_PATH 到 $TAR_PATH.zst"
-            log "将移动 $TAR_PATH.zst 到 $DEST_DIR_PATH"
-            log "如目标目录不存在将自动创建 $DEST_DIR"
-            return 0
-        fi
-        log "📦 正在打包 WordPress 文件,排除缓存和日志:打包 $WP_DIR 到 $TAR_PATH..."
-        tar_dir=$(realpath -s "$WP_DIR/..") # 使用-s阻止realpath解析符号链接.
-        log "[tar]工作目录为[$tar_dir],耐心等待..."
-        # tar -cf "$TAR_PATH" -C "$WP_DIR" .
-        # tar -cf "$TAR_PATH" -C "$WP_DIR/.." wordpress #完整备份
-        # 跳过不重要的内容的轻量备份(这里打包的文件夹指定为wordpress,
-        # 其他用户如果使用此套代码要注意原本的目录结构,可能需要自行调整tar打包的命令行)
-        # 每10000个文件输出一个进度信息检查点
-        # !! 续行服附近要小心编辑,\后面不能有空格,只能是回车符(键),注释不要插在内部
-        if
-            tar --exclude='wp-content/cache' \
-                --exclude='wp-content/uploads/cache' \
-                --exclude='wp-content/uploads/wpo' \
-                --exclude='wp-content/uploads/wp-rocket' \
-                --exclude='wp-content/uploads/backupbuddy_temp' \
-                --exclude='wp-content/uploads/*-cache' \
-                --exclude='wp-content/updraft' \
-                --exclude='wp-content/ai1wm-backups' \
-                --exclude='wp-content/backups' \
-                --exclude='wp-content/tmp' \
-                --exclude='wp-content/upgrade' \
-                --exclude='wp-content/*.log' \
-                --exclude='wp-content/*.sql' \
-                --exclude='wp-content/*.zip' \
-                --exclude='wp-content/*.tar.gz' \
-                --exclude='wp-content/debug.log' \
-                -c -h -f "$TAR_PATH" \
-                --checkpoint=10000 \
-                -C "$tar_dir" wordpress
-        then
-            # -c -h -f "$TAR_PATH" -C "$WP_DIR"/.. wordpress # 使用-h跟随符号链接打包,或者使用 a/ 记号,跟随所有层次的符号链接.
-            log "[tar]:✅打包成功"
-        else
-            log "[Warning][tar]:打包失败,请检查站点目录 $WP_DIR 是否存在"
-            # exit 1
-        fi
-
-        # 调用zstd命令,使用--rm来删除被压缩成zst包之前的文件tar文件;注意,使用-v疑似会降低速度
-        log "使用 zstd --rm 压缩 $TAR_PATH 到 $TAR_PATH.zst"
-        zstd -T0 --rm "$TAR_PATH" -f -v
-        mv "$TAR_PATH.zst" "$DEST_DIR_PATH"
-
-        # 设置文件权限和所有者
-        chmod 755 "$DEST_DIR_PATH"
-        # 可选,设置的话可以让普通用户看到/管理包目录的文件包
-        # chown "$OWNER":"$OWNER" "$DEST_DIR_PATH"
-        log "站点文件已备份到: $DEST_DIR_PATH"
-        if [[ $IMMEDIATELY == true ]]; then
-
-            rsync_pack "$DEST_DIR_PATH"
-        fi
-        # 创建标记文件(如果启用了标记文件机制)
-
-        create_tag "$DEST_DIR_PATH"
-    fi
-
-    # START-DB:数据库备份，依次尝试几种常见的数据库名格式
-    if [[ $MODE == db || $MODE == full ]]; then
-        log "将尝试导出数据库: ${USERNAME}_${DOMAIN}, ${DOMAIN}, www.${DOMAIN}，并用 zstd 压缩"
-        if [[ $DRY_RUN -eq 1 ]]; then
-            return 0
-        fi
-        DB_CANDIDATES=("${USERNAME}_${DOMAIN}" "${DOMAIN}" "www.${DOMAIN}" "${DOMAIN%.*}")
-        DB_DUMPED=0
-        for DBNAME in "${DB_CANDIDATES[@]}"; do
-            # 导出sql的备份文件名统一使用"${DOMAIN}.zst"
-            SQL_DUMP_PATH="${DEST_DIR}/${DOMAIN}.sql"
-            ZST_SQL_DUMP_PATH="${SQL_DUMP_PATH}.zst"
-
-            # 构建mysql连接参数
-
-            # if mysqlshow "${MYSQL_ARGS[@]}" "$DBNAME" >/dev/null 2>&1; then
-            if mysql "${MYSQL_ARGS[@]}" -e "USE \`$DBNAME\`;" > /dev/null 2>&1; then
-                if mysqldump "${MYSQL_ARGS[@]}" "$DBNAME" > "$SQL_DUMP_PATH"; then
-                    # 将sql文件用tar包装一下,文件名保持原来的.sql而不加tar后缀(这看起来有点多余,但是为了和其他配套脚本兼容,这里做一下额外处理)
-                    ## 先临时创建一个.tar文件,然后重命名(去掉.tar)
-                    log "正在将 $SQL_DUMP_PATH 打包为tar文件,然后更名回 $SQL_DUMP_PATH"
-                    sql_tar="${SQL_DUMP_PATH}.tar"
-                    tar -cvf "$sql_tar" -C "$(dirname "$SQL_DUMP_PATH")" "$(basename "$SQL_DUMP_PATH")"
-                    rm "$SQL_DUMP_PATH" -v -f
-                    mv "$sql_tar" "$SQL_DUMP_PATH" -v -f
-                    log "检查当前sql归档文件类型:$SQL_DUMP_PATH ($(file -b "$SQL_DUMP_PATH"))"
-
-                    log "将$SQL_DUMP_PATH 压缩为 $ZST_SQL_DUMP_PATH"
-                    zstd -T0 --rm "$SQL_DUMP_PATH" -f #默认添加后缀.zst
-                    log "设置SQL文件权限(755)"
-                    chmod 755 "$ZST_SQL_DUMP_PATH"
-                    # chown uploader:uploader "$ZST_SQL_DUMP_PATH"
-                    # log "数据库 $DBNAME 已导出并压缩到: $ZST_SQL_DUMP_PATH"
-                    DB_DUMPED=1
-                    break
-                fi
-            fi
-        done
-        # 提示本站数据库备份情况:
-        if [[ $DB_DUMPED -eq 0 ]]; then
-            log "[警告] 未找到可用数据库，站点 $DOMAIN (用户 $USERNAME) 未进行数据库备份。"
-        fi
-        if [[ $IMMEDIATELY == true ]]; then
-
-            rsync_pack "$ZST_SQL_DUMP_PATH"
-            # log "[即时传输]使用 rsync 将 $ZST_SQL_DUMP_PATH 传输到远程服务器 ${authority}:$REMOTE_PATH_BASE，并删除本地文件"
-
-            # rsync -aq --info=progress2 --size-only --remove-source-files "$ZST_SQL_DUMP_PATH" "$remote_full_path"
-        fi
-        create_tag "$ZST_SQL_DUMP_PATH"
-    fi
-    # END-DB
-    return 0
-
+	if [[ $do_dir -eq 1 ]]; then
+		if ! backup_site_dir "$wp_dir" "$username" "$domain" "$dest_path"; then
+			rc=1
+		fi
+	fi
+	if [[ $do_db -eq 1 ]]; then
+		if ! backup_site_db "$username" "$domain" "$dest_dir" "$dest_db_path"; then
+			rc=1
+		fi
+	fi
+	return "$rc"
 }
-# 环境检查
-if [[ $IMMEDIATELY == true ]]; then
-    log "正在测试SSH连接到远程服务器 $REMOTE_HOST..."
-    if ! ssh_test "$REMOTE_HOST" "$REMOTE_USER" "$REMOTE_PORT"; then
-        log "错误: 无法连接到远程服务器 $REMOTE_HOST，请检查SSH连接参数和服务器状态"
-        exit 1
-    fi
-    # rsync 联通性测试
 
-fi
-# 获取所有 wordpress 目录，并打印已匹配到的目录
+cleanup() {
+	local rc=$?
+	if [[ -n "${WORK_TMP_DIR:-}" && -d "$WORK_TMP_DIR" ]]; then
+		rm -rf -- "$WORK_TMP_DIR" 2>/dev/null || true
+	fi
+	trap - EXIT
+	exit "$rc"
+}
 
-# 在 dry-run 模式下显示将要执行的查找命令
-# if [[ $DRY_RUN -eq 1 ]]; then
-# fi
-valid_users=()
+prepare_whitelists() {
+	if [[ -n "$SITE_ROOT" ]]; then
+		WHITELIST_SITE="${WORK_TMP_DIR}/site_whitelist.txt"
+		printf '%s\n' "$SITE_ROOT" >"$WHITELIST_SITE" || die "无法写入临时站点白名单文件"
+	fi
+	if [[ -n "$FILTER_USER" ]]; then
+		VALID_USERS="${WORK_TMP_DIR}/user_whitelist.txt"
+		printf '%s\n' "$FILTER_USER" >"$VALID_USERS" || die "无法写入临时用户白名单文件"
+	fi
+}
 
-if [[ -n "$WHITELIST_SITE" ]]; then
-    log "使用域名白名单文件: $WHITELIST_SITE"
-fi
+append_find_results() {
+	local base="$1"
+	local min_depth="$2"
+	local max_depth="$3"
 
-log "脚本版本: $VERSION_UTILS"
-log "备份模式: $MODE"
-log "即时传输: $IMMEDIATELY"
-log "状态标记模式: $ENABLE_TAG"
-log "状态标记目录: $STATUS_TAG_DIR "
-log "将使用并行任务数: $PARALLEL_JOBS"
-check_listfile "$VALID_USERS"
-check_listfile "$WHITELIST_SITE"
-log "正在扫描匹配的 wordpress 目录..."
+	if [[ ! -d "$base" ]]; then
+		log "警告: 目录不存在，跳过: $base"
+		return 0
+	fi
+	if ! find "$base" -mindepth "$min_depth" -maxdepth "$max_depth" \( -type d -o -type l \) -name wordpress >>"$SITE_LIST_RAW"; then
+		log "警告: 扫描目录时出现错误: $base"
+	fi
+	return 0
+}
 
-# 确定查找路径和域名提取方式,打印提示信息,并计算FIND_BASE
-FIND_BASE="$SRC_ROOT" # FIND_BASE 默认值(例如/www/wwwroot/),将作为find命令的起始路径
+scan_sites() {
+	local raw="" target="${WORK_TMP_DIR}/sites.txt"
+	raw="$SITE_LIST_RAW"
+	: >"$raw" || die "无法创建临时站点列表文件"
 
-if [[ -n "$WHITELIST_SITE" ]]; then
-    log "仅扫描文件[$WHITELIST_SITE]中指定站点..."
-fi
+	if [[ -n "$VALID_USERS" ]]; then
+		log "使用人员名白名单: $VALID_USERS"
+		local -a valid_users=()
+		mapfile -t valid_users < <(tr -d '\r' <"$VALID_USERS")
+		log "有效用户列表:${valid_users[*]}"
+		local user
+		for user in "${valid_users[@]}"; do
+			user=$(trim "$user")
+			[[ -n "$user" ]] || continue
+			[[ "$user" == \#* || "$user" == \;* ]] && continue
+			log "扫描指定人员目录级别[$SRC_ROOT/$user]..."
+			log "将在 $SRC_ROOT/$user 下查找深度为 $MINDEPTH-$MAXDEPTH 的 wordpress 目录"
+			append_find_results "${SRC_ROOT}/${user}" "$MINDEPTH" "$MAXDEPTH"
+		done
+	elif [[ -n "$WHITELIST_SITE" ]]; then
+		log "使用域名白名单文件: $WHITELIST_SITE"
+		local -a sites=()
+		mapfile -t sites < <(tr -d '\r' <"$WHITELIST_SITE")
+		local site dir nullglob_was_set=0
+		if shopt -q nullglob; then
+			nullglob_was_set=1
+		fi
+		shopt -s nullglob
+		for site in "${sites[@]}"; do
+			site=$(trim "$site")
+			[[ -n "$site" ]] || continue
+			if [[ "$site" == \#* || "$site" == \;* ]]; then
+				log "Jump line [$site]"
+				continue
+			fi
+			local -a matches=("$SRC_ROOT"/*/"$site"/wordpress)
+			if [[ ${#matches[@]} -eq 0 ]]; then
+				log "[警告] 站点 $site 不存在"
+				continue
+			fi
+			for dir in "${matches[@]}"; do
+				if [[ -d "$dir" || -L "$dir" ]]; then
+					printf '%s\n' "$dir" >>"$raw"
+				else
+					log "[警告] 站点 $dir 不是有效目录或符号链接"
+				fi
+			done
+		done
+		if [[ $nullglob_was_set -eq 0 ]]; then
+			shopt -u nullglob
+		fi
+	else
+		log "未指定过滤条件，扫描源目录全部用户: $SRC_ROOT"
+		append_find_results "$SRC_ROOT" $((MINDEPTH + 1)) $((MAXDEPTH + 1))
+	fi
 
-# 在开始备份前检查MySQL连接
-if ! check_mysql_connection; then
-    exit 1
-fi
+	if [[ ! -s "$raw" ]]; then
+		: >"$target"
+	else
+		awk 'NF && !seen[$0]++' "$raw" >"$target" || die "整理站点列表失败"
+	fi
+	SITE_LIST_FILE="$target"
+	return 0
+}
 
-# 计算是否仅备份指定网站(将命令行指定的单个网站(根目录作为代表)保存到临时白名单文件中)
-## 将处理逻辑统一到白名单指定的方式一样处理
-if [[ $SITE_ROOT ]]; then
-    log "指定备份站点:SITE_ROOT=$SITE_ROOT"
+plan_backups() {
+	SITE_COUNT=0
+	SITE_EXISTING=0
+	SITE_TO_BACKUP=0
+	: >"$JOBS_FILE" || die "无法创建临时任务列表文件"
 
-    WHITELIST_SITE_TMP=$(mktemp ~/whitelist_site.XXXXXX)
-    WHITELIST_SITE=$WHITELIST_SITE_TMP
-    log "WHITELIST_SITE=$WHITELIST_SITE"
-    # 单个网站写入此文件中
-    echo "$SITE_ROOT" > "$WHITELIST_SITE"
-fi
+	local wp_dir username domain dest_dir dest_path dest_db_path need_dir need_db
+	while IFS= read -r wp_dir || [[ -n "$wp_dir" ]]; do
+		[[ -n "$wp_dir" ]] || continue
+		wp_dir="${wp_dir%$'\r'}"
+		[[ -n "$wp_dir" ]] || continue
 
-# 并行处理模式
-# 初始化一个空数组,记录网站目录
-declare -a site_dirs
-# 创建一个文件用于观察中间处理结果的文件(便于调试)
-site_dirs_listfile="/www/site_dirs_list.txt"
-# 清空原文件防止旧数据干扰
-echo -n "" > "$site_dirs_listfile"
+		if [[ -n "$FILTER_USER" ]]; then
+			username="$FILTER_USER"
+		else
+			if ! username=$(extract_username "$wp_dir" "$SRC_ROOT"); then
+				log "警告: 无法从路径 $wp_dir 提取用户名，跳过"
+				continue
+			fi
+		fi
+		if [[ -z "$FILTER_USER" && -n "$VALID_USERS" ]] && ! is_user_in_whitelist "$username"; then
+			log "[跳过] 用户 $username 不在白名单中，跳过处理"
+			continue
+		fi
 
-# 计算待备份网站根目录(初步计算,尚未计算列表中已有备份包的过滤处理.)
-# log "将使用用户名白名单文件搜索指定网站根目录: $VALID_USERS"
+		((SITE_COUNT++)) || true
+		domain=$(basename -- "$(dirname -- "$wp_dir")")
+		dest_dir="${DEST_ROOT}/${username}/deployed"
+		dest_path="${dest_dir}/${domain}.zst"
+		dest_db_path="${dest_dir}/${domain}.sql.zst"
+		need_dir=0
+		need_db=0
 
-# 计算site_dirs
-# 单用户情况也可以考虑统一到用户白名单模式.
-if [[ -n "$USER" ]]; then
+		if [[ "$MODE" == "dir" || "$MODE" == "full" ]]; then
+			if [[ $FORCE -eq 1 ]] || ! is_pkg_completed "$dest_path" "$username"; then
+				need_dir=1
+			else
+				log "[跳过[dir]] 发现已完成备份 $dest_path,[user: $username]"
+			fi
+		fi
+		if [[ "$MODE" == "db" || "$MODE" == "full" ]]; then
+			if [[ $FORCE -eq 1 ]] || ! is_pkg_completed "$dest_db_path" "$username"; then
+				need_db=1
+			else
+				log "[跳过[db]] 发现已完成备份 $dest_db_path,[user: $username]"
+			fi
+		fi
 
-    VALID_USERS_TEMP=$(mktemp ~/valid_user.XXXXXX)
-    # VALID_USERS_TEMP 记得用完清理掉
-    VALID_USERS="$VALID_USERS_TEMP"
-    echo "$USER" > "$VALID_USERS"
-fi
+		if [[ $need_dir -eq 1 || $need_db -eq 1 ]]; then
+			((SITE_TO_BACKUP++)) || true
+			printf '%s\n' "$wp_dir" >>"$JOBS_FILE"
+			if [[ $need_dir -eq 1 ]]; then
+				if [[ $FORCE -eq 1 ]]; then
+					log " 将强制覆盖已存在的压缩包 $dest_path"
+				fi
+				log "[任务[dir]] 将为站点 $domain 创建备份归档任务[$dest_path],请耐心等待"
+			fi
+			if [[ $need_db -eq 1 ]]; then
+				if [[ $FORCE -eq 1 ]]; then
+					log " 将强制覆盖已存在的压缩包 $dest_db_path"
+				fi
+				log "[任务[db]] 将为站点 $domain 创建备份归档任务[$dest_db_path],请耐心等待"
+			fi
+		else
+			((SITE_EXISTING++)) || true
+		fi
+	done <"$SITE_LIST_FILE"
+	return 0
+}
 
-if [[ -n "$VALID_USERS" ]]; then
-    log "使用人员名白名单文件: $VALID_USERS"
+check_dependencies() {
+	[[ $DRY_RUN -eq 0 ]] || return 0
+	[[ -s "$JOBS_FILE" ]] || return 0
 
-    # mapfile 安全地读取白名单文件到数组中,每行一个元素,并且会自动去掉行末的换行符,
-    # CRLF的文件配合tr预处理也可以正确读取.
-    # mapfile -t valid_users < "$VALID_USERS"
-    mapfile -t valid_users < <(tr -d '\r' < "$VALID_USERS")
-    log "有效用户列表:${valid_users[*]}"
-    # fi
-    for user in "${valid_users[@]}"; do
-        FIND_BASE="$SRC_ROOT/$user" # 例如/www/wwwroot/xcx/
-        log "扫描指定人员目录级别[$FIND_BASE]..."
+	local missing=0 cmd
+	local -a cmds=(tar zstd parallel)
+	if [[ "$MODE" == "db" || "$MODE" == "full" ]]; then
+		cmds+=(mysql mysqldump)
+	fi
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		cmds+=(ssh rsync)
+	fi
 
-        log "将在 $FIND_BASE 下查找深度为 $MINDEPTH-$MAXDEPTH 的 wordpress 目录"
-        # /www/wwwroot/xcx/domain.com/wordpress
-        # site_dirs=$(find "$FIND_BASE" -mindepth "$MINDEPTH" -maxdepth "$MAXDEPTH" -type d -name wordpress)
+	for cmd in "${cmds[@]}"; do
+		if ! isCommandInstalled "$cmd"; then
+			log "错误: 缺少依赖命令 $cmd"
+			missing=1
+		fi
+	done
+	[[ $missing -eq 0 ]] || return 1
 
-        # 使用 mapfile 安全读取
-        # 方案1:
-        # -d '' 指定以 NULL 字符作为行分隔符
-        # < <(...) 使用进程替换将 find 的输出喂给 mapfile
-        # find "$FIND_BASE" -mindepth "$MINDEPTH" -maxdepth "$MAXDEPTH" -type d -name wordpress >> "$site_dirs_listfile"
-        find "$FIND_BASE" -mindepth "$MINDEPTH" -maxdepth "$MAXDEPTH" \( -type d -o -type l \) -name wordpress >> "$site_dirs_listfile"
-        log "debug:$(wc -l $site_dirs_listfile) lines on [$site_dirs_listfile]"
-        # nl $site_dirs_listfile
-        mapfile -t site_dirs_user < "$site_dirs_listfile"
-        # 将site_dirs_user中的路径添加到site_dirs数组中
-        site_dirs+=("${site_dirs_user[@]}")
+	if [[ -n "$LOG_FILE" ]]; then
+		if command -v flock &>/dev/null; then
+			:
+		else
+			log "警告: 未安装 flock，进度日志并发写入将不做加锁保护"
+		fi
+	fi
+	if [[ "$MODE" == "db" || "$MODE" == "full" ]]; then
+		if ! check_mysql_connection; then
+			return 1
+		fi
+	fi
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		log "正在测试SSH连接到远程服务器 $REMOTE_HOST..."
+		if ! ssh_test "$REMOTE_HOST" "$REMOTE_USER" "$REMOTE_PORT"; then
+			log "错误: 无法连接到远程服务器 $REMOTE_HOST，请检查SSH连接参数和服务器状态"
+			return 1
+		fi
+	fi
+	return 0
+}
 
-        # 方案2: 直接使用mapfile 的-O "${#site_dirs[@]}" 使得追加到数组末尾，而不是覆盖数组
-        # mapfile -d $'\0' -t -O "${#site_dirs[@]}" site_dirs < <(find "$FIND_BASE" -mindepth "$MINDEPTH" -maxdepth "$MAXDEPTH" -type d -name wordpress)
-    done
-    # debug:检查site_dirs数组的内容
-    # declare -p site_dirs
+init_log_file() {
+	[[ $DRY_RUN -eq 0 ]] || return 0
+	[[ -n "$LOG_FILE" ]] || return 0
 
-elif [[ -n "$WHITELIST_SITE" ]]; then
-    log "将对指定的网站做备份: $WHITELIST_SITE" #域名列表
-    mapfile -t sites < "$WHITELIST_SITE"
+	local log_dir
+	log_dir=$(dirname -- "$LOG_FILE")
+	if ! mkdir -p -- "$log_dir"; then
+		log "错误: 无法创建日志目录 $log_dir"
+		exit 1
+	fi
+	if [[ ! -s "$LOG_FILE" ]]; then
+		if ! printf 'time,user,domain,mode,status,package\n' >>"$LOG_FILE"; then
+			log "错误: 无法写入日志文件 $LOG_FILE"
+			exit 1
+		fi
+	fi
+}
 
-    # 遍历处理所有网站域名,计算网站的路径.
-    for site in "${sites[@]}"; do
-        # 跳过第一个非空白字符是#或;的行(视为注释)
-        if [[ $site =~ ^[[:space:]]*(#|;).* ]]; then
-            log "Jump line [$site]"
-            continue
-        fi
-        # 移除行边缘空格
-        # site=$(echo "$site" | xargs)
-        site=$(trim "$site")
-        log "site:$site"
+run_jobs() {
+	if [[ ! -s "$JOBS_FILE" ]]; then
+		log "没有需要备份的站点。"
+		return 0
+	fi
+	if [[ $DRY_RUN -eq 1 ]]; then
+		log "[预览] 共 $SITE_TO_BACKUP 个站点待备份，未实际执行"
+		return 0
+	fi
 
-        # 利用通配符计算路径,添加到site_dirs.
-        shopt -s nullglob
-        dir=$(echo "$SRC_ROOT"/*/"$site"/wordpress)
-        # 检查路径是否存在,如果存在则添加到site_dirs数组中,并写入到文件中;如果不存在则记录日志警告.(这个可以通过shopt -s nullglob简化.)
-        if [[ -e "$dir" ]]; then
-            # [[ -d "$dir" ]] && site_dirs+=("$dir")
-            # find $base_dir -maxdepth 2 -type d -name $site
-            site_dirs+=("$dir")
-            # 写入到文件中使用printf并以\0 分隔路径字符串比echo要安全(但是用户直接打开文件没有一行一个路径) printf "%s\0"
-            # 使用mapfile 的 -d '' 选项可以轻松读取 \0 分隔的元素,while read -r -d ''也支持
-            # 而在已知路径不会包含\n的情况下,可以用\n
-            printf "%s\n" "$dir" >> $site_dirs_listfile
-        else
-            log "[警告] 站点 $site [$dir] 不存在"
-        fi
-    done
-else
-    log "不使用任何白名单"
-fi
-# 保存到临时文件做调试用途.
-log "已匹配到的站点列表:"
-nl "$site_dirs_listfile"
+	export -f backup_one_site backup_site_dir backup_site_db
+	export -f extract_username normalize_path log build_mysql_args mysql_cmd mysqldump_cmd
+	export -f get_tag_file tags_enabled is_pkg_completed create_tag
+	export -f write_progress_log shell_single_quote rsync_pack
 
-# 统计最终将要处理的站点数(计算要跳过的站点)
-declare -a site_need_backup_dirs
-# 有两种方案遍历需要判断或处理的网站.
-## 直接遍历site_dirs数组
-## 使用while read 和输入重定向 < 读取路径文件$site_dirs_list_file文件中的行.
+	if ! parallel --line-buffer -j "$PARALLEL_JOBS" -a "$JOBS_FILE" backup_one_site; then
+		log "错误: 部分站点备份失败，请检查上方日志。"
+		return 1
+	fi
+	log "所有待备份站点任务执行完成。"
+	return 0
+}
 
-# 以方案2为例:
-while IFS= read -r WP_DIR || [[ -n "$WP_DIR" ]]; do
-    # while中的[[ -n "$WP_DIR" ]]是为了防止windows系统创建的文件CRLF导致最后一行丢失.
-    # 循环体内的[[ -n "$WP_DIR" ]]是为了跳过空行
-    [[ -n "$WP_DIR" ]] || continue
+main() {
+	parse_args "$@"
 
-    # 计算用户名,如果命令行参数中没有指定user目录范围,则从扫描到的路径中提取用户名.
-    if [[ -n "$USER" ]]; then
-        USERNAME="$USER"
-    else
-        USERNAME=$(extract_username "$WP_DIR")
-    fi
+	if [[ "$STRICT_MODE" == "true" ]]; then
+		set -euo pipefail
+		trap 'echo "Error: 命令在行 $LINENO 执行失败 (退出码:$?)." >&2' ERR
+	fi
 
-    # 如果使用了用户白名单且用户不在白名单中，则跳过该用户目录的处理
-    if [[ -z "$USER" && -n "$VALID_USERS" ]] && ! is_user_in_whitelist "$USERNAME"; then
-        log "[跳过] 用户 $USERNAME 不在白名单中，跳过处理"
-        continue
-    fi
+	validate_config
 
-    site_need_backup_dirs+=("$WP_DIR")
+	# 导出子进程需要的变量(数组无法通过export传递给并行子进程,子进程内重新构建MYSQL_ARGS)
+	export FILTER_USER DEST_ROOT FORCE DRY_RUN VALID_USERS MINDEPTH MAXDEPTH
+	export MODE IMMEDIATELY ENABLE_TAG STATUS_TAG_DIR LOG_FILE SRC_ROOT ZSTD_THREADS
+	export HOSTNAME REMOTE_HOST REMOTE_USER REMOTE_PORT REMOTE_ADMINER_NAME REMOTE_PATH_BASE
+	export MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_PASS
 
-    ((SITE_COUNT++)) || true # 算数上下文的特殊性,使用||true避免误报错误
-    # log "debug: $SITE_COUNT ; $WP_DIR"
-    # 计算待备份网站中是否存曾经备份过,即检查备份包路径是否已存在.(如果有,则按需跳过此站点备份)
-    _get_pack_names() {
-        DOMAIN=$(basename "$(dirname "$WP_DIR")")
+	log "脚本版本: $VERSION_UTILS"
+	log "备份模式: $MODE"
+	log "即时传输: $IMMEDIATELY"
+	log "状态标记模式: $(if tags_enabled; then printf 'true'; else printf 'false'; fi)"
+	log "状态标记目录: $STATUS_TAG_DIR"
+	log "将使用并行任务数: $PARALLEL_JOBS"
+	log "zstd线程数: $ZSTD_THREADS"
 
-        DEST_DIR="${DEST_ROOT}/${USERNAME}/deployed"
-        ZST_NAME="${DOMAIN}.zst"
+	WORK_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/get_site_pkgs.XXXXXX") || die "无法创建临时目录"
+	trap cleanup EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	SITE_LIST_RAW="${WORK_TMP_DIR}/sites.raw"
+	JOBS_FILE="${WORK_TMP_DIR}/jobs.txt"
 
-        DEST_DIR_PATH="${DEST_DIR}/${ZST_NAME}"
-        DEST_DB_PATH="${DEST_DIR}/${DOMAIN}.sql.zst"
-    }
-    _get_pack_names
-    judger_cnt() {
-        pkg_path="$1"
-        pkg_name="$(basename "$pkg_path")"
-        if [[ -f "$pkg_path" ]] || [[ $ENABLE_TAG == true && -f $STATUS_TAG_DIR/"$pkg_name" ]]; then
-            if [[ $FORCE -eq 0 ]]; then
-                log "[跳过[$MODE]] 发现已存在压缩包 $pkg_path,[user: $USERNAME],跳过对应的备份步骤。"
-                return 2 # 返回2表示跳过
-            else
-                log " 将强制覆盖已存在的压缩包 $pkg_path"
-            fi
-        else
-            log "[任务[$MODE]] 将为站点 $DOMAIN 创建备份归档任务,请耐心等待"
+	check_listfile "$VALID_USERS"
+	check_listfile "$WHITELIST_SITE"
+	prepare_whitelists
 
-        fi
-        return 0 #表示需要执行备份
-    }
-    # 报告有哪些站点已经备份以及需要执行备份
-    if [[ $MODE == dir ]]; then
-        judger_cnt "$DEST_DIR_PATH"
-        if [[ $? -eq 2 ]]; then ((SITE_EXISTING++)); else ((SITE_TO_BACKUP++)); fi
-    elif [[ $MODE == db ]]; then
-        judger_cnt "$DEST_DB_PATH"
-        if [[ $? -eq 2 ]]; then ((SITE_EXISTING++)); else ((SITE_TO_BACKUP++)); fi
-    elif [[ $MODE == full ]]; then
+	if [[ -n "$SITE_ROOT" ]]; then
+		log "指定备份站点:SITE_ROOT=$SITE_ROOT"
+	fi
+	log "正在扫描匹配的 wordpress 目录..."
+	scan_sites
 
-        judger_cnt "$DEST_DIR_PATH"
-        rc1=$?
-        judger_cnt "$DEST_DB_PATH"
-        rc2=$?
+	log "已匹配到的站点列表:"
+	if [[ -s "$SITE_LIST_FILE" ]]; then
+		nl -ba "$SITE_LIST_FILE"
+	else
+		log "(无)"
+	fi
 
-        # dir,db全部跳过时才算整站跳过
-        if [[ $rc1 -eq 2 && $rc2 -eq 2 ]]; then ((SITE_EXISTING++)); else ((SITE_TO_BACKUP++)); fi
-    fi
+	plan_backups
 
-    # 仅根据dir包是否存在来判断
-    # if [[ -f "$DEST_DIR_PATH" && $FORCE -eq 0 ]]; then
-    #     log "[状态[$MODE]] 站点 $DOMAIN 已存在备份"
-    #     ((SITE_EXISTING++))
-    # else
-    #     log "[状态[$MODE]] 站点 $DOMAIN 需要执行备份"
-    #     ((SITE_TO_BACKUP++))
-    # fi
-done < "$site_dirs_listfile"
+	if [[ $SITE_COUNT -eq 0 ]]; then
+		if [[ -n "$FILTER_USER" ]]; then
+			log "未找到用户 $FILTER_USER 的 wordpress 站点"
+		elif [[ -n "$VALID_USERS" ]]; then
+			log "根据用户目录白名单文件 $VALID_USERS 未找到需要处理的 wordpress 站点"
+		elif [[ -n "$WHITELIST_SITE" ]]; then
+			log "根据站点白名单文件 $WHITELIST_SITE 未找到需要处理的 wordpress 站点"
+		else
+			log "未找到任何满足指定条件的 wordpress 站点"
+		fi
+	else
+		log "查找完成，共匹配到 $SITE_COUNT 个站点"
+		log "其中 $SITE_EXISTING 个站点已存在备份(或--force条件下被保留)，$SITE_TO_BACKUP 个站点需要备份(或--force条件覆盖)"
+		if [[ $FORCE -eq 1 ]]; then
+			log "使用 --force 选项将强制覆盖所有已存在的备份"
+		fi
+	fi
 
-# 扫描结果报告(包括找不到要处理站点的报告)
-if [[ $SITE_COUNT -eq 0 ]]; then
-    if [[ -n "$USER" ]]; then
-        log "未找到用户 $USER 的 wordpress 站点"
-    elif [[ -n "$VALID_USERS" ]]; then
-        log "根据用户目录白名单文件 $VALID_USERS 未找到需要处理的 wordpress 站点"
-    elif [[ -n "$WHITELIST_SITE" ]]; then
-        log "根据站点白名单文件 $WHITELIST_SITE 未找到需要处理的 wordpress 站点"
-    else
-        log "未找到任何满足指定条件的 wordpress 站点"
-    fi
-else
+	init_log_file
 
-    # 显示将要并行执行的任务
-    for site in "${site_need_backup_dirs[@]}"; do
-        log "将处理站点: $site" #todo:将网站根目录优化为域名显示
-    done
-    # declare -p site_need_backup_dirs
+	if ! check_dependencies; then
+		exit 1
+	fi
 
-    # 最后的总结
-    log "查找完成，共匹配到 $SITE_COUNT 个站点"
-    log "其中 $SITE_EXISTING 个站点已存在备份(或--force条件下被保留)，$SITE_TO_BACKUP 个站点需要备份(或--force条件覆盖)"
-    if [[ $FORCE -eq 1 ]]; then
-        log "使用 --force 选项将强制覆盖所有已存在的备份"
-    fi
-fi
+	if ! run_jobs; then
+		exit 1
+	fi
+	exit 0
+}
 
-# 实际并行执行(在parallel模式下,使用--linebuffer参数让输出及时显示到终端而不是必须等待return!)
-if [[ $DRY_RUN -eq 0 ]]; then
-    # 导出函数,供子进程访问(普通变量可以在前面声明的时候导出)
-    export -f backup_one_site
-    export -f extract_username
-    export -f log
-    export -f is_user_in_whitelist
-
-    if [[ -n "$VALID_USERS" && -z "$USER" ]]; then
-        # 当指定了合法用户目录但未指定扫描哪个用户时，需要先过滤目录
-        while IFS= read -r WP_DIR || [[ -n "$WP_DIR" ]]; do
-            [[ -n "$WP_DIR" ]] || continue
-            username=$(extract_username "$WP_DIR")
-            if is_user_in_whitelist "$username"; then
-                # 使用echo or printf 将路径传递出去
-                echo "$WP_DIR"
-            fi
-        done < "$site_dirs_listfile" |
-            parallel --line-buffer -j "$PARALLEL_JOBS" backup_one_site
-    else
-        # 原有逻辑
-        # cat $site_dirs_listfile | parallel --line-buffer -j "$PARALLEL_JOBS" backup_one_site
-        # 使用 --null 可以指定\0作为路径列表文件的分割符
-        parallel --line-buffer -j "$PARALLEL_JOBS" -a "$site_dirs_listfile" backup_one_site
-
-    fi
-fi
-
-# 清理临时文件
-[[ -f WHITELIST_SITE_TMP ]] && rm -rfv "$WHITELIST_SITE_TMP"
-[[ -f VALID_USERS_TEMP ]] && rm -rfv "$VALID_USERS_TEMP"
+main "$@"

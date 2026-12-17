@@ -1,55 +1,119 @@
-# 站点备份脚本说明
+## 站点备份脚本说明
 
-## 功能需求
+本目录用于站点迁移的备份导出、推送与拉取，主要脚本为 [get_site_pkgs.sh](get_site_pkgs.sh)。
 
-1. 扫描 /www/wwwroot/<username>/<domain>/wordpress 目录，自动识别所有用户和站点。
-2. 备份站点文件：将 wordpress 目录打包为 tar（无后缀），用 zstd 压缩，压缩包存放到 /srv/uploads/uploader/files/<username>/deployed/。
-3. 支持 --dry-run 预览模式。
-4. 支持只备份指定用户（-u/--user），不指定则备份全部用户。
-5. 支持自定义源目录和目标目录（-s/--src, -d/--dest）。
-6. 支持帮助信息（-h/--help）。
-7. 备份前检查目标 zst 文件是否已存在，已存在则跳过。
-8. 自动备份数据库，依次尝试 username_domain、domain、www.domain 三种数据库名，成功导出则跳过后续，并用 zstd 压缩 sql 文件（原始 .sql 文件压缩后自动删除）。
-9. 所有辅助说明和打印语句均为中文，便于理解和运维。
+### get_site_pkgs.sh
 
-## 实现细节
+#### 功能
 
-- 脚本参数解析灵活，所有参数均可选，未指定时使用默认值。
-- 备份文件和数据库均存放到 /srv/uploads/uploader/files/<username>/deployed/ 目录。
-- 数据库检测用 mysqlshow，导出用 mysqldump。
-- 备份过程不会修改任何原始网站目录内容。
-- dry-run 模式下仅输出将要执行的操作，不实际执行。
-- 已存在的 zst 压缩包会被自动跳过，避免重复备份。
-- 数据库备份只要有一个候选名成功导出即跳过后续。
+- 扫描 `$SRC_ROOT/<username>/<domain>/wordpress` 目录；未指定过滤条件时扫描源目录下的全部用户。
+- 支持按用户、用户白名单、站点白名单或单个站点筛选待备份站点。
+- 备份站点文件时以 tar 打包 `wordpress` 目录并排除常见缓存、日志和临时备份目录，再用 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.zst`。
+- 备份数据库时依次尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 三种数据库名，成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
+- 支持 `dir`、`db`、`full` 三种模式；`dir` 模式不检查也不依赖 MySQL。
+- 支持 `--dry-run` 预览模式，不创建目标目录和标记目录，不连接 MySQL 或 SSH，不执行实际备份。
+- 支持 `--immediately` 即时传输模式：打包完成后通过 rsync 传输到远程服务器并删除本机包，传输前自动创建远程目录。
+- 支持状态标记与 CSV 进度日志；标记文件仅在即时传输模式下生效，按用户名隔离存放。
+- 失败时不创建成功标记，临时文件与目录在正常或异常退出时自动清理。
 
-## 用法示例
+#### 依赖
+
+- 必选：`bash`、`tar`、`zstd`；实际执行并行备份时还需要 GNU `parallel`。
+- 数据库模式(`db`/`full`)：`mysql`、`mysqldump`。
+- 即时传输模式：`ssh`、`rsync`，并要求已配置 SSH 免密登录。
+- 进度日志：`flock` 用于并发写入加锁，缺失时退化为无锁追加并给出警告。
+
+#### 常用示例
 
 ```bash
-# 备份所有用户所有站点
-bash backup_old_sites.sh
+# 预览扫描全部用户的结果
+bash /path/to/get_site_pkgs.sh -s /www/wwwroot -d /srv/uploads/uploader/files --dry-run
 
-# 仅备份指定用户
-bash backup_old_sites.sh -u cjq
+# 备份指定用户的站点(同时备份文件和数据库)
+bash /path/to/get_site_pkgs.sh -u xcx -j 4
 
-# dry-run 预览
-bash backup_old_sites.sh --dry-run
+# 仅备份用户白名单内站点的数据库
+bash /path/to/get_site_pkgs.sh -U valid_users.ini -m db -j 4 -M 2
 
-# 指定源和目标目录
-bash backup_old_sites.sh -s /custom/src -d /custom/dest
+# 备份指定单个站点
+bash /path/to/get_site_pkgs.sh --site example.com
 
-# 查看帮助（中文输出）
-bash backup_old_sites.sh -h
+# 指定 MySQL 连接参数并记录进度日志
+bash /path/to/get_site_pkgs.sh -u xcx -m full \
+    --mysql-host 127.0.0.1 --mysql-port 3306 --mysql-user backup --mysql-pass '<mysql-pass>' \
+    --log /path/to/backup_progress.csv
+
+# 即时传输到备份服务器(指定 SSH 端口和远程基础目录)
+bash /path/to/get_site_pkgs.sh -u xcx -I \
+    --remote-host 192.0.2.10 --remote-port 2222 \
+    --remote-path /www/wwwroot/uploader/server1
 ```
 
-## 依赖
-- tar
-- zstd
-- mysqlshow
-- mysqldump
+#### 参数与默认值
 
-## 注意事项
-- 需有数据库访问权限。
-- 备份目录需有写权限。
-- 脚本不会覆盖已存在的 zst 压缩包和数据库 sql.zst 文件。
-- 所有输出均为中文，便于理解和运维。
-- 数据库备份文件会自动用 zstd 压缩，原始 .sql 文件压缩后自动删除。
+完整参数说明可通过 `bash /path/to/get_site_pkgs.sh --help` 查看。
+
+- `-s, --src <dir>`：源目录，默认 `/www/wwwroot`。
+- `-d, --dest <dir>`：备份存储基础目录，默认 `/srv/uploads/uploader/files`。
+- `-m, --mode <dir|db|full>`：备份模式，默认 `full`。
+- `-u, --user <username>`：只备份指定用户的站点。
+- `-U, --valid-users <file>`：用户目录名白名单文件，每行一个，支持 `#` 或 `;` 注释；可与 `-u` 同时使用且 `-u` 优先。
+- `-W, --whitelist-site <file>`：站点域名白名单文件，每行一个域名，支持 `#` 或 `;` 注释；不能与 `-u`/`-U` 同时使用。
+- `--site, --domain <domain>`：备份单个站点；不能与 `-u`/`-U`/`-W` 同时使用。
+- `-L, --mindepth`、`-M, --maxdepth`：find 扫描深度(相对于单个用户目录)，默认 `2` 到 `3`；扫描全部用户时自动各加一层。
+- `-j, --jobs <n>`：并行任务数，默认 `4`，必须是正整数。
+- `--zstd-threads <n>`：每个 zstd 进程使用的线程数，默认 `1`。
+- `-D, --dry-run`：仅预览将执行的扫描与任务计划。
+- `--force`：强制重新生成已存在的备份包。
+- `-I, --immediately`：启用即时传输模式；需要同时指定 `--remote-host`。
+- `--remote-user`：SSH 用户，默认 `root`。
+- `--remote-host`：SSH 主机，即时传输模式必填。
+- `--remote-port`：SSH 端口，默认 `22`，同时用于连通性检查、远程建目录和 rsync。
+- `--remote-adminer`：远程目录中的管理员目录名，可选；未指定时默认路径为 `/www/wwwroot/<hostname>`。
+- `--remote-path`：远程存储基础目录，设置后优先于自动拼接的默认路径。
+- `--tag-dir`：标记文件目录，默认 `$DEST_ROOT/../bak_status_tags`。
+- `-T, --enable-tag <true|false>`：是否启用即时传输状态标记，默认 `true`；普通非即时模式不会创建或使用标记。
+- `--log <file>`：CSV 进度日志文件路径，默认不记录；文件不存在或为空时自动写入表头 `time,user,domain,mode,status,package`。
+- `--mysql-host`：MySQL 主机，默认 `localhost`。
+- `--mysql-port`：MySQL 端口，默认 `3306`。
+- `--mysql-user`：MySQL 用户，默认 `root`。
+- `--mysql-pass`：MySQL 密码，默认无；通过 `MYSQL_PWD` 环境变量传递给客户端，不写入命令行参数或日志。
+- `-E, --strict-mode`：调试用严格模式(`set -euo pipefail`)。
+
+#### 行为约定
+
+- **退出码**：`0` 表示全部完成或预览成功；`1` 表示依赖缺失、连接失败或备份失败；`2` 表示参数或配置错误。
+- **部分恢复**：`full` 模式下目录包和数据库包分别判断是否已完成；只补齐缺失的那一个，不重复覆盖已完成的包，除非使用 `--force`。
+- **普通模式**：以目标备份包是否存在判断是否已完成；目标包已存在且未指定 `--force` 时跳过。
+- **即时传输模式**：启用标记时以标记文件判断是否已完成，标记路径为 `$STATUS_TAG_DIR/<username>/<pkg_name>`；传输失败不会创建标记且保留本机包，下次运行会重新处理。禁用标记时，本机包已被删除视为传输完成，残留本机包会重试。
+- **失败处理**：`tar`、`zstd`、`mv`、`mysqldump`、`rsync` 或标记创建失败都会记录失败并跳过成功标记；未找到可用数据库会按失败处理。
+- **权限**：站点备份包权限设置为 `644`，SQL 备份包权限设置为 `600`。
+- **临时文件**：站点 tar 与任务列表使用独立临时文件/目录，退出时清理，不写入固定路径 `/www/site_dirs_list.txt`。
+
+### backup_site_pkgs.sh
+
+将本机源目录中的压缩包同步到备份服务器，保留子目录结构。
+
+```bash
+bash /path/to/backup_site_pkgs.sh -b root@192.0.2.10 -s /srv/uploads/uploader/files -d /www/wwwroot/xcx/default -p 22
+```
+
+- `-b, --backup-server <user@host>` 必填。
+- 使用 SSH BatchMode 和超时设置，rsync 使用默认大小与修改时间检查，不再使用 `--size-only`。
+- 无效参数或缺少参数返回非零退出码。
+
+### rsync_pull_pkgs.sh
+
+在新服务器上拉取指定站点包，列表文件每行一个域名或 URL，支持空行、`#` 或 `;` 注释和重复项去重。
+
+```bash
+bash /path/to/rsync_pull_pkgs.sh \
+    -f /path/to/pkg_list.txt -r 192.0.2.10 -u zlj -s s3 -a xcx -p 22 \
+    --local-base /srv/uploads/uploader/recovery
+```
+
+- 必填参数为 `-f`、`-r`、`-u`、`-s`、`-a`，缺失时返回非零退出码。
+- 支持 `-f <(echo example.com)` 进程替换写法。
+- 域名规范化只去除协议、路径、查询参数、端口、`www.` 前缀和末尾点，保留非 `www` 子域名及多级后缀(如 `example.com.cn`)。
+- 每个站点尝试拉取 `<domain>.zst` 与 `<domain>.sql.zst`，任一拉取失败会记录错误并在结束时返回非零退出码。
+- 本地基础目录可通过 `--local-base` 指定，默认 `/srv/uploads/uploader/recovery`。
