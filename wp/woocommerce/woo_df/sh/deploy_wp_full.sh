@@ -75,7 +75,7 @@ declare -A PID_TASK_MAP PID_TASK_MAP_FAILED PID_TASK_MAP_SUCCESSED
 
 # wp配置文件编辑标记
 APPEND_MARKER='Add any custom values between this line and the "stop editing" line'
-# 非原生包这部分可以跳过插入(已经有相应内容了,可以通过grep检查是否有'FORCE_SSL_ADMIN'字符串存在)
+# 插入 HTTPS 配置行前通过 grep 精确检查该行是否已存在,已存在则跳过插入以避免重复
 HTTPS_CONFIG_LINE="\$_SERVER['HTTPS'] = 'on'; define('FORCE_SSL_LOGIN', true); define('FORCE_SSL_ADMIN', true);"
 SH=/www/sh # linux 软连接短路径风格
 
@@ -449,17 +449,18 @@ update_wp_config() {
 
     log "正在修改 $wp_config_path ..."
 
-    # 检查配置是否已存在
-    # if grep -q "FORCE_SSL_ADMIN" "$wp_config_path"; then
-    #     log "ℹ️ HTTPS 配置已存在，跳过修改。"
-    #     return 0
-    # fi
-
     # 编辑数据库链接信息
     sed -ri "s/(define\(\s*'DB_HOST',)(.*)\)/\1'${DB_HOST}')/" "$wp_config_path"
     sed -ri "s/(define\(\s*'DB_NAME',)(.*)\)/\1'$db_name')/" "$wp_config_path"
     sed -ri "s/(define\(\s*'DB_USER',)(.*)\)/\1'${DB_USER}')/" "$wp_config_path"
     sed -ri "s/(define\(\s*'DB_PASSWORD',)(.*)\)/\1'${DB_PASSWORD}')/" "$wp_config_path"
+
+    # 已有相同的 HTTPS 配置行则跳过插入,避免重复
+    if grep -Fqx -- "$HTTPS_CONFIG_LINE" "$wp_config_path"; then
+        log "ℹ️ HTTPS 配置行已存在，跳过插入。"
+        return 0
+    fi
+
     # 使用 awk 查找包含 "stop editing" 的那一行号(第一次出现)
 
     local STOP_LINE
