@@ -7,7 +7,7 @@
 # 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并根据传输结果处理本机包,要求配置ssh免密);
 # 即时传输模式下,如果启用状态标记(默认启用),备份并传输成功后会在标记目录创建对应用户/包名的标记文件,便于中断后恢复判断.
 # 日志方案:可通过 --log 指定 CSV 进度日志文件,记录时间,用户,域名,模式,状态,包路径,失败错误码与失败原因;并发写入使用 flock 加锁(系统无 flock 时退化为直接追加).
-# 进度输出:计划阶段输出站点与包任务统计;运行期间各站点日志带 [#任务序号/任务总数 用户/域名] 前缀并输出阶段开始/完成行;每完成一个站点输出累计[进度]行;即时传输成功时输出包大小、上传耗时与平均速度;结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、总耗时、平均速率与传输统计.
+# 进度输出:计划阶段输出站点与包任务统计;运行期间各站点日志在并行上限>1且待执行站点>1时带 [#任务序号/任务总数 用户/域名] 前缀,否则仅带 [用户/域名],并输出阶段开始/完成行;每完成一个站点输出累计[进度]行;即时传输成功时输出包大小、上传耗时与平均速度;结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、总耗时、平均速率与传输统计.
 # 终端显示:重点行适量使用图标(📦站点开始、✅完成、❌错误、⚠️警告、📋汇总标题)和 ANSI 颜色(仅在标准输出为终端且未设置 NO_COLOR、TERM=dumb 时启用);重定向/管道及 CSV 日志不输出颜色转义.
 # 传输并行说明:即时传输模式下各站点工作进程独立执行 rsync 上传,多流共享同一 SSH 连接和链路带宽;汇总中的单流加权平均速度与按并行执行耗时折算的聚合吞吐口径不同,单流速度不直接相加为带宽.
 # 标记文件方案:标记文件按用户隔离存放在 $STATUS_TAG_DIR/<username>/<包名>,只在即时传输模式下生效;普通备份以目标包是否存在判断是否完成.
@@ -23,7 +23,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261218.1710
+VERSION_UTILS=20261218.1715
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -82,6 +82,8 @@ RUN_END_MS=0
 SITE_TAR_WARNINGS=0
 # 运行期站点日志前缀(工作进程内设置),进度行保持原有 [进度] 格式
 CURRENT_TASK_PREFIX=""
+# 1 表示并行上限与待执行站点数均大于 1，此时站点日志显示任务序号/总数
+TASK_SEQUENCE_ENABLED=0
 # 单个站点工作进程内累计的传输统计，站点完成时并入进度状态文件
 SITE_TRANSFER_FILES=0
 SITE_TRANSFER_FAILED=0
@@ -117,7 +119,7 @@ show_help() {
 站点批量备份脚本.
 
 version: $VERSION_UTILS
-运行期间各站点日志带 [#任务序号/任务总数 用户/域名] 前缀(用于在并发输出中定位所属工作进程与站点)，并按站点输出打包、压缩、校验、数据库探测与导出、上传等阶段的开始/完成行；重点行适量使用图标(📦站点开始、✅完成、❌错误、⚠️警告、📋汇总标题)，标准输出为终端时自动使用 ANSI 颜色(设置 NO_COLOR 或 TERM=dumb 可关闭)，重定向/管道不输出颜色转义。每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，失败站点附带错误码。即时传输成功时输出包大小、上传耗时与平均速度。结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、打包变更告警、总耗时、平均速率与传输统计(成功包数、总大小、失败次数、单流加权平均速度及按并行执行耗时折算的聚合吞吐)。多流并行上传共享链路带宽，单流速度不直接相加为链路带宽。
+运行期间各站点日志在并行上限 >1 且待执行站点多于 1 个时带 [#任务序号/任务总数 用户/域名] 前缀(用于在并发输出中定位所属工作进程与站点)，否则仅带 [用户/域名]；并按站点输出打包、压缩、校验、数据库探测与导出、上传等阶段的开始/完成行；重点行适量使用图标(📦站点开始、✅完成、❌错误、⚠️警告、📋汇总标题)，标准输出为终端时自动使用 ANSI 颜色(设置 NO_COLOR 或 TERM=dumb 可关闭)，重定向/管道不输出颜色转义。每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，失败站点附带错误码。即时传输成功时输出包大小、上传耗时与平均速度。结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、打包变更告警、总耗时、平均速率与传输统计(成功包数、总大小、失败次数、单流加权平均速度及按并行执行耗时折算的聚合吞吐)。多流并行上传共享链路带宽，单流速度不直接相加为链路带宽。
 常见错误码: DB_NOT_FOUND(未找到可用数据库)、DB_CONNECT_FAILED(数据库连接失败)、DB_ACCESS_DENIED(数据库访问被拒绝)、DB_PROBE_FAILED(数据库探测失败)、DB_DUMP_FAILED(数据库导出失败)、DIR_TAR_FAILED(目录打包失败)等,完整列表见 README.get_site_pkgs.md。
 数据库备份优先静态解析站点 wp-config.php 的 DB_NAME(支持字面量及 basename(dirname(__FILE__))/basename(__DIR__)),无法解析时回退尝试 <username>_<domain>、<domain>、www.<domain>。
 打包期间文件发生变更且 tar 仅返回非致命告警(退出码 1)时按成功处理，并统计告警次数。
@@ -510,8 +512,8 @@ init_log_color() {
 	return 0
 }
 
-# 输出日志行；工作进程内的站点日志自动带 [#任务序号/任务总数 用户/域名] 前缀，
-# 错误/警告行补充图标，重点行在交互终端着色；全局进度行(>>> 开头)保持原文本格式。
+# 输出日志行；工作进程内的站点日志在并行执行时自动带 [#任务序号/任务总数 用户/域名] 前缀，
+# 单进程或单站点时仅带 [用户/域名]；错误/警告行补充图标，重点行在交互终端着色；全局进度行(>>> 开头)保持原文本格式。
 log() {
 	local message="$1"
 	local dt task_prefix="" style_prefix="" style_suffix=""
@@ -1749,7 +1751,7 @@ backup_one_site() {
 		return 1
 	fi
 	SITE_PROGRESS_LABEL="${username}/${domain}"
-	if [[ -n "${PARALLEL_SEQ:-}" ]]; then
+	if [[ "${TASK_SEQUENCE_ENABLED:-0}" == "1" && -n "${PARALLEL_SEQ:-}" ]]; then
 		CURRENT_TASK_PREFIX="#${PARALLEL_SEQ}/${RUN_TOTAL:-0} ${username}/${domain}"
 	else
 		CURRENT_TASK_PREFIX="${username}/${domain}"
@@ -1870,7 +1872,7 @@ run_backup_one_site() {
 	SITE_TRANSFER_BYTES=0
 	SITE_TRANSFER_MS=0
 	CURRENT_TASK_PREFIX=""
-	if [[ -n "${PARALLEL_SEQ:-}" ]]; then
+	if [[ "${TASK_SEQUENCE_ENABLED:-0}" == "1" && -n "${PARALLEL_SEQ:-}" ]]; then
 		CURRENT_TASK_PREFIX="#${PARALLEL_SEQ}/${RUN_TOTAL:-0}"
 	fi
 	log "开始任务: $wp_dir"
@@ -2354,6 +2356,13 @@ run_jobs() {
 	PROGRESS_FAILED_FILE="${WORK_TMP_DIR}/failed_sites.txt"
 	PROGRESS_LOCK_FILE="${WORK_TMP_DIR}/run_progress.lock"
 	RUN_TOTAL="$SITE_TO_BACKUP"
+	local prefix_desc="[用户/域名]"
+	if ((PARALLEL_JOBS > 1 && RUN_TOTAL > 1)); then
+		TASK_SEQUENCE_ENABLED=1
+		prefix_desc="[#任务序号/任务总数 用户/域名]"
+	else
+		TASK_SEQUENCE_ENABLED=0
+	fi
 	if ! printf 'success=0\nfailed=0\nskipped=0\nwarnings=0\nwarning_sites=0\ndone=0\ntransfer_files=0\ntransfer_failed=0\ntransfer_bytes=0\ntransfer_ms=0\n' >"$PROGRESS_STATE_FILE"; then
 		log "错误: 无法初始化进度统计文件: $PROGRESS_STATE_FILE"
 		return 1
@@ -2362,7 +2371,7 @@ run_jobs() {
 		log "错误: 无法初始化失败站点列表文件: $PROGRESS_FAILED_FILE"
 		return 1
 	}
-	export PROGRESS_STATE_FILE PROGRESS_FAILED_FILE PROGRESS_LOCK_FILE RUN_TOTAL SCRIPT_START_EPOCH
+	export PROGRESS_STATE_FILE PROGRESS_FAILED_FILE PROGRESS_LOCK_FILE RUN_TOTAL SCRIPT_START_EPOCH TASK_SEQUENCE_ENABLED
 
 	export -f backup_one_site backup_site_dir backup_site_db wp_config_db_name_into
 	export -f extract_username_into site_domain_from_path_into normalize_path log log_stage build_mysql_args mysql_cmd mysqldump_cmd
@@ -2373,7 +2382,7 @@ run_jobs() {
 	export -f sanitize_detail_into failure_code_label csv_escape_into read_first_line_into
 	export -f fail_pkg set_site_failure append_site_failure
 
-	log "开始并行执行: 共 $RUN_TOTAL 个站点任务，并行上限 $PARALLEL_JOBS，站点日志前缀为[#任务序号/任务总数 用户/域名]"
+	log "开始并行执行: 共 $RUN_TOTAL 个站点任务，并行上限 $PARALLEL_JOBS，站点日志前缀为${prefix_desc}"
 	if [[ "$IMMEDIATELY" == "true" ]]; then
 		log "即时传输由各站点工作进程在导出校验后独立执行 rsync 上传，多流共享链路带宽"
 	fi
