@@ -1,5 +1,5 @@
 #!/bin/bash
-# shellcheck disable=SC2329 # 这些函数会被 export -f 后由 GNU parallel 或 trap 间接调用
+# shellcheck disable=SC2317,SC2329 # 这些函数会被 export -f 后由 GNU parallel 或 trap 间接调用
 # 脚本功能和设计
 # 脚本支持多个选项,满足备份指定网站(可通过网站白名单文件来指定备份哪些网站),也可以指定工作目录及其下面的需要参与备份的目录名(可能是网站所属人员的名字代号或拼写)来备份某个人员的站点;
 # 未指定任何过滤条件(或使用 -U auto)时,自动计算源目录下全部有效用户目录(至少包含一个含 wp-content 的 wordpress 站点目录的一级目录)并扫描其站点.
@@ -7,7 +7,8 @@
 # 如果本机磁盘空间紧张,可以使用 -I 考虑即时传输备份方案(打包后立刻传输到备份服务器并根据传输结果处理本机包,要求配置ssh免密);
 # 即时传输模式下,如果启用状态标记(默认启用),备份并传输成功后会在标记目录创建对应用户/包名的标记文件,便于中断后恢复判断.
 # 日志方案:可通过 --log 指定 CSV 进度日志文件,记录时间,用户,域名,模式,状态,包路径,失败错误码与失败原因;并发写入使用 flock 加锁(系统无 flock 时退化为直接追加).
-# 进度输出:计划阶段输出站点与包任务统计;运行期间每完成一个站点输出累计[进度]行;结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、总耗时与平均速率.
+# 进度输出:计划阶段输出站点与包任务统计;运行期间各站点日志带 [#任务序号 用户/域名] 前缀并输出打包、压缩、校验、数据库导出、上传等阶段开始/完成行;每完成一个站点输出累计[进度]行;即时传输成功时输出包大小、上传耗时与平均速度;结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、总耗时、平均速率与传输统计.
+# 传输并行说明:即时传输模式下各站点工作进程独立执行 rsync 上传,多流共享同一 SSH 连接和链路带宽;汇总中的单流加权平均速度与按并行执行耗时折算的聚合吞吐口径不同,单流速度不直接相加为带宽.
 # 标记文件方案:标记文件按用户隔离存放在 $STATUS_TAG_DIR/<username>/<包名>,只在即时传输模式下生效;普通备份以目标包是否存在判断是否完成.
 #
 # ===========
@@ -21,7 +22,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261218.0847
+VERSION_UTILS=20261218.1608
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -75,7 +76,16 @@ PROGRESS_FAILED_FILE=""
 PROGRESS_LOCK_FILE=""
 RUN_TOTAL=0
 SCRIPT_START_EPOCH=0
+RUN_START_MS=0
+RUN_END_MS=0
 SITE_TAR_WARNINGS=0
+# 运行期站点日志前缀(工作进程内设置),进度行保持原有 [进度] 格式
+CURRENT_TASK_PREFIX=""
+# 单个站点工作进程内累计的传输统计，站点完成时并入进度状态文件
+SITE_TRANSFER_FILES=0
+SITE_TRANSFER_FAILED=0
+SITE_TRANSFER_BYTES=0
+SITE_TRANSFER_MS=0
 # 当前包/站点的失败错误码与原因(由各工作进程维护)
 LAST_ERROR_CODE=""
 LAST_ERROR_DETAIL=""
@@ -104,7 +114,7 @@ show_help() {
 站点批量备份脚本.
 
 version: $VERSION_UTILS
-运行期间每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，失败站点附带错误码；结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、打包变更告警、总耗时和平均速率。
+运行期间各站点日志带 [#任务序号 用户/域名] 前缀，并按站点输出打包、压缩、校验、数据库探测与导出、上传等阶段的开始/完成行；每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，失败站点附带错误码。即时传输成功时输出包大小、上传耗时与平均速度。结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、打包变更告警、总耗时、平均速率与传输统计(成功包数、总大小、失败次数、单流加权平均速度及按并行执行耗时折算的聚合吞吐)。多流并行上传共享链路带宽，单流速度不直接相加为链路带宽。
 常见错误码: DB_NOT_FOUND(未找到可用数据库)、DB_CONNECT_FAILED(数据库连接失败)、DB_ACCESS_DENIED(数据库访问被拒绝)、DB_PROBE_FAILED(数据库探测失败)、DB_DUMP_FAILED(数据库导出失败)、DIR_TAR_FAILED(目录打包失败)等,完整列表见 README.get_site_pkgs.md。
 数据库备份优先静态解析站点 wp-config.php 的 DB_NAME(支持字面量及 basename(dirname(__FILE__))/basename(__DIR__)),无法解析时回退尝试 <username>_<domain>、<domain>、www.<domain>。
 打包期间文件发生变更且 tar 仅返回非致命告警(退出码 1)时按成功处理，并统计告警次数。
@@ -487,12 +497,123 @@ isCommandInstalled() {
 }
 
 # 定义日志函数
+# 输出日志行；工作进程内的站点日志自动带 [#任务序号 用户/域名] 前缀，
+# 全局进度行(>>> 开头)保持原有格式，避免破坏进度检索与文档中的进度行约定。
 log() {
 	local message="$1"
 	local dt
 	printf -v dt '%(%Y-%m-%d--%H:%M:%S)T' -1
+	if [[ -n "${CURRENT_TASK_PREFIX:-}" && "$message" != ">>> "* ]]; then
+		message="[${CURRENT_TASK_PREFIX}] ${message}"
+	fi
 	message="[$dt] $message"
 	echo "$message"
+}
+
+# 输出带阶段名的站点日志，参数: 阶段名 详情
+log_stage() {
+	local stage="$1"
+	local detail="$2"
+	log "阶段[${stage}] ${detail}"
+	return 0
+}
+
+# 获取当前时间戳(毫秒)写入指定变量，优先使用 Bash 5 内建 EPOCHREALTIME，
+# 避免为每个包创建 date 子进程；回退使用 date，再回退到秒级精度。
+now_ms_into() {
+	local out_var="$1"
+	local ts="${EPOCHREALTIME:-}"
+	local sec frac parsed epoch
+	if [[ "$ts" == *.* || "$ts" == *,* ]]; then
+		ts="${ts/,/.}"
+		sec="${ts%%.*}"
+		frac="${ts#*.}"
+		if [[ "$sec" =~ ^[0-9]+$ && "$frac" =~ ^[0-9]+$ ]]; then
+			frac="${frac}000"
+			printf -v "$out_var" '%s' "$((10#$sec * 1000 + 10#${frac:0:3}))"
+			return 0
+		fi
+	fi
+	if parsed=$(date +%s%3N 2>/dev/null) && [[ "$parsed" =~ ^[0-9]+$ ]]; then
+		printf -v "$out_var" '%s' "$parsed"
+		return 0
+	fi
+	printf -v epoch '%(%s)T' -1
+	printf -v "$out_var" '%s' "$((epoch * 1000))"
+	return 0
+}
+
+# 将字节数格式化为易读大小(1024进制，保留两位小数)，结果写入指定变量
+format_bytes_into() {
+	local out_var="$1"
+	local bytes="${2:-0}"
+	local unit="" divisor=1 whole=0 fraction=0
+	[[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+	if ((bytes >= 1099511627776)); then
+		unit="TB"
+		divisor=1099511627776
+	elif ((bytes >= 1073741824)); then
+		unit="GB"
+		divisor=1073741824
+	elif ((bytes >= 1048576)); then
+		unit="MB"
+		divisor=1048576
+	elif ((bytes >= 1024)); then
+		unit="KB"
+		divisor=1024
+	else
+		printf -v "$out_var" '%d B' "$bytes"
+		return 0
+	fi
+	whole=$((bytes / divisor))
+	fraction=$(((bytes % divisor) * 100 / divisor))
+	printf -v "$out_var" '%d.%02d %s' "$whole" "$fraction" "$unit"
+	return 0
+}
+
+# 将毫秒耗时格式化为可读文本(保留 0.01 秒精度)，结果写入指定变量
+format_duration_ms_into() {
+	local out_var="$1"
+	local ms="${2:-0}"
+	local seconds hundredths minutes remainder_seconds hours remainder_minutes
+	[[ "$ms" =~ ^[0-9]+$ ]] || ms=0
+	seconds=$((ms / 1000))
+	hundredths=$(((ms % 1000) / 10))
+	if ((seconds >= 3600)); then
+		hours=$((seconds / 3600))
+		remainder_minutes=$(((seconds % 3600) / 60))
+		remainder_seconds=$((seconds % 60))
+		printf -v "$out_var" '%d小时%02d分%02d.%02d秒' "$hours" "$remainder_minutes" "$remainder_seconds" "$hundredths"
+	elif ((seconds >= 60)); then
+		minutes=$((seconds / 60))
+		remainder_seconds=$((seconds % 60))
+		printf -v "$out_var" '%d分%02d.%02d秒' "$minutes" "$remainder_seconds" "$hundredths"
+	else
+		printf -v "$out_var" '%d.%02d秒' "$seconds" "$hundredths"
+	fi
+	return 0
+}
+
+# 根据字节数与耗时(毫秒)计算并格式化平均传输速度，结果写入指定变量
+format_rate_into() {
+	local out_var="$1"
+	local bytes="${2:-0}"
+	local elapsed_ms="${3:-0}"
+	local rate=0 formatted_rate=""
+	[[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+	[[ "$elapsed_ms" =~ ^[0-9]+$ ]] || elapsed_ms=0
+	if ((elapsed_ms <= 0)); then
+		printf -v "$out_var" '%s' "无法计算"
+		return 0
+	fi
+	rate=$((bytes * 1000 / elapsed_ms))
+	if ((bytes > 0 && rate == 0)); then
+		printf -v "$out_var" '%s' "<1 B/s"
+		return 0
+	fi
+	format_bytes_into formatted_rate "$rate"
+	printf -v "$out_var" '%s/s' "$formatted_rate"
+	return 0
 }
 
 format_clock_into() {
@@ -650,6 +771,10 @@ load_progress_state() {
 	PROGRESS_SKIPPED=0
 	PROGRESS_WARNINGS=0
 	PROGRESS_WARNING_SITES=0
+	PROGRESS_TRANSFER_FILES=0
+	PROGRESS_TRANSFER_FAILED=0
+	PROGRESS_TRANSFER_BYTES=0
+	PROGRESS_TRANSFER_MS=0
 	[[ -r "$PROGRESS_STATE_FILE" ]] || return 0
 
 	local key value
@@ -662,6 +787,10 @@ load_progress_state() {
 		skipped) PROGRESS_SKIPPED="$value" ;;
 		warnings) PROGRESS_WARNINGS="$value" ;;
 		warning_sites) PROGRESS_WARNING_SITES="$value" ;;
+		transfer_files) PROGRESS_TRANSFER_FILES="$value" ;;
+		transfer_failed) PROGRESS_TRANSFER_FAILED="$value" ;;
+		transfer_bytes) PROGRESS_TRANSFER_BYTES="$value" ;;
+		transfer_ms) PROGRESS_TRANSFER_MS="$value" ;;
 		esac
 	done <"$PROGRESS_STATE_FILE"
 	PROGRESS_DONE=$((PROGRESS_SUCCESS + PROGRESS_FAILED + PROGRESS_SKIPPED))
@@ -676,10 +805,18 @@ _update_progress_locked() {
 	local warning_count="${4:-0}"
 	local error_code="${5:-}"
 	local error_detail="${6:-}"
+	local transfer_files="${7:-0}"
+	local transfer_failed="${8:-0}"
+	local transfer_bytes="${9:-0}"
+	local transfer_ms="${10:-0}"
 	local outcome_text
 	local clean_code="" clean_detail=""
 
 	[[ "$warning_count" =~ ^[0-9]+$ ]] || warning_count=0
+	[[ "$transfer_files" =~ ^[0-9]+$ ]] || transfer_files=0
+	[[ "$transfer_failed" =~ ^[0-9]+$ ]] || transfer_failed=0
+	[[ "$transfer_bytes" =~ ^[0-9]+$ ]] || transfer_bytes=0
+	[[ "$transfer_ms" =~ ^[0-9]+$ ]] || transfer_ms=0
 	sanitize_detail_into clean_code "$error_code"
 	sanitize_detail_into clean_detail "$error_detail"
 	load_progress_state
@@ -706,9 +843,14 @@ _update_progress_locked() {
 	if ((warning_count > 0)); then
 		PROGRESS_WARNING_SITES=$((PROGRESS_WARNING_SITES + 1))
 	fi
+	PROGRESS_TRANSFER_FILES=$((PROGRESS_TRANSFER_FILES + transfer_files))
+	PROGRESS_TRANSFER_FAILED=$((PROGRESS_TRANSFER_FAILED + transfer_failed))
+	PROGRESS_TRANSFER_BYTES=$((PROGRESS_TRANSFER_BYTES + transfer_bytes))
+	PROGRESS_TRANSFER_MS=$((PROGRESS_TRANSFER_MS + transfer_ms))
 
-	if ! printf 'success=%d\nfailed=%d\nskipped=%d\nwarnings=%d\nwarning_sites=%d\ndone=%d\n' \
-		"$PROGRESS_SUCCESS" "$PROGRESS_FAILED" "$PROGRESS_SKIPPED" "$PROGRESS_WARNINGS" "$PROGRESS_WARNING_SITES" "$PROGRESS_DONE" >"$PROGRESS_STATE_FILE"; then
+	if ! printf 'success=%d\nfailed=%d\nskipped=%d\nwarnings=%d\nwarning_sites=%d\ndone=%d\ntransfer_files=%d\ntransfer_failed=%d\ntransfer_bytes=%d\ntransfer_ms=%d\n' \
+		"$PROGRESS_SUCCESS" "$PROGRESS_FAILED" "$PROGRESS_SKIPPED" "$PROGRESS_WARNINGS" "$PROGRESS_WARNING_SITES" "$PROGRESS_DONE" \
+		"$PROGRESS_TRANSFER_FILES" "$PROGRESS_TRANSFER_FAILED" "$PROGRESS_TRANSFER_BYTES" "$PROGRESS_TRANSFER_MS" >"$PROGRESS_STATE_FILE"; then
 		log "警告: 无法写入进度统计文件: $PROGRESS_STATE_FILE"
 		return 0
 	fi
@@ -744,6 +886,10 @@ record_site_progress() {
 	local warning_count="${4:-0}"
 	local error_code="${5:-}"
 	local error_detail="${6:-}"
+	local transfer_files="${7:-0}"
+	local transfer_failed="${8:-0}"
+	local transfer_bytes="${9:-0}"
+	local transfer_ms="${10:-0}"
 
 	if command -v flock &>/dev/null; then
 		{
@@ -751,10 +897,12 @@ record_site_progress() {
 				log "警告: 等待进度统计文件锁超时(${LOCK_WAIT_SECONDS}s): $PROGRESS_LOCK_FILE"
 				return 0
 			fi
-			_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count" "$error_code" "$error_detail"
+			_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count" "$error_code" "$error_detail" \
+				"$transfer_files" "$transfer_failed" "$transfer_bytes" "$transfer_ms"
 		} 7>>"$PROGRESS_LOCK_FILE" || log "警告: 无法打开进度统计锁文件: $PROGRESS_LOCK_FILE"
 	else
-		_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count" "$error_code" "$error_detail"
+		_update_progress_locked "$outcome" "$label" "$duration_seconds" "$warning_count" "$error_code" "$error_detail" \
+			"$transfer_files" "$transfer_failed" "$transfer_bytes" "$transfer_ms"
 	fi
 	return 0
 }
@@ -998,6 +1146,7 @@ shell_single_quote() {
 verify_zstd_archive() {
 	local path="$1"
 	VERIFY_FAILURE_REASON=""
+	log_stage "校验" "开始: $path (zstd -t)"
 	if [[ ! -s "$path" ]]; then
 		VERIFY_FAILURE_REASON="归档文件为空或不存在"
 		log "错误[VERIFY_FAILED]: 归档文件为空或不存在: $path"
@@ -1008,6 +1157,7 @@ verify_zstd_archive() {
 		log "错误[VERIFY_FAILED]: zstd 完整性校验失败: $path"
 		return 1
 	fi
+	log_stage "校验" "完成: $path"
 	return 0
 }
 
@@ -1025,17 +1175,30 @@ rsync_pack() {
 	local pkg="$1"
 	local username="$2"
 	local pkg_name authority remote_dir remote_full_path
+	local file_size=0 size_text="未知大小" start_ms end_ms elapsed_ms elapsed_text rate_text
 
 	RSYNC_FAILURE_REASON=""
 	pkg_name="${pkg##*/}"
 	authority="${REMOTE_USER}@${REMOTE_HOST}"
 	remote_dir="${REMOTE_PATH_BASE}/${username}/deployed"
 	remote_full_path="${authority}:${remote_dir}"
-	log "使用 rsync 将 $pkg 传输到远程服务器 ${remote_full_path} 并删除本地文件"
+	if file_size=$(stat -c %s -- "$pkg" 2>/dev/null) && [[ "$file_size" =~ ^[0-9]+$ ]]; then
+		format_bytes_into size_text "$file_size"
+	else
+		file_size=0
+		size_text="未知大小"
+	fi
+	log_stage "上传" "开始: $pkg_name (大小 $size_text) -> ${remote_full_path}/，完成后删除本机包"
 
+	now_ms_into start_ms
 	if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$REMOTE_PORT" "$authority" "mkdir -p -- $(shell_single_quote "$remote_dir")"; then
+		now_ms_into end_ms
+		elapsed_ms=$((end_ms - start_ms))
+		((elapsed_ms < 0)) && elapsed_ms=0
+		format_duration_ms_into elapsed_text "$elapsed_ms"
+		SITE_TRANSFER_FAILED=$((SITE_TRANSFER_FAILED + 1))
 		RSYNC_FAILURE_REASON="无法在远程服务器创建目录: $remote_dir"
-		log "错误[RSYNC_FAILED]: 无法在远程服务器创建目录 $remote_dir"
+		log "错误[RSYNC_FAILED]: 无法在远程服务器创建目录 $remote_dir (耗时 $elapsed_text)"
 		return 1
 	fi
 
@@ -1044,15 +1207,33 @@ rsync_pack() {
 		# 强制覆盖时绕过 rsync 默认的大小/时间快速检查，确保内容确实重新传输
 		rsync_opts+=(--ignore-times)
 	fi
+	now_ms_into start_ms
 	if rsync "${rsync_opts[@]}" "$pkg" "${remote_full_path}/"; then
+		now_ms_into end_ms
+		elapsed_ms=$((end_ms - start_ms))
+		((elapsed_ms < 0)) && elapsed_ms=0
+		format_duration_ms_into elapsed_text "$elapsed_ms"
+		if ((file_size > 0)); then
+			format_rate_into rate_text "$file_size" "$elapsed_ms"
+		else
+			rate_text="无法计算"
+		fi
 		if ! rm -f -- "$pkg"; then
 			log "警告: 传输成功但删除本地包失败: $pkg"
 		fi
-		log "✅ rsync 传输 $pkg ($pkg_name) 到远程服务器成功"
+		SITE_TRANSFER_FILES=$((SITE_TRANSFER_FILES + 1))
+		SITE_TRANSFER_BYTES=$((SITE_TRANSFER_BYTES + file_size))
+		SITE_TRANSFER_MS=$((SITE_TRANSFER_MS + elapsed_ms))
+		log_stage "上传" "完成: $pkg_name，大小 $size_text，耗时 $elapsed_text，平均速度 $rate_text"
 		return 0
 	else
+		now_ms_into end_ms
+		elapsed_ms=$((end_ms - start_ms))
+		((elapsed_ms < 0)) && elapsed_ms=0
+		format_duration_ms_into elapsed_text "$elapsed_ms"
+		SITE_TRANSFER_FAILED=$((SITE_TRANSFER_FAILED + 1))
 		RSYNC_FAILURE_REASON="rsync 上传失败: ${remote_full_path}/${pkg_name}"
-		log "错误[RSYNC_FAILED]: rsync 传输 $pkg 到远程服务器失败!"
+		log "错误[RSYNC_FAILED]: rsync 传输 $pkg 到远程服务器失败!(耗时 $elapsed_text)"
 		return 1
 	fi
 }
@@ -1080,7 +1261,7 @@ backup_site_dir() {
 	stage_zst="${tar_path}.zst"
 	tar_dir="${wp_dir%/*}"
 
-	log "📦 正在打包 WordPress 文件，排除缓存和日志: 打包 $wp_dir 到临时文件 $tar_path..."
+	log_stage "打包" "开始: $wp_dir (排除缓存和日志，临时文件 $tar_path)"
 	# 每10000个文件输出一个进度信息检查点
 	# 跳过不重要的内容的轻量备份(这里打包的文件夹指定为wordpress,
 	# 其他用户如果使用此套代码要注意原本的目录结构,可能需要自行调整tar打包的命令行)
@@ -1118,9 +1299,9 @@ backup_site_dir() {
 		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_TAR_FAILED" "$tar_fail_detail"
 		return 1
 	fi
-	log "[tar]: ✅打包成功"
+	log_stage "打包" "完成: $wp_dir -> $tar_path"
 
-	log "使用 zstd -T${ZSTD_THREADS} --rm 压缩临时文件 $tar_path"
+	log_stage "压缩" "开始: $tar_path (zstd -T${ZSTD_THREADS} --rm)"
 	if ! zstd -T"$ZSTD_THREADS" --rm -f "$tar_path"; then
 		log "错误[DIR_ZSTD_FAILED]: 压缩失败: $tar_path"
 		rm -f -- "$tar_path" "$stage_zst"
@@ -1133,6 +1314,7 @@ backup_site_dir() {
 		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_ZSTD_FAILED" "zstd 未生成预期压缩文件"
 		return 1
 	fi
+	log_stage "压缩" "完成: $stage_zst"
 	if ! verify_zstd_archive "$stage_zst"; then
 		rm -f -- "$stage_zst"
 		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_VERIFY_FAILED" "${VERIFY_FAILURE_REASON:-zstd 完整性校验失败}"
@@ -1305,10 +1487,12 @@ backup_site_db() {
 	dump_err_file="${stage_dir}/mysqldump.err"
 	probe_err_file="${stage_dir}/mysql_probe.err"
 
+	log_stage "数据库探测" "开始: 候选 ${candidate_text}"
 	for dbname in "${db_candidates[@]}"; do
 		if [[ -z "$dbname" ]]; then
 			continue
 		fi
+		log_stage "数据库探测" "尝试: $dbname"
 		: >"$probe_err_file" 2>/dev/null || true
 		if ! mysql_cmd "${MYSQL_ARGS[@]}" -e "USE \`${dbname//\`/\`\`}\`;" >/dev/null 2>"$probe_err_file"; then
 			probe_err_text=""
@@ -1340,8 +1524,10 @@ backup_site_db() {
 			esac
 		fi
 
+		log_stage "数据库探测" "命中: $dbname"
 		rm -f -- "$sql_dump_path" "$sql_tar" "$stage_zst" "$dump_err_file"
 		dump_rc=0
+		log_stage "数据库导出" "开始: $dbname -> $sql_dump_path"
 		mysqldump_cmd "${MYSQL_ARGS[@]}" "$dbname" >"$sql_dump_path" 2>"$dump_err_file" || dump_rc=$?
 		if [[ $dump_rc -ne 0 ]]; then
 			dump_err_text=""
@@ -1357,8 +1543,9 @@ backup_site_db() {
 			rm -f -- "$sql_dump_path"
 			continue
 		fi
+		log_stage "数据库导出" "完成: $dbname -> $sql_dump_path"
 
-		log "正在将临时SQL文件打包为tar文件: $sql_dump_path"
+		log_stage "SQL打包" "开始: $sql_dump_path -> $sql_tar"
 		local sql_base="${sql_dump_path##*/}" tar_rc=0
 		tar -cf "$sql_tar" -C "$stage_dir" "$sql_base" || tar_rc=$?
 		if [[ $tar_rc -eq 1 ]] && tar -tf "$sql_tar" "$sql_base" >/dev/null 2>&1; then
@@ -1381,8 +1568,9 @@ backup_site_db() {
 			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_RENAME_FAILED" "重命名SQL归档失败"
 			return 1
 		fi
+		log_stage "SQL打包" "完成: $sql_tar -> $sql_dump_path"
 
-		log "将临时SQL归档压缩为: $stage_zst"
+		log_stage "压缩" "开始: $sql_dump_path -> $stage_zst (zstd -T${ZSTD_THREADS})"
 		if ! zstd -T"$ZSTD_THREADS" --rm -f "$sql_dump_path"; then
 			log "错误[DB_ZSTD_FAILED]: 压缩SQL文件失败: $sql_dump_path"
 			rm -rf -- "$stage_dir"
@@ -1395,6 +1583,7 @@ backup_site_db() {
 			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_ZSTD_FAILED" "zstd 未生成预期SQL压缩文件"
 			return 1
 		fi
+		log_stage "压缩" "完成: $stage_zst"
 		if ! verify_zstd_archive "$stage_zst"; then
 			rm -rf -- "$stage_dir"
 			fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_VERIFY_FAILED" "${VERIFY_FAILURE_REASON:-zstd 完整性校验失败}"
@@ -1514,6 +1703,11 @@ backup_one_site() {
 		return 1
 	fi
 	SITE_PROGRESS_LABEL="${username}/${domain}"
+	if [[ -n "${PARALLEL_SEQ:-}" ]]; then
+		CURRENT_TASK_PREFIX="#${PARALLEL_SEQ} ${username}/${domain}"
+	else
+		CURRENT_TASK_PREFIX="${username}/${domain}"
+	fi
 	dest_dir="${DEST_ROOT}/${username}/deployed"
 	dest_path="${dest_dir}/${domain}.zst"
 	dest_db_path="${dest_dir}/${domain}.sql.zst"
@@ -1625,6 +1819,15 @@ run_backup_one_site() {
 	SITE_PROGRESS_ERROR_CODE=""
 	SITE_PROGRESS_ERROR_DETAIL=""
 	SITE_TAR_WARNINGS=0
+	SITE_TRANSFER_FILES=0
+	SITE_TRANSFER_FAILED=0
+	SITE_TRANSFER_BYTES=0
+	SITE_TRANSFER_MS=0
+	CURRENT_TASK_PREFIX=""
+	if [[ -n "${PARALLEL_SEQ:-}" ]]; then
+		CURRENT_TASK_PREFIX="#${PARALLEL_SEQ}"
+	fi
+	log "开始任务: $wp_dir"
 
 	printf -v start_epoch '%(%s)T' -1
 	if backup_one_site "$wp_dir"; then
@@ -1635,7 +1838,7 @@ run_backup_one_site() {
 	printf -v end_epoch '%(%s)T' -1
 	duration_seconds=$((end_epoch - start_epoch))
 	((duration_seconds < 0)) && duration_seconds=0
-	record_site_progress "${SITE_PROGRESS_OUTCOME:-failed}" "${SITE_PROGRESS_LABEL:-$wp_dir}" "$duration_seconds" "$SITE_TAR_WARNINGS" "${SITE_PROGRESS_ERROR_CODE:-}" "${SITE_PROGRESS_ERROR_DETAIL:-}"
+	record_site_progress "${SITE_PROGRESS_OUTCOME:-failed}" "${SITE_PROGRESS_LABEL:-$wp_dir}" "$duration_seconds" "$SITE_TAR_WARNINGS" "${SITE_PROGRESS_ERROR_CODE:-}" "${SITE_PROGRESS_ERROR_DETAIL:-}" "$SITE_TRANSFER_FILES" "$SITE_TRANSFER_FAILED" "$SITE_TRANSFER_BYTES" "$SITE_TRANSFER_MS"
 	return "$rc"
 }
 
@@ -2019,6 +2222,33 @@ log_run_summary() {
 	log "执行结果: 成功 $PROGRESS_SUCCESS 个，失败 $PROGRESS_FAILED 个，跳过 $PROGRESS_SKIPPED 个；已处理 $PROGRESS_DONE/$RUN_TOTAL 个"
 	log "打包变更告警: $PROGRESS_WARNINGS 次(涉及 $PROGRESS_WARNING_SITES 个站点，相关包按成功处理)"
 	log "耗时: $duration_text；平均速率: $rate_text；并行任务数上限: $PARALLEL_JOBS，本次实际并发不超过: $actual_parallel"
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		if ((PROGRESS_TRANSFER_FILES + PROGRESS_TRANSFER_FAILED == 0)); then
+			log "传输统计: 本次未发生上传"
+		else
+			local transfer_size_text transfer_duration_text transfer_rate_text transfer_aggregate_text
+			local run_elapsed_ms=0 run_elapsed_text="0.00秒"
+			format_bytes_into transfer_size_text "$PROGRESS_TRANSFER_BYTES"
+			if ((PROGRESS_TRANSFER_MS > 0)); then
+				format_duration_ms_into transfer_duration_text "$PROGRESS_TRANSFER_MS"
+				format_rate_into transfer_rate_text "$PROGRESS_TRANSFER_BYTES" "$PROGRESS_TRANSFER_MS"
+			else
+				transfer_duration_text="0.00秒"
+				transfer_rate_text="无法计算"
+			fi
+			run_elapsed_ms=$((RUN_END_MS - RUN_START_MS))
+			((run_elapsed_ms < 0)) && run_elapsed_ms=0
+			if ((run_elapsed_ms > 0)); then
+				format_duration_ms_into run_elapsed_text "$run_elapsed_ms"
+			fi
+			transfer_aggregate_text="无法计算"
+			if ((run_elapsed_ms > 0 && PROGRESS_TRANSFER_BYTES > 0)); then
+				format_rate_into transfer_aggregate_text "$PROGRESS_TRANSFER_BYTES" "$run_elapsed_ms"
+			fi
+			log "传输统计: 成功上传 $PROGRESS_TRANSFER_FILES 个包，共 $transfer_size_text；上传失败 $PROGRESS_TRANSFER_FAILED 次"
+			log "传输速度: 各包上传耗时合计 $transfer_duration_text，单流加权平均速度 $transfer_rate_text；按并行执行耗时(${run_elapsed_text})折算聚合吞吐 $transfer_aggregate_text"
+		fi
+	fi
 	if [[ -s "$PROGRESS_FAILED_FILE" ]]; then
 		local -a failed_sites=()
 		mapfile -t failed_sites <"$PROGRESS_FAILED_FILE"
@@ -2078,7 +2308,7 @@ run_jobs() {
 	PROGRESS_FAILED_FILE="${WORK_TMP_DIR}/failed_sites.txt"
 	PROGRESS_LOCK_FILE="${WORK_TMP_DIR}/run_progress.lock"
 	RUN_TOTAL="$SITE_TO_BACKUP"
-	if ! printf 'success=0\nfailed=0\nskipped=0\nwarnings=0\nwarning_sites=0\ndone=0\n' >"$PROGRESS_STATE_FILE"; then
+	if ! printf 'success=0\nfailed=0\nskipped=0\nwarnings=0\nwarning_sites=0\ndone=0\ntransfer_files=0\ntransfer_failed=0\ntransfer_bytes=0\ntransfer_ms=0\n' >"$PROGRESS_STATE_FILE"; then
 		log "错误: 无法初始化进度统计文件: $PROGRESS_STATE_FILE"
 		return 1
 	fi
@@ -2089,14 +2319,20 @@ run_jobs() {
 	export PROGRESS_STATE_FILE PROGRESS_FAILED_FILE PROGRESS_LOCK_FILE RUN_TOTAL SCRIPT_START_EPOCH
 
 	export -f backup_one_site backup_site_dir backup_site_db wp_config_db_name_into
-	export -f extract_username_into site_domain_from_path_into normalize_path log build_mysql_args mysql_cmd mysqldump_cmd
+	export -f extract_username_into site_domain_from_path_into normalize_path log log_stage build_mysql_args mysql_cmd mysqldump_cmd
 	export -f get_tag_file tags_enabled is_pkg_completed create_tag remove_tag
 	export -f write_progress_log shell_single_quote verify_zstd_archive atomic_replace_file rsync_pack
 	export -f run_backup_one_site record_site_progress _update_progress_locked load_progress_state
-	export -f format_clock_into format_duration_into
+	export -f format_clock_into format_duration_into now_ms_into format_bytes_into format_duration_ms_into format_rate_into
 	export -f sanitize_detail_into failure_code_label csv_escape_into read_first_line_into
 	export -f fail_pkg set_site_failure append_site_failure
 
+	log "开始并行执行: 共 $RUN_TOTAL 个站点任务，并行上限 $PARALLEL_JOBS，站点日志前缀为[#任务序号 用户/域名]"
+	if [[ "$IMMEDIATELY" == "true" ]]; then
+		log "即时传输由各站点工作进程在导出校验后独立执行 rsync 上传，多流共享链路带宽"
+	fi
+
+	now_ms_into RUN_START_MS
 	local parallel_status=0
 	if ! parallel --line-buffer -j "$PARALLEL_JOBS" -a "$JOBS_FILE" run_backup_one_site; then
 		parallel_status=1
@@ -2104,6 +2340,7 @@ run_jobs() {
 	else
 		log "所有待备份站点任务执行完成。"
 	fi
+	now_ms_into RUN_END_MS
 	log_run_summary
 	return "$parallel_status"
 }
