@@ -311,7 +311,7 @@ apt install pip
 
 ```bash
 # 执行此代码之前确保专用代码仓库已经克隆到设备上.
-pip install -r $woo_df/requirements_linux.txt
+pip install -r $woo_df/requirements_linux.txt # --break-system-packages --ignore-installed
 ```
 
 ubuntu24+版本对于python pip安装依赖包更加严格,可能无法直接通过`pip`安装(或者需要启用允许破坏系统完整性的强制性选项`--break-system-packages`),这和老版本系统以及windows系统大不相同.
@@ -463,6 +463,10 @@ host = localhost
 port=3306
 # 按需启用(宝塔用户通常设置此行):
 socket=/tmp/mysql.sock
+
+[mysqld]
+#关闭二进制日志保护
+skip-log-bin
 ```
 
 也可以通过重定向写入文件,例如
@@ -477,6 +481,10 @@ host = localhost
 # 按需启用(宝塔用户通常设置此行):
 socket=/tmp/mysql.sock
 port=3306" >> ~/.my.cnf
+
+[mysqld]
+#关闭二进制日志保护
+skip-log-bin
 # end
 ```
 
@@ -489,11 +497,19 @@ port=3306" >> ~/.my.cnf
 
 **关闭二进制日志文件备份功能**,节约空间和资源消耗,防止网站数量增多而导致数据库资源耗尽
 
-- 如果忘记关闭,使用命令删除
+> 如果忘记关闭,使用命令删除
+>
 
-  ```bash
-  rm /www/server/data/mysql-bin.* -fv
-  ```
+```bash
+rm /www/server/data/mysql-bin.* -fv
+```
+
+编辑 MySQL 配置文件（如 `my.cnf` 或 `my.ini`），在 `[mysqld]` 段落下添加或修改：
+
+```ini
+skip-log-bin
+```
+
 
 
 #### mysql性能调整(方案选择)
@@ -830,20 +846,6 @@ find $sh/ -type f \( -name "*.sh" -o -name "*.bash" \) -exec chmod +x {} \;
 
 ```
 
-### 部署wp网站
-
-```bash
-$ /deploy.sh --help
-用法: /deploy.sh [选项]
-选项:
-  --pack-root DIR   设置压缩包根目录 (默认: /srv/uploads/uploader/files)
-  --db-user USER    设置数据库用户名 (默认: root)
-  --db-pass PASS    设置数据库密码
-  --user-dir DIR    仅处理指定用户目录
-  --help            显示此帮助信息
-
-```
-
 ### 创建文件上传专用权限用户
 
 文件上传方案有不少,比如sftp,webdav,后者会更现代化一些,前者支持的软件会更广泛一些
@@ -855,7 +857,7 @@ $ /deploy.sh --help
 现在介绍sftp的方案,运行脚本创建 `uploader`用户和 `/srv/uploads/uploader/files`目录,并授予 `uploader`读写此目录的权限
 
 ```bash
-bash /www/sh/adduser_uploader.sh #将要输入密码(时uploader的密码)
+bash ~/sh/adduser_uploader.sh #将要输入密码(时uploader的密码)
 ```
 
 ### 查看代码部署脚本源码(可选)
@@ -880,15 +882,25 @@ grep -C 5 'Port 22' /etc/ssh/sshd_config
 若存在则更改端口:
 
 ```bash
+#!/bin/bash
+# zsh会报错.
 OldPort=22
 Port=2222 # 自行更改端口号
+cfg=/etc/ssh/sshd_config
+# 备份并原地修改（兼容行首空白/注释/多余空格）
+sudo sed -i.bak -E "s|^[[:space:]]*#?[[:space:]]*Port[[:space:]]+$OldPort[[:space:]]*$|Port $Port|" "$cfg"
+sudo grep -RInE '^[[:space:]]*#?[[:space:]]*(Port|ListenAddress)\b' "$cfg" /etc/ssh/sshd_config.d 2>/dev/null
+# 语法检查 + 查看 sshd 实际生效配置（最可靠）
+sudo sshd -t && sudo sshd -T | command grep -i '^port '
+
 #(使用i命令原地修改文件并保存,注意-i选项和-n,p命令不要同时使用!);(-n和p命令配合可以打印被修改的行.)
 # sed  -i -E "s/#?(Port $OldPort)/Port $Port/"  /etc/ssh/sshd_config 
-#更安全的方案生成.bak备份,同时兼容行开头的空白和注释)
-sed -i.bak -E "s/^[[:space:]]*#?Port $OldPort[[:space:]]*$/Port $Port/" /etc/ssh/sshd_config
+# 更安全的方案生成.bak备份,同时兼容行开头的空白和注释)
+# grep 做了 alias/函数包装可能会导致错误,这里使用command 开头来指明仅用原本的sed程序
+command sed -i.bak -E "s/^[[:space:]]*#?Port $OldPort[[:space:]]*$/Port $Port/" /etc/ssh/sshd_config
 
 # 检查修改:
-grep -C 5 'Port ' /etc/ssh/sshd_config 
+command grep -C 5 'Port ' /etc/ssh/sshd_config 
 ```
 
 模式设置(启用`ssh.service`)
