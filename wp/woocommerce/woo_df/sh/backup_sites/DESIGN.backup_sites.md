@@ -6,6 +6,7 @@
 
 - 将 `$SRC_ROOT/<username>/<domain>/wordpress` 导出为站点文件包和数据库包，兼容现有迁移流程的包名与内部目录结构。
 - 默认跳过已完成备份，支持按用户、用户白名单、站点白名单或单站点筛选；未指定过滤条件(或使用 `-U auto`)时，自动计算源目录下全部有效用户目录，便于全量迁移而无需手工维护白名单。
+- 支持改名导出：`--site <旧域名> --as <新域名>` 或可重复的 `--rename <旧域名>=<新域名>`。源站点扫描、数据库候选探测与 CSV 记录的 `domain` 仍使用源域名；输出目录包、数据库包、包内 SQL 文件名、并发锁与状态标记使用新域名，SQL 内容不改写。
 - `--force` 提供显式、可预测的覆盖入口：新备份成功并校验通过后才替换旧包，失败时保留旧包。
 - 支持即时传输模式下“导出、传输、删除本机包、写状态标记”的完整状态机，保证失败可重试。
 - 默认不提供历史版本保留；覆盖只在新包可用时发生，历史保留由远端备份或其他归档机制承担。
@@ -25,6 +26,7 @@
 - **完成状态可区分**：普通模式看目标包，即时传输模式看状态标记或本机包残留状态；强制模式先使旧标记失效。
 - **并发互斥**：同一用户的同一域名在同一时刻只允许一个备份进程执行，锁内重新判断完成状态。
 - **数据库名优先取站点配置**：备份前从 `wp-config.php` 静态解析 `DB_NAME`，不执行 PHP 代码；兼容字面量以及 `basename(dirname(__FILE__))`/`basename(__DIR__)` 变量赋值，符号链接按解析后的真实目录名计算；解析失败时回退原有候选名。
+- **改名映射与导出名分离**：命令行解析后把 `--site ... --as ...` 或 `--rename old=new` 写入本次运行临时目录的映射文件并导出路径，计划阶段与并行工作进程用同一函数按源域名解析导出名；`--rename` 同时充当站点白名单，映射文件不落盘到持久目录。
 - **凭据不落地**：MySQL 密码通过 `MYSQL_PWD` 传给客户端，不进入命令行参数、日志或终端输出。
 
 ### 导出主流程
@@ -83,8 +85,8 @@ flowchart TD
 
 #### 暂存与替换规则
 
-- **目录包**：临时 tar 文件和临时 `.zst` 文件都位于目标目录内，文件名为隐藏的 `.${domain}.tar.XXXXXX` 形式；校验与权限设置完成后用 `mv -fT` 替换 `$DEST_ROOT/<username>/deployed/<domain>.zst`。
-- **数据库包**：在目标目录内创建隐藏临时子目录 `.${domain}.sql.XXXXXX`，在其中完成 `.sql` 导出、tar 包装和 zstd 压缩；校验与权限设置完成后原子替换 `<domain>.sql.zst`，最后删除临时子目录。
+- **目录包**：临时 tar 文件和临时 `.zst` 文件都位于目标目录内，文件名为隐藏的 `.${export_domain}.tar.XXXXXX` 形式(未改名时即源域名)；校验与权限设置完成后用 `mv -fT` 替换 `$DEST_ROOT/<username>/deployed/<export_domain>.zst`。
+- **数据库包**：在目标目录内创建隐藏临时子目录 `.${export_domain}.sql.XXXXXX`，在其中完成 `<export_domain>.sql` 导出、tar 包装和 zstd 压缩；数据库候选仍按源站点 `wp-config.php` 与源域名构造，SQL 内容不改写；校验与权限设置完成后原子替换 `<export_domain>.sql.zst`，最后删除临时子目录。
 - **打包变更告警**：`tar` 创建归档返回 `1` 时，GNU tar 表示归档期间有文件发生变化，属于非致命告警。目录包在归档非空时记录告警并继续压缩、校验与替换；数据库包额外执行 `tar -tf <archive> <sql-name>` 确认归档可读且包含 SQL 文件后继续。`tar` 返回 `1` 以外的非零状态，或告警后归档为空、不可用、缺少 SQL 文件时仍按失败处理；告警次数与涉及站点计入结束汇总。
 - **目标异常处理**：如果最终路径已被目录占用，`atomic_replace_file` 直接报错，不会把文件移动到目录内部。
 - **校验范围**：`zstd -t` 校验压缩流完整性和校验和；tar 与 mysqldump 的退出码在压缩前检查。若需要更极端的位级校验，可在此基础上增加完整解包测试。
@@ -129,7 +131,7 @@ stateDiagram-v2
 
 ### 并发控制
 
-- 实际执行站点备份前，通过 `flock -w 60` 对 `$DEST_ROOT/.locks/<username>/<domain>.lock` 加锁。
+- 实际执行站点备份前，通过 `flock -w 60` 对 `$DEST_ROOT/.locks/<username>/<export_domain>.lock` 加锁；改名导出时以新域名加锁，使不同源站点导出到同一目标名也互斥。
 - 锁覆盖“完成状态判断、旧标记清理、目录包导出、数据库包导出、即时上传、标记更新”整个站点流程。
 - 计划阶段在锁外完成统计，工作进程在锁内重新判断完成状态；如果其他进程已完成备份，本进程记录跳过并正常退出。
 - 系统缺少 `flock` 时给出警告，站点互斥和日志并发写入失去加锁保护；目标环境默认应安装 `flock`。
@@ -162,9 +164,9 @@ stateDiagram-v2
 
 | 路径 | 用途 |
 | --- | --- |
-| `$DEST_ROOT/<username>/deployed/<domain>.zst` | 站点文件备份包，解压后为 `wordpress` 目录的 tar |
-| `$DEST_ROOT/<username>/deployed/<domain>.sql.zst` | 数据库备份包，解压后为包含 `<domain>.sql` 的 tar |
-| `$DEST_ROOT/.locks/<username>/<domain>.lock` | 站点级并发锁文件 |
+| `$DEST_ROOT/<username>/deployed/<domain>.zst` | 站点文件备份包，解压后为 `wordpress` 目录的 tar；改名导出时 `<domain>` 为导出新域名 |
+| `$DEST_ROOT/<username>/deployed/<domain>.sql.zst` | 数据库备份包，解压后为包含 `<domain>.sql` 的 tar；改名导出时包名与包内 SQL 文件名使用新域名 |
+| `$DEST_ROOT/.locks/<username>/<domain>.lock` | 站点级并发锁文件；改名导出时 `<domain>` 为导出新域名 |
 | `$STATUS_TAG_DIR/<username>/<pkg_name>` | 即时传输成功标记及元数据 |
 | `--log <file>` 指定的 CSV | 进度日志，新建文件表头为 `time,user,domain,mode,status,package,error_code,error_detail` |
 

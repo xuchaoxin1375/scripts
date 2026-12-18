@@ -23,11 +23,14 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261218.1715
+VERSION_UTILS=20261218.2033
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
 SITE_ROOT=""                            # 单个站点备份
+EXPORT_AS_NAME=""                       # 与 --site 配合的新导出名称
+declare -a RENAME_SPECS=()              # --rename 旧域名=新域名 规格列表
+RENAME_MAP_FILE=""                      # 改名映射文件(供并行子进程查询)
 DRY_RUN=0
 FORCE=0
 PARALLEL_JOBS=4      #不要过多
@@ -138,7 +141,13 @@ version: $VERSION_UTILS
 -L, --mindepth <n>       find 扫描的最小深度(相对于人员目录,默认：$MINDEPTH)
 -M, --maxdepth <n>       find 扫描的最大深度(相对于人员目录,默认：$MAXDEPTH)
 --site, --domain <site_name or domain> 备份指定的单个网站(指定域名(网站名),而不是网站根目录)
-                         不指定 -u/-U/-W/--site 时自动计算源目录下全部有效用户目录并扫描其站点.
+                         不指定 -u/-U/-W/--site/--rename 时自动计算源目录下全部有效用户目录并扫描其站点.
+    --as <new_domain>    与 --site/--domain 配合，将站点导出为新名称:
+                         目录包与数据库包改用新名称(如 <new_domain>.zst、<new_domain>.sql.zst)，
+                         数据库仍按源站点 wp-config.php 与源域名候选导出，SQL 内容不改写
+    --rename <old=new>   可重复指定改名导出映射，仅扫描映射中的旧域名站点并将其导出为新名称;
+                         映射中的旧域名充当站点白名单，可与 --as 之外的导出选项组合，
+                         但不能与 -u/-U/-W/--site/--as 同时使用
 
 -I, --immediately        目录包或数据库包导出并校验后立即传输到备份服务器并删除本机包(本机磁盘紧张时使用)
     --remote-user <user> 远程服务器SSH登录用户名 (默认：$REMOTE_USER)
@@ -171,8 +180,11 @@ version: $VERSION_UTILS
 约束:
 -u 与 -U 可同时使用(-u 优先); -W/--whitelist-site 不能与 -u/-U 同时使用;
 --site/--domain 不能与 -u/-U/-W 同时使用.
---list-valid-users 不能与 -u/-U/-W/--site 同时使用, 可配合 -s/-L/-M 使用.
+--as 必须与 --site/--domain 同时使用, 且不能与 --rename 同时使用.
+--rename 不能与 -u/-U/-W/--site/--as 同时使用.
+--list-valid-users 不能与 -u/-U/-W/--site/--rename 同时使用, 可配合 -s/-L/-M 使用.
 -U 的 auto 为保留值; 若白名单文件本身名为 auto, 请写为 ./auto 或绝对路径.
+改名导出只改变输出包名(含数据库包名)与内部 SQL 文件名, 数据库仍从源站点配置导出且不改写 SQL 内容.
 
 示例:
   # 指定 MySQL 主机和端口
@@ -215,6 +227,12 @@ version: $VERSION_UTILS
 
   # 备份单个站点(按网站名自动搜索站点根目录,可用 -s 指定项目目录,默认 /www/wwwroot)
   bash $0 --site domain.com
+
+  # 将单个站点导出为新名称(目录包与数据库包均改用新名称)
+  bash $0 --site example.com --as example.org -m full
+
+  # 批量改名导出(可重复指定映射,仅处理映射中列出的源站点)
+  bash $0 --rename example.com=example.org --rename example.net=example.edu -m full
 
   # 直接指定站点白名单
   bash $0 -m db -j 4 -M 2 -D -W w.txt
@@ -263,6 +281,16 @@ parse_args() {
 		--domain | --site)
 			require_arg "$@"
 			SITE_ROOT="$2"
+			shift 2
+			;;
+		--as)
+			require_arg "$@"
+			EXPORT_AS_NAME="$2"
+			shift 2
+			;;
+		--rename)
+			require_arg "$@"
+			RENAME_SPECS+=("$2")
 			shift 2
 			;;
 		-W | --whitelist-site)
@@ -396,6 +424,35 @@ normalize_path() {
 	printf '%s' "${path:-/}"
 }
 
+# 校验导出新名称: 允许域名样式字符, 禁止路径分隔符与 .. 以免逃逸目标目录
+is_valid_export_name() {
+	local name="$1"
+	[[ -n "$name" ]] || return 1
+	[[ "$name" != .* && "$name" != *..* ]] || return 1
+	[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+# 校验 --rename 规格列表并检查重复项
+validate_rename_specs() {
+	local spec src dst
+	local -A seen_src=() seen_dst=()
+	for spec in "${RENAME_SPECS[@]}"; do
+		[[ "$spec" == *=* ]] || die "--rename 参数格式应为 旧域名=新域名: $spec"
+		src="${spec%%=*}"
+		dst="${spec#*=}"
+		[[ "${dst#*=}" == "$dst" ]] || die "--rename 参数只能包含一个等号: $spec"
+		[[ -n "$src" && -n "$dst" ]] || die "--rename 参数中的新旧域名都不能为空: $spec"
+		is_valid_export_name "$src" || die "无效的旧站点名: $src"
+		is_valid_export_name "$dst" || die "无效的新站点名: $dst"
+		[[ "$src" != "$dst" ]] || die "--rename 的新旧域名不能相同: $src"
+		[[ -z "${seen_src[$src]:-}" ]] || die "--rename 中旧域名重复: $src"
+		[[ -z "${seen_dst[$dst]:-}" ]] || die "--rename 中新域名重复: $dst"
+		seen_src["$src"]=1
+		seen_dst["$dst"]=1
+	done
+	return 0
+}
+
 validate_config() {
 	[[ "$MODE" == "dir" || "$MODE" == "db" || "$MODE" == "full" ]] || die "无效的备份模式: $MODE (可选: dir, db, full)"
 	[[ "$PARALLEL_JOBS" =~ ^[1-9][0-9]*$ ]] || die "并行任务数必须是正整数: $PARALLEL_JOBS"
@@ -419,8 +476,20 @@ validate_config() {
 	if [[ -n "$SITE_ROOT" && (-n "$WHITELIST_SITE" || -n "$FILTER_USER" || -n "$VALID_USERS") ]]; then
 		die "--site/--domain 不能与 -u/-U/-W 同时使用"
 	fi
-	if [[ "$LIST_VALID_USERS" == "1" && (-n "$FILTER_USER" || -n "$VALID_USERS" || -n "$WHITELIST_SITE" || -n "$SITE_ROOT") ]]; then
-		die "--list-valid-users 不能与 -u/-U/-W/--site 同时使用"
+	if [[ "$LIST_VALID_USERS" == "1" && (-n "$FILTER_USER" || -n "$VALID_USERS" || -n "$WHITELIST_SITE" || -n "$SITE_ROOT" || ${#RENAME_SPECS[@]} -gt 0) ]]; then
+		die "--list-valid-users 不能与 -u/-U/-W/--site/--rename 同时使用"
+	fi
+	if [[ -n "$EXPORT_AS_NAME" ]]; then
+		[[ -n "$SITE_ROOT" ]] || die "--as 需要与 --site/--domain 同时使用"
+		[[ ${#RENAME_SPECS[@]} -eq 0 ]] || die "--as 不能与 --rename 同时使用"
+		is_valid_export_name "$EXPORT_AS_NAME" || die "无效的新导出名称: $EXPORT_AS_NAME"
+		[[ "$EXPORT_AS_NAME" != "$SITE_ROOT" ]] || die "--as 的新导出名称不能与 --site 相同: $EXPORT_AS_NAME"
+	fi
+	if [[ ${#RENAME_SPECS[@]} -gt 0 ]]; then
+		[[ -z "$SITE_ROOT" ]] || die "--rename 不能与 --site/--domain 同时使用"
+		[[ -z "$WHITELIST_SITE" ]] || die "--rename 不能与 -W/--whitelist-site 同时使用"
+		[[ -z "$FILTER_USER" && -z "$VALID_USERS" ]] || die "--rename 不能与 -u/-U 同时使用"
+		validate_rename_specs
 	fi
 
 	if [[ "$IMMEDIATELY" == "true" ]]; then
@@ -1006,6 +1075,27 @@ site_domain_from_path_into() {
 	return 0
 }
 
+# 根据源域名查询改名映射，未配置映射时输出源域名本身
+resolve_export_domain_into() {
+	local out_var="$1"
+	local source_domain="$2"
+	local resolved="$source_domain"
+	local src dst
+
+	if [[ -n "${RENAME_MAP_FILE:-}" && -r "$RENAME_MAP_FILE" ]]; then
+		while IFS=$'\t' read -r src dst || [[ -n "$src" ]]; do
+			src="${src%$'\r'}"
+			dst="${dst%$'\r'}"
+			if [[ "$src" == "$source_domain" && -n "$dst" ]]; then
+				resolved="$dst"
+				break
+			fi
+		done <"$RENAME_MAP_FILE"
+	fi
+	printf -v "$out_var" '%s' "$resolved"
+	return 0
+}
+
 # 检查用户是否在白名单中
 is_user_in_whitelist() {
 	local username="$1"
@@ -1290,9 +1380,11 @@ backup_site_dir() {
 	local wp_dir="$1"
 	local username="$2"
 	local domain="$3"
-	local dest_path="$4"
+	local export_domain="$4"
+	local dest_path="$5"
 	local tar_dir dest_dir tar_path stage_zst tar_rc=0 tar_fail_detail tag_file
 
+	[[ -n "$export_domain" ]] || export_domain="$domain"
 	LAST_ERROR_CODE=""
 	LAST_ERROR_DETAIL=""
 	dest_dir="${dest_path%/*}"
@@ -1301,7 +1393,7 @@ backup_site_dir() {
 		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_PREPARE_FAILED" "无法创建备份目录: $dest_dir"
 		return 1
 	fi
-	tar_path=$(mktemp "${dest_dir}/.${domain}.tar.XXXXXX") || {
+	tar_path=$(mktemp "${dest_dir}/.${export_domain}.tar.XXXXXX") || {
 		log "错误[DIR_PREPARE_FAILED]: 无法在目标目录创建临时tar文件: $dest_dir"
 		fail_pkg "$username" "$domain" "dir" "$dest_path" "DIR_PREPARE_FAILED" "无法在目标目录创建临时tar文件: $dest_dir"
 		return 1
@@ -1471,9 +1563,10 @@ wp_config_db_name_into() {
 backup_site_db() {
 	local username="$1"
 	local domain="$2"
-	local dest_dir="$3"
-	local zst_sql_path="$4"
-	local wp_dir="${5:-}"
+	local export_domain="$3"
+	local dest_dir="$4"
+	local zst_sql_path="$5"
+	local wp_dir="${6:-}"
 	local stage_dir="" sql_dump_path="" sql_tar="" stage_zst=""
 	local wp_config_db_name="" wp_config="" parent_dir="" dbname existing duplicate=0
 	local -a db_candidates=()
@@ -1483,6 +1576,7 @@ backup_site_db() {
 	local dump_fail_detail="" empty_detail="" failure_code="" failure_detail=""
 	local tag_file
 
+	[[ -n "$export_domain" ]] || export_domain="$domain"
 	LAST_ERROR_CODE=""
 	LAST_ERROR_DETAIL=""
 	build_mysql_args
@@ -1524,12 +1618,12 @@ backup_site_db() {
 		fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_PREPARE_FAILED" "无法创建备份目录: $dest_dir"
 		return 1
 	fi
-	if ! stage_dir=$(mktemp -d "${dest_dir}/.${domain}.sql.XXXXXX"); then
+	if ! stage_dir=$(mktemp -d "${dest_dir}/.${export_domain}.sql.XXXXXX"); then
 		log "错误[DB_PREPARE_FAILED]: 无法在目标目录创建SQL临时目录: $dest_dir"
 		fail_pkg "$username" "$domain" "db" "$zst_sql_path" "DB_PREPARE_FAILED" "无法在目标目录创建SQL临时目录: $dest_dir"
 		return 1
 	fi
-	sql_dump_path="${stage_dir}/${domain}.sql"
+	sql_dump_path="${stage_dir}/${export_domain}.sql"
 	sql_tar="${sql_dump_path}.tar"
 	stage_zst="${sql_dump_path}.zst"
 	dump_err_file="${stage_dir}/mysqldump.err"
@@ -1713,7 +1807,8 @@ backup_site_db() {
 ######################################
 backup_one_site() {
 	local wp_dir="$1"
-	local username="" domain dest_dir dest_path dest_db_path
+	local username="" domain export_domain dest_dir dest_path dest_db_path
+	local site_label export_hint=""
 	local do_dir=0 do_db=0 rc=0 lock_open=0
 	local pkg_error_code pkg_error_detail
 
@@ -1750,20 +1845,27 @@ backup_one_site() {
 		log "错误[PATH_PARSE_FAILED]: 无法从路径 $wp_dir 提取域名"
 		return 1
 	fi
-	SITE_PROGRESS_LABEL="${username}/${domain}"
+	resolve_export_domain_into export_domain "$domain"
+	site_label="${username}/${domain}"
+	if [[ "$export_domain" != "$domain" ]]; then
+		site_label="${username}/${domain}→${export_domain}"
+		export_hint="，导出为 $export_domain"
+	fi
+	SITE_PROGRESS_LABEL="$site_label"
 	if [[ "${TASK_SEQUENCE_ENABLED:-0}" == "1" && -n "${PARALLEL_SEQ:-}" ]]; then
-		CURRENT_TASK_PREFIX="#${PARALLEL_SEQ}/${RUN_TOTAL:-0} ${username}/${domain}"
+		CURRENT_TASK_PREFIX="#${PARALLEL_SEQ}/${RUN_TOTAL:-0} ${site_label}"
 	else
-		CURRENT_TASK_PREFIX="${username}/${domain}"
+		CURRENT_TASK_PREFIX="${site_label}"
 	fi
 	dest_dir="${DEST_ROOT}/${username}/deployed"
-	dest_path="${dest_dir}/${domain}.zst"
-	dest_db_path="${dest_dir}/${domain}.sql.zst"
+	dest_path="${dest_dir}/${export_domain}.zst"
+	dest_db_path="${dest_dir}/${export_domain}.sql.zst"
 
-	# 同一站点(目录包+数据库包)跨进程互斥，避免并发普通/强制备份相互覆盖
+	# 同一站点(目录包+数据库包)跨进程互斥，避免并发普通/强制备份相互覆盖；
+	# 以导出名称加锁，防止不同源站点导出到同一目标名时发生覆盖
 	if command -v flock &>/dev/null; then
 		local lock_dir="${DEST_ROOT}/.locks/${username}"
-		local lock_file="${lock_dir}/${domain}.lock"
+		local lock_file="${lock_dir}/${export_domain}.lock"
 		if ! mkdir -p -- "$lock_dir"; then
 			set_site_failure "LOCK_FAILED" "无法创建站点锁目录: $lock_dir"
 			log "错误[LOCK_FAILED]: 无法创建站点锁目录 $lock_dir"
@@ -1799,7 +1901,7 @@ backup_one_site() {
 	fi
 
 	if [[ $do_dir -eq 0 && $do_db -eq 0 ]]; then
-		log "[跳过[$MODE]] 站点 $domain 的备份均已完成，跳过。"
+		log "[跳过[$MODE]] 站点 $domain${export_hint} 的备份均已完成，跳过。"
 		SITE_PROGRESS_OUTCOME="skipped"
 		_release_site_lock
 		return 0
@@ -1825,7 +1927,7 @@ backup_one_site() {
 		fi
 	fi
 
-	log "📦 正在备份站点[根目录]: $wp_dir，用户 $username，域名 $domain; [$MODE]..."
+	log "📦 正在备份站点[根目录]: $wp_dir，用户 $username，域名 $domain${export_hint}; [$MODE]..."
 	if ! mkdir -p -- "$dest_dir"; then
 		set_site_failure "DEST_PREPARE_FAILED" "无法创建备份目录: $dest_dir"
 		log "错误[DEST_PREPARE_FAILED]: 无法创建备份目录 $dest_dir"
@@ -1834,7 +1936,7 @@ backup_one_site() {
 	fi
 
 	if [[ $do_dir -eq 1 ]]; then
-		if ! backup_site_dir "$wp_dir" "$username" "$domain" "$dest_path"; then
+		if ! backup_site_dir "$wp_dir" "$username" "$domain" "$export_domain" "$dest_path"; then
 			rc=1
 			pkg_error_code="${LAST_ERROR_CODE:-DIR_UNKNOWN}"
 			pkg_error_detail="${LAST_ERROR_DETAIL:-目录包备份失败}"
@@ -1842,7 +1944,7 @@ backup_one_site() {
 		fi
 	fi
 	if [[ $do_db -eq 1 ]]; then
-		if ! backup_site_db "$username" "$domain" "$dest_dir" "$dest_db_path" "$wp_dir"; then
+		if ! backup_site_db "$username" "$domain" "$export_domain" "$dest_dir" "$dest_db_path" "$wp_dir"; then
 			rc=1
 			pkg_error_code="${LAST_ERROR_CODE:-DB_UNKNOWN}"
 			pkg_error_detail="${LAST_ERROR_DETAIL:-数据库包备份失败}"
@@ -1900,6 +2002,7 @@ cleanup() {
 }
 
 prepare_whitelists() {
+	local spec src dst
 	if [[ -n "$SITE_ROOT" ]]; then
 		WHITELIST_SITE="${WORK_TMP_DIR}/site_whitelist.txt"
 		printf '%s\n' "$SITE_ROOT" >"$WHITELIST_SITE" || die "无法写入临时站点白名单文件"
@@ -1907,6 +2010,26 @@ prepare_whitelists() {
 	if [[ -n "$FILTER_USER" ]]; then
 		VALID_USERS="${WORK_TMP_DIR}/user_whitelist.txt"
 		printf '%s\n' "$FILTER_USER" >"$VALID_USERS" || die "无法写入临时用户白名单文件"
+	fi
+	if [[ -n "$EXPORT_AS_NAME" || ${#RENAME_SPECS[@]} -gt 0 ]]; then
+		RENAME_MAP_FILE="${WORK_TMP_DIR}/rename_map.tsv"
+		: >"$RENAME_MAP_FILE" || die "无法创建改名映射文件: $RENAME_MAP_FILE"
+		if [[ -n "$EXPORT_AS_NAME" ]]; then
+			printf '%s\t%s\n' "$SITE_ROOT" "$EXPORT_AS_NAME" >>"$RENAME_MAP_FILE" || die "无法写入改名映射文件: $RENAME_MAP_FILE"
+			log "改名导出映射: $SITE_ROOT -> $EXPORT_AS_NAME"
+		else
+			# --rename 同时充当站点白名单，只扫描映射中列出的源域名
+			WHITELIST_SITE="${WORK_TMP_DIR}/rename_site_whitelist.txt"
+			: >"$WHITELIST_SITE" || die "无法创建改名站点白名单文件: $WHITELIST_SITE"
+			for spec in "${RENAME_SPECS[@]}"; do
+				src="${spec%%=*}"
+				dst="${spec#*=}"
+				printf '%s\t%s\n' "$src" "$dst" >>"$RENAME_MAP_FILE" || die "无法写入改名映射文件: $RENAME_MAP_FILE"
+				printf '%s\n' "$src" >>"$WHITELIST_SITE" || die "无法写入改名站点白名单文件: $WHITELIST_SITE"
+				log "改名导出映射: $src -> $dst"
+			done
+		fi
+		export RENAME_MAP_FILE
 	fi
 }
 
@@ -2097,7 +2220,7 @@ plan_backups() {
 	DB_SKIPPED=0
 	: >"$JOBS_FILE" || die "无法创建临时任务列表文件"
 
-	local wp_dir username domain dest_dir dest_path dest_db_path need_dir need_db
+	local wp_dir username domain export_domain dest_dir dest_path dest_db_path need_dir need_db export_hint=""
 	while IFS= read -r wp_dir || [[ -n "$wp_dir" ]]; do
 		[[ -n "$wp_dir" ]] || continue
 		wp_dir="${wp_dir%$'\r'}"
@@ -2120,10 +2243,15 @@ plan_backups() {
 			log "警告: 无法从路径 $wp_dir 提取域名，跳过"
 			continue
 		fi
+		resolve_export_domain_into export_domain "$domain"
+		export_hint=""
+		if [[ "$export_domain" != "$domain" ]]; then
+			export_hint="(导出名 $export_domain)"
+		fi
 		((SITE_COUNT++)) || true
 		dest_dir="${DEST_ROOT}/${username}/deployed"
-		dest_path="${dest_dir}/${domain}.zst"
-		dest_db_path="${dest_dir}/${domain}.sql.zst"
+		dest_path="${dest_dir}/${export_domain}.zst"
+		dest_db_path="${dest_dir}/${export_domain}.sql.zst"
 		need_dir=0
 		need_db=0
 
@@ -2157,7 +2285,7 @@ plan_backups() {
 						log " 将强制重新导出压缩包 $dest_path"
 					fi
 				fi
-				log "[任务[dir]] 将为站点 $domain 创建备份归档任务[$dest_path],请耐心等待"
+				log "[任务[dir]] 将为站点 $domain${export_hint} 创建备份归档任务[$dest_path],请耐心等待"
 			fi
 			if [[ $need_db -eq 1 ]]; then
 				if [[ $FORCE -eq 1 ]]; then
@@ -2167,7 +2295,7 @@ plan_backups() {
 						log " 将强制重新导出压缩包 $dest_db_path"
 					fi
 				fi
-				log "[任务[db]] 将为站点 $domain 创建备份归档任务[$dest_db_path],请耐心等待"
+				log "[任务[db]] 将为站点 $domain${export_hint} 创建备份归档任务[$dest_db_path],请耐心等待"
 			fi
 		else
 			((SITE_EXISTING++)) || true
@@ -2374,7 +2502,7 @@ run_jobs() {
 	export PROGRESS_STATE_FILE PROGRESS_FAILED_FILE PROGRESS_LOCK_FILE RUN_TOTAL SCRIPT_START_EPOCH TASK_SEQUENCE_ENABLED
 
 	export -f backup_one_site backup_site_dir backup_site_db wp_config_db_name_into
-	export -f extract_username_into site_domain_from_path_into normalize_path log log_stage build_mysql_args mysql_cmd mysqldump_cmd
+	export -f extract_username_into site_domain_from_path_into resolve_export_domain_into normalize_path log log_stage build_mysql_args mysql_cmd mysqldump_cmd
 	export -f get_tag_file tags_enabled is_pkg_completed create_tag remove_tag
 	export -f write_progress_log shell_single_quote verify_zstd_archive atomic_replace_file rsync_pack
 	export -f run_backup_one_site record_site_progress _update_progress_locked load_progress_state
