@@ -1,5 +1,7 @@
 # 站点备份脚本说明
 
+> 本文档为旧版归档脚本说明，仅保留历史参考；现行脚本与说明见 [站点备份脚本说明](../backup_sites/README.get_site_pkgs.md)。
+
 ## 功能需求
 
 1. 扫描 /www/wwwroot/<username>/<domain>/wordpress 目录，自动识别所有用户和站点。

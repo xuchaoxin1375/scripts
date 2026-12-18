@@ -1316,7 +1316,7 @@ wc -l need_backup.conf
 备份网站(从服务器导出网站的包组)
 
 ```bash
-bash ./backup_sites/get_site_pkgs.sh --whitelist-site need_backup.conf  --parallel  
+bash ./backup_sites/get_site_pkgs.sh --whitelist-site need_backup.conf -j 4
 ```
 
 备份完毕后,检查`crontab -l`中的备份传输的行,形如:

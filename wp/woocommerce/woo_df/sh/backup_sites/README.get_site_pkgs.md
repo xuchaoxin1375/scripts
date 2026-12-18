@@ -11,7 +11,7 @@
 - 支持 `--list-valid-users` 只读预览自动计算出的有效用户目录列表（每行一个），便于核实后再执行备份；该模式不执行备份、不连接 MySQL 或 SSH，也不写入目标目录、标记目录或日志。
 - 站点扫描（包括自动模式、手工用户白名单、站点白名单和单站点模式）均要求候选 `wordpress` 目录内存在 `wp-content` 目录，避免把仅同名但并非 WordPress 站点根目录的目录纳入备份。
 - 备份站点文件时以 tar 打包 `wordpress` 目录并排除常见缓存、日志和临时备份目录，再用 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.zst`。
-- 备份数据库时先从站点 `wp-config.php` 静态解析 `DB_NAME` 作为首选数据库名(支持字面量，以及变量赋值为 `basename(dirname(__FILE__))` 或 `basename(__DIR__)` 后传入 `DB_NAME` 的写法；符号链接按解析后的真实目录名计算，不执行 PHP 代码)，再依次回退尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 并去重；成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
+- 备份数据库时先从站点 `wp-config.php` 静态解析 `DB_NAME` 作为首选数据库名(支持字面量，以及变量赋值为 `basename(dirname(__FILE__))` 或 `basename(__DIR__)` 后传入 `DB_NAME` 的写法；符号链接按解析后的真实目录名计算，不执行 PHP 代码)，再依次回退尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 并去重，其他无法静态解析的动态写法也回退到该候选顺序；成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
 - 支持 `dir`、`db`、`full` 三种模式；`dir` 模式不检查也不依赖 MySQL。
 - 支持 `--dry-run` 预览模式，不创建目标目录和标记目录，不连接 MySQL 或 SSH，不执行实际备份。
 - 支持 `--immediately` 即时传输模式：目录包或数据库包导出、校验并原子替换完成后，立即通过 rsync 传输到远程服务器并删除本机包，传输前自动创建远程目录；成功上传后写入状态标记，上传失败时保留本机新包以便重试。

@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261218.0833
+VERSION_UTILS=20261218.0847
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -106,6 +106,7 @@ show_help() {
 version: $VERSION_UTILS
 运行期间每完成一个站点输出以 >>> 和 <<< 包裹的累计[进度]行，失败站点附带错误码；结束时输出成功/失败/跳过统计、失败原因汇总、失败站点列表(含错误码与原因)、打包变更告警、总耗时和平均速率。
 常见错误码: DB_NOT_FOUND(未找到可用数据库)、DB_CONNECT_FAILED(数据库连接失败)、DB_ACCESS_DENIED(数据库访问被拒绝)、DB_PROBE_FAILED(数据库探测失败)、DB_DUMP_FAILED(数据库导出失败)、DIR_TAR_FAILED(目录打包失败)等,完整列表见 README.get_site_pkgs.md。
+数据库备份优先静态解析站点 wp-config.php 的 DB_NAME(支持字面量及 basename(dirname(__FILE__))/basename(__DIR__)),无法解析时回退尝试 <username>_<domain>、<domain>、www.<domain>。
 打包期间文件发生变更且 tar 仅返回非致命告警(退出码 1)时按成功处理，并统计告警次数。
 
 用法：$0 [选项]
