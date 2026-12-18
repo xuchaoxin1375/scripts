@@ -278,3 +278,30 @@ bash /path/to/rsync_pull_pkgs.sh \
 - 域名规范化只去除协议、路径、查询参数、端口、`www.` 前缀和末尾点，保留非 `www` 子域名及多级后缀(如 `example.com.cn`)。
 - 每个站点尝试拉取 `<domain>.zst` 与 `<domain>.sql.zst`，任一拉取失败会记录错误并在结束时返回非零退出码。
 - 本地基础目录可通过 `--local-base` 指定，默认 `/srv/uploads/uploader/recovery`。
+
+### pull_migrate_pkgs.sh
+
+按域名清单从备份服务器递归扫描并拉取指定包，适用于 `~/migrate.txt` 这类跨多个 `server/user` 子目录的迁移场景。与 `rsync_pull_pkgs.sh` 不同，它不要求预先知道包所属分组，先一次扫描远端 `/www/wwwroot/xcx` 下全部 `.zst` 文件，再批量拉取。
+
+```bash
+# 先预览：扫描远端、匹配域名，输出重复与缺失报告（不传输）
+bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
+    -f ~/migrate.txt --dry-run \
+    --manifest /tmp/pull_migrate_preview.tsv
+
+# 实际拉取：默认 4 个并行 rsync，保留相对目录结构
+bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
+    -f ~/migrate.txt --jobs 4
+
+# 拉取后追加 zstd 完整性校验
+bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
+    -f ~/migrate.txt --verify zstd
+```
+
+- 域名取清单每行第一列，支持空行、`#`/`;` 注释、URL、端口、尾部点并转为小写。
+- 只匹配 `<domain>.zst` 与 `<domain>.sql.zst`；本地路径为 `/srv/uploads/uploader/recovery/<相对 /www/wwwroot/xcx 的路径>`。
+- 同一域名同一类型出现多份时，默认 `--duplicates newest` 按 mtime 取最新；`--duplicates all` 保留全部。缺失包继续拉取已有包并返回非零退出码，清单状态标记 `missing`。
+- 默认 `--jobs 4`（范围 1-16）按包大小均衡分片传输；默认流式输出每个 worker 的完整 rsync 日志，逐包显示传输时间、相对路径、字节数，行前缀 `[worker N/M]`；worker 启动/结束行包含编号、PID、分片包数与大小、耗时；主进程每 15 秒汇总完成进度。
+- 下载后默认按远端索引校验大小；`--verify zstd` 会追加 `zstd -t`。失败或缺失可重跑，rsync 使用 `--partial` 续传；`--force` 强制重传。
+- 输出 TSV 清单，字段为 `domain`、`kind`、`status`、`remote_path`、`size`、`mtime`、`local_path`、`note`；状态包括 `ok`、`duplicate_skipped`、`missing`、`size_mismatch`、`zstd_failed`、`missing_local`。
+- 前置条件：已配置 SSH 免密登录且主机公钥在 known_hosts 中；远程为 GNU find；本机有 ssh、rsync、awk、sort、find。完整选项与退出码见 `--help`。

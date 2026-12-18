@@ -18,6 +18,7 @@
 | [get_site_pkgs.sh](get_site_pkgs.sh) | 扫描站点(含自动计算有效用户目录)、判断完成状态、导出目录包与数据库包、强制覆盖、即时传输、写进度日志与状态标记 | 源站点所在服务器 |
 | [backup_site_pkgs.sh](backup_site_pkgs.sh) | 将已导出的压缩包同步到备份服务器，保留子目录结构 | 源站点所在服务器 |
 | [rsync_pull_pkgs.sh](rsync_pull_pkgs.sh) | 按站点列表从备份服务器拉取指定包到本地恢复目录 | 新服务器 |
+| [pull_migrate_pkgs.sh](pull_migrate_pkgs.sh) | 按域名清单递归扫描备份服务器并批量拉取指定包，支持去重、缺失报告、并行与进度/清单 | 新服务器 |
 
 ### 核心设计原则
 
