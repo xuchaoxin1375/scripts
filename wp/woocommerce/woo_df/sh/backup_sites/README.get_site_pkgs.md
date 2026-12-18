@@ -305,3 +305,108 @@ bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
 - 下载后默认按远端索引校验大小；`--verify zstd` 会追加 `zstd -t`。失败或缺失可重跑，rsync 使用 `--partial` 续传；`--force` 强制重传。
 - 输出 TSV 清单，字段为 `domain`、`kind`、`status`、`remote_path`、`size`、`mtime`、`local_path`、`note`；状态包括 `ok`、`duplicate_skipped`、`missing`、`size_mismatch`、`zstd_failed`、`missing_local`。
 - 前置条件：已配置 SSH 免密登录且主机公钥在 known_hosts 中；远程为 GNU find；本机有 ssh、rsync、awk、sort、find。完整选项与退出码见 `--help`。
+
+拉取后的目录布局与部署方案见[迁移包部署布局与方案](#迁移包部署布局与方案)。
+
+### 迁移包部署布局与方案
+
+`pull_migrate_pkgs.sh` 默认保留备份服务器的相对路径，拉取后的典型布局为：
+
+```text
+/srv/uploads/uploader/recovery/s1/<username>/deployed/<domain>.zst
+/srv/uploads/uploader/recovery/s1/<username>/deployed/<domain>.sql.zst
+/srv/uploads/uploader/recovery/s5/archived/<username>/deployed/<domain>.zst
+```
+
+`sN` 是备份服务器上的分组层，与部署目标无关；部分层下可能出现 `archived` 子目录。部署脚本 [deploy_wp_full.sh](../deploy_wp_full.sh) 以 `PACK_ROOT/<username>` 识别用户，因此不能直接把 `--pack-root` 指向 `recovery`：脚本会把 `s1`、`s2` 等当成用户目录，部署到 `/www/wwwroot/s1/...`，数据库名也会变成 `s1_<domain>`。下面按推荐顺序列出可行方案。
+
+#### 方案一：按 sN 分层调用部署脚本（推荐，不移动数据）
+
+建议新增一个薄封装脚本（例如 `deploy_recovery_layers.sh`），只负责枚举层、发现用户和拼接 `deploy_wp_full.sh` 参数，不复制或移动压缩包。职责如下：
+
+- 枚举 `recovery/s[0-9]*`，按层顺序执行；`sN/archived` 作为额外的 `--pack-root` 单独执行，避免把 `archived` 当成用户。
+- 每层只把包含 `.zst` 的用户目录传给 `--user-dir`；`--user-dir` 可重复。
+- 固定传 `--ssp ''`。包位于 `<username>/deployed/` 下，部署脚本默认的 `*/deployed/*` 会跳过它们。
+- 每层顺序执行，不并行层；部署脚本内部已通过 `--jobs` 并行。
+- 每层写独立日志，结束时汇总各层退出码；默认继续后续层，最后有失败则非零退出。
+- 支持 `--dry-run`、`--only s1,s3`、`--user-dir <username>` 等筛选入口。
+
+普通层的调用形态：
+
+```bash
+bash /path/to/deploy_wp_full.sh \
+    --pack-root /srv/uploads/uploader/recovery/s1 \
+    --ssp '' --yes --jobs 5 \
+    -K --enable-tag
+```
+
+`sN/archived` 层：
+
+```bash
+bash /path/to/deploy_wp_full.sh \
+    --pack-root /srv/uploads/uploader/recovery/s5/archived \
+    --ssp '' --yes --jobs 5 \
+    -K --enable-tag
+```
+
+归档策略二选一，也可以组合：
+
+- `-K/--keep-pack` + `--enable-tag`：保留压缩包；部署成功后写状态标记，重跑时跳过已标记站点。适合先验收、后清理。标记目录默认为 `/srv/uploads/uploader/status_tags`，需要重新部署某个站点时先删除对应标记。
+- `--remove-after-deploy`：站点部署成功后删除该站的两个包，失败包保留可重试。适合直接迁移、节省空间；删除后如需保留副本，从备份服务器重新拉取。
+
+`deploy_wp_full.sh --dry-run` 对每个任务返回非零，脚本整体会以 `1` 退出，这是模拟模式的预期行为；封装脚本应把它视为“dry-run 完成”，不要当成真实失败。
+
+#### 方案二：合并到 `<username>/` 后单次部署（推荐，适合统一入口）
+
+如果不想维护分层封装脚本，可以把同一用户的包合并到 `recovery/<username>/`，去掉 `sN` 和 `deployed` 两层：
+
+```text
+recovery/s1/<username>/deployed/<domain>.zst
+recovery/s2/<username>/deployed/<domain>.zst
+        ↓
+recovery/<username>/<domain>.zst
+```
+
+合并后用一个 `--pack-root` 部署：
+
+```bash
+bash /path/to/deploy_wp_full.sh \
+    --pack-root /srv/uploads/uploader/recovery \
+    --user-dir <username> --yes --jobs 5
+```
+
+这个落点与部署脚本的原生流程一致：包在 `<username>/` 下，默认扫描可以找到；部署成功后脚本自动移动到 `<username>/deployed/`，下次默认扫描会跳过。合并时建议：
+
+- 以 `deployed` 前一级目录名作为用户名，这样 `sN/<username>/deployed` 和 `sN/archived/<username>/deployed` 都能归并到同一用户。
+- 合并前先做冲突预检；当前 `--duplicates newest` 选中的包按域名和类型唯一，正常不会重名，但仍应检查目标文件是否存在。
+- 同文件系统内使用 `mv` 完成，不需要复制数据；合并后清理空的 `sN` 目录，保留拉取日志和清单。
+- 合并只改变本地布局，不改变包内容；清单中的 `remote_path` 仍可用于追溯。
+- 建议用独立脚本完成合并，至少支持 `--dry-run`、冲突预检、空目录清理和数量/字节核对。
+
+#### 方案三：合并到 `<username>/deployed/`（兼容旧拉取习惯）
+
+保留 `deployed` 层，布局为 `recovery/<username>/deployed/<domain>.zst`，与旧版 `rsync_pull_pkgs.sh` 的输出一致。部署命令需要显式包含 `deployed`：
+
+```bash
+bash /path/to/deploy_wp_full.sh \
+    --pack-root /srv/uploads/uploader/recovery \
+    --user-dir <username> --ssp '' --yes --jobs 5 \
+    -K
+```
+
+因为包已经在 `<username>/deployed/` 下，默认的 `*/deployed/*` 会跳过，必须加 `--ssp ''`。部署脚本默认归档会把包 `mv` 到同一目录并报 same-file；非严格模式不会中断，但日志会出现错误。建议用 `-K` 保留原位，或 `--remove-after-deploy` 成功后删除。该方案可用，但命令和状态语义不如方案二直接。
+
+#### 方案四：修改部署脚本适配 sN（不推荐）
+
+让 `deploy_wp_full.sh` 识别 `sN` 和 `archived` 层，需要在任务收集、用户解析、`PACK_ROOT` 计算、数据库名和归档路径上同时改动，并回归既有的 `files/<username>` 流程。收益只是省掉一层封装或一次合并，风险和维护成本都高于方案一、方案二，因此不作为默认建议。
+
+#### 选择建议
+
+| 场景 | 建议 |
+| --- | --- |
+| 不想移动现有数据，按服务器层逐步部署 | 方案一：按 sN 分层调用 |
+| 希望一个 `--pack-root` 处理全部用户，接受一次性本地移动 | 方案二：合并到 `<username>/` |
+| 需要兼容旧 `rsync_pull_pkgs.sh` 的 `<username>/deployed/` 布局 | 方案三：合并到 `<username>/deployed/`，配 `--ssp ''` 和 `-K`/`--remove-after-deploy` |
+| 想改部署脚本本身 | 方案四，不作为默认建议 |
+
+无论选择哪种方案，正式部署前先用 `--dry-run` 核对用户和站点收集结果；`deploy_wp_full.sh` 的 dry-run 退出码 `1` 属于预期。
