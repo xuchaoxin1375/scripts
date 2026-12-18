@@ -24,6 +24,7 @@
 - **失败保留旧包**：任何导出、校验或替换前步骤失败，只清理临时产物，不删除已有备份。
 - **完成状态可区分**：普通模式看目标包，即时传输模式看状态标记或本机包残留状态；强制模式先使旧标记失效。
 - **并发互斥**：同一用户的同一域名在同一时刻只允许一个备份进程执行，锁内重新判断完成状态。
+- **数据库名优先取站点配置**：备份前从 `wp-config.php` 静态解析 `DB_NAME`，不执行 PHP 代码；兼容字面量以及 `basename(dirname(__FILE__))`/`basename(__DIR__)` 变量赋值，符号链接按解析后的真实目录名计算；解析失败时回退原有候选名。
 - **凭据不落地**：MySQL 密码通过 `MYSQL_PWD` 传给客户端，不进入命令行参数、日志或终端输出。
 
 ### 导出主流程
@@ -63,7 +64,7 @@ flowchart TD
     C --> D
     D --> E{"备份类型?"}
     E -- "目录包" --> F["目标目录创建隐藏 tar 临时文件<br>tar 打包 wordpress"]
-    E -- "数据库包" --> G["目标目录创建隐藏临时子目录<br>依次尝试候选库并 mysqldump"]
+    E -- "数据库包" --> G["目标目录创建隐藏临时子目录<br>解析 wp-config.php DB_NAME 与回退候选<br>并 mysqldump"]
     F --> H["zstd 压缩到临时 .zst 文件"]
     G --> I["tar 包装 .sql 并 zstd 压缩到临时文件"]
     H --> J["zstd -t 完整性校验<br>设置 644 权限"]
@@ -142,7 +143,8 @@ stateDiagram-v2
 
 - **OOM 终止**：2026-12-17 19:18:41，`nginx` 申请内存触发内核 OOM killer，终止自 2026-05-28 运行的 `mysqld`（PID 1142834）；内核日志记录 `anon-rss:489523128kB`。同一时刻备份相关进程 `mysqldump` 约 3 MB、`zstd` 约 5 MB、`parallel` 约 13 MB，内存膨胀位于 MySQL 服务端，不是导出脚本并发导致的客户端内存问题。旧实例配置存在明显放大项：`tmp_table_size`、`max_heap_table_size` 各为 `8G`，`max_connections` 为 `4000`，`join_buffer_size`、`sort_buffer_size`、`read_buffer_size`、`read_rnd_buffer_size` 各为 `8M`，`thread_cache_size` 为 `2048`。由于缺少事发前实例内存快照，无法把 489 GiB 占用唯一归因于某一项参数或 MySQL 5.7 长期运行积累。
 - **socket 丢失**：`mysqld` 被 OOM 终止后，`mysqld_safe` 于 19:19:31 拉起新实例，19:20:35 就绪；主机名变化后旧实例使用旧主机名 pid 文件，init 启动脚本按当前主机名查找 pid 文件失败，于 19:21:11 误判实例未运行并启动第二个 `mysqld`。第二个实例在启动过程中删除 `/tmp/mysql.sock`，随后因无法锁定 `/www/server/data/ibdata1` 重试约两分钟后退出；原实例继续监听 TCP 3306，但所有 `localhost` 连接均报 `ERROR 2002`。
-- **错误码误报**：旧版脚本丢弃 `mysql` stderr，无法区分连接失败与数据库不存在；本次运行已成功完成并保留 1,218 个目录包和 132 个数据库包标记，其余 1,086 个数据库包全部被误报为 `DB_NOT_FOUND`。修复后连接类错误报 `DB_CONNECT_FAILED`，权限类报 `DB_ACCESS_DENIED`，其他探测错误报 `DB_PROBE_FAILED`，仅三个候选库都返回 `Unknown database` 时才报 `DB_NOT_FOUND`；启动连接检查与候选库探测都会保留首条 MySQL 错误输出。
+- **数据库命名不匹配(批量失败主因)**：2026-12-17 全量备份 CSV 中 1,089 个站点的目录包全部成功，数据库包 283 个成功、806 个失败且错误码均为 `DB_NOT_FOUND`；失败记录分布在整个运行时段，与同一用户的其他成功站点交错。核查失败站点的 `wordpress` 目录均为指向真实站点目录的符号链接，`wp-config.php` 通过 `basename(dirname(__FILE__))` 取真实目录名作为 `DB_NAME`，而旧脚本只探测 `<username>_<domain>`、`<domain>`、`www.<domain>`，因此把实际存在的数据库误判为不存在。该批失败不是 OOM 或数据库连接中断导致，备份脚本客户端内存占用很小；修复后优先静态解析 `wp-config.php` 的 `DB_NAME` 再回退旧候选，解析结果覆盖该批全部 806 个失败站点。
+- **连接类错误曾误报**：旧版脚本丢弃 `mysql` stderr，无法区分连接失败与数据库不存在；修复后连接类错误报 `DB_CONNECT_FAILED`，权限类报 `DB_ACCESS_DENIED`，其他探测错误报 `DB_PROBE_FAILED`，仅全部候选库都返回 `Unknown database` 时才报 `DB_NOT_FOUND`；启动连接检查与候选库探测都会保留首条 MySQL 错误输出。
 - **恢复与防护**：停止旧实例并重新启动后 `/tmp/mysql.sock` 恢复；固定 `pid-file` 与 `log-error` 路径并在 `/etc/init.d/mysqld` 的 `start` 分支增加已运行检查，避免重复启动；按站点规模和并发上限收敛 MySQL 内存参数、调整缓冲池与表定义缓存（2026-12-18 核查为 1,218 个数据库、约 92,920 张表、约 333 GiB InnoDB 数据与索引、503 GiB 内存、PHP-FPM `pm.max_children = 200`，调整后 `innodb_buffer_pool_size = 128G`、`tmp_table_size`/`max_heap_table_size = 128M`、`max_connections = 500`、每连接缓冲区 `1M~2M`、`key_buffer_size = 128M`、`table_definition_cache = 16384`）；`mysqldump` 增加 `--single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出一致性快照并跳过 tablespace 元数据查询；已完成的包保留成功标记，剩余数据库包可沿用同一 `--tag-dir` 且不加 `--force` 续跑，步骤见[故障排查与失败续跑](README.get_site_pkgs.md#故障排查与失败续跑)。
 - **剩余风险**：参数收敛降低 OOM 概率，但无法完全排除 MySQL 5.7 长期运行内存增长或异常查询导致的超限；仍需监控 `mysqld` RSS 与错误日志，若持续上涨应安排维护窗口重启并进一步定位。导出脚本只能报告服务端连接错误，不能替代服务端内存限制与监控。此外 MySQL 5.7 已停止官方支持，长期应安排升级评估，并在升级前于副本验证数据库导出与恢复流程。
 
@@ -184,7 +186,7 @@ stateDiagram-v2
 每个失败包在记录失败时写入稳定错误码与简短原因，CSV 行、过程日志、进度行和结束汇总共用同一码表。
 
 - **错误码分类**：站点准备与路径问题使用 `PATH_PARSE_FAILED`、`DEST_PREPARE_FAILED`、`LOCK_FAILED`、`TAG_REMOVE_FAILED`；目录包使用 `DIR_` 前缀(`DIR_PREPARE_FAILED`、`DIR_TAR_FAILED`、`DIR_ZSTD_FAILED`、`DIR_VERIFY_FAILED`、`DIR_CHMOD_FAILED`、`DIR_REPLACE_FAILED`、`DIR_TRANSFER_FAILED`、`DIR_TAG_FAILED`)；数据库包使用 `DB_` 前缀(`DB_PREPARE_FAILED`、`DB_NOT_FOUND`、`DB_CONNECT_FAILED`、`DB_ACCESS_DENIED`、`DB_PROBE_FAILED`、`DB_DUMP_FAILED`、`DB_EMPTY`、`DB_TAR_FAILED`、`DB_RENAME_FAILED`、`DB_ZSTD_FAILED`、`DB_VERIFY_FAILED`、`DB_CHMOD_FAILED`、`DB_REPLACE_FAILED`、`DB_TRANSFER_FAILED`、`DB_TAG_FAILED`)。完整对照表见使用说明。
-- **数据库探测与导出原因区分**：依次探测三个候选库，探测 stderr 写入临时目录内的错误文件并提取首条非空行；只有返回 `Unknown database` 才继续尝试下一个候选，全部候选确认不存在时记录 `DB_NOT_FOUND` 并列出候选库名。连接类错误记录 `DB_CONNECT_FAILED` 并立即停止后续候选探测，认证/权限类错误记录 `DB_ACCESS_DENIED`，其他探测错误记录 `DB_PROBE_FAILED`；候选库存在但 `mysqldump` 返回非零记录 `DB_DUMP_FAILED`，原因包含数据库名、退出码和首条非空错误输出；候选库存在但导出结果为空记录 `DB_EMPTY`。`mysqldump` 使用 `--single-transaction --quick --skip-lock-tables --no-tablespaces`，避免在线导出加表锁并跳过开销较高的 tablespace 元数据查询；其 stderr 同样只提取首条非空行写入汇总。
+- **数据库名解析与探测**：备份前先从 `<wp_dir>/wp-config.php`(缺失时尝试站点目录上一级)静态解析 `DB_NAME`，不执行 PHP 代码；支持字面量以及变量赋值为 `basename(dirname(__FILE__))` 或 `basename(__DIR__)` 的写法，后者按 `readlink -f` 解析符号链接后的真实目录名计算。解析结果作为首选候选，再追加去重后的 `<username>_<domain>`、`<domain>`、`www.<domain>` 回退候选。依次探测候选库时，探测 stderr 写入临时目录内的错误文件并提取首条非空行；只有返回 `Unknown database` 才继续尝试下一个候选，全部候选确认不存在时记录 `DB_NOT_FOUND` 并列出候选库名。连接类错误记录 `DB_CONNECT_FAILED` 并立即停止后续候选探测，认证/权限类错误记录 `DB_ACCESS_DENIED`，其他探测错误记录 `DB_PROBE_FAILED`；候选库存在但 `mysqldump` 返回非零记录 `DB_DUMP_FAILED`，原因包含数据库名、退出码和首条非空错误输出；候选库存在但导出结果为空记录 `DB_EMPTY`。`mysqldump` 使用 `--single-transaction --quick --skip-lock-tables --no-tablespaces`，避免在线导出加表锁并跳过开销较高的 tablespace 元数据查询；其 stderr 同样只提取首条非空行写入汇总。
 - **包级到站点级汇总**：`backup_site_dir` 与 `backup_site_db` 失败时调用 `fail_pkg` 同时更新工作进程内的 `LAST_ERROR_CODE`/`LAST_ERROR_DETAIL` 并写入 CSV 日志；`backup_one_site` 收集各包错误并追加为站点级错误码列表与原因列表，写入失败站点列表临时文件(制表符分隔，字段含标签、错误码、原因)。站点进入包备份前的失败通过 `set_site_failure` 直接设置站点级错误码。
 - **结束汇总统计**：读取失败站点列表时按逗号拆分错误码并累计站点数，错误码按字节序排序输出；同一站点多个错误码会分别计入各自统计。
 - **字段清理与 CSV 转义**：错误详情在进入失败站点列表和 CSV 前替换换行与制表符为空格；CSV 字段含逗号或双引号时使用双引号包裹并将内部双引号转义为 `""`；旧 6 列 CSV 表头不写入错误列，保持向后兼容。
@@ -199,7 +201,7 @@ stateDiagram-v2
 | --- | --- | --- | --- |
 | 扫描有效用户与站点(`find` 与 `wp-content` 存在性检查) | 单次约 4-6 秒 | 按 `MINDEPTH`/`MAXDEPTH` 遍历用户和站点目录，并逐个检查候选目录的 `wp-content` | 保留；有效用户与站点判定的基础，耗时随目录规模增长 |
 | 输出站点列表并生成备份计划 | 千级站点约 20-26 秒(优化前样本) | 实测版本中逐站点通过命令替换调用 `dirname`、`basename`、`extract_username`，`log` 每行调用外部 `date`；路径解析与时间戳优化实施后，完整站点列表整表写入日志和逐站点任务日志仍产生输出开销 | 筛选和计划逻辑必要；路径与时间戳优化已实施，输出收敛可选 |
-| MySQL 候选库探测 | 每个站点一次 `mysql` 连接，无匹配库时最多三次 | 按 `<username>_<domain>`、`<domain>`、`www.<domain>` 顺序执行 `USE` | 保留探测目的；可改为启动时查询一次 `SHOW DATABASES` 后在内存中匹配 |
+| MySQL 候选库探测 | 通常每个站点一次 `mysql` 连接，命中 `wp-config.php` 解析出的 `DB_NAME` 后立即导出；解析失败或库名不一致时最多回退尝试三个候选 | 优先按 `wp-config.php` 的 `DB_NAME` 执行 `USE`，再按去重后的 `<username>_<domain>`、`<domain>`、`www.<domain>` 顺序回退 | 保留探测目的；可改为启动时查询一次 `SHOW DATABASES` 后在内存中匹配 |
 | 数据库导出、tar 包装与 zstd 压缩 | 随数据量增长，是运行时间主体 | `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces` 导出并写盘、tar 包装、zstd 压缩 | 保留；tar 包装是包格式兼容约定，zstd 是压缩格式 |
 | `zstd -t` 完整性校验 | 每个包一次完整读取和解压校验，随压缩包大小线性增长 | 读取并解压校验刚生成的 `.zst` 包 | 默认保留；原子替换前验证压缩流完整性的主要检查，覆盖生产备份时不要关闭 |
 
@@ -216,7 +218,7 @@ stateDiagram-v2
 
 - **已实施：路径解析去子进程**：用户名、域名和包名改用 shell 参数展开及变量写入辅助函数提取，避免逐站点通过命令替换调用 `dirname`、`basename`、`extract_username`；日志、CSV 进度日志与状态标记时间戳改用 Bash 内建 `printf '%(...)T'` 格式，消除逐行外部 `date` 进程；逐站点进度输出复用内建时间格式，只在站点完成时增加一次受 `flock` 保护的计数更新与一行日志。2026-12-17 在 1216 个合成站点目录上对比优化前后 `--dry-run` 总耗时：约 21.3 秒降至约 0.9 秒，输出行数一致。
 - **计划阶段日志输出收敛(可选)**：完整站点列表整表写入日志与逐站点任务日志仍是主要输出开销；如后续需要把预览作为常规巡检入口，可把完整站点列表改为 `--verbose` 控制或只输出数量，并仅在目标包或标记存在时输出强制覆盖提示。触发条件：备份执行频繁、站点规模继续增长。
-- **数据库清单一次性加载(条件纳入)**：启动时执行一次 `SHOW DATABASES` 并缓存结果，在计划或工作进程中按三个候选名匹配，避免每个站点额外建立一次以上 `mysql` 连接，并可在计划阶段直接列出无匹配库的站点。收益主要是减少连接次数和提前暴露失败项，对总耗时影响小于计划阶段的日志输出开销。
+- **数据库清单一次性加载(条件纳入)**：启动时执行一次 `SHOW DATABASES` 并缓存结果，在计划或工作进程中按 `wp-config.php` 解析出的 `DB_NAME` 与去重回退候选匹配，避免每个站点额外建立一次以上 `mysql` 连接，并可在计划阶段直接列出无匹配库的站点。收益主要是减少连接次数和提前暴露失败项，对总耗时影响小于计划阶段的日志输出开销。
 - **暂不实施**：为 `zstd -t` 增加默认跳过的开关、降低 `flock` 保护或移除 tar 包装都会削弱正确性或破坏包格式兼容，除非实际性能分析证明这些环节成为不可接受的瓶颈，且已明确接受对应风险。
 
 ### 已知限制与演进方向

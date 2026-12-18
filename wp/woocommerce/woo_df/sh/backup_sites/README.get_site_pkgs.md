@@ -11,7 +11,7 @@
 - 支持 `--list-valid-users` 只读预览自动计算出的有效用户目录列表（每行一个），便于核实后再执行备份；该模式不执行备份、不连接 MySQL 或 SSH，也不写入目标目录、标记目录或日志。
 - 站点扫描（包括自动模式、手工用户白名单、站点白名单和单站点模式）均要求候选 `wordpress` 目录内存在 `wp-content` 目录，避免把仅同名但并非 WordPress 站点根目录的目录纳入备份。
 - 备份站点文件时以 tar 打包 `wordpress` 目录并排除常见缓存、日志和临时备份目录，再用 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.zst`。
-- 备份数据库时依次尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 三种数据库名，成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
+- 备份数据库时先从站点 `wp-config.php` 静态解析 `DB_NAME` 作为首选数据库名(支持字面量，以及变量赋值为 `basename(dirname(__FILE__))` 或 `basename(__DIR__)` 后传入 `DB_NAME` 的写法；符号链接按解析后的真实目录名计算，不执行 PHP 代码)，再依次回退尝试 `<username>_<domain>`、`<domain>`、`www.<domain>` 并去重；成功导出后用 tar 包装 `.sql` 文件并 zstd 压缩为 `$DEST_ROOT/<username>/deployed/<domain>.sql.zst`。
 - 支持 `dir`、`db`、`full` 三种模式；`dir` 模式不检查也不依赖 MySQL。
 - 支持 `--dry-run` 预览模式，不创建目标目录和标记目录，不连接 MySQL 或 SSH，不执行实际备份。
 - 支持 `--immediately` 即时传输模式：目录包或数据库包导出、校验并原子替换完成后，立即通过 rsync 传输到远程服务器并删除本机包，传输前自动创建远程目录；成功上传后写入状态标记，上传失败时保留本机新包以便重试。
@@ -178,7 +178,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 | `DIR_TRANSFER_FAILED` | 目录包上传失败 | 即时模式下远程建目录或 `rsync` 上传失败 |
 | `DIR_TAG_FAILED` | 目录包状态标记写入失败 | 即时模式写入状态标记失败 |
 | `DB_PREPARE_FAILED` | 数据库包暂存准备失败 | 无法创建目标目录或临时 SQL 目录 |
-| `DB_NOT_FOUND` | 未找到可用数据库 | 三个候选库均返回 `Unknown database`，确认不存在对应数据库 |
+| `DB_NOT_FOUND` | 未找到可用数据库 | `wp-config.php` 解析出的 `DB_NAME` 与回退候选均返回 `Unknown database`，确认不存在对应数据库 |
 | `DB_CONNECT_FAILED` | 数据库连接失败 | `mysql` 客户端无法连接或连接中断，如 socket 丢失、服务未运行、网络异常等 |
 | `DB_ACCESS_DENIED` | 数据库访问被拒绝 | 探测候选库时账号、密码或权限不足 |
 | `DB_PROBE_FAILED` | 数据库探测失败 | 候选库探测返回除 `Unknown database` 外的其他错误 |
@@ -193,7 +193,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 | `DB_TRANSFER_FAILED` | 数据库包上传失败 | 即时模式下远程建目录或 `rsync` 上传失败 |
 | `DB_TAG_FAILED` | 数据库包状态标记写入失败 | 即时模式写入状态标记失败 |
 
-`DB_NOT_FOUND` 的失败原因会列出实际尝试的候选数据库名；`DB_CONNECT_FAILED`、`DB_ACCESS_DENIED`、`DB_PROBE_FAILED` 会附上首次非空 `mysql` 错误输出；`DB_DUMP_FAILED` 会附上失败的数据库名、`mysqldump` 退出码和首条非空错误输出。目录包和数据库包分别记录自己的错误码，因此 `full` 模式下目录包成功、数据库包失败时站点仍计为失败，原因只显示数据库包错误；CSV 日志中目录包行仍为 `success`，数据库包行为 `failed` 并带错误码与原因。
+`DB_NOT_FOUND` 的失败原因会列出实际尝试的候选数据库名(优先为 `wp-config.php` 解析出的 `DB_NAME`，后接去重后的回退候选)；`DB_CONNECT_FAILED`、`DB_ACCESS_DENIED`、`DB_PROBE_FAILED` 会附上首次非空 `mysql` 错误输出；`DB_DUMP_FAILED` 会附上失败的数据库名、`mysqldump` 退出码和首条非空错误输出。目录包和数据库包分别记录自己的错误码，因此 `full` 模式下目录包成功、数据库包失败时站点仍计为失败，原因只显示数据库包错误；CSV 日志中目录包行仍为 `success`，数据库包行为 `failed` 并带错误码与原因。
 
 数据库导出调用 `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出 InnoDB 一致性快照，避免对在线站点加表锁，并跳过与恢复无关且开销较高的 tablespace 元数据查询。`-j` 控制同时执行的站点任务数，导出脚本自身的 tar/zstd/mysqldump 客户端进程内存占用较小；数据库服务端内存参数、连接上限和内存预算见[服务器环境配置流程和迁移指南](../Readme@服务器环境配置流程和迁移指南.md)。
 
@@ -207,7 +207,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 | `DB_CONNECT_FAILED`，包含 `ERROR 2003`/`2005`/`2006`/`2013`/`2055` 等 | MySQL 服务是否运行、TCP 3306 是否可达、`--mysql-host`/`--mysql-port` 参数、防火墙与网络 | 修复服务或连接参数后重试；不要把连接故障当作数据库不存在 |
 | `DB_ACCESS_DENIED` | `--mysql-user`/`--mysql-pass`、`.my.cnf`、账号授权 | 修正凭据或授权后重试 |
 | `DB_PROBE_FAILED` | 错误详情中的首条 `mysql` 错误输出 | 按具体错误排查；若为权限或服务异常，修复后重试 |
-| `DB_NOT_FOUND` | 候选数据库名 `<username>_<domain>`、`<domain>`、`www.<domain>` 是否存在 | 确认站点确实没有对应数据库时可忽略；否则核对用户名、域名与数据库命名 |
+| `DB_NOT_FOUND` | `wp-config.php` 解析出的 `DB_NAME` 与回退候选 `<username>_<domain>`、`<domain>`、`www.<domain>` 是否存在 | 确认站点确实没有对应数据库时可忽略；否则核对 `wp-config.php` 的数据库配置与命名。旧站点常见 `wordpress` 目录为指向真实站点目录的符号链接，`wp-config.php` 通过 `basename(dirname(__FILE__))` 以真实目录名作为 `DB_NAME`，可对照失败原因中列出的候选名与 `readlink -f <site>/wordpress` |
 | `DB_DUMP_FAILED` | 错误详情中的数据库名、`mysqldump` 退出码和首条错误、磁盘剩余空间 | 处理导出错误后重试；旧包和已有成功标记不受影响 |
 
 续跑原则：
@@ -215,6 +215,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 - **即时传输模式**：保留原来的 `--tag-dir`、`--remote-host`、`--remote-path` 等参数，去掉 `--force` 重新执行；已写入标记的目录包和数据库包会自动跳过，失败或未写标记的包会重新导出并上传。需要只补齐数据库包时使用 `-m db`，不要使用 `--force`，否则会清除命中站点的旧标记并重新导出所有包。
 - **非即时模式**：去掉 `--force` 重新执行，目标目录中已存在且完整的包会跳过，缺失或失败的包会重试。
 - **日志**：续跑时指定新的 `--log` 文件便于与故障前日志对照；需要保留历史时不要覆盖旧 CSV 文件。
+- **历史数据库命名不匹配失败**：若旧版本因未解析 `wp-config.php` 的 `DB_NAME` 而批量报 `DB_NOT_FOUND`，升级脚本后按上述续跑原则去掉 `--force` 执行即可补齐失败站点，已有目录包和数据库包标记保持不变。
 - **完成核验**：续跑结束后核对汇总中的成功/失败数量和失败站点列表；即时传输模式可统计 `--tag-dir` 下的标记文件数量与预期包数是否一致，并对新生成的 `.zst` 包执行 `zstd -t` 校验。
 
 例如，一次使用独立状态标记目录的全量即时备份在数据库阶段因连接故障中断后，可在确认 MySQL 恢复后按以下形式续跑数据库包（路径与主机参数替换为实际值）：

@@ -611,7 +611,9 @@ SHOW STATUS LIKE 'Max_used_connections';
 - 已出现 socket 丢失时，先确认旧实例进程仍在运行（`ps -ef | grep mysqld`）。若 `systemctl stop mysqld` 因 pid 文件不一致无法停止，可在对应 pid 文件旁创建 `<pid-file>.shutdown` 后向 `mysqld` 发送 `SIGTERM`，等待进程退出且 `mysqld_safe` 不再拉起；随后执行 `systemctl start mysqld`，并检查 `/tmp/mysql.sock`、`mysql -hlocalhost -P3306 -u root -e 'SELECT 1'` 以及 PHP `mysqli` 或站点访问是否恢复。
 - 重启后核对 `systemctl status mysqld`、MySQL 错误日志与 `ss -lxp | grep mysql`，确认只有一个实例监听目标 socket 和 3306 端口。
 
-数据库备份脚本在出现连接失败时会报 `DB_CONNECT_FAILED`，不会误报为 `DB_NOT_FOUND`；排查与续跑步骤见[站点备份脚本说明](backup_sites/README.get_site_pkgs.md)。
+数据库备份脚本会优先解析站点 `wp-config.php` 的 `DB_NAME`，在出现连接失败时报 `DB_CONNECT_FAILED`，不会误报为 `DB_NOT_FOUND`；排查与续跑步骤见[站点备份脚本说明](backup_sites/README.get_site_pkgs.md)。
+
+2026-12-17 全量备份中的大量 `DB_NOT_FOUND` 来自旧脚本未解析 `wp-config.php` 的 `DB_NAME`(旧站点的 `wordpress` 目录为符号链接，数据库按解析后的真实目录名命名)，并非 OOM 或数据库连接中断导致；完整证据与修复说明见[备份设计说明](backup_sites/DESIGN.backup_sites.md#2026-12-17-全量备份故障复盘)。
 
 #### 防火墙配置
 

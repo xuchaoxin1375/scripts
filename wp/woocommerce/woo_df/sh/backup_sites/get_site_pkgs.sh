@@ -21,7 +21,7 @@
 # 2.关于数据库文件备份和导出,建议配置免密登录,不仅更安全,代码也更加简单(免密登录mysql配置方案有许多,自行查阅资料配置)
 # 3.完整性检查:备份完后可以运行一段批量检查文件完整性检查的代码,防止某些文件压缩过程中出错(尤其是被意外终止脚本的情况)
 # 4.线程数不要开太高,虽然服务器核心很多,但是tar和zstd算法容易打满磁盘IO,备份速度的主要瓶颈不在cpu而在于磁盘上!
-VERSION_UTILS=20261218.0614
+VERSION_UTILS=20261218.0833
 
 SRC_ROOT="/www/wwwroot"
 DEST_ROOT="/srv/uploads/uploader/files" # 备份文件存储目录
@@ -1172,14 +1172,81 @@ backup_site_dir() {
 	return 0
 }
 
+# 从 wp-config.php 静态解析 DB_NAME，结果写入指定变量，不执行 PHP 代码。
+# 支持字面量 define('DB_NAME', '...')，以及先赋值变量再 define 的
+# basename(dirname(__FILE__)) / basename(__DIR__)（按符号链接解析后的真实目录名计算）。
+# 无法解析时返回 1。
+wp_config_db_name_into() {
+	local out_var="$1"
+	local wp_config="$2"
+	local line expr var_name assign_expr compact_expr db_name=""
+	local resolved_config="" resolved_dir=""
+	local -a lines=()
+
+	printf -v "$out_var" '%s' ""
+	[[ -r "$wp_config" ]] || return 1
+	mapfile -t lines <"$wp_config" || return 1
+
+	for line in "${lines[@]}"; do
+		line="${line%$'\r'}"
+		[[ "$line" =~ ^[[:space:]]*(//|#|\*|/\*) ]] && continue
+		if [[ "$line" =~ ^[[:space:]]*define[[:space:]]*\([[:space:]]*[\'\"]DB_NAME[\'\"][[:space:]]*,[[:space:]]*(.*)\)[[:space:]]*\; ]]; then
+			expr="${BASH_REMATCH[1]}"
+			expr="${expr#"${expr%%[![:space:]]*}"}"
+			expr="${expr%"${expr##*[![:space:]]}"}"
+			if [[ "$expr" =~ ^[\'\"]([^\'\"]*)[\'\"]$ ]]; then
+				db_name="${BASH_REMATCH[1]}"
+				break
+			fi
+			compact_expr="${expr//[[:space:]]/}"
+			if [[ "$compact_expr" == 'basename(dirname(__FILE__))' || "$compact_expr" == 'basename(__DIR__)' ]]; then
+				resolved_config=$(readlink -f -- "$wp_config" 2>/dev/null) || resolved_config="$wp_config"
+				resolved_dir="${resolved_config%/*}"
+				db_name="${resolved_dir##*/}"
+				break
+			fi
+			if [[ "$expr" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$ ]]; then
+				var_name="${BASH_REMATCH[1]}"
+				for assign_expr in "${lines[@]}"; do
+					assign_expr="${assign_expr%$'\r'}"
+					[[ "$assign_expr" =~ ^[[:space:]]*\$${var_name}[[:space:]]*=[[:space:]]*(.*)\;[[:space:]]*$ ]] || continue
+					expr="${BASH_REMATCH[1]}"
+					expr="${expr#"${expr%%[![:space:]]*}"}"
+					expr="${expr%"${expr##*[![:space:]]}"}"
+					if [[ "$expr" =~ ^[\'\"]([^\'\"]*)[\'\"]$ ]]; then
+						db_name="${BASH_REMATCH[1]}"
+						break 2
+					fi
+					compact_expr="${expr//[[:space:]]/}"
+					if [[ "$compact_expr" == 'basename(dirname(__FILE__))' || "$compact_expr" == 'basename(__DIR__)' ]]; then
+						resolved_config=$(readlink -f -- "$wp_config" 2>/dev/null) || resolved_config="$wp_config"
+						resolved_dir="${resolved_config%/*}"
+						db_name="${resolved_dir##*/}"
+						break 2
+					fi
+				done
+				break
+			fi
+		fi
+	done
+
+	if [[ -z "$db_name" ]]; then
+		return 1
+	fi
+	printf -v "$out_var" '%s' "$db_name"
+	return 0
+}
+
 backup_site_db() {
 	local username="$1"
 	local domain="$2"
 	local dest_dir="$3"
 	local zst_sql_path="$4"
+	local wp_dir="${5:-}"
 	local stage_dir="" sql_dump_path="" sql_tar="" stage_zst=""
-	local -a db_candidates=("${username}_${domain}" "${domain}" "www.${domain}")
-	local dbname db_dumped=0 candidate_text=""
+	local wp_config_db_name="" wp_config="" parent_dir="" dbname existing duplicate=0
+	local -a db_candidates=()
+	local db_dumped=0 candidate_text=""
 	local dump_err_file="" dump_err_text="" dump_rc=0
 	local probe_err_file="" probe_err_text="" probe_error_code="" probe_error_detail=""
 	local dump_fail_detail="" empty_detail="" failure_code="" failure_detail=""
@@ -1188,6 +1255,33 @@ backup_site_db() {
 	LAST_ERROR_CODE=""
 	LAST_ERROR_DETAIL=""
 	build_mysql_args
+	if [[ -n "$wp_dir" ]]; then
+		wp_config="${wp_dir}/wp-config.php"
+		if [[ ! -r "$wp_config" ]]; then
+			parent_dir="${wp_dir%/*}"
+			if [[ -n "$parent_dir" && "$parent_dir" != "$wp_dir" && -r "${parent_dir}/wp-config.php" ]]; then
+				wp_config="${parent_dir}/wp-config.php"
+			else
+				wp_config=""
+			fi
+		fi
+	fi
+	if [[ -n "$wp_config" ]] && wp_config_db_name_into wp_config_db_name "$wp_config"; then
+		db_candidates+=("$wp_config_db_name")
+	fi
+	for dbname in "${username}_${domain}" "${domain}" "www.${domain}"; do
+		[[ -n "$dbname" ]] || continue
+		duplicate=0
+		for existing in "${db_candidates[@]}"; do
+			if [[ "$existing" == "$dbname" ]]; then
+				duplicate=1
+				break
+			fi
+		done
+		if [[ $duplicate -eq 0 ]]; then
+			db_candidates+=("$dbname")
+		fi
+	done
 	for dbname in "${db_candidates[@]}"; do
 		[[ -n "$dbname" ]] || continue
 		candidate_text="${candidate_text:+$candidate_text、}${dbname}"
@@ -1505,7 +1599,7 @@ backup_one_site() {
 		fi
 	fi
 	if [[ $do_db -eq 1 ]]; then
-		if ! backup_site_db "$username" "$domain" "$dest_dir" "$dest_db_path"; then
+		if ! backup_site_db "$username" "$domain" "$dest_dir" "$dest_db_path" "$wp_dir"; then
 			rc=1
 			pkg_error_code="${LAST_ERROR_CODE:-DB_UNKNOWN}"
 			pkg_error_detail="${LAST_ERROR_DETAIL:-数据库包备份失败}"
@@ -1993,7 +2087,7 @@ run_jobs() {
 	}
 	export PROGRESS_STATE_FILE PROGRESS_FAILED_FILE PROGRESS_LOCK_FILE RUN_TOTAL SCRIPT_START_EPOCH
 
-	export -f backup_one_site backup_site_dir backup_site_db
+	export -f backup_one_site backup_site_dir backup_site_db wp_config_db_name_into
 	export -f extract_username_into site_domain_from_path_into normalize_path log build_mysql_args mysql_cmd mysqldump_cmd
 	export -f get_tag_file tags_enabled is_pkg_completed create_tag remove_tag
 	export -f write_progress_log shell_single_quote verify_zstd_archive atomic_replace_file rsync_pack
