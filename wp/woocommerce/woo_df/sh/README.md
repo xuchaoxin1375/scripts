@@ -123,6 +123,7 @@ git config --global core.autocrlf false
 | 文档 | 说明 |
 |---|---|
 | [Readme@服务器环境配置流程和迁移指南.md](Readme@服务器环境配置流程和迁移指南.md) | 服务器环境配置流程与迁移 |
+| [Readme@MySQL运维与故障排查.md](Readme@MySQL运维与故障排查.md) | MySQL 参数基线、OOM/连接数/socket 排障与事件复盘 |
 | [Readme@deploy_omz.md](Readme@deploy_omz.md) | omz 与插件清单、版本钉扎、更新与排障 |
 | [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md) | WordPress 站点完整部署设计 |
 | [Readme@qps.md](Readme@qps.md) | `qps.sh`：nginx 聚合日志实时 QPS 监控 |

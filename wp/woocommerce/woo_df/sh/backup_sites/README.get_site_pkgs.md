@@ -197,7 +197,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 
 `DB_NOT_FOUND` 的失败原因会列出实际尝试的候选数据库名(优先为 `wp-config.php` 解析出的 `DB_NAME`，后接去重后的回退候选)；`DB_CONNECT_FAILED`、`DB_ACCESS_DENIED`、`DB_PROBE_FAILED` 会附上首次非空 `mysql` 错误输出；`DB_DUMP_FAILED` 会附上失败的数据库名、`mysqldump` 退出码和首条非空错误输出。目录包和数据库包分别记录自己的错误码，因此 `full` 模式下目录包成功、数据库包失败时站点仍计为失败，原因只显示数据库包错误；CSV 日志中目录包行仍为 `success`，数据库包行为 `failed` 并带错误码与原因。
 
-数据库导出调用 `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出 InnoDB 一致性快照，避免对在线站点加表锁，并跳过与恢复无关且开销较高的 tablespace 元数据查询。`-j` 控制同时执行的站点任务数，导出脚本自身的 tar/zstd/mysqldump 客户端进程内存占用较小；数据库服务端内存参数、连接上限和内存预算见[服务器环境配置流程和迁移指南](../Readme@服务器环境配置流程和迁移指南.md)。
+数据库导出调用 `mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces`，以流式方式导出 InnoDB 一致性快照，避免对在线站点加表锁，并跳过与恢复无关且开销较高的 tablespace 元数据查询。`-j` 控制同时执行的站点任务数，导出脚本自身的 tar/zstd/mysqldump 客户端进程内存占用较小；数据库服务端内存参数、连接上限和内存预算见[MySQL 运维与故障排查](../Readme@MySQL运维与故障排查.md)。
 
 #### 故障排查与失败续跑
 
@@ -205,7 +205,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 
 | 错误码或现象 | 优先检查 | 处理与恢复 |
 | --- | --- | --- |
-| `DB_CONNECT_FAILED`，错误信息包含 `ERROR 2002 ... /tmp/mysql.sock` | `ls -la /tmp/mysql.sock`、`systemctl status mysqld`、`ss -lxp \| grep mysql`、`mysql -hlocalhost -P3306 -u root -e 'SELECT 1'` | 本地 socket 缺失或实例异常；按服务器指南处理 socket 丢失与重复启动，确认命令行和 PHP `mysqli` 连接均恢复后再续跑 |
+| `DB_CONNECT_FAILED`，错误信息包含 `ERROR 2002 ... /tmp/mysql.sock` | `ls -la /tmp/mysql.sock`、`systemctl status mysqld`、`ss -lxp \| grep mysql`、`mysql -hlocalhost -P3306 -u root -e 'SELECT 1'` | 本地 socket 缺失或实例异常；按 [mysqld socket 丢失与重复启动防护](../Readme@MySQL运维与故障排查.md#mysqld-socket-丢失与重复启动防护) 处理，确认命令行和 PHP `mysqli` 连接均恢复后再续跑 |
 | `DB_CONNECT_FAILED`，包含 `ERROR 2003`/`2005`/`2006`/`2013`/`2055` 等 | MySQL 服务是否运行、TCP 3306 是否可达、`--mysql-host`/`--mysql-port` 参数、防火墙与网络 | 修复服务或连接参数后重试；不要把连接故障当作数据库不存在 |
 | `DB_ACCESS_DENIED` | `--mysql-user`/`--mysql-pass`、`.my.cnf`、账号授权 | 修正凭据或授权后重试 |
 | `DB_PROBE_FAILED` | 错误详情中的首条 `mysql` 错误输出 | 按具体错误排查；若为权限或服务异常，修复后重试 |

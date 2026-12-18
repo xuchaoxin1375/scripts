@@ -2,9 +2,30 @@
 
 ## abstract
 
-运行在linux上的脚本以及相关配置
+运行在 Linux 服务器上的环境配置、代码部署与站点迁移流程。命令以 Ubuntu 22/24（Debian 系）为例，面向海外服务器。
 
-相关命令行以ubuntu/debian系为例.
+- 配置主线覆盖 SSH 免密登录、系统基础设置、基础软件与宝塔环境、代码仓库与 shell 环境、工具依赖、MySQL/PHP、SSH 端口、nginx 与限流/反爬、logchart 以及定时任务。
+- 迁移主线覆盖迁移前清理、备份导出与传输、遗漏检查与拉取、解压部署、宝塔建站与插件更新、无缝切换与收尾；备份服务器迁移和少量新增站点见对应章节。
+- MySQL 参数基线、OOM/连接数/socket 排障和带日期的生产事件记录已独立到 [MySQL 运维与故障排查](Readme@MySQL运维与故障排查.md)。
+- 已克隆本仓库并加载 shell 环境的服务器，优先使用各节提供的仓库脚本与函数（例如 `update_repos.sh`、`update_sshd_port`、`enable_ssh_server`）；脚本不适用或需要核对时，再执行对应手动步骤。
+
+## 主线流程
+
+### 配置主线
+
+1. 配置 SSH 免密登录，完成 root 密码、主机名与时区、SSH 端口调整。
+2. 安装 Linux 基础软件包、宝塔环境与终端编辑器，克隆代码仓库并保护服务器专属脚本。
+3. 配置 shell 交互环境、WP-CLI、Python 依赖、面板 API key 与文件上传用户。
+4. 安装并配置 fail2ban、MySQL、PHP，按站点规模核算 MySQL 内存与连接参数。
+5. 配置 nginx、限流、反爬与 logchart，执行配置检查并启用定时任务。
+
+### 迁移主线
+
+1. 迁移前移除无用站点，按需暂停定期自动备份。
+2. 导出网站目录包与数据库包，传输到备份服务器并检查遗漏包。
+3. 从备份服务器拉取缺失或指定站点的包，按人员分批解压部署。
+4. 在宝塔中批量创建站点、设置伪静态并更新插件；需要缩短中断时按无缝迁移切换 CDN 解析。
+5. 完成收尾配置、恢复限流、检查站点并清理备份包；备份服务器迁移与少量新增站点按对应章节处理。
 
 ## 配置ssh免密登录
 
@@ -114,9 +135,152 @@ Add-SSHkeyOnHost -ComputerName <server> -UserName <username>
 sudo systemctl restart ssh #sshd 
 ```
 
+## 修改系统root密码
 
+以ubuntu为例,当前可以登录root用户shell,则可以直接通过`passwd`设置新密码
 
+> 例如宝塔用户
 
+如果当前shell并非root,但是知道root旧密码,则也可以使用`passwd`修改密码
+
+其他情况请另见它文.
+
+## 配置系统主机名和时间
+
+修改主机名和北京时间(beijin_date)
+
+```bash
+# 务必自行修改NewHostName.
+sudo hostnamectl set-hostname "NewHostName"
+
+# 北京时间
+sudo timedatectl set-timezone Asia/Shanghai
+# 重载日志服务(否则许多日志还是使用旧主机名,例如:/var/log/auth.log)
+systemctl restart rsyslog
+```
+
+## ssh服务端口更改(可选但是推荐)
+
+Ubuntu 22/24 等 Debian 系系统可能由 `ssh.socket` 接管 SSH 端口监听；只修改 `/etc/ssh/sshd_config` 而不切换服务时，新的 `Port` 可能不生效。修改前请保留一个已登录的 SSH 会话，并在新端口验证登录成功后再关闭旧端口。
+
+### 快速配置(已克隆仓库的服务器)
+
+已克隆本仓库并加载 shell 环境(`shell_utils/openssh.sh` 已加载)的服务器，可在 root shell 中执行：
+
+```bash
+old_port=22
+new_port=2222 # 自行修改端口号
+
+update_sshd_port -o "${old_port}" -p "${new_port}"
+sudo sshd -t && sudo sshd -T | command grep -i '^port '   # 确认实际生效端口
+enable_ssh_server                                        # 停用 ssh.socket，改用 ssh.service
+sudo ufw allow "${new_port}/tcp"
+sudo systemctl restart ssh
+ss -ltnp | grep -E ":${new_port}\b"                      # 确认新端口正在监听
+```
+
+- `update_sshd_port` 会把 `/etc/ssh/sshd_config` 中匹配到的 `Port <旧端口>`(含 `#Port 22` 形式)替换为 `Port <新端口>`，并生成 `/etc/ssh/sshd_config.bak`。
+- `enable_ssh_server` 会停止并禁用 `ssh.socket`，启用并启动 `ssh.service`。
+- 如果 `/etc/ssh/sshd_config.d/` 中也配置了 `Port`，函数不会修改该目录；请按下方“手动配置”的检查命令核对并编辑对应文件。
+- 确认新端口登录成功后，再按需关闭旧端口(例如 `sudo ufw deny 22` 或删除旧规则)；在此之前不要断开当前 SSH 会话。
+
+### 手动配置
+
+未加载仓库函数，或使用宝塔面板“安全 -> ssh -> 端口修改”后需要核对时，按以下步骤操作。宝塔面板修改后同样需要校验配置、服务和防火墙。
+
+#### 检查并修改 sshd_config
+
+以 `22` 改为 `2222` 为例：
+
+```bash
+old_port=22
+new_port=2222 # 自行修改端口号
+cfg=/etc/ssh/sshd_config
+
+# 查看现有 Port 片段
+grep -C 5 "Port ${old_port}" "$cfg"
+
+# 检查主配置与 sshd_config.d 中所有 Port/ListenAddress
+grep -RInE '^[[:space:]]*#?[[:space:]]*(Port|ListenAddress)\b' "$cfg" /etc/ssh/sshd_config.d 2>/dev/null
+
+# 备份并替换主配置中的旧端口行
+sudo sed -i.bak -E "s|^[[:space:]]*#?[[:space:]]*Port[[:space:]]+${old_port}[[:space:]]*\$|Port ${new_port}|" "$cfg"
+```
+
+如果主配置中没有匹配到 `Port ${old_port}`(含注释行)，请手动添加 `Port ${new_port}`；如果 `/etc/ssh/sshd_config.d/` 中也配置了旧端口，一并修改对应文件，避免旧端口继续监听。
+
+#### 校验配置与实际端口
+
+```bash
+sudo sshd -t && sudo sshd -T | command grep -i '^port '
+```
+
+`sshd -t` 失败时不要重启服务，先修正配置或从 `/etc/ssh/sshd_config.bak` 恢复；`sshd -T` 的输出应包含新端口。
+
+#### 切换为 ssh.service 并重启
+
+先检查 `ssh.socket` 是否处于活动状态：
+
+```bash
+systemctl is-active ssh.socket
+```
+
+输出 `active` 时，需要停用 socket 并改用 `ssh.service`：
+
+```bash
+sudo systemctl stop ssh.socket
+sudo systemctl disable ssh.socket
+sudo systemctl enable ssh.service
+sudo systemctl restart ssh.service
+```
+
+未启用 `ssh.socket`(输出 `inactive` 或 `unknown`)时，直接重启：
+
+```bash
+sudo systemctl restart ssh
+# 部分 RHEL/CentOS 系系统的服务名为 sshd：
+# sudo systemctl restart sshd
+```
+
+检查新端口是否正在监听：
+
+```bash
+ss -ltnp | grep -E ':2222\b'
+```
+
+#### 防火墙放行
+
+Ubuntu 使用 `ufw` 时：
+
+```bash
+sudo ufw allow 2222/tcp
+sudo ufw status | grep 2222
+```
+
+确认新端口可以登录后，再按需关闭旧端口(例如 `sudo ufw deny 22` 或删除旧规则)。
+
+### 验证登录与客户端配置
+
+另开一个终端验证新端口可以登录：
+
+```bash
+ssh -p 2222 <username>@<server-ip>
+```
+
+Windows 客户端编辑 `~/.ssh/config`：
+
+```powershell
+notepad ~\.ssh\config
+```
+
+为对应主机添加或修改端口配置，例如：
+
+```ini
+Host <alias>
+    HostName <server-ip>
+    User <username>
+    Port 2222
+```
 
 ## 服务器上需要事先安装的东西👺
 
@@ -170,6 +334,26 @@ Update-WpAllPluginPackagesOnServers
 >
 > 因为插件中的代码可能发生更新,但要注意特殊站点不能应用某些插件,要使用白名单的方式安装某些插件.
 
+## 终端文本编辑器
+
+- nano或msedit,后者虽然更加易用,但是目前稳定性不如前者,且需要手动安装
+- vim或neovim,强大的编辑器,这里简单添加一些默认配置来提高使用体验
+
+只要您的配置文件使用 **Vim Script (VimL)**，它在 Vim 和 Neovim 之间就是高度兼容的。只有涉及到各自独有的高级功能或编程语言（Lua）时，兼容性才会出现问题。
+
+```bash
+FILES
+       ~/.config/nvim/init.lua  User-local nvim Lua configuration file.
+
+       ~/.config/nvim           User-local nvim configuration directory.  See also XDG_CONFIG_HOME.
+
+       $VIM/sysinit.vim         System-global nvim configuration file.
+
+       $VIM                     System-global nvim runtime directory
+```
+
+配置项目存放在`vimrc.vim`中.
+
 ## 代码下载和管理
 
 通过git下载代码,对于使用定时自动解压的用户,个别文件需要创建服务器专属的自定义版本,避免代码更新导致的覆盖和丢失.
@@ -189,10 +373,10 @@ Update-WpAllPluginPackagesOnServers
 # 仅clone代码(不做额外操作)
 
 ## github
-bash <(curl -SfL https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/main/wp/woocommerce/woo_df/sh/update_repos.sh) -U # -F -R
+bash <(curl -SfL https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/main/wp/woocommerce/woo_df/sh/update_repos.sh) -U  -F -R # 其中的 -F -R 为服务器配置一些基础内容.包括一些符号链接,简化常用路径
 
 ## gitee(国内服务器可以考虑用gitee代替github,但是可能要登录.)
-bash <(curl -SfL https://raw.giteeusercontent.com/xuchaoxin1375/scripts/raw/main/wp/woocommerce/woo_df/sh/update_repos.sh) -U # -F -R
+bash <(curl -SfL https://raw.giteeusercontent.com/xuchaoxin1375/scripts/raw/main/wp/woocommerce/woo_df/sh/update_repos.sh) -U  -F -R
 ```
 
 > 其中 `-F`会覆盖 `nginx`的主配置文件(nginx.conf),酌情使用,如果不想覆盖,可以移除 `-F`
@@ -231,6 +415,31 @@ git pull
 ```ini
 # 不同服务器管理员要维护自己的网站结构修改自己的定时部署/解压脚本,文件名可能形如deploy_wp_schd_s1.sh
 */30 * * * * bash /www/sh/deploy_wp_schd.sh
+```
+
+### 配置shell脚本可执行权限(可选)
+
+> 这部分已经在上面的代码克隆命令中执行过了,放在这里仅供参考
+
+```bash
+# 这里配置脚本文件(.sh)的可执行属性
+chmod +x $sh/*
+# 让指定目录下所有脚本文件(.sh)可执行
+find $sh/ -type f \( -name "*.sh" -o -name "*.bash" \) -exec chmod +x {} \;
+
+# 配置单个脚本可执行属性
+#chmod +x $sh/deploy_wp_full.sh
+
+```
+
+### 查看代码部署脚本源码(可选)
+
+文件位置:`$woo_df\sh\update_repos.sh`
+
+查看完整代码:
+
+```powershell
+cat $sh\update_repos.sh
 ```
 
 ## 提高命令行的易用性(shell交互体验)
@@ -401,6 +610,20 @@ usage: image_compressor.py [-h] [-i INPUT] [-I INPUT_DIRLIST_FILE] [-o OUTPUT] [
 - 面板设置中启用api(bt_key),设置合适的ip白名单,(填写服务器配置`server_config.json`的时候只要填写到端口为止,端口后的串不要写入)
 - 及时申请好cloudflare账号,并且获取全局key
 
+## 创建文件上传专用权限用户
+
+文件上传方案有不少,比如sftp,webdav,后者会更现代化一些,前者支持的软件会更广泛一些
+
+对于sftp,可以创建一个专门用来上传文件到指定文件夹的用户 `uploader`
+
+对于webdav可以使用 `openlist`来部署相关服务
+
+现在介绍sftp的方案,运行脚本创建 `uploader`用户和 `/srv/uploads/uploader/files`目录,并授予 `uploader`读写此目录的权限
+
+```bash
+bash ~/sh/adduser_uploader.sh #将要输入密码(时uploader的密码)
+```
+
 ## 服务器相关组件安装和配置(宝塔)🎈
 
 
@@ -415,8 +638,6 @@ usage: image_compressor.py [-h] [-i INPUT] [-I INPUT_DIRLIST_FILE] [-o OUTPUT] [
   ln -s /www/server/panel/pyenv/bin/fail2ban-regex /usr/bin/fail2ban-regex -v
   ln -s /www/server/panel/pyenv/bin/fail2ban-testcases /usr/bin/fail2ban-testcases -v
   ```
-
-
 
 ### mysql
 
@@ -491,7 +712,7 @@ skip-log-bin
 验证:
 直接在终端输入mysql,看是否可以登录到mysql shell.
 
-如果 `.my.cnf` 配置正确但连接报 `ERROR 2002 ... socket`，先检查服务端 socket 是否存在及实例状态，见下文“mysqld socket 丢失与重复启动防护”小节。
+如果 `.my.cnf` 配置正确但连接报 `ERROR 2002 ... socket`，先检查服务端 socket 是否存在及实例状态，见[mysqld socket 丢失与重复启动防护](Readme@MySQL运维与故障排查.md#mysqld-socket-丢失与重复启动防护)。
 
 #### 关闭二进制备份功能
 
@@ -510,157 +731,33 @@ rm /www/server/data/mysql-bin.* -fv
 skip-log-bin
 ```
 
-
-
 #### mysql性能调整(方案选择)
 
-调整 MySQL 内存参数时，应先按实际站点规模、数据库体积、PHP-FPM 并发上限和物理内存核算内存预算，再决定参数值。宝塔预设的“128G~256G”等高内存方案会同时放大 `innodb_buffer_pool_size`、`tmp_table_size`、`max_heap_table_size` 和连接缓冲区，直接套用可能导致内存占用失控，并在高峰期触发系统 OOM killer 终止 `mysqld`。
+调整 MySQL 内存参数时，应先按实际站点规模、数据库体积、PHP-FPM 并发上限和物理内存核算内存预算，再决定参数值。宝塔预设的高内存方案会同时放大 `innodb_buffer_pool_size`、`tmp_table_size`、`max_heap_table_size` 和连接缓冲区，直接套用可能导致内存占用失控，并在高峰期触发系统 OOM killer 终止 `mysqld`。
 
 核算内存预算时重点关注以下参数：
 
-- `innodb_buffer_pool_size`：InnoDB 缓冲池，属于有上限的主要内存占用，应在物理内存允许范围内覆盖热点数据。2026-12-18 核查的生产实例运行约 1,218 个 WordPress 站点数据库、约 92,920 张表、约 333 GiB InnoDB 数据与索引，物理内存 503 GiB，缓冲池设置为 `128G`，约占物理内存的四分之一，为 PHP-FPM、临时表、系统缓存和故障余量保留充足空间。
-- `tmp_table_size` 与 `max_heap_table_size`：单个查询的内存临时表上限，需按并发查询数相乘估算最坏占用。该实例 PHP-FPM 的 `pm.max_children = 200`，两者设置为 `128M` 时，200 个并发查询同时生成最大内存临时表的理论上限约为 25.6 GiB；原来的 `8192M` 设置理论上限超过 1.6 TiB，存在明显超配风险。
-- `join_buffer_size`、`sort_buffer_size`、`read_buffer_size`、`read_rnd_buffer_size`：按连接分配的缓冲区；一个复杂查询可能分配多次，数百个连接同时执行复杂查询时会按连接数累积。当前基线分别为 `1M`、`2M`、`1M`、`1M`，避免沿用宝塔方案中的 `8M` 级别参数随连接数放大。
-- `max_connections`：应覆盖 PHP-FPM 总 `pm.max_children`、定时任务、备份和管理连接的峰值，并保留余量。该值不是越大越好，需要与每连接内存预算一起评估。该实例 PHP-FPM 最大子进程数为 200，`max_connections = 500` 可提供约 2.5 倍余量；如果后续提高 PHP-FPM 子进程上限，应同步调高该值并重新核算内存。
-- `key_buffer_size`：仅用于 MyISAM 索引缓存。站点数据库几乎全部为 InnoDB 时，不应保留数 GiB 的空闲缓存；该实例 MyISAM 数据不足 1 MiB，设置为 `128M`。
-- `table_definition_cache`、`table_open_cache`、`open_files_limit`：面向多站点、多数据表场景。表定义缓存应覆盖活跃站点的表定义，避免在大量表之间频繁淘汰；该实例约 9.3 万张表，设置为 `table_definition_cache = 16384`，`table_open_cache = 16384`，`open_files_limit = 65535`。`table_definition_cache` 不占用文件描述符，增加它的内存开销远小于扩大表打开缓存。
-- `max_allowed_packet`：控制单个网络包上限，常规 WordPress 站点与数据库导出设置为 `256M` 即可；原 `100G` 超过 MySQL 5.7 的实际上限，会被钳制到 `1G`，属于无效配置。
-
-2026-12-18 生产实例基线参数（已写入 `/etc/my.cnf` 并在运行实例生效；修改前应先备份原配置文件）：
-
-| 参数 | 调整前 | 当前基线 | 说明 |
-| --- | --- | --- | --- |
-| `innodb_buffer_pool_size` | `64G` | `128G` | 503 GiB 内存下覆盖更多热点数据 |
-| `innodb_buffer_pool_instances` | `8` | `8` | 与 `128G` 搭配时每个实例约 16 GiB |
-| `tmp_table_size` | `8192M` | `128M` | 限制单查询内存临时表上限 |
-| `max_heap_table_size` | `8192M` | `128M` | 与 `tmp_table_size` 保持一致 |
-| `max_connections` | `4000` | `500` | 匹配 PHP-FPM 最大子进程数 200 并保留余量 |
-| `join_buffer_size` | `8192K` | `1M` | 降低多连接场景的内存放大 |
-| `sort_buffer_size` | `8192K` | `2M` | 降低多连接场景的内存放大 |
-| `read_buffer_size` | `8192K` | `1M` | 降低多连接场景的内存放大 |
-| `read_rnd_buffer_size` | `8192K` | `1M` | 降低多连接场景的内存放大 |
-| `thread_cache_size` | `2048` | `256` | 缓存线程数不超过最大连接数 |
-| `max_allowed_packet` | `100G`（实际被钳制为 `1G`） | `256M` | 满足常规站点与导出需求 |
-| `key_buffer_size` | `4096M` | `128M` | MyISAM 数据极少 |
-| `table_definition_cache` | `400` | `16384` | 覆盖活跃站点的表定义 |
-| `table_open_cache` | `16384` | `16384` | 满足 PHP-FPM 并发请求打开常用表 |
-| `pid-file`、`log-error` | 未显式固定 | 固定到数据目录下路径 | 防止主机名变化导致启动脚本识别不到运行实例 |
+- `innodb_buffer_pool_size`：InnoDB 缓冲池，属于有上限的主要内存占用，应在物理内存允许范围内覆盖热点数据，并为 PHP-FPM、临时表、系统缓存和故障余量保留空间。
+- `tmp_table_size` 与 `max_heap_table_size`：单个查询的内存临时表上限，需按并发查询数相乘估算最坏占用，并保持两者一致。
+- `join_buffer_size`、`sort_buffer_size`、`read_buffer_size`、`read_rnd_buffer_size`：按连接分配的缓冲区，一个复杂查询可能分配多次，应避免把参数放大到随连接数累积后超出内存预算。
+- `max_connections`：应覆盖 PHP-FPM 总 `pm.max_children`、定时任务、备份和管理连接的峰值并保留余量；不是越大越好，需与每连接内存预算一起评估。调整 PHP-FPM 子进程上限后，应同步复核该值并重新核算内存。
+- `key_buffer_size`：仅用于 MyISAM 索引缓存；站点数据库主要使用 InnoDB 时不应保留过大的空闲缓存。
+- `table_definition_cache`、`table_open_cache`、`open_files_limit`：面向多站点、多数据表场景，表定义缓存应覆盖活跃站点的表定义；`table_definition_cache` 不占用文件描述符，适当增加它的内存开销小于扩大表打开缓存。
+- `max_allowed_packet`：控制单个网络包上限，常规 WordPress 站点与数据库导出设置为 `256M` 即可；不要填写超过 MySQL 实际上限的值（例如 MySQL 5.7 会被钳制为 `1G`，配置 `100G` 无效）。
+- `pid-file`、`log-error`：建议固定到不随主机名变化的路径，避免主机名变化后启动脚本识别不到运行实例。
 
 调整参数前先备份 `/etc/my.cnf`。支持动态调整的参数可通过 `SET GLOBAL` 立即生效，再同步写入配置文件；不能动态调整的参数需安排维护窗口重启。MySQL 5.7 支持在线调整 `innodb_buffer_pool_size`，调整后可通过 `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_resize_status'` 查看结果，错误日志会记录各缓冲池实例扩容完成。调整完成后应核对 `SHOW GLOBAL VARIABLES` 与配置文件一致，并持续观察 `mysqld` 的 RSS 与错误日志。
 
 - 建议设置 MySQL 服务告警（例如 `mysqld` 进程终止、端口不可用或内存超阈值时通知管理员）。
 - 设置数据库登录密码和私有管理员配置。
 
+生产实例的基线参数、核算明细与调整记录见[MySQL 运维与故障排查](Readme@MySQL运维与故障排查.md#2026-12-18-生产实例参数基线)。
 
 #### 保持充足的内存余量
 
-如果内存占用超过了80%(尤其是多日稳定在80%以上,说明这个服务器站偏多了,考虑调低mysql的**性能方案**档位,或者迁移部分站到其他服务器),那么服务器将有较高的概率因为内存不足而杀掉重要服务,例如mysql,尤其是高峰期,内存占用会大幅增加.
+如果内存占用长期超过 80%（尤其是多日稳定在 80% 以上，说明该服务器承载的站点偏多），可考虑调低 MySQL 性能方案档位，或将部分站点迁移到其他服务器；否则高峰期内存占用进一步增加时，重要服务（例如 `mysqld`）可能被 OOM killer 终止。
 
-此外交换内存(swap)可以考虑调高,当RAM和swap都达到上限,就会被oom杀死进程.
-
-```bash
-$ systemctl status mysql
-× mysqld.service - LSB: start and stop MySQL
-     Loaded: loaded (/etc/init.d/mysqld; generated)
-     Active: failed (Result: oom-kill) since Sun 2026-05-31 21:51:50 CST; 10h ago
-   Duration: 1d 13h 30min 39.896s
-       Docs: man:systemd-sysv-generator(8)
-    Process: 538556 ExecStart=/etc/init.d/mysqld start (code=exited, status=0/SUCCESS)
-    Process: 848594 ExecStop=/etc/init.d/mysqld stop (code=exited, status=1/FAILURE)
-        CPU: 2d 2h 17min 3.278s
-
-May 30 08:20:51 s5 systemd[1]: Starting mysqld.service - LSB: start and stop MySQL...
-May 30 08:21:04 s5 mysqld[538556]: Starting MySQL............. *
-May 30 08:21:04 s5 systemd[1]: Started mysqld.service - LSB: start and stop MySQL.
-May 31 21:51:44 s5 systemd[1]: mysqld.service: A process of this unit has been killed by the OOM killer.
-May 31 21:51:49 s5 mysqld[538570]: /www/server/mysql/bin/mysqld_safe: line 199: 539161 Killed                  env MYSQLD_PARENT_PID=538570 nohup /www/server/mysql/bin/mysqld --defaults-file=/etc/my.cnf --basedir=/www/server/mysql -->
-May 31 21:51:50 s5 mysqld[848594]: Shutting down MySQL..... * The server quit without updating PID file (/www/server/data/s5.pid).
-May 31 21:51:50 s5 systemd[1]: mysqld.service: Control process exited, code=exited, status=1/FAILURE
-May 31 21:51:50 s5 systemd[1]: mysqld.service: Failed with result 'oom-kill'.
-May 31 21:51:50 s5 systemd[1]: mysqld.service: Consumed 2d 2h 17min 3.278s CPU time, 69.5G memory peak, 9.1G memory swap peak.
-```
-
-更多错误日志的排查需要查看 MySQL 错误日志（路径由 `log-error` 配置决定，宝塔环境通常位于 `/www/server/data/`）。
-
-##### OOM 事件排查与 2026-12-17 复盘
-
-2026-12-17 的生产实例发生过一次 `mysqld` 被 OOM killer 终止的事件：旧实例自 2026-05-28 运行，内核日志记录其 `anon-rss` 约 489 GiB；`nginx` 申请内存触发 OOM killer 后，系统选择终止 `mysqld`。同一时刻备份脚本相关进程内存很小，内存膨胀发生在 MySQL 服务端。旧实例配置存在明显内存放大项：`tmp_table_size`、`max_heap_table_size` 各为 `8G`，`max_connections` 为 `4000`，`join_buffer_size`、`sort_buffer_size`、`read_buffer_size`、`read_rnd_buffer_size` 各为 `8M`，`thread_cache_size` 为 `2048`。由于缺少事发前实例内存快照，无法把 489 GiB 占用唯一归因到某一项配置或 MySQL 5.7 长期运行积累，但已按上节基线收敛参数。
-
-排查 OOM 时按以下证据定位：
-
-- `systemctl status mysqld` 出现 `Active: failed (Result: oom-kill)`，或内核日志出现 `Out of memory: Killed process ... (mysqld)`；可用 `journalctl -k --since "2026-12-17 18:55" --until "2026-12-17 19:25" | grep -E "oom-kill|Killed process|anon-rss"` 查看被杀进程、内存占用和触发 OOM 的进程。
-- 运行中查看 MySQL 内存占用：`ps -o pid,etime,rss,vsz,cmd -p $(pgrep -x mysqld)`；查看连接与缓冲池指标：`SHOW GLOBAL VARIABLES`、`SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Max_used_connections','Innodb_buffer_pool_pages_data','Innodb_buffer_pool_pages_total')`。
-- 核对实际数据库规模与并发上限：`SELECT COUNT(*) FROM information_schema.schemata`、`SELECT COUNT(*) FROM information_schema.tables`、PHP-FPM 配置中的 `pm.max_children` 和 `SHOW GLOBAL STATUS LIKE 'Max_used_connections'`。不要只按宝塔预设档位或连接数猜测配置。
-- 若实例运行期间 RSS 持续增长并接近物理内存上限，应先降低高风险参数并收敛连接上限；重启只能暂时释放内存，不能替代参数收敛与根因排查。计划内重启应安排在低峰维护窗口。
-
-#### 数据库链接数问题
-
-连接数排查:
-
-如果网站数量不多的时候部署网站没有遇到打不开的问题,但是随着服务器上网站的数量增多,一些不完善的模板可能会暴露出潜在的问题,例如数据库查询连接数持续积累而不释放,出现连接数占用异常的情况,甚至导致mysql客户端都连不上,例如
-
-```
-ERROR 1040(HY000):Too many connections.
-```
-
-连接数配置和占用状态查询语句
-
-```sql
-SHOW VARIABLES LIKE 'max_connections';
-SHOW STATUS LIKE 'Threads_connected';
-SHOW STATUS LIKE 'Threads_running';
-SHOW STATUS LIKE 'Max_used_connections';
-```
-
-`max_connections` 需按 PHP-FPM 总 `pm.max_children` 与连接占用现状配置。WordPress 默认使用非持久连接，单次请求通常占用一个数据库连接；所有 PHP-FPM 子进程同时处理请求时，连接数约等于活跃子进程数，再叠加定时任务、备份和管理连接。该实例 PHP-FPM 的 `pm.max_children = 200`，`max_connections = 500` 可提供约 2.5 倍余量；若 `Max_used_connections` 接近上限或出现 `Too many connections`，应先排查模板或插件是否占用连接不释放、是否存在慢查询，再评估同时提高 PHP-FPM 并发与连接上限，并重新核算内存预算。
-
-#### mysqld socket 丢失与重复启动防护
-
-现象：WordPress 与 `mysql -hlocalhost` 连接全部失败，报错类似 `ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/tmp/mysql.sock' (2)`，但 `ss -ltnp | grep 3306` 显示 `mysqld` 仍监听 TCP 3306，且 `/tmp/mysql.sock` 不存在；此时使用 TCP 的 `mysql -h127.0.0.1` 可能仍可连接。PHP 与备份脚本通常采用 `localhost` 连接，连接失败会导致站点不可用和数据库备份失败。
-
-原因通常是主机名变更后 pid 文件名不一致：init 脚本和 `mysqld_safe` 按当前主机名查找 `<current-hostname>.pid`，而旧实例的 pid 文件仍为 `<old-hostname>.pid`，启动脚本因此认为实例未运行，重复拉起第二个 `mysqld`；第二个实例在启动过程中删除 `/tmp/mysql.sock`，随后因 InnoDB 锁冲突退出，原实例继续运行但 socket 路径已不存在。
-
-处置与防护：
-
-- 在 `/etc/my.cnf` 的 `[mysqld]` 中固定 `pid-file` 与 `log-error` 为不随主机名变化的常量路径，例如 `pid-file = /www/server/data/mysqld.pid`、`log-error = /www/server/data/mysqld.err`；关键是配置文件、运行实例与启动脚本使用同一路径。
-- 在 `/etc/init.d/mysqld` 的 `start` 分支入口增加检查：pid 文件存在、对应 pid 存活且 `/proc/<pid>/comm` 为 `mysqld` 时直接返回“MySQL is already running”，不再启动新的 `mysqld_safe`。该实例已加入此检查，并验证实例运行中执行 start 不会拉起重复进程。
-- 已出现 socket 丢失时，先确认旧实例进程仍在运行（`ps -ef | grep mysqld`）。若 `systemctl stop mysqld` 因 pid 文件不一致无法停止，可在对应 pid 文件旁创建 `<pid-file>.shutdown` 后向 `mysqld` 发送 `SIGTERM`，等待进程退出且 `mysqld_safe` 不再拉起；随后执行 `systemctl start mysqld`，并检查 `/tmp/mysql.sock`、`mysql -hlocalhost -P3306 -u root -e 'SELECT 1'` 以及 PHP `mysqli` 或站点访问是否恢复。
-- 重启后核对 `systemctl status mysqld`、MySQL 错误日志与 `ss -lxp | grep mysql`，确认只有一个实例监听目标 socket 和 3306 端口。
-
-数据库备份脚本会优先解析站点 `wp-config.php` 的 `DB_NAME`，在出现连接失败时报 `DB_CONNECT_FAILED`，不会误报为 `DB_NOT_FOUND`；排查与续跑步骤见[站点备份脚本说明](backup_sites/README.get_site_pkgs.md)。
-
-2026-12-17 全量备份中的大量 `DB_NOT_FOUND` 来自旧脚本未解析 `wp-config.php` 的 `DB_NAME`(旧站点的 `wordpress` 目录为符号链接，数据库按解析后的真实目录名命名)，并非 OOM 或数据库连接中断导致；完整证据与修复说明见[备份设计说明](backup_sites/DESIGN.backup_sites.md#2026-12-17-全量备份故障复盘)。
-
-#### 防火墙配置
-
-如果要远程登录mysql(私有管理员用户)首先要检查防火墙是否放行对应端口(通常是3306)
-
-```bash
-ufw allow 3306
-```
-
-检查:
-
-```bash
-ufw status |grep 3306
-```
-
-防火墙可以设置仅允许限定ip访问指定端口,以及tcp和udp流量控制,例如:
-
-```bash
-$ ufw status |grep 3306
-3306/tcp                   ALLOW       120.xxx.xxx.xxx
-
-```
-
-如果希望任何ip可以登录,则使用`ufw allow `命令指定端口,这会添加更宽松的规则,效果如下
-
-```bash
-3306                       ALLOW       Anywhere
-3306 (v6)                  ALLOW       Anywhere (v6)
-```
-
-
+可以按需增加 swap 余量，但当 RAM 与 swap 都达到上限时仍会触发 OOM。MySQL 错误日志路径由 `log-error` 配置决定，宝塔环境通常位于 `/www/server/data/`。`systemctl status mysqld` 中出现 `Result: oom-kill` 或内核日志出现 `Out of memory: Killed process ... (mysqld)` 时，按[OOM 事件排查与 2026-12-17 复盘](Readme@MySQL运维与故障排查.md#oom-事件排查与-2026-12-17-复盘)定位；数据库连接不足或 `mysqld` socket 丢失等问题的排查见[MySQL 运维与故障排查](Readme@MySQL运维与故障排查.md)。
 
 #### 检查当前mysql用户
 
@@ -714,7 +811,7 @@ SELECT Host, User FROM mysql.user WHERE User like 'root%';
 -- 创建一个新的私有root管理员级别的用户(开放远程登录),比如root_private
 
 -- !注意下面两行共[两个地方]用户名都要修改,密码不要和上面的一样,建议更复杂!
-CREATE USER 'root_private'@'%' IDENTIFIED BY 'your_root_private_password'; 
+CREATE USER 'root_private'@'%' IDENTIFIED BY 'your_root_private_password';
 -- 下面的root_private 要修改得和上面的一致:
 GRANT ALL PRIVILEGES ON *.* TO 'root_private'@'%' WITH GRANT OPTION;
 # 刷新权限配置
@@ -725,6 +822,35 @@ SELECT Host, User FROM mysql.user WHERE User like 'root%';
 ```
 
 > 如果有不需要的用户或者创建的用户名想要更改,可以用移除用户的语句:`DROP USER 'root_private'@'%';`,然后重新创建.
+
+#### 防火墙配置
+
+如果要远程登录mysql(私有管理员用户)首先要检查防火墙是否放行对应端口(通常是3306)
+
+```bash
+ufw allow 3306
+```
+
+检查:
+
+```bash
+ufw status |grep 3306
+```
+
+防火墙可以设置仅允许限定ip访问指定端口,以及tcp和udp流量控制,例如:
+
+```bash
+$ ufw status |grep 3306
+3306/tcp                   ALLOW       120.xxx.xxx.xxx
+
+```
+
+如果希望任何ip可以登录,则使用`ufw allow `命令指定端口,这会添加更宽松的规则,效果如下
+
+```bash
+3306                       ALLOW       Anywhere
+3306 (v6)                  ALLOW       Anywhere (v6)
+```
 
 #### 重载mysqld服务
 
@@ -751,8 +877,6 @@ mysql> select user,host from mysql.user;
 +------------------+-----------+
 ```
 
-
-
 #### 检查mysql用户情况
 
 ```sql
@@ -778,8 +902,6 @@ mysql> select user,host from mysql.user;
 5 rows in set (0.00 sec)
 ```
 
-
-
 #### 测试mysql在脚本中的连通性(可选)
 
 `mysqlshow`命令可以在脚本中用来检查数据库的连通性.但是系统可能不自带.
@@ -787,7 +909,7 @@ mysql> select user,host from mysql.user;
 > 可以用mysql命令实现类似的查询.
 
 ```bash
-apt install mysql-client-core-8.0 
+apt install mysql-client-core-8.0
 ```
 
 ```bash
@@ -796,9 +918,7 @@ apt install mysql-client-core-8.0
 mysql  -e "SELECT 1" # &>/dev/null
 ```
 
-
-
-#### php
+### php
 
 - 配置修改:设置脚本内存限制(1G)
 - 性能调整:
@@ -806,231 +926,6 @@ mysql  -e "SELECT 1" # &>/dev/null
   - 相关进程数参数:1000,100,100,300(简单写就是1111,111,111,333)
 
 - 加速扩展插件:opcache
-
-
-
-### 配置检查
-
-正式部署网站之前,尤其是拉取代码或覆盖脚本后,一定要即使检查配置,包括nginx配置.
-
-
-
-### 配置系统主机名和时间
-
-修改主机名和北京时间(beijin_date)
-
-```bash
-# 务必自行修改NewHostName.
-sudo hostnamectl set-hostname "NewHostName"
-
-# 北京时间
-sudo timedatectl set-timezone Asia/Shanghai
-# 重载日志服务(否则许多日志还是使用旧主机名,例如:/var/log/auth.log)
-systemctl restart rsyslog
-```
-
-
-
-### 配置shell脚本可执行权限(可选)
-
-> 这部分已经在上面的代码克隆命令中执行过了,放在这里仅供参考
-
-```bash
-# 这里配置脚本文件(.sh)的可执行属性
-chmod +x $sh/*
-# 让指定目录下所有脚本文件(.sh)可执行
-find $sh/ -type f \( -name "*.sh" -o -name "*.bash" \) -exec chmod +x {} \;
-
-# 配置单个脚本可执行属性
-#chmod +x $sh/deploy_wp_full.sh
-
-```
-
-### 创建文件上传专用权限用户
-
-文件上传方案有不少,比如sftp,webdav,后者会更现代化一些,前者支持的软件会更广泛一些
-
-对于sftp,可以创建一个专门用来上传文件到指定文件夹的用户 `uploader`
-
-对于webdav可以使用 `openlist`来部署相关服务
-
-现在介绍sftp的方案,运行脚本创建 `uploader`用户和 `/srv/uploads/uploader/files`目录,并授予 `uploader`读写此目录的权限
-
-```bash
-bash ~/sh/adduser_uploader.sh #将要输入密码(时uploader的密码)
-```
-
-### 查看代码部署脚本源码(可选)
-
-文件位置:`$woo_df\sh\update_repos.sh`
-
-查看完整代码:
-
-```powershell
-cat $sh\update_repos.sh
-```
-
-## ssh服务端口更改(可选但是推荐)
-
-建议直接使用宝塔修改:安全->ssh->端口修改;
-
-```bash
-# 检查文件是否存在且Port行存在(默认检查Port 22片段)
-grep -C 5 'Port 22' /etc/ssh/sshd_config 
-```
-
-若存在则更改端口:
-
-```bash
-#!/bin/bash
-# zsh会报错.
-OldPort=22
-Port=2222 # 自行更改端口号
-cfg=/etc/ssh/sshd_config
-# 备份并原地修改（兼容行首空白/注释/多余空格）
-sudo sed -i.bak -E "s|^[[:space:]]*#?[[:space:]]*Port[[:space:]]+$OldPort[[:space:]]*$|Port $Port|" "$cfg"
-sudo grep -RInE '^[[:space:]]*#?[[:space:]]*(Port|ListenAddress)\b' "$cfg" /etc/ssh/sshd_config.d 2>/dev/null
-# 语法检查 + 查看 sshd 实际生效配置（最可靠）
-sudo sshd -t && sudo sshd -T | command grep -i '^port '
-
-#(使用i命令原地修改文件并保存,注意-i选项和-n,p命令不要同时使用!);(-n和p命令配合可以打印被修改的行.)
-# sed  -i -E "s/#?(Port $OldPort)/Port $Port/"  /etc/ssh/sshd_config 
-# 更安全的方案生成.bak备份,同时兼容行开头的空白和注释)
-# grep 做了 alias/函数包装可能会导致错误,这里使用command 开头来指明仅用原本的sed程序
-command sed -i.bak -E "s/^[[:space:]]*#?Port $OldPort[[:space:]]*$/Port $Port/" /etc/ssh/sshd_config
-
-# 检查修改:
-command grep -C 5 'Port ' /etc/ssh/sshd_config 
-```
-
-模式设置(启用`ssh.service`)
-
-```bash
-# 1. 停止并禁用 ssh.socket
-sudo systemctl stop ssh.socket
-sudo systemctl disable ssh.socket
-
-# 2. 启用并启动 ssh.service
-sudo systemctl enable ssh.service
-sudo systemctl start ssh.service
-```
-
-
-
-### 服务端防火墙配置
-
-```bash
-#ubuntu
-sudo ufw allow 2222
-# 可选的,关闭原来的端口,例如22(谨慎关闭)
-# sudo ufw deny 22
-```
-
-状态检查:`ufw status`,配合grep可以过滤出你感兴趣的端口.
-
-### 小结:
-
-> 使用本文配套的仓库代码,可以使用如下命令快速配置
-
-```bash
-# 配置你的端口组合
-old_port=22
-new_port=2222 # 建议修改
-# 执行
-update_sshd_port -o $old_port -p $new_port
-enable_ssh_server
-sudo ufw allow $new_port
-echo "重启ssh(sshd)服务..."
-sudo systemctl restart ssh
-# end
-```
-
-
-
-### ssh客户端默认配置更改
-
-例如修改默认登录端口
-
-```powershell
-notepad ~\.ssh\config
-```
-
-### 重载sshd服务
-
-```bash
-sudo systemctl restart ssh # sshd
-```
-
-
-
-## 修改系统root密码
-
-以ubuntu为例,当前可以登录root用户shell,则可以直接通过`passwd`设置新密码
-
-> 例如宝塔用户
-
-如果当前shell并非root,但是知道root旧密码,则也可以使用`passwd`修改密码
-
-其他情况请另见它文.
-
-
-
-## 定时任务|自动任务crontab🎈
-
-使用 `crontab -e`选择编辑器编辑自动任务,选择默认的编辑器,或者临时修改编辑器
-
-> ```bash
-> EDITOR=nano crontab -e #EDITOR=nano 环境变量赋值语句,后面是启动crontab -e 两个分句写在一起表示此赋值仅是一次性生效(作用于后面的crontab -e)
-> # 或者
-> VISUAL=vim crontab -e
-> ```
->
-> 
-
-如果不清楚crontab,可以参考[Linux crontab 命令 ](https://www.runoob.com/linux/linux-comm-crontab.html)
-
-> 新服务器上不要直接用,尤其注意修改备份命令的参数
->
-> 其他服务器管理员可能不需要全部的自动任务,按需选择使用
->
-> 添加以下内容(可以自定义执行时间)
-
-```bash
-# 需要针对每个服务修改的部分
-
-# 修改位置: -b参数为备份服务器(ip); -d参数指定要备份服务上的目录,主要是"username?"(xcx),"server?"为对应的目录(比如server1,server2,...)
-30 22 * * * bash /www/sh/backup_sites/backup_site_pkgs.sh -s /srv/uploads/uploader/files -b <backupIp> -d /www/wwwroot/username?/server? #修改"username?","server?"值为具体情况(务必要配置好免密登录!配置完手动运行此行检查连通性)
-
-# 不同服务器管理员要维护自己的网站结构修改自己的定时部署/解压脚本,文件名可能形如deploy_wp_schd_s1.sh
-*/30 * * * * bash /www/sh/deploy_wp_schd.sh
-
-
-# 通用部分(各个服务器共同的定时维护任务脚本)
-
-# */30 * * * * pkill -9 nginx;nginx
-0 0 */2 * * bash /www/sh/clean_logs.sh
-0 3 * * * bash /www/sh/nginx_conf/update_cf_ip_configs.sh && nginx -t && nginx -s reload
-50 23 * * 0 bash /www/sh/remove_deployed_sites.sh
-*/2 * * * * bash /www/sh/run-all-wp-cron.sh
-
-## python脚本(适合复杂逻辑维护任务)
-0 0 * * * python3 /www/sh/nginx_conf/maintain_nginx_vhosts.py update -m old >> /var/log/maintain_nginx_vhosts.log 2>&1
-
-
-```
-
-注意脚本 `deploy_wp_schd.sh`这个脚本的可执行权限(每次更新代码,上面的代码会尝试自动修改这些文件的可执行权限)
-
-利用系统的crontab定时执行wp-cron,这里的脚本利用了 `wp-cli`命令行工具来触发,而不需要通过http链接触发,执行后有日志文件(记得定期删除(todo))
-
-```bash
-# 生成密钥对(如果未设置过的话)
-ssh-keygen -t ed25519 -C "your_email or comment"
-# 设置免密登录(备份服务器)
-ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 22  "remote_user@server"
-```
-
-
 
 ## nginx配置
 
@@ -1163,26 +1058,6 @@ fi
 
 更多细节参考`/www/sh/nginx_conf/`中的其他文档文件(`.md`文件)
 
-## 终端文本编辑器
-
-- nano或msedit,后者虽然更加易用,但是目前稳定性不如前者,且需要手动安装
-- vim或neovim,强大的编辑器,这里简单添加一些默认配置来提高使用体验
-
-只要您的配置文件使用 **Vim Script (VimL)**，它在 Vim 和 Neovim 之间就是高度兼容的。只有涉及到各自独有的高级功能或编程语言（Lua）时，兼容性才会出现问题。
-
-```bash
-FILES
-       ~/.config/nvim/init.lua  User-local nvim Lua configuration file.
-
-       ~/.config/nvim           User-local nvim configuration directory.  See also XDG_CONFIG_HOME.
-
-       $VIM/sysinit.vim         System-global nvim configuration file.
-
-       $VIM                     System-global nvim runtime directory
-```
-
-配置项目存放在`vimrc.vim`中.
-
 ## 配置logchart
 
 为了方便分析某个服务器上的流量以及限流策略效果(合理性和全面性),这里提供了一个日志分析页面(`log.php`),此页面带有日志可视化图表分析功能.和本文提供的nginx日志配置格式是配套的(这里假设用户已经克隆了[代码仓库](https://gitee.com/xuchaoxin1375/scripts)),否则可能无法分析.
@@ -1209,6 +1084,65 @@ FILES
 
   - 设置对应的网站和域名
   - `.user.ini`里面如果有路径限制可能导致无法访问分析页面,可以酌情清空或删除(注意系统标志位可能导致无法直接`rm`删除)
+
+## 配置检查
+
+正式部署网站之前,尤其是拉取代码或覆盖脚本后,一定要即使检查配置,包括nginx配置.
+
+## 定时任务|自动任务crontab🎈
+
+使用 `crontab -e`选择编辑器编辑自动任务,选择默认的编辑器,或者临时修改编辑器
+
+> ```bash
+> EDITOR=nano crontab -e #EDITOR=nano 环境变量赋值语句,后面是启动crontab -e 两个分句写在一起表示此赋值仅是一次性生效(作用于后面的crontab -e)
+> # 或者
+> VISUAL=vim crontab -e
+> ```
+>
+>
+
+如果不清楚crontab,可以参考[Linux crontab 命令 ](https://www.runoob.com/linux/linux-comm-crontab.html)
+
+> 新服务器上不要直接用,尤其注意修改备份命令的参数
+>
+> 其他服务器管理员可能不需要全部的自动任务,按需选择使用
+>
+> 添加以下内容(可以自定义执行时间)
+
+```bash
+# 需要针对每个服务修改的部分
+
+# 修改位置: -b参数为备份服务器(ip); -d参数指定要备份服务上的目录,主要是"username?"(xcx),"server?"为对应的目录(比如server1,server2,...)
+30 22 * * * bash /www/sh/backup_sites/backup_site_pkgs.sh -s /srv/uploads/uploader/files -b <backupIp> -d /www/wwwroot/username?/server? #修改"username?","server?"值为具体情况(务必要配置好免密登录!配置完手动运行此行检查连通性)
+
+# 不同服务器管理员要维护自己的网站结构修改自己的定时部署/解压脚本,文件名可能形如deploy_wp_schd_s1.sh
+*/30 * * * * bash /www/sh/deploy_wp_schd.sh
+
+
+# 通用部分(各个服务器共同的定时维护任务脚本)
+
+# */30 * * * * pkill -9 nginx;nginx
+0 0 */2 * * bash /www/sh/clean_logs.sh
+0 3 * * * bash /www/sh/nginx_conf/update_cf_ip_configs.sh && nginx -t && nginx -s reload
+50 23 * * 0 bash /www/sh/remove_deployed_sites.sh
+*/2 * * * * bash /www/sh/run-all-wp-cron.sh
+
+## python脚本(适合复杂逻辑维护任务)
+0 0 * * * python3 /www/sh/nginx_conf/maintain_nginx_vhosts.py update -m old >> /var/log/maintain_nginx_vhosts.log 2>&1
+
+
+```
+
+注意脚本 `deploy_wp_schd.sh`这个脚本的可执行权限(每次更新代码,上面的代码会尝试自动修改这些文件的可执行权限)
+
+利用系统的crontab定时执行wp-cron,这里的脚本利用了 `wp-cli`命令行工具来触发,而不需要通过http链接触发,执行后有日志文件(记得定期删除(todo))
+
+```bash
+# 生成密钥对(如果未设置过的话)
+ssh-keygen -t ed25519 -C "your_email or comment"
+# 设置免密登录(备份服务器)
+ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 22  "remote_user@server"
+```
 
 ## 网站迁移🎈
 
@@ -1484,6 +1418,10 @@ bash $sh/backup_sites/rsync_pull_pkgs.sh -f <(echo 'domain.com') -r 192.... -u z
 >
 > 如果是刚导出来的,也建议检查插件目录和functions.php文件
 
+#### 控制并发部署解压的线程数
+
+建议解压线程不要超过10个,否则部分逻辑可能执行不完整或者出现意料之外的错误.
+
 ### 插件更新
 
 额外注意,如果要迁移服务器,如果要从备份服务器中拉取包,则需要注意原来的中的**插件和functions.php**通常会过时,需要**全部移除并安装最新的版本**;
@@ -1557,14 +1495,6 @@ done
  ls /www/server/panel/vhost/nginx/*_80.conf
 ```
 
-#### 控制并发部署解压的线程数
-
-建议解压线程不要超过10个,否则部分逻辑可能执行不完整或者出现意料之外的错误.
-
-
-
-
-
 ## 无缝迁移
 
 ### cdn端设置
@@ -1613,7 +1543,7 @@ done
 >  python $pys/cf_api/cf_update_dns_ip.py --new-ip $env:DF_SERVER6 --config C:\repos\configs\deploy_configs\cf_config.json  --whitelist $desktop\domains_to_update.txt
 > ```
 >
-> 
+>
 
 然后分别针对`cf1`,`cf2`(甚至更多账号也是类似的)
 
@@ -1665,7 +1595,7 @@ done
 >      7  </html>
 > ```
 >
-> 
+>
 
 这种情况下建议:
 
@@ -1716,7 +1646,7 @@ merge_dir -u yxj ./s4 ./s1 deployed
 
 服务器迁移后,限流等反爬配置通常会丢失,强烈建议根据`nginx_conf`目录下的文档[Readme@nginx_conf@Nginx配置总说明文档 .md](nginx_conf/docs/Readme@nginx_conf@Nginx配置总说明文档.md)中的配置文档中的流程逐步核对,恢复限流.
 
-#### 站点检查
+### 站点检查
 
 无论是采用什么方案,迁移部署完后都要检查是否可以正常打开,尤其是过渡并发部署导致的一些潜在问题.
 
@@ -1727,7 +1657,7 @@ merge_dir -u yxj ./s4 ./s1 deployed
 - 数据库链接失败(可能是因为`wp-config.php`修改代码在大量并发解压部署中不够稳健)
 - 如果部分站点迁移后异常卡顿,可以考虑重启数据库服务
 
-#### 清理备份包
+### 清理备份包
 
 通常如果迁移完毕的站都能够访问了,就可以移除掉这个目录,避免占用大量空间(备份服务器中的包组依然留着);
 
@@ -1760,7 +1690,7 @@ merge_dir -u yxj ./s4 ./s1 deployed
 > ln -s -T /data /www/wwwroot -vf
 > ```
 >
-> 
+>
 
 运行传输命令:(通过`bash /www/sh/remote_rsync.sh -h`获取使用帮助和选项说明.)
 
@@ -1799,4 +1729,3 @@ crontab -l |grep backup|sed 's/.*bash/bash/'
 ```bash
 bash   /deploy.sh --user-dir Bsite -K --ssp "" -n old.com -N new.com
 ```
-
