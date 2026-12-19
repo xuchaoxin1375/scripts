@@ -304,6 +304,68 @@ stateDiagram-v2
 - 隔离 mock 部署脚本与临时目录验证：`--dry-run`、成功与跳过、失败默认重试、映射不一致、已有目标冲突与 `--force`、单写者锁、运行期结果增量可见、真实 `TERM` 中断与进程树清理、过期 `running` 归一化、`--quiet`/`--verbose`、旧版 `.done` 兼容，以及 `--report` 对缺失或不匹配结果和持久化状态的识别。
 - 真实 799 站全量部署后以 `--report` 只读核验状态成功数与计划一致，并用 `--dry-run` 确认零待部署、零冲突；不修改已完成站点的状态与结果文件。
 
+### 宝塔站点批量创建设计
+
+迁移部署封装只负责 `wordpress` 文件、数据库与伪静态文件，不创建宝塔站点或 nginx vhost。本节记录 799 个已部署站点在宝塔面板下的批量建站方案、备选方式对比与安全约束；实施脚本与验收证据见后续部署记录。
+
+#### 方式对比与选择
+
+| 方式 | 做法 | 优点 | 限制与风险 | 结论 |
+| --- | --- | --- | --- | --- |
+| 宝塔 HTTP API | 按站点调用面板 API 添加站点 | 官方接口，可远程调用，适合小批量与远程场景 | 每站 HTTP 往返与鉴权开销大，799 站速度慢；请求超时/失败重试与逐站进度需额外处理 | 不用于本次大批量；保留为少量补建入口 |
+| 宝塔批量文本格式 | 在面板界面粘贴按“域名 / 根目录 / FTP / 数据库 / PHP版本”五列组成的多行内容，底层调用 `panelSite.create_website_multiple` | 官方批量入口，单次请求只重载一次服务，格式简单 | 一次调用缺少逐站进度与持久结果；中断后需另查已建站点；浏览器粘贴 799 行与请求超时不便；建站后仍需恢复 rewrite 与 `.user.ini` | 采用其相同底层逻辑与字段语义，但不直接依赖面板界面提交 |
+| `btcli site add` | 循环调用命令行逐站添加 | 官方 CLI，单站操作方便 | 无批量命令；单次启动实测约 0.64 秒，799 次仅启动开销约 8–9 分钟；默认逐站调用 `serviceReload()`，且同样截断 rewrite | 不用于本次大批量 |
+| `btpython` 调用面板内部 `panelSite`（选用） | 本地通过面板自带 Python 加载 `public`、`panelSite`，逐站调用 `AddSite(..., multiple=1)`，完成后统一校验并重载一次 | 复用官方 `AddSite` 创建逻辑与数据库记录；无 HTTP 往返；可做预检、单写者锁、逐站进度、心跳、持久状态、失败续跑与 `--report` 对账；每站建站后立即恢复 rewrite 与 `.user.ini` | 依赖本机宝塔内部 `panelSite` 接口与版本；需预检字段、保护已有文件、失败时不自动删除 WordPress 数据 | 选用；仅限本机 Linux 宝塔环境执行 |
+| 直接写 nginx 配置与面板 SQLite | 直接生成 vhost、写 `sites`/`domain` 表并重载 | 速度最快、输出完全可控 | 绕过宝塔内部创建逻辑，容易漏字段、权限、日志目录、端口/域名绑定关系；后续面板操作易冲突 | 不采用 |
+
+#### 环境约束与关键发现
+
+- 预检时面板 `sites` 与 `domain` 表均为空，`nginx -t` 通过；目标域名 799 个均唯一且满足宝塔域名正则，最长标签 27 字符；799 个 `wordpress/wp-config.php` 与 799 个数据库名均已核对存在。
+- 当前仅安装 **PHP 85（PHP 8.5.13）**；站点 WordPress 版本集中在 6.8.2（745 个），其余为 6.9.4、6.8、6.8.1、6.7.2。`public.get_php_versions()` 虽列出多个配置版本，但只有 `/www/server/php/85/bin/php` 实际存在；预检必须按可执行文件校验，不能只信版本列表。
+- 站点根目录必须填写 `/www/wwwroot/<user>/<target>/wordpress`。宝塔批量文本的根目录填 `1` 会生成 `/www/wwwroot/<target>`，与实际 WordPress 目录不一致；填自定义根目录前一并校验目录与 `wp-config.php` 存在。
+- 部署脚本将数据库 `home`/`siteurl` 写为 `https://www.<target>`，所有目标映射值均不带 `www.`。为让主域名与 `www` 别名落到同一站点，并保持面板站点名（即 rewrite 文件名）为 `<target>`，主域使用 `<target>`，附加域名加入 `www.<target>`，即批量格式中域名列为 `<target>,www.<target>`。当前无 SSL 证书、未创建 443 监听，且面板 `vhost/nginx` 无站点配置；本阶段只创建 HTTP vhost 不申请证书，HTTPS/ACME 与 DNS 切换作为独立后续阶段，未配置前浏览器经 HTTP 访问可能被 WordPress 重定向到 `https://www.<target>`。
+- 宝塔 `AddSite` 的 `nginxAdd()` 会以 `open(urlrewriteFile, 'w+').close()` 截断 `/www/server/panel/vhost/rewrite/<site>.conf`。必须在每站创建成功后立即从 `/www/sh/nginx_conf/RewriteRules.LF.conf` 原子恢复该文件，再统一重载，避免批量期间伪静态为空。
+- 宝塔 `init_site_files()` 会删除并重写站点根目录 `.user.ini`，仅设置 `open_basedir=<root>/:/tmp/`；部署脚本使用共享插件目录 `/www`，已有 303 个站点的 `.user.ini` 包含 `/www`，其余 496 个等待宝塔创建。建站后必须为全部站点补齐 `/www`（等价于执行 `/www/sh/update_user_ini.sh -t /www`），并保持文件不可变属性。
+- 宝塔建站会在已有根目录中补建 `index.html`、`404.html` 与 `.user.ini`，不会清空已有 WordPress 文件；预检与验收需确认 `wp-config.php` 未被改动。FTP 与数据库参数均填 `0`，避免创建空数据库或 FTP 账号；数据库已由部署脚本导入。
+
+#### 批量格式与执行状态机
+
+每站对应一行批处理语义（供人工预览和面板界面备份使用）：
+
+```text
+<target>,www.<target>|/www/wwwroot/<user>/<target>/wordpress|0|0|85
+```
+
+本地脚本按下列顺序执行单站事务：
+
+```mermaid
+stateDiagram-v2
+    [*] --> preflight
+    preflight --> skipped: 面板站点/vhost/rewrite/user.ini 已完整且状态匹配
+    preflight --> repaired: 面板站点与 vhost 存在，仅 rewrite 或 user.ini 待补齐
+    preflight --> conflict: 路径/域名冲突、根目录或 wp-config 缺失、vhost 缺失、PHP 不可用
+    preflight --> create: 面板无站点且预检通过
+    create --> done: AddSite(multiple=1) 成功，立即恢复 rewrite 与 .user.ini，写结果与完成标记
+    create --> failed: AddSite 失败或后置校验失败，写失败结果与失败标记
+    repaired --> done: 补齐 rewrite/user.ini 并校验 vhost 后写完成标记
+    done --> reload: 全部站点后校验 nginx -t 并统一重载服务
+    failed --> [*]: 保留状态供续跑
+    conflict --> [*]: 中止并报告，需人工处理
+```
+
+- 执行前获取状态目录单写者锁（`flock`）；默认创建阶段不打乱已有 WordPress 数据，不提供自动删除站点或根目录的 `--force`。支持 `--dry-run` 生成批处理预览与预检报告、`--only <target,...>` 做单站冒烟/定向补建、`--report` 只读核对计划与面板站点/vhost/rewrite/user.ini/域名绑定。
+- 默认先逐站预检全部命中站点，存在冲突时在任何写操作前终止；无冲突后逐站调用 `AddSite(..., multiple=1)`，不逐站重载。每站成功后依次恢复 rewrite、补齐 `.user.ini`、校验 vhost 与面板记录，再原子写入 `results.d/<target>.tsv` 与状态标记 `<target>.done`；失败写入 `.failed` 并保留日志。
+- 续跑依据面板现有站点记录、vhost、rewrite、`.user.ini` 与状态标记对账：完整匹配跳过；面板已有站点且 vhost 与路径匹配但 rewrite 或 `.user.ini` 不完整时补齐并记为 `repaired`；面板路径不匹配、vhost 缺失、域名绑定冲突或状态身份不一致按冲突报告，不静默覆盖或删除重建。
+- 运行中输出标准日志（计划、逐站进度 `i/N`、耗时、成功/失败/跳过/修复计数、周期进度、速率/ETA、心跳、结束汇总与续跑命令），默认写 stderr；`--dry-run` 预览写入 stdout；状态与日志持久化，支持 `--quiet`/`--verbose`。
+- 全部站点完成后统一执行 `nginx -t`，通过后调用面板服务重载一次；配置校验失败时不重载并返回非零退出码。
+
+#### 冒烟与全量验收步骤
+
+- 先使用 PHP 85 按 `--only <smoke-target>` 创建单站冒烟：核对面板 `sites`/`domain` 表（主域与 `www` 别名均绑定同一站点、路径为自定义 `wordpress` 目录）、vhost 配置存在、rewrite 文件与模板逐字节一致、`.user.ini` 包含站点目录与 `/www`、`wp-config.php` 未被修改、`nginx -t` 通过且服务重载成功。
+- 在本机通过 `curl --resolve` 以 `Host` 访问冒烟站，确认请求进入 WordPress（预期可能返回指向 `https://www.<smoke-target>` 的 301，或正常页面），检查 PHP/nginx 错误日志无致命错误；若 PHP 8.5 与 WordPress 6.8/6.9 出现兼容错误，停止全量，转为评估安装其他 PHP 版本。
+- 冒烟通过后去掉 `--only` 续跑全量：已建冒烟站按完成状态跳过，处理剩余站点；结束后核对计划/成功/修复/跳过/失败数量一致、面板站点与域名数量、vhost 与 rewrite 完整性、`nginx -t` 与重载结果。
+- 回滚或清理仅通过人工确认后进行，只删除面板站点/vhost 记录，不自动删除 `/www/wwwroot` 下 WordPress 文件或 MySQL 数据库；失败站点保留状态与日志用于排查续跑。
+
 ### 已知限制与演进方向
 
 - 默认不保留历史版本：`--force` 成功替换后旧本地包不可恢复；需要版本链时应结合远端备份或独立归档。

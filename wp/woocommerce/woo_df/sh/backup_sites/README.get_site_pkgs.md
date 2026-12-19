@@ -333,7 +333,7 @@ shop.example.net shop.example.com
 - 同一站的站点包 `<source>.zst` 与 SQL 包 `<source>.sql.zst` 必须位于同一 `<sN>/<user>/deployed/` 目录；同一域名同一类型存在多份包、缺包或同站两包跨层/跨用户时，计划生成失败并返回 `2`。
 - `sN` 作为 `--pack-root` 传给部署脚本；`archived` 目录不属于有效 `*/deployed/*` 路径，归档包需先移到同站另一包所在的 `deployed` 层级。
 - 每站调用一次部署脚本，同时处理站点包与 SQL 包（`-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`，或加 `--remove-after-deploy`）。默认保留原包；成功后补充复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`。
-- 本脚本不创建宝塔站点或 nginx vhost；如需外网访问，站点配置需另行创建。
+- 本脚本不创建宝塔站点或 nginx vhost；如需外网访问，站点创建方案、方式对比与验收步骤见[设计说明中的宝塔站点批量创建设计](DESIGN.backup_sites.md#宝塔站点批量创建设计)。
 
 #### 工作模式
 
