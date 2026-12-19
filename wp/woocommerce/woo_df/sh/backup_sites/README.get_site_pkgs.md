@@ -1,6 +1,6 @@
 ## 站点备份脚本说明
 
-本目录用于站点迁移的备份导出、推送与拉取，主要脚本为 [get_site_pkgs.sh](get_site_pkgs.sh)。备份流程、强制覆盖事务、并发锁与状态标记的完整设计见 [设计说明](DESIGN.backup_sites.md)。
+本目录用于站点迁移的备份导出、推送与拉取，以及按映射批量部署恢复站点，主要脚本为 [get_site_pkgs.sh](get_site_pkgs.sh) 与 [deploy_recovery_sites.sh](deploy_recovery_sites.sh)。备份流程、强制覆盖事务、并发锁、状态标记与迁移部署封装的完整设计见 [设计说明](DESIGN.backup_sites.md)。
 
 ### get_site_pkgs.sh
 
@@ -308,105 +308,113 @@ bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
 
 拉取后的目录布局与部署方案见[迁移包部署布局与方案](#迁移包部署布局与方案)。
 
-### 迁移包部署布局与方案
+### deploy_recovery_sites.sh
 
-`pull_migrate_pkgs.sh` 默认保留备份服务器的相对路径，拉取后的典型布局为：
+#### 适用布局与映射
 
-```text
-/srv/uploads/uploader/recovery/s1/<username>/deployed/<domain>.zst
-/srv/uploads/uploader/recovery/s1/<username>/deployed/<domain>.sql.zst
-/srv/uploads/uploader/recovery/s5/archived/<username>/deployed/<domain>.zst
-```
-
-`sN` 是备份服务器上的分组层，与部署目标无关；部分层下可能出现 `archived` 子目录。部署脚本 [deploy_wp_full.sh](../deploy_wp_full.sh) 以 `PACK_ROOT/<username>` 识别用户，因此不能直接把 `--pack-root` 指向 `recovery`：脚本会把 `s1`、`s2` 等当成用户目录，部署到 `/www/wwwroot/s1/...`，数据库名也会变成 `s1_<domain>`。下面按推荐顺序列出可行方案。
-
-#### 方案一：按 sN 分层调用部署脚本（推荐，不移动数据）
-
-建议新增一个薄封装脚本（例如 `deploy_recovery_layers.sh`），只负责枚举层、发现用户和拼接 `deploy_wp_full.sh` 参数，不复制或移动压缩包。职责如下：
-
-- 枚举 `recovery/s[0-9]*`，按层顺序执行；`sN/archived` 作为额外的 `--pack-root` 单独执行，避免把 `archived` 当成用户。
-- 每层只把包含 `.zst` 的用户目录传给 `--user-dir`；`--user-dir` 可重复。
-- 固定传 `--ssp ''`。包位于 `<username>/deployed/` 下，部署脚本默认的 `*/deployed/*` 会跳过它们。
-- 每层顺序执行，不并行层；部署脚本内部已通过 `--jobs` 并行。
-- 每层写独立日志，结束时汇总各层退出码；默认继续后续层，最后有失败则非零退出。
-- 支持 `--dry-run`、`--only s1,s3`、`--user-dir <username>` 等筛选入口。
-
-普通层的调用形态：
-
-```bash
-bash /path/to/deploy_wp_full.sh \
-    --pack-root /srv/uploads/uploader/recovery/s1 \
-    --ssp '' --yes --jobs 5 \
-    -K --enable-tag
-```
-
-`sN/archived` 层：
-
-```bash
-bash /path/to/deploy_wp_full.sh \
-    --pack-root /srv/uploads/uploader/recovery/s5/archived \
-    --ssp '' --yes --jobs 5 \
-    -K --enable-tag
-```
-
-归档策略二选一，也可以组合：
-
-- `-K/--keep-pack` + `--enable-tag`：保留压缩包；部署成功后写状态标记，重跑时跳过已标记站点。适合先验收、后清理。标记目录默认为 `/srv/uploads/uploader/status_tags`，需要重新部署某个站点时先删除对应标记。
-- `--remove-after-deploy`：站点部署成功后删除该站的两个包，失败包保留可重试。适合直接迁移、节省空间；删除后如需保留副本，从备份服务器重新拉取。
-
-`deploy_wp_full.sh --dry-run` 对每个任务返回非零，脚本整体会以 `1` 退出，这是模拟模式的预期行为；封装脚本应把它视为“dry-run 完成”，不要当成真实失败。
-
-#### 方案二：合并到 `<username>/` 后单次部署（推荐，适合统一入口）
-
-如果不想维护分层封装脚本，可以把同一用户的包合并到 `recovery/<username>/`，去掉 `sN` 和 `deployed` 两层：
+[deploy_recovery_sites.sh](deploy_recovery_sites.sh) 按域名映射逐站调用 [deploy_wp_full.sh](../deploy_wp_full.sh)，适用于 `pull_migrate_pkgs.sh` 拉取后的恢复目录，无需合并或移动现有包。典型布局：
 
 ```text
-recovery/s1/<username>/deployed/<domain>.zst
-recovery/s2/<username>/deployed/<domain>.zst
-        ↓
-recovery/<username>/<domain>.zst
+/srv/uploads/uploader/recovery/s1/<username>/deployed/<source>.zst
+/srv/uploads/uploader/recovery/s1/<username>/deployed/<source>.sql.zst
 ```
 
-合并后用一个 `--pack-root` 部署：
+映射文件默认 `~/migrate.txt`，每行两列 `源域名 目标新域名`（空格或制表符分隔，空行与 `#`/`;` 开头的注释忽略），源域名与目标域名均需唯一且合法，例如：
+
+```text
+source.example.com target.example.org
+shop.example.net shop.example.com
+```
+
+- 同一站的站点包 `<source>.zst` 与 SQL 包 `<source>.sql.zst` 必须位于同一 `<sN>/<user>/deployed/` 目录；同一域名同一类型存在多份包、缺包或同站两包跨层/跨用户时，计划生成失败并返回 `2`。
+- `sN` 作为 `--pack-root` 传给部署脚本；`archived` 目录不属于有效 `*/deployed/*` 路径，归档包需先移到同站另一包所在的 `deployed` 层级。
+- 每站调用一次部署脚本，同时处理站点包与 SQL 包（`-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`，或加 `--remove-after-deploy`）。默认保留原包；成功后补充复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`。
+- 本脚本不创建宝塔站点或 nginx vhost；如需外网访问，站点配置需另行创建。
+
+#### 工作模式
+
+| 模式 | 触发方式 | 写入与连接行为 | 前置条件与结果 |
+| --- | --- | --- | --- |
+| 默认部署 | 不指定模式 | 获取状态目录单写者锁，创建状态/日志/结果目录，按映射生成计划并调用部署脚本 | 依赖重建检查与目标目录写权限；有失败/中断时以 `1` 退出 |
+| 预览 `--dry-run` | `-n` 或 `--dry-run` | 只写计划文件，不获取锁、不创建状态/日志/结果目录、不调用部署脚本 | 冲突（映射不一致或未标记的已有目标目录）时以 `1` 退出 |
+| 对账 `--report` | `--report`，且必须指定已有 `--plan` | 只读检查计划、状态标记与持久结果，不修改任何状态或目标；结果 TSV 写 stdout，摘要写 stderr | 输入非法以 `2` 退出；完成对账以 `0` 退出，不因存在非成功站点而改为非零 |
+
+#### 参数与默认值
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--pack-root <dir>` | `/srv/uploads/uploader/recovery` | 迁移包根目录 |
+| `-f, --mapping-file <file>` | `$HOME/migrate.txt` | 源域名到目标域名的映射文件 |
+| `--deploy-script <file>` | 同目录上级的 `deploy_wp_full.sh` | 单站部署脚本路径 |
+| `--plan <file>` | 默认部署为 `<pack-root>/deploy_plan_<时间戳>.tsv` | 计划 TSV；`--report` 必填，且读取已有文件 |
+| `--status-dir <dir>` | `<pack-root>/deploy_status` | 状态标记与单写者锁目录 |
+| `--log-dir <dir>` | `<pack-root>/deploy_logs_<时间戳>` | 每站完整日志与持久逐项结果目录 |
+| `--results <file>` | `<pack-root>/deploy_results_<时间戳>.tsv` | 最终/增量结果 TSV |
+| `-j, --jobs <n>` | `4`（范围 `1-16`） | 固定 worker 数 |
+| `--only <domains>` | 空 | 仅处理逗号分隔的指定源域名；未命中计划时报错 |
+| `--remove-after-deploy` | 关闭 | 部署成功后删除该站两个包；默认保留原包 |
+| `--force` | 关闭 | 忽略有效完成标记、映射不一致与已有目标目录冲突，强制重新部署全部命中站点；会覆盖目标站点目录与数据库且旧内容不保留 |
+| `-n, --dry-run` | 关闭 | 预览模式 |
+| `--report` | 关闭 | 只读对账模式；与 `--dry-run` 互斥 |
+| `--quiet` | 关闭 | 仅保留错误/警告与最终汇总；与 `--verbose` 互斥 |
+| `--verbose` | 关闭 | 除标准事件日志外，将部署脚本原始输出逐行加 `[worker k/N][任务 i/N]` 前缀流式写到 stderr；单站日志仍完整保存 |
+| `--progress-interval <sec>` | `30`（范围 `1-3600`） | 周期进度汇总间隔 |
+| `--heartbeat-interval <sec>` | `30`（范围 `1-3600`） | 活动任务心跳间隔；超时长任务附最近一行单站日志 |
+| `-h, --help` | — | 显示帮助 |
+
+#### 状态、锁与结果
+
+- 每个站点在 `--status-dir` 下维护原子写入的状态文件：`<source>.running`、`<source>.done`、`<source>.failed`、`<source>.interrupted`；兼容旧版只含 `target/user/layer/completed_at/log` 的 `<source>.done` 标记。多状态并存时取 `updated_epoch` 最新者，旧版标记按 `0` 处理。
+- 状态标记记录 `target`、`user`、`layer` 等身份字段；跳过 `done` 前会校验与当前计划一致，字段不匹配列为 `mapping_mismatch` 冲突而非静默跳过。`run_id` 只作来源追溯，不作为跨运行跳过条件。
+- 默认续跑跳过有效 `done`，自动重试 `failed`、`interrupted` 以及启动时发现的过期 `running`（过期 `running` 会先原子转为 `interrupted` 并告警）。无状态标记但目标目录已存在列为冲突并终止，需核对清理或显式 `--force`。
+- 同一 `--status-dir` 通过 `.deploy.lock` 的 `flock` 保证单写者；第二个默认部署实例会快速失败，不会改写状态或创建日志目录。`--report` 与 `--dry-run` 不获取锁、不写状态。
+- 每个任务按“写 `running` 状态 → 调用部署脚本 → 先原子写 `<log-dir>/results.d/<source>.tsv` → 再原子切换终态标记”的顺序提交；最终 `--results` 在每项完成/状态变化后原子刷新，并在结束时重建为完整快照。崩溃夹缝中的结果可由状态与 `--report` 核对。
+- 收到 `INT`/`TERM` 时停止 worker 及其整棵子进程树，等待 `5s` 后升级强制终止，并将在途项记为 `interrupted`、写入 `interrupted` 结果行与最终汇总；退出码为 `130`/`143`。
+
+#### 日志与进度
+
+- 默认（标准）级别：启动计划（计划总数、待部署、跳过/重试/强制数、并发请求与上限、各路径）、固定 worker 启停、逐站开始/成功/失败（含 `[worker k/N]`、`[任务 i/N]`、耗时、日志路径与失败错误摘要）、周期进度（总进度、本次完成、成功/失败/中断/活动/跳过、最近窗口速率、样本足够时标注估算的 ETA）及结束汇总（成功/失败/中断/跳过、总耗时、实际峰值并发、平均耗时/速率、失败/冲突清单、续跑命令）。
+- `--verbose` 额外显示子进程原始输出；`--quiet` 仅错误/警告与最终汇总。非 TTY 环境单行输出，不使用动态刷新或 ANSI 覆盖。
+- 结果数据与进度分流：默认部署的进度/日志全部写 stderr；`--report` 的逐站状态 TSV 与 `--dry-run` 预览摘要写 stdout；机器可读结果持久化到 `--results` 与 `results.d/`。
+- `--report` 状态包括 `success`、`failed`、`interrupted`、`running`、`not_started`、`conflict`、`mapping_mismatch`、`missing_result`、`result_mismatch`；会校验标记中的 `result` 文件是否存在以及结果行身份/状态是否与标记一致。`running` 仅在 `.deploy.lock` 被持有且持有者运行 ID 匹配时判定，否则按过期 `running` 报告为 `interrupted`。
+
+#### 依赖与前置条件
+
+- 运行环境：Linux，Bash 4 及以上；依赖 `awk`、`find`、`sort`、`date`、`mktemp`、`flock`、`sleep`、`stat`、`tail`、`head`、`sed`、`grep`、`tr`、`ps`、`mysql`、`zstd`、`tar`、`nginx` 等命令；单站部署脚本还需满足 `deploy_wp_full.sh` 的数据库与文件系统条件。
+- 目录与权限：`--pack-root`、映射文件与部署脚本可读；`WWWROOT`（默认 `/www/wwwroot`）、伪静态目录（默认 `/www/server/panel/vhost/rewrite`）与模板（默认 `/www/sh/nginx_conf/RewriteRules.LF.conf`）存在且可写。
+- 部署脚本不会创建宝塔站点或 nginx vhost；`--remove-after-deploy` 会删除原包，执行前应确认可追溯要求。
+
+#### 输出与退出码
+
+- 计划清单、结果清单、每站日志（`<log-dir>/<source>.log`）与逐项持久结果（`<log-dir>/results.d/<source>.tsv`）落盘保存；状态目录保留 `.done`/`.failed`/`.interrupted` 标记与 `.deploy.lock`。
+- 退出码：`0` 全部成功或全部跳过；`1` 存在失败/中断、预检冲突或运行期错误；`2` 参数、映射、计划或输入校验错误；`130`/`143` 被 `INT`/`TERM` 中断。
+
+#### 常用命令
 
 ```bash
-bash /path/to/deploy_wp_full.sh \
-    --pack-root /srv/uploads/uploader/recovery \
-    --user-dir <username> --yes --jobs 5
+# 预览计划与状态冲突，不写状态/日志/结果目录
+bash /path/to/deploy_recovery_sites.sh --dry-run
+
+# 默认部署：保留原包、4 个 worker、默认映射 ~/migrate.txt
+bash /path/to/deploy_recovery_sites.sh --jobs 4
+
+# 部署后删除成功站点压缩包
+bash /path/to/deploy_recovery_sites.sh --jobs 4 --remove-after-deploy
+
+# 仅部署指定源域名
+bash /path/to/deploy_recovery_sites.sh --only source.example.com,shop.example.net
+
+# 只读对账（必须提供既有计划文件）
+bash /path/to/deploy_recovery_sites.sh --report --plan /path/to/deploy_plan_20260101_120000.tsv
+
+# 静默模式只保留错误与最终汇总；详细模式流式显示部署脚本输出
+bash /path/to/deploy_recovery_sites.sh --quiet
+bash /path/to/deploy_recovery_sites.sh --verbose --progress-interval 15 --heartbeat-interval 30
+
+# 中断或失败后续跑：保持同一 --status-dir，不加 --force
+bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/uploader/recovery/deploy_status
 ```
 
-这个落点与部署脚本的原生流程一致：包在 `<username>/` 下，默认扫描可以找到；部署成功后脚本自动移动到 `<username>/deployed/`，下次默认扫描会跳过。合并时建议：
+#### 其他布局方式
 
-- 以 `deployed` 前一级目录名作为用户名，这样 `sN/<username>/deployed` 和 `sN/archived/<username>/deployed` 都能归并到同一用户。
-- 合并前先做冲突预检；当前 `--duplicates newest` 选中的包按域名和类型唯一，正常不会重名，但仍应检查目标文件是否存在。
-- 同文件系统内使用 `mv` 完成，不需要复制数据；合并后清理空的 `sN` 目录，保留拉取日志和清单。
-- 合并只改变本地布局，不改变包内容；清单中的 `remote_path` 仍可用于追溯。
-- 建议用独立脚本完成合并，至少支持 `--dry-run`、冲突预检、空目录清理和数量/字节核对。
-
-#### 方案三：合并到 `<username>/deployed/`（兼容旧拉取习惯）
-
-保留 `deployed` 层，布局为 `recovery/<username>/deployed/<domain>.zst`，与旧版 `rsync_pull_pkgs.sh` 的输出一致。部署命令需要显式包含 `deployed`：
-
-```bash
-bash /path/to/deploy_wp_full.sh \
-    --pack-root /srv/uploads/uploader/recovery \
-    --user-dir <username> --ssp '' --yes --jobs 5 \
-    -K
-```
-
-因为包已经在 `<username>/deployed/` 下，默认的 `*/deployed/*` 会跳过，必须加 `--ssp ''`。部署脚本默认归档会把包 `mv` 到同一目录并报 same-file；非严格模式不会中断，但日志会出现错误。建议用 `-K` 保留原位，或 `--remove-after-deploy` 成功后删除。该方案可用，但命令和状态语义不如方案二直接。
-
-#### 方案四：修改部署脚本适配 sN（不推荐）
-
-让 `deploy_wp_full.sh` 识别 `sN` 和 `archived` 层，需要在任务收集、用户解析、`PACK_ROOT` 计算、数据库名和归档路径上同时改动，并回归既有的 `files/<username>` 流程。收益只是省掉一层封装或一次合并，风险和维护成本都高于方案一、方案二，因此不作为默认建议。
-
-#### 选择建议
-
-| 场景 | 建议 |
-| --- | --- |
-| 不想移动现有数据，按服务器层逐步部署 | 方案一：按 sN 分层调用 |
-| 希望一个 `--pack-root` 处理全部用户，接受一次性本地移动 | 方案二：合并到 `<username>/` |
-| 需要兼容旧 `rsync_pull_pkgs.sh` 的 `<username>/deployed/` 布局 | 方案三：合并到 `<username>/deployed/`，配 `--ssp ''` 和 `-K`/`--remove-after-deploy` |
-| 想改部署脚本本身 | 方案四，不作为默认建议 |
-
-无论选择哪种方案，正式部署前先用 `--dry-run` 核对用户和站点收集结果；`deploy_wp_full.sh` 的 dry-run 退出码 `1` 属于预期。
+如不希望按映射逐站调用，也可先把各 `sN` 下的包合并到 `<username>/`，再直接调用 `deploy_wp_full.sh --user-dir <username>`；合并前需做冲突预检，同文件系统内用 `mv` 完成，并注意合并后清理空的 `sN` 目录。保持 `<username>/deployed/` 时调用部署脚本需显式加 `--ssp ''`，否则默认的 `*/deployed/*` 会跳过这些包。修改 `deploy_wp_full.sh` 适配 `sN` 层会同时影响用户解析、包扫描、归档与状态标签，不作为推荐方案。

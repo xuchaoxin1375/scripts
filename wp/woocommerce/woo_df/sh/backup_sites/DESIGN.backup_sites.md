@@ -1,6 +1,6 @@
 ## 备份脚本设计说明
 
-本文补充 `backup_sites` 目录中站点备份导出、强制覆盖、即时传输、状态标记与并发控制的设计约束和实现机制。使用说明和参数列表见 [README.get_site_pkgs.md](README.get_site_pkgs.md)。
+本文补充 `backup_sites` 目录中站点备份导出、强制覆盖、即时传输、状态标记、并发控制与迁移部署封装的完整设计约束和实现机制。使用说明和参数列表见 [README.get_site_pkgs.md](README.get_site_pkgs.md)。
 
 ### 目标与范围
 
@@ -19,6 +19,7 @@
 | [backup_site_pkgs.sh](backup_site_pkgs.sh) | 将已导出的压缩包同步到备份服务器，保留子目录结构 | 源站点所在服务器 |
 | [rsync_pull_pkgs.sh](rsync_pull_pkgs.sh) | 按站点列表从备份服务器拉取指定包到本地恢复目录 | 新服务器 |
 | [pull_migrate_pkgs.sh](pull_migrate_pkgs.sh) | 按域名清单递归扫描备份服务器并批量拉取指定包，支持去重、缺失报告、并行与进度/清单 | 新服务器 |
+| [deploy_recovery_sites.sh](deploy_recovery_sites.sh) | 按源/目标域名映射生成计划、对账状态、固定 worker 池逐站调用部署脚本，持久化结果并支持中断恢复 | 新服务器 |
 
 ### 核心设计原则
 
@@ -229,6 +230,49 @@ stateDiagram-v2
 - **计划阶段日志输出收敛(可选)**：完整站点列表整表写入日志与逐站点任务日志仍是主要输出开销；如后续需要把预览作为常规巡检入口，可把完整站点列表改为 `--verbose` 控制或只输出数量，并仅在目标包或标记存在时输出强制覆盖提示。触发条件：备份执行频繁、站点规模继续增长。
 - **数据库清单一次性加载(条件纳入)**：启动时执行一次 `SHOW DATABASES` 并缓存结果，在计划或工作进程中按 `wp-config.php` 解析出的 `DB_NAME` 与去重回退候选匹配，避免每个站点额外建立一次以上 `mysql` 连接，并可在计划阶段直接列出无匹配库的站点。收益主要是减少连接次数和提前暴露失败项，对总耗时影响小于计划阶段的日志输出开销。
 - **暂不实施**：为 `zstd -t` 增加默认跳过的开关、降低 `flock` 保护或移除 tar 包装都会削弱正确性或破坏包格式兼容，除非实际性能分析证明这些环节成为不可接受的瓶颈，且已明确接受对应风险。
+
+### 迁移部署封装设计
+
+[deploy_recovery_sites.sh](deploy_recovery_sites.sh) 面向 `pull_migrate_pkgs.sh` 拉取后的分层恢复目录，在不移动压缩包的前提下按 `~/migrate.txt` 第二列的源/目标映射逐站部署。
+
+#### 职责与边界
+
+- 一次调用处理一站，读取同一 `<sN>/<user>/deployed/` 下的站点包与 SQL 包，并调用 [deploy_wp_full.sh](../deploy_wp_full.sh) 的 `-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`（或替换为 `--remove-after-deploy`），避免拆成站点/数据库两次调用产生半站状态。
+- 封装层不复制包内容、不修改压缩包、不替代单站部署逻辑；默认保留压缩包，成功后补充复制伪静态模板到目标域名 rewrite 文件。
+- 脚本不创建宝塔站点与 nginx vhost；这类站点层操作需在部署封装之外处理，避免把环境相关站点配置耦合进批量恢复脚本。
+- `sN` 与 `archived` 不是目标用户目录：计划生成阶段按路径结构校验并拒绝跨层/跨用户配对，`archived` 下的包需要预先移到对应的 `deployed` 层级。
+
+#### 状态机、锁与结果提交
+
+状态目录使用 `flock` 对 `.deploy.lock` 加单写者锁；第二个写实例在进入预检前失败，不修改状态也不创建日志目录。`--dry-run` 与 `--report` 不拿写锁、不改状态。
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> running: 写 running 标记并启动部署脚本
+    running --> done: 结果校验通过并写 results.d 项
+    running --> failed: 部署或校验失败并写失败结果
+    running --> interrupted: 收到终止信号或启动时发现过期 running
+    failed --> running: 默认续跑重试
+    interrupted --> running: 默认续跑重试
+    done --> running: 强制重部署
+```
+
+- 状态以 `status-dir/<source>.{running,done,failed,interrupted}` 原子文件保存（临时文件后 `mv`），文件记录 target/user/layer、run_id、worker、task、时间、退出码、备注、日志与结果路径。同时存在多个状态文件时按 `updated_epoch` 最大值判定，旧版仅有 `.done` 的标记按时间戳 `0` 兼容读取。
+- 跳过 `done` 前校验 target/user/layer 与当前计划一致；字段不匹配或计划变更记为冲突，禁止静默跳过。`run_id` 仅表示来源运行，不参与跨运行完成判断。
+- 单站结果先原子写入 `<log-dir>/results.d/<source>.tsv`，再切换终态标记；最终结果 TSV 在结果集合变化时原子重建，中断或崩溃后可由状态与逐项结果恢复对账。`--report` 只读校验计划、状态以及标记指向的结果文件和身份字段，区分 `success`、`failed`、`interrupted`、`running`、`not_started`、`conflict`、`mapping_mismatch`、`missing_result`、`result_mismatch`。
+- 无状态标记但目标目录已存在视为未知冲突，需人工核对或显式 `--force`；`--force` 实际绕过完成标记、映射不一致与目标目录预检并重新部署全部命中站点，其覆盖破坏性在帮助中写明。信号处理按 `TERM` 递归终止 worker 子进程树，等待 5 秒后升级 `KILL`，并将仍在途项写为 `interrupted` 结果。
+
+#### worker 池与可观测性
+
+- 固定 `--jobs` 个 worker 从共享待部署队列领取任务，稳定标识为 `[worker k/N]`，任务序号为本次待部署队列顺序 `[任务 i/N]`；worker 启动/结束与逐站开始/成功/失败/心跳行均带归属与时间戳。并发数超过待部署数时按待部署数缩减并记录实际 worker 数。
+- 默认标准级别将计划、worker 事件、周期进度（总进度、成功/失败/中断/活动/跳过、最近窗口吞吐与有足够样本时的估算 ETA，每 30 秒可配置）与结束汇总写入 stderr；`--quiet` 只保留错误/警告与最终汇总，`--verbose` 将子进程输出逐行加 worker/task 前缀流式转发同时写单站日志。非 TTY 全部使用完整行输出，不输出动态覆盖或 ANSI 序列。
+- 每个 `.running` 标记按 `--heartbeat-interval` 输出心跳与最近一行单站日志摘要；汇总包含总耗时、实际峰值并发、平均速率、失败/中断清单与续跑命令（续跑命令不带 `--force`，避免重复覆盖已完成站点）。
+
+#### 验证范围
+
+- 隔离 mock 部署脚本与临时目录验证：`--dry-run`、成功与跳过、失败默认重试、映射不一致、已有目标冲突与 `--force`、单写者锁、运行期结果增量可见、真实 `TERM` 中断与进程树清理、过期 `running` 归一化、`--quiet`/`--verbose`、旧版 `.done` 兼容，以及 `--report` 对缺失或不匹配结果和持久化状态的识别。
+- 真实 799 站全量部署后以 `--report` 只读核验状态成功数与计划一致，并用 `--dry-run` 确认零待部署、零冲突；不修改已完成站点的状态与结果文件。
 
 ### 已知限制与演进方向
 
