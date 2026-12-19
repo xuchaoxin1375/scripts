@@ -419,6 +419,75 @@ bash /path/to/deploy_recovery_sites.sh --verbose --progress-interval 15 --heartb
 bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/uploader/recovery/deploy_status
 ```
 
+### create_baota_sites.py
+
+[create_baota_sites.py](create_baota_sites.py) 用于把已部署的 `wordpress` 目录与数据库登记为宝塔面板站点并生成 nginx vhost。脚本通过本机面板自带 Python（`/usr/bin/btpython`）调用宝塔内部 `panelSite.AddSite`，不经过 HTTP API；仅适用于本机 Linux 宝塔环境。完整方案对比、约束与验收步骤见[设计说明中的宝塔站点批量创建设计](DESIGN.backup_sites.md#宝塔站点批量创建设计)。
+
+#### 创建语义
+
+- 每站在面板中创建为主域 `<target>`、附加域名 `www.<target>`，站点根目录为 `<wwwroot>/<user>/<target>/wordpress`，PHP 版本由 `--php` 指定；FTP 与数据库均为 `0`（不创建，数据库已由部署脚本导入）。
+- 批处理格式预览行：
+
+  ```text
+  <target>,www.<target>|/www/wwwroot/<user>/<target>/wordpress|0|0|85
+  ```
+
+- 每站创建后立即恢复 `/www/server/panel/vhost/rewrite/<target>.conf`（宝塔建站会截断该文件），并把站点根目录 `.user.ini` 的 `open_basedir` 补齐为 `<root>/:/tmp/:/www`（保留不可变属性）。已有 `wp-config.php` 与 WordPress 文件不被改写。
+- 每站创建记录首先原子写入 `<log-dir>/results.d/<target>.tsv`，再写入 `<state-dir>/<target>.done` 或 `.failed`；最终 `<results>` 为计划顺序的 TSV 快照。
+- 默认先预检全部选中站点，存在路径/域名/状态冲突时在任何写操作前中止；无冲突后逐站串行创建，全部结束后统一执行 `nginx -t`，仅在有新建或修复时执行 `nginx -s reload`。不自动删除站点、vhost、WordPress 目录或数据库。
+- 续跑先对账面板记录、域名绑定、vhost、rewrite、`.user.ini` 与状态标记：完整站点跳过；已有面板站点且 vhost/路径匹配、仅 rewrite 或 `.user.ini` 不完整时补齐并记为 `repaired`；路径/域名/vhost/状态身份冲突则中止报告。
+
+#### 工作模式
+
+| 模式 | 触发方式 | 写入行为 | 结果 |
+| --- | --- | --- | --- |
+| 默认创建 | 不指定模式 | 单写者锁、预检、逐站 `AddSite`、恢复 rewrite 与 `.user.ini`、写入日志/结果/状态 | stdout 为空；进度与汇总写 stderr；有失败/冲突或 nginx 失败时返回 `1` |
+| 批处理预览 | `-n` / `--dry-run` | 只读预检，不写站点、状态或日志目录 | stdout 输出待创建站点的宝塔批量格式行，stderr 输出各动作计数；有冲突返回 `1` |
+| 只读对账 | `--report` | 只读检查计划与面板站点/域名/vhost/rewrite/`.user.ini`/状态标记 | stdout 输出状态 TSV；stderr 输出统计；完成返回 `0` |
+
+#### 参数与默认值
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--plan <file>` | 必填 | `deploy_recovery_sites.sh` 生成的部署计划 TSV |
+| `--php <version>` | `85` | 两位 PHP 版本号；预检要求 `/www/server/php/<ver>/bin/php` 与 `enable-php-<ver>.conf` 实际存在 |
+| `--wwwroot <dir>` | `/www/wwwroot` | 站点文件根目录，实际路径为 `<wwwroot>/<user>/<target>/wordpress` |
+| `--state-dir <dir>` | `<计划文件目录>/baota_site_create_status` | 单写者锁、逐站状态标记目录 |
+| `--log-dir <dir>` | `<计划文件目录>/baota_site_create_logs_<时间戳>` | 单站日志与 `results.d/` 持久结果目录 |
+| `--results <file>` | `<log-dir>/results.tsv` | 最终/增量结果 TSV |
+| `--only <domains>` | 空 | 只处理指定目标域名或源域名（逗号分隔），用于单站冒烟或定向补建 |
+| `-n, --dry-run` | 关闭 | 批处理预览模式；与 `--report` 互斥 |
+| `--report` | 关闭 | 只读对账模式；与 `--dry-run` 互斥 |
+| `--quiet` | 关闭 | 仅错误/警告与最终汇总；与 `--verbose` 互斥 |
+| `--verbose` | 关闭 | 输出面板 `AddSite` 返回与命令细节 |
+| `--progress-interval <sec>` | `30`（1–3600） | 周期进度汇总间隔 |
+| `--heartbeat-interval <sec>` | `30`（1–3600） | 单站处理心跳间隔 |
+| `--rewrite-template <file>` | `/www/sh/nginx_conf/RewriteRules.LF.conf` | 恢复 rewrite 使用的模板 |
+| `--open-basedir-extra <dir>` | `/www` | 写入 `.user.ini` 的额外共享目录 |
+
+#### 依赖、状态与退出码
+
+- 前置条件：Linux 宝塔面板已安装 Web 服务器与所选 PHP 版本、`/usr/bin/btpython` 可用、以 `root` 运行；计划文件与全部站点 `wordpress/wp-config.php` 已部署；rewrite 模板存在；创建模式 `nginx -t` 必须通过。
+- 不创建 SSL 证书、不修改 DNS。站点数据库 `home`/`siteurl` 当前为 `https://www.<target>`，在配置 HTTPS 证书前浏览器经 HTTP 访问会被 WordPress 重定向到 HTTPS。
+- `--report` 状态包括 `ok`、`missing`、`incomplete`、`conflict`；`--dry-run` 动作计数包括待创建/待修复/已完成跳过/冲突。
+- 退出码：`0` 全部成功、跳过或修复；`1` 存在失败/冲突、预检失败或 `nginx -t`/重载失败；`2` 参数或输入错误；`130`/`143` 被 `INT`/`TERM` 中断。
+
+#### 常用命令
+
+```bash
+# 只读预览单站批处理格式
+/usr/bin/btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --only target.example.com --dry-run
+
+# 单站冒烟创建
+/usr/bin/btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --only target.example.com --php 85
+
+# 续跑全量（已完成站点自动跳过；失败站点重试）
+/usr/bin/btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --php 85
+
+# 只读对账
+/usr/bin/btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --php 85 --report
+```
+
 #### 其他布局方式
 
 如不希望按映射逐站调用，也可先把各 `sN` 下的包合并到 `<username>/`，再直接调用 `deploy_wp_full.sh --user-dir <username>`；合并前需做冲突预检，同文件系统内用 `mv` 完成，并注意合并后清理空的 `sN` 目录。保持 `<username>/deployed/` 时调用部署脚本需显式加 `--ssp ''`，否则默认的 `*/deployed/*` 会跳过这些包。修改 `deploy_wp_full.sh` 适配 `sN` 层会同时影响用户解析、包扫描、归档与状态标签，不作为推荐方案。
