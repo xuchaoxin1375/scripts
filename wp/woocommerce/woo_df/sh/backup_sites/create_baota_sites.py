@@ -1,15 +1,22 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""按部署计划批量创建宝塔面板站点（本地 btpython 调用 panelSite）。
+"""按部署计划或宝塔批量格式在本机创建宝塔面板站点（本地 btpython 调用 panelSite）。
 
 用法:
     /usr/bin/btpython create_baota_sites.py --plan <plan.tsv> [选项]
+    /usr/bin/btpython create_baota_sites.py --batch-file <sites.txt> [选项]
 
 工作模式:
     默认创建       单写者锁定状态目录 -> 逐站预检 -> 调用 panelSite.AddSite(multiple=1)
                    创建站点并立即恢复 rewrite、补齐 .user.ini；全部结束后 nginx -t 并重载一次
     --dry-run      只读预检与批处理预览：stdout 输出待创建站点的宝塔批量格式行，不修改站点/状态
     --report       只读对账：stdout 输出每站状态 TSV，stderr 输出汇总；不修改任何状态或文件
+
+输入格式:
+    --plan          deploy_recovery_sites.sh 生成的计划 TSV（source_domain/target_domain/user/layer）
+    --batch-file    宝塔批量文本，每行: 域名|根目录|FTP|数据库|PHP版本；域名可逗号分隔多个，
+                    首个为主域，其余为附加域名；FTP/数据库仅支持 0；仅支持 80 端口；
+                    PHP 使用每行第 5 列的已安装两位版本；根目录 0/1 按宝塔语义解析为
+                    <wwwroot>/<首个域名>，否则需为包含 wp-config.php 的绝对路径
 
 退出码: 0 全部成功/跳过/修复；1 存在失败/冲突或 nginx 重载失败；2 参数或输入错误；130/143 被中断
 """
@@ -62,14 +69,16 @@ class SitePlan:
     user: str
     layer: str
     root: Path
+    aliases: Tuple[str, ...] = ()
+    php: str = ""
 
     @property
-    def alias(self) -> str:
-        return f"www.{self.target}"
+    def all_domains(self) -> Tuple[str, ...]:
+        return (self.target, *self.aliases)
 
     @property
     def batch_domains(self) -> str:
-        return f"{self.target},{self.alias}"
+        return ",".join(self.all_domains)
 
 
 @dataclass
@@ -231,6 +240,17 @@ def write_state_marker(
             (state_dir / f"{site.target}.{other}").unlink()
 
 
+def validate_php_version(php: str) -> None:
+    if not re.match(r"^[0-9]{2}$", php):
+        raise ValueError(f"PHP 版本必须为两位版本号（如 85）: {php or '<空>'}")
+    php_bin = Path("/www/server/php") / php / "bin" / "php"
+    if not php_bin.is_file():
+        raise ValueError(f"PHP 版本 {php} 未安装（缺少 {php_bin}）")
+    enable_conf = Path("/www/server/nginx/conf") / f"enable-php-{php}.conf"
+    if not enable_conf.is_file():
+        raise ValueError(f"PHP 版本 {php} 缺少 nginx 配置: {enable_conf}")
+
+
 def load_plan(plan_path: Path, wwwroot: Path) -> List[SitePlan]:
     text = plan_path.read_text(encoding="utf-8")
     lines = text.splitlines()
@@ -265,11 +285,97 @@ def load_plan(plan_path: Path, wwwroot: Path) -> List[SitePlan]:
                 user=user,
                 layer=layer,
                 root=wwwroot / user / target / "wordpress",
+                aliases=(f"www.{target}",),
             )
         )
     if not sites:
         raise ValueError(f"计划文件没有站点: {plan_path}")
     return sites
+
+
+def normalize_batch_root(raw: str, target: str, wwwroot: Path, number: int) -> Path:
+    if raw in ("0", "1"):
+        return wwwroot / target
+    if any(char.isspace() for char in raw):
+        raise ValueError(f"批量文件第 {number} 行根目录不能包含空白字符: {raw or '<空>'}")
+    if not raw.startswith("/"):
+        raise ValueError(f"批量文件第 {number} 行根目录必须为绝对路径: {raw}")
+    normalized = re.sub(r"/{2,}", "/", raw)
+    if len(normalized) > 1:
+        normalized = normalized.rstrip("/")
+    return Path(normalized)
+
+
+def load_batch_file(batch_path: Path, wwwroot: Path) -> List[SitePlan]:
+    text = batch_path.read_text(encoding="utf-8-sig")
+    sites: List[SitePlan] = []
+    seen_domains: set[str] = set()
+    seen_roots: set[str] = set()
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) != 5:
+            raise ValueError(
+                f"批量文件第 {number} 行应为 5 列"
+                f"（域名|根目录|FTP|数据库|PHP版本）: 实际 {len(parts)} 列"
+            )
+        domains_raw, root_raw, ftp_raw, sql_raw, php_raw = parts
+        if not domains_raw:
+            raise ValueError(f"批量文件第 {number} 行缺少域名")
+        domains = [item.strip().lower() for item in domains_raw.split(",")]
+        if any(not item for item in domains):
+            raise ValueError(f"批量文件第 {number} 行域名列表存在空项: {domains_raw}")
+        for domain in domains:
+            if ":" in domain:
+                raise ValueError(
+                    f"批量文件第 {number} 行仅支持 80 端口，不能带端口: {domain}"
+                )
+            if not DOMAIN_RE.match(domain):
+                raise ValueError(f"批量文件第 {number} 行域名不合法: {domain}")
+            if domain in seen_domains:
+                raise ValueError(f"批量文件第 {number} 行域名重复: {domain}")
+            seen_domains.add(domain)
+        if ftp_raw != "0":
+            if ftp_raw == "1":
+                raise ValueError(f"批量文件第 {number} 行不支持创建 FTP（FTP 字段必须为 0）")
+            raise ValueError(f"批量文件第 {number} 行 FTP 字段仅支持 0: {ftp_raw or '<空>'}")
+        if sql_raw != "0":
+            if sql_raw == "1":
+                raise ValueError(f"批量文件第 {number} 行不支持创建数据库（数据库字段必须为 0）")
+            raise ValueError(
+                f"批量文件第 {number} 行数据库字段仅支持 0: {sql_raw or '<空>'}"
+            )
+        if not php_raw:
+            raise ValueError(f"批量文件第 {number} 行缺少 PHP 版本")
+        try:
+            validate_php_version(php_raw)
+        except ValueError as exc:
+            raise ValueError(f"批量文件第 {number} 行 {exc}") from exc
+        target = domains[0]
+        root = normalize_batch_root(root_raw, target, wwwroot, number)
+        root_key = str(root).rstrip("/") or "/"
+        if root_key in seen_roots:
+            raise ValueError(f"批量文件第 {number} 行根目录重复: {root}")
+        seen_roots.add(root_key)
+        sites.append(
+            SitePlan(
+                source="",
+                target=target,
+                user="",
+                layer="",
+                root=root,
+                aliases=tuple(domains[1:]),
+                php=php_raw,
+            )
+        )
+    if not sites:
+        raise ValueError(f"批量文件没有站点: {batch_path}")
+    return sites
+
+
+def site_php(site: SitePlan, default_php: str) -> str:
+    return site.php or default_php
 
 
 def select_sites(sites: Sequence[SitePlan], only: str) -> List[SitePlan]:
@@ -369,7 +475,7 @@ class PanelBackend:
     def add_site(self, site: SitePlan, php: str) -> Dict[str, Any]:
         args = self.public.dict_obj()
         args.webname = json.dumps(
-            {"domain": site.target, "domainlist": [site.alias], "count": 0},
+            {"domain": site.target, "domainlist": list(site.aliases), "count": 0},
             ensure_ascii=False,
         )
         args.path = str(site.root)
@@ -397,8 +503,8 @@ class PanelBackend:
             }
             self.sites_by_name[site.target.lower()] = self.sites_by_id[site_id]
             self.sites_by_path[str(site.root).rstrip("/")] = self.sites_by_id[site_id]
-            for domain in (site.target, site.alias):
-                self.domains_by_name[f"{domain.lower()}:80"] = {
+            for domain in site.all_domains:
+                self.domains_by_name[f"{domain}:80"] = {
                     "pid": site_id,
                     "name": domain,
                     "port": "80",
@@ -546,7 +652,7 @@ class SiteClassifier:
         self.logger = logger
         self.template_bytes = rewrite_template.read_bytes()
 
-    def _vhost_issues(self, site: SitePlan, site_id: str) -> List[str]:
+    def _vhost_issues(self, site: SitePlan, site_id: str, php: str) -> List[str]:
         issues: List[str] = []
         vhost = DEFAULT_NGINX_CONF_DIR / f"{site.target}.conf"
         if not vhost.is_file():
@@ -565,15 +671,18 @@ class SiteClassifier:
             issues.append("vhost_server_name_missing")
         else:
             names = set(server_name_match.group(1).split())
-            for expected in (site.target, site.alias):
+            for expected in site.all_domains:
                 if expected not in names:
                     issues.append(f"vhost_alias_missing:{expected}")
-        domain_row = self.backend.domains_by_name.get(f"{site.target}:80")
-        if not domain_row or str(domain_row.get("pid", "")) != site_id:
-            issues.append("domain_main_not_bound")
-        alias_row = self.backend.domains_by_name.get(f"{site.alias}:80")
-        if not alias_row or str(alias_row.get("pid", "")) != site_id:
-            issues.append("domain_www_not_bound")
+        if not re.search(rf"include\s+enable-php-{re.escape(php)}\.conf\s*;", text):
+            issues.append(f"vhost_php_mismatch:{php}")
+        for domain in site.all_domains:
+            domain_row = self.backend.domains_by_name.get(f"{domain}:80")
+            if not domain_row or str(domain_row.get("pid", "")) != site_id:
+                if domain == site.target:
+                    issues.append("domain_main_not_bound")
+                else:
+                    issues.append(f"domain_alias_not_bound:{domain}")
         return issues
 
     def _rewrite_issues(self, site: SitePlan) -> List[str]:
@@ -628,6 +737,7 @@ class SiteClassifier:
                 state_fields.get("target", site.target) != site.target
                 or state_fields.get("path", str(site.root)) != str(site.root)
                 or state_fields.get("php", php) != php
+                or state_fields.get("domains", site.batch_domains) != site.batch_domains
             ):
                 issues.append("state_marker_mismatch")
                 return Classification(
@@ -639,8 +749,9 @@ class SiteClassifier:
 
         site_row = self.backend.sites_by_name.get(site.target.lower())
         path_row = self.backend.sites_by_path.get(str(site.root).rstrip("/"))
-        domain_site = self.backend.site_for_domain(site.target)
-        alias_site = self.backend.site_for_domain(site.alias)
+        bound_domains = [
+            (domain, self.backend.site_for_domain(domain)) for domain in site.all_domains
+        ]
 
         if site_row is None:
             if path_row is not None:
@@ -650,13 +761,17 @@ class SiteClassifier:
                     report_status="conflict",
                     note=f"path_bound_other_site:{path_row.get('name', '')}",
                 )
-            if domain_site is not None or alias_site is not None:
-                conflict_site = domain_site or alias_site or {}
+            conflict_domain = next(
+                ((domain, row) for domain, row in bound_domains if row is not None), None
+            )
+            if conflict_domain is not None:
+                domain, conflict_site = conflict_domain
+                conflict_name = conflict_site.get("name", "") if conflict_site else ""
                 return Classification(
                     site=site,
                     action="conflict",
                     report_status="conflict",
-                    note=f"domain_bound_other_site:{conflict_site.get('name', '')}",
+                    note=f"domain_bound_other_site:{domain}:{conflict_name}",
                 )
             vhost = DEFAULT_NGINX_CONF_DIR / f"{site.target}.conf"
             if vhost.exists():
@@ -683,7 +798,7 @@ class SiteClassifier:
                 note=f"panel_path_mismatch:{site_row.get('path', '')}",
             )
 
-        vhost_issues = self._vhost_issues(site, site_id)
+        vhost_issues = self._vhost_issues(site, site_id, php)
         rewrite_issues = self._rewrite_issues(site)
         user_ini_issues = self._user_ini_issues(site)
         all_issues = [*vhost_issues, *rewrite_issues, *user_ini_issues]
@@ -714,7 +829,7 @@ class SiteClassifier:
             note=";".join(all_issues),
         )
 
-    def verify_issues(self, site: SitePlan) -> List[str]:
+    def verify_issues(self, site: SitePlan, php: str) -> List[str]:
         """只校验面板站点与后置文件，不读取状态标记或动作分类。"""
         self.backend.reload_maps()
         site_row = self.backend.sites_by_name.get(site.target.lower())
@@ -723,7 +838,7 @@ class SiteClassifier:
         site_id = str(site_row.get("id", ""))
         if str(site_row.get("path", "")).rstrip("/") != str(site.root).rstrip("/"):
             return ["panel_path_mismatch"]
-        issues = self._vhost_issues(site, site_id)
+        issues = self._vhost_issues(site, site_id, php)
         issues.extend(self._rewrite_issues(site))
         issues.extend(self._user_ini_issues(site))
         return issues
@@ -791,8 +906,8 @@ class SiteCreator:
                 check=False,
             )
 
-    def verify(self, site: SitePlan) -> List[str]:
-        return self.classifier.verify_issues(site)
+    def verify(self, site: SitePlan, php: str) -> List[str]:
+        return self.classifier.verify_issues(site, php)
 
 
 def format_eta(rate_per_minute: float, remaining: int) -> str:
@@ -833,29 +948,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "按 deploy_recovery_sites.sh 生成的计划 TSV，在本机通过宝塔面板内部 panelSite 批量创建站点。\n"
-            "创建时绑定 <target> 与 www.<target>，使用自定义根目录 <wwwroot>/<user>/<target>/wordpress，\n"
-            "FTP=0、数据库=0，PHP 版本显式指定；每站创建后立即恢复 rewrite 与补齐 .user.ini。"
+            "按 deploy_recovery_sites.sh 生成的计划 TSV 或宝塔批量文本，在本机通过宝塔面板内部\n"
+            "panelSite 批量创建站点。计划模式固定绑定 <target> 与 www.<target>，根目录由部署布局推导；\n"
+            "批量文件模式按每行指定主域、附加域名、根目录与 PHP 版本；两者均 FTP=0、数据库=0，\n"
+            "每站创建后立即恢复 rewrite 与补齐 .user.ini。"
         ),
         epilog=(
             "前置条件:\n"
             "  - 仅可在本机宝塔 Linux 环境通过 /usr/bin/btpython 运行\n"
-            "  - 计划文件由 deploy_recovery_sites.sh 生成，含 source_domain/target_domain/user/layer\n"
+            "  - 输入使用 --plan（deploy_recovery_sites.sh 生成的计划 TSV）或 --batch-file\n"
+            "    （宝塔批量格式，每行: 域名|根目录|FTP|数据库|PHP版本）二选一\n"
             "  - 目标站点根目录与 wp-config.php 已部署；rewrite 模板存在\n"
+            "  - --batch-file 的 FTP/数据库字段仅支持 0；不支持带端口域名；PHP 版本取每行第 5 列\n"
             "  - 以 root 执行；状态目录单写者锁；不创建 FTP/数据库，不删除 WordPress 数据\n\n"
             "示例:\n"
             "  # 只读预览单站/全量批处理格式\n"
-            "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --dry-run\n\n"
+            "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --dry-run\n"
+            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --dry-run\n\n"
             "  # 单站冒烟创建\n"
             "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --only target.example.com\n\n"
             "  # 续跑全量（已完成的站点自动跳过）\n"
-            "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv\n\n"
+            "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv\n"
+            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt\n\n"
             "  # 只读对账\n"
             "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --report\n"
+            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --report\n"
         ),
     )
-    parser.add_argument("--plan", required=True, help="部署计划 TSV 文件")
-    parser.add_argument("--php", default=DEFAULT_PHP, help=f"站点 PHP 版本（默认: {DEFAULT_PHP}）")
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument("--plan", help="部署计划 TSV 文件（deploy_recovery_sites.sh 生成）")
+    input_group.add_argument(
+        "--batch-file",
+        help="宝塔批量站点文本（每行: 域名|根目录|FTP|数据库|PHP版本；FTP/数据库仅支持 0）",
+    )
+    parser.add_argument(
+        "--php",
+        default=None,
+        help=f"部署计划模式的 PHP 版本（默认: {DEFAULT_PHP}；--batch-file 使用每行第 5 列）",
+    )
     parser.add_argument(
         "--wwwroot",
         default=str(DEFAULT_WWWROOT),
@@ -863,11 +993,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--state-dir",
-        help="持久状态目录（默认: <计划文件目录>/baota_site_create_status）",
+        help="持久状态目录（默认: <输入文件目录>/baota_site_create_status）",
     )
     parser.add_argument(
         "--log-dir",
-        help="日志与逐项结果目录（默认: <计划文件目录>/baota_site_create_logs_<时间戳>）",
+        help="日志与逐项结果目录（默认: <输入文件目录>/baota_site_create_logs_<时间戳>）",
     )
     parser.add_argument(
         "--results",
@@ -924,18 +1054,20 @@ def validate_common(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         parser.error("--progress-interval 必须在 1-3600 之间")
     if args.heartbeat_interval < 1 or args.heartbeat_interval > 3600:
         parser.error("--heartbeat-interval 必须在 1-3600 之间")
-    if not re.match(r"^[0-9]{2}$", args.php):
-        parser.error(f"--php 必须为两位版本号（如 85）: {args.php}")
-    php_bin = Path("/www/server/php") / args.php / "bin" / "php"
-    if not php_bin.is_file():
-        parser.error(f"PHP 版本 {args.php} 未安装（缺少 {php_bin}）")
-    enable_conf = Path("/www/server/nginx/conf") / f"enable-php-{args.php}.conf"
-    if not enable_conf.is_file():
-        parser.error(f"PHP 版本 {args.php} 缺少 nginx 配置: {enable_conf}")
+    if args.batch_file is not None and args.php is not None:
+        parser.error("--php 仅用于 --plan 模式；--batch-file 的 PHP 版本取自每行第 5 列")
+    if args.plan is not None:
+        if args.php is None:
+            args.php = DEFAULT_PHP
+        try:
+            validate_php_version(args.php)
+        except ValueError as exc:
+            parser.error(str(exc))
 
-    plan_path = Path(args.plan)
-    if not plan_path.is_file() or not os.access(plan_path, os.R_OK):
-        parser.error(f"计划文件不存在或不可读: {plan_path}")
+    input_path = Path(args.batch_file if args.batch_file is not None else args.plan)
+    input_label = "批量文件" if args.batch_file is not None else "计划文件"
+    if not input_path.is_file() or not os.access(input_path, os.R_OK):
+        parser.error(f"{input_label}不存在或不可读: {input_path}")
     wwwroot = Path(args.wwwroot)
     if not args.dry_run and not args.report and not wwwroot.is_dir():
         parser.error(f"站点根目录不存在: {wwwroot}")
@@ -959,25 +1091,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     validate_common(args, parser)
     logger = Logger(quiet=args.quiet, verbose=args.verbose)
-    plan_path = Path(args.plan)
+    input_path = Path(args.batch_file if args.batch_file is not None else args.plan)
+    input_format = "baota" if args.batch_file is not None else "plan"
+    default_php = args.php if args.php is not None else DEFAULT_PHP
     wwwroot = Path(args.wwwroot)
     rewrite_template = Path(args.rewrite_template)
     state_dir = (
         Path(args.state_dir)
         if args.state_dir
-        else plan_path.parent / "baota_site_create_status"
+        else input_path.parent / "baota_site_create_status"
     )
     timestamp_text = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_dir = (
         Path(args.log_dir)
         if args.log_dir
-        else plan_path.parent / f"baota_site_create_logs_{timestamp_text}"
+        else input_path.parent / f"baota_site_create_logs_{timestamp_text}"
     )
     results_file = Path(args.results) if args.results else log_dir / "results.tsv"
     results_dir = log_dir / "results.d"
 
     try:
-        all_sites = load_plan(plan_path, wwwroot)
+        if args.batch_file is not None:
+            all_sites = load_batch_file(input_path, wwwroot)
+        else:
+            all_sites = load_plan(input_path, wwwroot)
         sites = select_sites(all_sites, args.only or "")
     except (OSError, ValueError) as exc:
         logger.fatal(str(exc), 2)
@@ -1000,7 +1137,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(RESULT_HEADER, file=stdout)
         counts = {"ok": 0, "missing": 0, "incomplete": 0, "conflict": 0}
         for site in sites:
-            item = classifier.classify(site, args.php)
+            php = site_php(site, default_php)
+            item = classifier.classify(site, php)
             if item.report_status in counts:
                 counts[item.report_status] += 1
             note = item.note
@@ -1013,7 +1151,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         site.layer,
                         item.report_status,
                         item.site_id,
-                        args.php,
+                        php,
                         str(site.root),
                         sanitize_field(note),
                         "",
@@ -1027,26 +1165,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"conflict={counts['conflict']}",
             file=sys.stderr,
         )
-        print(f"[{timestamp()}] [对账] 计划文件: {plan_path}", file=sys.stderr)
+        print(
+            f"[{timestamp()}] [对账] 输入文件: {input_path} (format={input_format})",
+            file=sys.stderr,
+        )
         print(f"[{timestamp()}] [对账] 状态目录: {state_dir}", file=sys.stderr)
         return 0
 
     if args.dry_run:
-        for site in sites:
-            item = classifier.classify(site, args.php)
+        classifications = [
+            (site, classifier.classify(site, site_php(site, default_php))) for site in sites
+        ]
+        for site, item in classifications:
             if item.action == "create":
-                print(f"{site.batch_domains}|{site.root}|0|0|{args.php}")
+                php = site_php(site, default_php)
+                print(f"{site.batch_domains}|{site.root}|0|0|{php}")
         counts = {action: 0 for action in ("create", "repair", "skip", "conflict")}
         conflicts: List[Classification] = []
-        for site in sites:
-            item = classifier.classify(site, args.php)
+        for _site, item in classifications:
             counts[item.action] = counts.get(item.action, 0) + 1
             if item.conflict:
                 conflicts.append(item)
+        php_label = default_php if input_format == "plan" else "per-line"
         logger.notice(
             f"[预检] 计划={len(sites)} 待创建={counts.get('create', 0)} "
             f"待修复={counts.get('repair', 0)} 已完成跳过={counts.get('skip', 0)} "
-            f"冲突={counts.get('conflict', 0)} php={args.php}"
+            f"冲突={counts.get('conflict', 0)} php={php_label}"
         )
         for item in conflicts:
             logger.warn(f"冲突站点: source={item.site.source} target={item.site.target} {item.note}")
@@ -1061,8 +1205,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_id = f"{timestamp_text}-{os.getpid()}"
     try:
         with single_writer_lock(state_dir, run_id, logger):
-            classifications = [classifier.classify(site, args.php) for site in sites]
-            conflicts = [item for item in classifications if item.conflict]
+            classifications = [
+                (site, classifier.classify(site, site_php(site, default_php)))
+                for site in sites
+            ]
+            conflicts = [item for _site, item in classifications if item.conflict]
             if conflicts:
                 for item in conflicts:
                     logger.warn(
@@ -1074,21 +1221,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 return 1
             counts_actions = {
-                "create": sum(1 for item in classifications if item.action == "create"),
-                "repair": sum(1 for item in classifications if item.action == "repair"),
-                "skip": sum(1 for item in classifications if item.action == "skip"),
+                "create": sum(1 for _site, item in classifications if item.action == "create"),
+                "repair": sum(1 for _site, item in classifications if item.action == "repair"),
+                "skip": sum(1 for _site, item in classifications if item.action == "skip"),
             }
             log_dir.mkdir(parents=True, exist_ok=True)
             results_dir.mkdir(parents=True, exist_ok=True)
+            php_label = default_php if input_format == "plan" else "per-line"
+            domains_label = "main+www" if input_format == "plan" else "per-line"
             logger.info(
-                f"[启动] run_id={run_id} plan_total={len(all_sites)} selected={len(sites)} "
-                f"pending_create={counts_actions['create']} pending_repair={counts_actions['repair']} "
-                f"skipped={counts_actions['skip']} php={args.php} domains=main+www "
-                f"concurrency=1 progress_interval={args.progress_interval}s "
+                f"[启动] run_id={run_id} format={input_format} plan_total={len(all_sites)} "
+                f"selected={len(sites)} pending_create={counts_actions['create']} "
+                f"pending_repair={counts_actions['repair']} skipped={counts_actions['skip']} "
+                f"php={php_label} domains={domains_label} concurrency=1 "
+                f"progress_interval={args.progress_interval}s "
                 f"heartbeat_interval={args.heartbeat_interval}s"
             )
             logger.info(
-                f"[启动] plan={plan_path} state_dir={state_dir} log_dir={log_dir} results={results_file}"
+                f"[启动] input={input_path} format={input_format} state_dir={state_dir} "
+                f"log_dir={log_dir} results={results_file}"
             )
 
             creator = SiteCreator(
@@ -1113,7 +1264,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             last_summary = started_monotonic
             failed_items: List[Tuple[SitePlan, str]] = []
 
-            for index, (site, item) in enumerate(zip(sites, classifications), start=1):
+            for index, (site, item) in enumerate(classifications, start=1):
+                php = site_php(site, default_php)
                 if STOP_SIGNAL:
                     interrupted = True
                     break
@@ -1121,7 +1273,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 heartbeat.set_task(index, total, site.target)
                 logger.info(
                     f"[任务 {index}/{total}] 开始处理: target={site.target} action={item.action} "
-                    f"source={site.source} path={site.root}{(' note=' + item.note) if item.note else ''}"
+                    f"source={site.source} path={site.root} php={php}"
+                    f"{(' note=' + item.note) if item.note else ''}"
                 )
                 status = "failed"
                 site_id = item.site_id
@@ -1129,7 +1282,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 log_file_path = ""
                 log_lines = [
                     f"[{timestamp()}] run_id={run_id} task={index}/{total} "
-                    f"source={site.source} target={site.target} action={item.action} path={site.root}",
+                    f"source={site.source} target={site.target} action={item.action} "
+                    f"path={site.root} php={php}",
                     f"[{timestamp()}] preflight_issues={item.note or 'none'}",
                 ]
                 try:
@@ -1140,7 +1294,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     elif item.action == "repair":
                         creator.restore_rewrite(site)
                         creator.fix_user_ini(site)
-                        verify_issues = creator.verify(site)
+                        verify_issues = creator.verify(site, php)
                         if verify_issues:
                             raise RuntimeError(";".join(verify_issues))
                         status = "repaired"
@@ -1148,7 +1302,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         log_lines.append(f"[{timestamp()}] repair_done={note}")
                     else:
                         try:
-                            result = backend.add_site(site, args.php)
+                            result = backend.add_site(site, php)
                             logger.debug(f"AddSite 返回: {sanitize_field(result)}")
                             site_id = str(result.get("siteId", ""))
                             log_lines.append(f"[{timestamp()}] AddSite OK site_id={site_id}")
@@ -1157,7 +1311,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             log_lines.append(f"[{timestamp()}] rewrite_restored={site.target}.conf")
                         creator.fix_user_ini(site)
                         log_lines.append(f"[{timestamp()}] user_ini_updated={site.root}/.user.ini")
-                        verify_issues = creator.verify(site)
+                        verify_issues = creator.verify(site, php)
                         if verify_issues:
                             raise RuntimeError(";".join(verify_issues))
                         status = "success"
@@ -1182,14 +1336,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     log_file_path = ""
                 try:
                     write_result_row(
-                        results_dir, site, status, site_id, args.php, note, log_file_path
+                        results_dir, site, status, site_id, php, note, log_file_path
                     )
                     if status == "failed":
                         write_state_marker(
                             state_dir,
                             site,
                             "failed",
-                            args.php,
+                            php,
                             {
                                 "site_id": site_id,
                                 "note": note,
@@ -1202,7 +1356,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             state_dir,
                             site,
                             "done",
-                            args.php,
+                            php,
                             {
                                 "site_id": site_id,
                                 "note": note,
@@ -1294,7 +1448,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             total_elapsed = max(0.0, time.time() - started_wall)
             processed = created + repaired + skipped + failed
             avg_rate = (processed * 60.0 / total_elapsed) if total_elapsed > 0 else 0.0
-            logger.notice(f"[汇总] 计划站点数: {len(all_sites)}，本次处理: {total}，未处理: {total - completed}")
+            logger.notice(f"[汇总] 输入站点数: {len(all_sites)}，本次处理: {total}，未处理: {total - completed}")
             logger.notice(
                 f"[汇总] 本次新建: {created}，修复: {repaired}，跳过已完成: {skipped}，失败: {failed}"
             )
@@ -1311,11 +1465,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if failed_items:
                 logger.notice("[汇总] 失败站点:")
                 for site, note in failed_items:
-                    logger.notice(f"  {site.source} -> {site.target} note={note}")
-                rerun_cmd = (
-                    f"btpython {Path(__file__).resolve()} --plan {plan_path} "
-                    f"--php {args.php} --state-dir {state_dir}"
-                )
+                    logger.notice(f"  {site.source or '-'} -> {site.target} note={note}")
+                if input_format == "baota":
+                    rerun_cmd = (
+                        f"btpython {Path(__file__).resolve()} --batch-file {input_path} "
+                        f"--state-dir {state_dir}"
+                    )
+                else:
+                    rerun_cmd = (
+                        f"btpython {Path(__file__).resolve()} --plan {input_path} "
+                        f"--php {default_php} --state-dir {state_dir}"
+                    )
                 if args.only:
                     rerun_cmd += f" --only {args.only}"
                 logger.notice(f"[汇总] 续跑命令: {rerun_cmd}")

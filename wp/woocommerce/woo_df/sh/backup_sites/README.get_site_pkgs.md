@@ -421,21 +421,23 @@ bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/upload
 
 ### create_baota_sites.py
 
-[create_baota_sites.py](create_baota_sites.py) 用于把已部署的 `wordpress` 目录与数据库登记为宝塔面板站点并生成 nginx vhost。脚本通过本机面板自带 Python（`/usr/bin/btpython`）调用宝塔内部 `panelSite.AddSite`，不经过 HTTP API；仅适用于本机 Linux 宝塔环境。完整方案对比、约束与验收步骤见[设计说明中的宝塔站点批量创建设计](DESIGN.backup_sites.md#宝塔站点批量创建设计)。
+[create_baota_sites.py](create_baota_sites.py) 用于把已部署的 `wordpress` 目录与数据库登记为宝塔面板站点并生成 nginx vhost。脚本通过本机面板自带 Python（`/usr/bin/btpython`）调用宝塔内部 `panelSite.AddSite`，不经过 HTTP API；仅适用于本机 Linux 宝塔环境。输入支持 `deploy_recovery_sites.sh` 生成的部署计划 TSV（`--plan`）或宝塔批量文本（`--batch-file`，每行 `域名|根目录|FTP|数据库|PHP版本`），两者互斥必选其一。完整方案对比、约束与验收步骤见[设计说明中的宝塔站点批量创建设计](DESIGN.backup_sites.md#宝塔站点批量创建设计)。
 
-#### 创建语义
+#### 输入与创建语义
 
-- 每站在面板中创建为主域 `<target>`、附加域名 `www.<target>`，站点根目录为 `<wwwroot>/<user>/<target>/wordpress`，PHP 版本由 `--php` 指定；FTP 与数据库均为 `0`（不创建，数据库已由部署脚本导入）。
-- 批处理格式预览行：
+- **计划模式（`--plan`）**：按部署计划逐行读取 `source_domain/target_domain/user/layer`，固定绑定主域 `<target>` 与附加域名 `www.<target>`，根目录为 `<wwwroot>/<user>/<target>/wordpress`，PHP 版本取 `--php`（默认 `85`）。
+- **宝塔批量模式（`--batch-file`）**：按宝塔文本逐行读取五列并以 `|` 分隔、支持 UTF-8 BOM 与 CRLF；域名列为逗号分隔的多域名列表，首项为主域（决定站点名、vhost 与 rewrite 文件名），其余为附加域名，全部转为小写并校验合法、全文件唯一；不支持带端口域名（仅 80 端口）。根目录列需为绝对路径且包含已部署的 `wp-config.php`；填 `0` 或 `1` 时按宝塔语义解析为 `<wwwroot>/<主域>`，同样需通过根目录与 `wp-config.php` 预检。FTP 与数据库列仅接受 `0`，填 `1` 或其他值在写操作前报错退出。PHP 版本取每行第 5 列，必须为已安装且有 nginx 配置的两位版本号；`--batch-file` 不能与 `--php` 同时使用。
+- 两种模式均不创建 FTP 或数据库（FTP=0、数据库=0）；批量模式没有源域名、部署用户与 `sN` 层信息，`--report` 与结果 TSV 的对应列留空，状态标记仍记录主域、根目录、PHP 与全部域名。批量文本可作为 `--dry-run` 输出的往返输入（只要根目录为显式绝对路径并使用已安装 PHP）。
+- 每站创建后立即恢复 `/www/server/panel/vhost/rewrite/<target>.conf`（宝塔建站会截断该文件），并把站点根目录 `.user.ini` 的 `open_basedir` 补齐为 `<root>/:/tmp/:/www`（保留不可变属性）。已有 `wp-config.php` 与 WordPress 文件不被改写；不创建 SSL 证书、不修改 DNS。
+- 批处理格式预览/输入行：
 
   ```text
-  <target>,www.<target>|/www/wwwroot/<user>/<target>/wordpress|0|0|85
+  <target>,<alias>...|/www/wwwroot/<user>/<target>/wordpress|0|0|85
   ```
 
-- 每站创建后立即恢复 `/www/server/panel/vhost/rewrite/<target>.conf`（宝塔建站会截断该文件），并把站点根目录 `.user.ini` 的 `open_basedir` 补齐为 `<root>/:/tmp/:/www`（保留不可变属性）。已有 `wp-config.php` 与 WordPress 文件不被改写。
-- 每站创建记录首先原子写入 `<log-dir>/results.d/<target>.tsv`，再写入 `<state-dir>/<target>.done` 或 `.failed`；最终 `<results>` 为计划顺序的 TSV 快照。
-- 默认先预检全部选中站点，存在路径/域名/状态冲突时在任何写操作前中止；无冲突后逐站串行创建，全部结束后统一执行 `nginx -t`，仅在有新建或修复时执行 `nginx -s reload`。不自动删除站点、vhost、WordPress 目录或数据库。
-- 续跑先对账面板记录、域名绑定、vhost、rewrite、`.user.ini` 与状态标记：完整站点跳过；已有面板站点且 vhost/路径匹配、仅 rewrite 或 `.user.ini` 不完整时补齐并记为 `repaired`；路径/域名/vhost/状态身份冲突则中止报告。
+- 每站创建记录首先原子写入 `<log-dir>/results.d/<target>.tsv`，再写入 `<state-dir>/<target>.done` 或 `.failed`；最终 `<results>` 为输入顺序的 TSV 快照。
+- 默认先预检全部选中站点，存在路径/域名/PHP/状态冲突时在任何写操作前中止；无冲突后逐站串行创建，全部结束后统一执行 `nginx -t`，仅在有新建或修复时执行 `nginx -s reload`。不自动删除站点、vhost、WordPress 目录或数据库。
+- 续跑先对账面板记录、全部域名绑定、vhost（含根目录、域名及 `enable-php-<php>.conf`）、rewrite、`.user.ini` 与状态标记（含根目录、PHP、全部域名）：完整站点跳过；已有面板站点且 vhost/路径匹配、仅 rewrite 或 `.user.ini` 不完整时补齐并记为 `repaired`；路径/域名/vhost/状态身份冲突则中止报告。
 
 #### 工作模式
 
@@ -443,19 +445,20 @@ bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/upload
 | --- | --- | --- | --- |
 | 默认创建 | 不指定模式 | 单写者锁、预检、逐站 `AddSite`、恢复 rewrite 与 `.user.ini`、写入日志/结果/状态 | stdout 为空；进度与汇总写 stderr；有失败/冲突或 nginx 失败时返回 `1` |
 | 批处理预览 | `-n` / `--dry-run` | 只读预检，不写站点、状态或日志目录 | stdout 输出待创建站点的宝塔批量格式行，stderr 输出各动作计数；有冲突返回 `1` |
-| 只读对账 | `--report` | 只读检查计划与面板站点/域名/vhost/rewrite/`.user.ini`/状态标记 | stdout 输出状态 TSV；stderr 输出统计；完成返回 `0` |
+| 只读对账 | `--report` | 只读检查输入与面板站点/域名/vhost/rewrite/`.user.ini`/状态标记 | stdout 输出状态 TSV；stderr 输出统计；完成返回 `0` |
 
 #### 参数与默认值
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--plan <file>` | 必填 | `deploy_recovery_sites.sh` 生成的部署计划 TSV |
-| `--php <version>` | `85` | 两位 PHP 版本号；预检要求 `/www/server/php/<ver>/bin/php` 与 `enable-php-<ver>.conf` 实际存在 |
-| `--wwwroot <dir>` | `/www/wwwroot` | 站点文件根目录，实际路径为 `<wwwroot>/<user>/<target>/wordpress` |
-| `--state-dir <dir>` | `<计划文件目录>/baota_site_create_status` | 单写者锁、逐站状态标记目录 |
-| `--log-dir <dir>` | `<计划文件目录>/baota_site_create_logs_<时间戳>` | 单站日志与 `results.d/` 持久结果目录 |
+| `--plan <file>` | 必填其一 | `deploy_recovery_sites.sh` 生成的部署计划 TSV；与 `--batch-file` 互斥 |
+| `--batch-file <file>` | 必填其一 | 宝塔批量文本，每行五列：域名、根目录、FTP、数据库、PHP版本（竖线分隔）；与 `--plan` 互斥 |
+| `--php <version>` | `85` | 仅 `--plan` 模式的两位 PHP 版本号；要求 `/www/server/php/<ver>/bin/php` 与 `enable-php-<ver>.conf` 实际存在；与 `--batch-file` 互斥 |
+| `--wwwroot <dir>` | `/www/wwwroot` | 站点文件根目录；计划模式为 `<wwwroot>/<user>/<target>/wordpress`，批量模式根目录 `0`/`1` 解析为 `<wwwroot>/<主域>` |
+| `--state-dir <dir>` | `<输入文件目录>/baota_site_create_status` | 单写者锁、逐站状态标记目录 |
+| `--log-dir <dir>` | `<输入文件目录>/baota_site_create_logs_<时间戳>` | 单站日志与 `results.d/` 持久结果目录 |
 | `--results <file>` | `<log-dir>/results.tsv` | 最终/增量结果 TSV |
-| `--only <domains>` | 空 | 只处理指定目标域名或源域名（逗号分隔），用于单站冒烟或定向补建 |
+| `--only <domains>` | 空 | 只处理指定目标域名或计划模式源域名（逗号分隔），用于单站冒烟或定向补建 |
 | `-n, --dry-run` | 关闭 | 批处理预览模式；与 `--report` 互斥 |
 | `--report` | 关闭 | 只读对账模式；与 `--dry-run` 互斥 |
 | `--quiet` | 关闭 | 仅错误/警告与最终汇总；与 `--verbose` 互斥 |
@@ -467,10 +470,11 @@ bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/upload
 
 #### 依赖、状态与退出码
 
-- 前置条件：Linux 宝塔面板已安装 Web 服务器与所选 PHP 版本、`/usr/bin/btpython` 可用、以 `root` 运行；计划文件与全部站点 `wordpress/wp-config.php` 已部署；rewrite 模板存在；创建模式 `nginx -t` 必须通过。
+- 前置条件：Linux 宝塔面板已安装 Web 服务器与所选 PHP 版本、`/usr/bin/btpython` 可用、以 `root` 运行；输入文件（计划 TSV 或宝塔批量文本）与全部站点根目录/`wp-config.php` 已部署；rewrite 模板存在；创建模式 `nginx -t` 必须通过。
+- 安全边界：`--batch-file` 仅兼容宝塔五列格式，不是通用宝塔建站器：不支持 FTP/数据库=1、非 80 端口；仍强制执行 WordPress `wp-config.php` 检查、rewrite 模板恢复与 `.user.ini` 补齐。`--php` 仅用于计划模式，批量文件显式传 `--php` 返回 `2`。
 - 不创建 SSL 证书、不修改 DNS。站点数据库 `home`/`siteurl` 当前为 `https://www.<target>`，在配置 HTTPS 证书前浏览器经 HTTP 访问会被 WordPress 重定向到 HTTPS。
 - `--report` 状态包括 `ok`、`missing`、`incomplete`、`conflict`；`--dry-run` 动作计数包括待创建/待修复/已完成跳过/冲突。
-- 退出码：`0` 全部成功、跳过或修复；`1` 存在失败/冲突、预检失败或 `nginx -t`/重载失败；`2` 参数或输入错误；`130`/`143` 被 `INT`/`TERM` 中断。
+- 退出码：`0` 全部成功、跳过或修复；`1` 存在失败/冲突、预检失败或 `nginx -t`/重载失败；`2` 参数、输入格式/字段错误（含批量文件中的 FTP/数据库非 0、PHP 不可用、域名/根目录重复）或输入错误；`130`/`143` 被 `INT`/`TERM` 中断。
 
 #### 常用命令
 
@@ -486,6 +490,11 @@ bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/upload
 
 # 只读对账
 /usr/bin/btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --php 85 --report
+
+# 宝塔批量文本预览、创建与只读对账（FTP/数据库列必须为 0）
+/usr/bin/btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --dry-run
+/usr/bin/btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt
+/usr/bin/btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --report
 ```
 
 #### 其他布局方式
