@@ -73,8 +73,10 @@ FAILED=0
 SUCCESSED=0
 declare -A PID_TASK_MAP PID_TASK_MAP_FAILED PID_TASK_MAP_SUCCESSED
 
-# wp配置文件编辑标记
+# wp配置文件编辑标记(首选插入位置)
 APPEND_MARKER='Add any custom values between this line and the "stop editing" line'
+# 部分精简模板移除了注释,找不到 APPEND_MARKER 时匹配 WordPress 加载语句作为兜底
+WP_SETTINGS_ANCHOR_REGEX="^[[:space:]]*require(_once)?[[:space:]]*[(]?[[:space:]]*ABSPATH[[:space:]]*[.][[:space:]]*['\"]wp-settings[.]php['\"][[:space:]]*[)]?[[:space:]]*;[[:space:]]*$"
 # 插入 HTTPS 配置行前通过 grep 精确检查该行是否已存在,已存在则跳过插入以避免重复
 HTTPS_CONFIG_LINE="\$_SERVER['HTTPS'] = 'on'; define('FORCE_SSL_LOGIN', true); define('FORCE_SSL_ADMIN', true);"
 SH=/www/sh # linux 软连接短路径风格
@@ -470,10 +472,21 @@ update_wp_config() {
         sed -i "${STOP_LINE}a$HTTPS_CONFIG_LINE" "$wp_config_path"
         log "✅ wp-config.php 配置已插入。"
         return 0
-    else
-        log "⚠️ 未找到 'stop editing' 行，无法插入配置。请手动检查 wp-config.php。"
-        return 1
     fi
+
+    # 精简模板可能移除了 stop editing 注释,兜底在加载 WordPress 前插入
+    local WP_SETTINGS_LINE
+    WP_SETTINGS_LINE=$(WP_SETTINGS_ANCHOR_REGEX="$WP_SETTINGS_ANCHOR_REGEX" awk '
+        $0 ~ ENVIRON["WP_SETTINGS_ANCHOR_REGEX"] { print NR; exit }
+    ' "$wp_config_path")
+    if [ -n "$WP_SETTINGS_LINE" ]; then
+        sed -i "${WP_SETTINGS_LINE}i$HTTPS_CONFIG_LINE" "$wp_config_path"
+        log "✅ 未找到 stop editing 注释锚点，已在加载 wp-settings.php 前插入 HTTPS 配置。"
+        return 0
+    fi
+
+    log "⚠️ 未找到 'stop editing' 注释行或 wp-settings.php 加载语句，无法插入配置。请手动检查 wp-config.php。"
+    return 1
 }
 export -f update_wp_config
 ######################################
