@@ -7,6 +7,8 @@
 - 将 `$SRC_ROOT/<username>/<domain>/wordpress` 导出为站点文件包和数据库包，兼容现有迁移流程的包名与内部目录结构。
 - 默认跳过已完成备份，支持按用户、用户白名单、站点白名单或单站点筛选；未指定过滤条件(或使用 `-U auto`)时，自动计算源目录下全部有效用户目录，便于全量迁移而无需手工维护白名单。
 - 支持改名导出：`--site <旧域名> --as <新域名>` 或可重复的 `--rename <旧域名>=<新域名>`。源站点扫描、数据库候选探测与 CSV 记录的 `domain` 仍使用源域名；输出目录包、数据库包、包内 SQL 文件名、并发锁与状态标记使用新域名，SQL 内容不改写。
+- 支持按白名单从备份服务器拉取迁移包：`pull_migrate_pkgs.sh` 只取清单第一列作为源域名白名单，在备份服务器 `/www/wwwroot/xcx` 下递归发现并拉取对应 `<domain>.zst` 与 `<domain>.sql.zst`，不要求预先知道包所属 `server/user` 子目录。
+- 支持按双列白名单映射部署：`deploy_recovery_sites.sh` 读取每行 `源域名 目标新域名` 的 `~/migrate.txt`，只处理清单列出的源包，并将 `<源域名>` 的站点包与 SQL 包部署为 `<目标新域名>`；映射文件同时是部署白名单。
 - `--force` 提供显式、可预测的覆盖入口：新备份成功并校验通过后才替换旧包，失败时保留旧包。
 - 支持即时传输模式下“导出、传输、删除本机包、写状态标记”的完整状态机，保证失败可重试。
 - 默认不提供历史版本保留；覆盖只在新包可用时发生，历史保留由远端备份或其他归档机制承担。
@@ -231,9 +233,37 @@ stateDiagram-v2
 - **数据库清单一次性加载(条件纳入)**：启动时执行一次 `SHOW DATABASES` 并缓存结果，在计划或工作进程中按 `wp-config.php` 解析出的 `DB_NAME` 与去重回退候选匹配，避免每个站点额外建立一次以上 `mysql` 连接，并可在计划阶段直接列出无匹配库的站点。收益主要是减少连接次数和提前暴露失败项，对总耗时影响小于计划阶段的日志输出开销。
 - **暂不实施**：为 `zstd -t` 增加默认跳过的开关、降低 `flock` 保护或移除 tar 包装都会削弱正确性或破坏包格式兼容，除非实际性能分析证明这些环节成为不可接受的瓶颈，且已明确接受对应风险。
 
+### 按白名单拉取与双列映射部署方案
+
+迁移包的拉取与部署共用同一份双列清单（默认 `~/migrate.txt`，每行 `源域名 目标新域名`）。拉取阶段只取第一列作为源包白名单，部署阶段读取两列并在部署白名单范围内把源包映射到目标新域名；两阶段之间以远端原始相对路径衔接，不要求先合并或移动本地包。
+
+```mermaid
+flowchart LR
+    M["migrate.txt 双列清单<br>每行: 源域名 目标新域名"] --> P["pull_migrate_pkgs.sh<br>读取第一列作为源域名白名单"]
+    P --> R["一次递归扫描远端 .zst<br>匹配 site/sql 包并处理重复与缺失"]
+    R --> L["本地 recovery/sN/user/deployed/<br>源包与 SQL 包"]
+    M --> D["deploy_recovery_sites.sh<br>读取两列映射: 源域名 → 目标新域名"]
+    L --> D
+    D --> T["逐站调用 deploy_wp_full.sh<br>站点 + 数据库部署到目标新域名"]
+```
+
+#### 白名单拉取：`pull_migrate_pkgs.sh`
+
+[pull_migrate_pkgs.sh](pull_migrate_pkgs.sh) 面向包分散在多个备份服务器分组层、只迁移指定站点的场景，不依赖预先知道包路径：
+
+- **白名单解析**：读取 `-f/--list-file`（默认 `$HOME/migrate.txt`）时跳过空行与 `#`/`;` 注释；每行按空白、制表符拆分后只取第一列作为源域名，去除协议、路径/查询、端口和末尾点并转为小写、去重；第二列不参与匹配，可留作后续 `deploy_recovery_sites.sh` 的目标域名映射。
+- **远端发现与匹配**：一次 SSH 递归扫描 `--remote-base`（默认 `/www/wwwroot/xcx`）下全部 `.zst` 文件（GNU `find`），按文件名 basename 精确匹配 `<domain>.zst`（`site`）与 `<domain>.sql.zst`（`sql`），因此备份包位于 `s1`、`s2`、`archived` 等任意分层目录都可发现。
+- **选择与缺失**：同域名同类型存在多份时默认 `--duplicates newest` 按远端 mtime 选最新一份，`all` 保留全部；其余匹配项在清单中记为 `duplicate_skipped`。按清单逐个域名分别核对站点包与 SQL 包，缺失项写入清单但不阻断其余包的拉取。
+- **拉取与校验**：默认按包大小均衡分片启动 `--jobs 4` 个 rsync，将选中文件按远端相对路径写入 `--local-base`（默认 `/srv/uploads/uploader/recovery`）；rsync 使用 `--partial` 支持续传。下载后默认校验本地文件大小与远端索引一致，`--verify zstd` 追加 `zstd -t`；失败可重跑，`--force` 强制重传。
+- **清单与模式**：输出 TSV 清单（`domain`、`kind`、`status`、`remote_path`、`size`、`mtime`、`local_path`、`note`）供对账与追溯；`--dry-run` 只扫描、匹配并报告，不创建本地目录、不传输文件；参数或配置错误返回 `2`，实际拉取遇到传输、校验或缺失问题返回 `1`。
+
+#### 双列映射部署：`deploy_recovery_sites.sh`
+
+[deploy_recovery_sites.sh](deploy_recovery_sites.sh) 按同一份双列映射逐站部署拉取后的包：第一列 `<source>` 限定要处理的源包，第二列 `<target>` 是部署后的目标新域名；`<target>` 可以与 `<source>` 相同（原名部署），但目标域名不能与其他行的源域名冲突。没有出现在清单中的源包不参与部署，未知冲突目标目录不会静默覆盖。映射校验、`sN/archived` 布局、双包同层配对、`--dry-run`/`--report`、状态锁与中断恢复等实现约束见下文[迁移部署封装设计](#迁移部署封装设计)。
+
 ### 迁移部署封装设计
 
-[deploy_recovery_sites.sh](deploy_recovery_sites.sh) 面向 `pull_migrate_pkgs.sh` 拉取后的分层恢复目录，在不移动压缩包的前提下按 `~/migrate.txt` 第二列的源/目标映射逐站部署。
+[deploy_recovery_sites.sh](deploy_recovery_sites.sh) 面向 `pull_migrate_pkgs.sh` 拉取后的分层恢复目录，在不移动压缩包的前提下按 `~/migrate.txt` 第二列的源/目标映射逐站部署。该文件同时限定部署白名单：仅处理清单中列出的源域名；第一列为待部署的源包域名，第二列为目标新域名。
 
 #### 职责与边界
 

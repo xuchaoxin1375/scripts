@@ -1358,9 +1358,74 @@ rsync_copy -p 22 <remote_ip> /srv/uploads/uploader/recovery /www/wwwroot/xcx/s?
 
 例如`rsync_copy -W -p 22 <remote_ip> /srv/uploads/uploader/recovery /www/wwwroot/xcx/z9/`,将在本机得到`/srv/uploads/uploader/recovery/z9/...`
 
+##### 按白名单批量拉取迁移包（pull_migrate_pkgs.sh）
+
+当备份包分散在备份服务器的多个 `/www/wwwroot/xcx/<server>/<user>/...` 目录，而本次只需要拉取白名单中列出的站点时，使用 `backup_sites/pull_migrate_pkgs.sh`。它不要求预先知道包属于哪个 `sN`/`user`，会先递归扫描远端 `.zst` 文件，再按清单第一列匹配 `<domain>.zst` 与 `<domain>.sql.zst`。
+
+清单文件每行取第一列作为源域名白名单（跳过空行与 `#`/`;` 注释，支持 URL、端口并规范化小写），第二列不参与拉取。因此可直接复用部署阶段的 `migrate.txt`：第一列是源包名，第二列留给后续双列映射部署作为目标新域名。前置条件：已配置到备份服务器的 SSH 免密登录，主机公钥在 `known_hosts` 中；远端为 Linux（GNU find）；本机具备 `ssh`、`rsync`、`awk`、`sort`、`find`（`--verify zstd` 另需 `zstd`）。
+
+```bash
+# 先预览：只扫描远端、匹配白名单并报告重复/缺失，不传输
+bash $sh/backup_sites/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
+    -f ~/migrate.txt --dry-run --manifest /path/to/pull_preview.tsv
+
+# 实际拉取：默认 4 个并行 rsync，保留远端相对路径到本地恢复目录
+bash $sh/backup_sites/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
+    -f ~/migrate.txt --jobs 4
+
+# 拉取后追加 zstd 完整性校验（默认仅校验大小）
+bash $sh/backup_sites/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
+    -f ~/migrate.txt --verify zstd
+```
+
+- 默认本地根目录为 `/srv/uploads/uploader/recovery`，拉取后保持远端相对路径，例如 `s3/<user>/deployed/<source>.zst`；不在白名单中的包不会拉取。
+- 实际拉取时，同域名同类型出现多份默认 `--duplicates newest` 取 mtime 最新一份，可用 `--duplicates all` 保留全部；缺失或校验异常会写入 TSV 清单并在结束时返回非零，已存在文件可借助 rsync `--partial` 续传，重跑可补齐；`--force` 强制重传。
+- 清单字段、缺失/重复状态与全部选项见 [pull_migrate_pkgs.sh 说明](backup_sites/README.get_site_pkgs.md#pull_migrate_pkgssh) 与脚本 `--help`。
+
 ### 准备解压部署
 
-#### 方案1
+#### 按双列白名单映射迁移部署（deploy_recovery_sites.sh，推荐）
+
+如果已经按上面的 `pull_migrate_pkgs.sh` 拉取恢复目录，并希望按指定的 `migrate.txt` 把包名 `a` 部署为新名 `b`，使用 `backup_sites/deploy_recovery_sites.sh`。它无需合并 `sN` 分层或移动包，逐站调用 `deploy_wp_full.sh` 同时处理站点包与数据库包。
+
+`migrate.txt` 每行两列，空格或制表符分隔：
+
+```text
+# 源包域名(a) 目标新域名(b)；空行和 # / ; 开头的注释会被忽略
+source.example.com target.example.org
+shop.example.net shop.example.com
+same.example.org same.example.org
+```
+
+- 第一列 `a` 是待拉取/部署的源包域名（对应 `<a>.zst` 与 `<a>.sql.zst`），同时充当部署白名单：只有映射中列出的源包会被处理；第二列 `b` 是部署后的新站点域名，`a` 与 `b` 相同表示原名部署。
+- 每行源域名和目标域名分别唯一，目标域名不能与其他行的源域名冲突；同一站点的站点包与 SQL 包必须位于同一 `<sN>/<user>/deployed/` 目录；缺失包、重复包、跨层/跨用户配对或映射格式错误会在生成计划时失败。
+- 部署规则：每站调用一次 `deploy_wp_full.sh`，把站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库按目标新域名导入，并复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`；本封装不创建宝塔站点或 nginx vhost，需另行创建。需要数据库与目录权限满足 `deploy_wp_full.sh` 要求。
+- 默认保留原压缩包（`-K`）、默认 4 个 worker；状态按源域名保存在 `<pack-root>/deploy_status`，支持中断/失败后自动续跑。运行中进度写 stderr，日志、计划、结果清单和逐站结果持久化保存；`--quiet`/`--verbose` 控制详略。
+- `--force` 会忽略完成标记、映射不一致和已有目标目录冲突并覆盖目标站点目录与数据库（旧内容不保留），只在确认需要重新部署时使用；正常续跑不要加 `--force`。
+
+```bash
+# 预览计划、映射与冲突：只写计划 TSV，不创建状态/日志/结果目录，不部署
+bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --dry-run
+
+# 按双列白名单部署：默认保留原包、4 worker
+bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --jobs 4
+
+# 只读对账（必须指定已有计划文件）
+bash $sh/backup_sites/deploy_recovery_sites.sh --report --plan /path/to/deploy_plan_<时间戳>.tsv
+
+# 失败或中断后默认续跑：沿用同一状态目录，不加 --force
+bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --jobs 4
+
+# 只部署指定源域名；成功站点部署后删除两个原包
+bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --only source.example.com
+bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --remove-after-deploy
+```
+
+拉取与部署的完整参数、状态恢复、清单字段和约束分别见 [pull_migrate_pkgs.sh 说明](backup_sites/README.get_site_pkgs.md#pull_migrate_pkgssh)、[deploy_recovery_sites.sh 说明](backup_sites/README.get_site_pkgs.md#deploy_recovery_sitessh) 与 [设计说明](backup_sites/DESIGN.backup_sites.md#按白名单拉取与双列映射部署方案)。
+
+以下方案1和方案2为不按 `migrate.txt` 映射时的传统按用户部署方式，可作为备选。
+
+#### 方案1：直接调用 deploy_wp_full.sh 按用户部署
 
 直接从备份目录中开始解压部署.(推荐)
 
@@ -1405,6 +1470,8 @@ done
 如果检查完所有网站后发现有些网站的没有顺利恢复,这可能是备份服务器中缺失相关的包组(sql或根目录包中的一个或全部),也可能是包损坏了.
 
 这种情况下考虑在旧服务器中根据问题网站的名单列表导出这些站的包组.然后传输到备份服务器,最后在新服务器中从备份服务器拉取名单中指定的站.
+
+当包分散在多个 `sN`/`archived` 层级且只提供域名白名单时，优先使用上面的 [pull_migrate_pkgs.sh](backup_sites/README.get_site_pkgs.md#pull_migrate_pkgssh)；下面 `rsync_pull_pkgs.sh` 适用于已知固定 `server/user` 路径的场景.
 
 相关脚本为`rsync_pull_pkgs.sh`(是对`rsync-copy`的封装.和备份服务器以及导入脚本的目录结构配套,支持按名单列表拉取,而非全部拉取).
 

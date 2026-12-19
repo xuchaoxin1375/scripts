@@ -283,6 +283,8 @@ bash /path/to/rsync_pull_pkgs.sh \
 
 按域名清单从备份服务器递归扫描并拉取指定包，适用于 `~/migrate.txt` 这类跨多个 `server/user` 子目录的迁移场景。与 `rsync_pull_pkgs.sh` 不同，它不要求预先知道包所属分组，先一次扫描远端 `/www/wwwroot/xcx` 下全部 `.zst` 文件，再批量拉取。
 
+清单文件同时充当**拉取白名单**：每行取第一列作为源域名，只有清单中列出的站点会被匹配和拉取；若每行带有第二列，拉取阶段不会读取它。因此可直接复用部署阶段的双列 `~/migrate.txt`（第一列是待拉取的源包域名，第二列是后续部署的目标新域名）。
+
 ```bash
 # 先预览：扫描远端、匹配域名，输出重复与缺失报告（不传输）
 bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
@@ -298,7 +300,7 @@ bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
     -f ~/migrate.txt --verify zstd
 ```
 
-- 域名取清单每行第一列，支持空行、`#`/`;` 注释、URL、端口、尾部点并转为小写。
+- 域名只取清单每行第一列作为源域名白名单，支持空行、`#`/`;` 注释、URL、端口、尾部点并转为小写；配合部署时可复用双列 `migrate.txt`，第二列留给部署脚本使用。
 - 只匹配 `<domain>.zst` 与 `<domain>.sql.zst`；本地路径为 `/srv/uploads/uploader/recovery/<相对 /www/wwwroot/xcx 的路径>`。
 - 同一域名同一类型出现多份时，默认 `--duplicates newest` 按 mtime 取最新；`--duplicates all` 保留全部。缺失包继续拉取已有包并返回非零退出码，清单状态标记 `missing`。
 - 默认 `--jobs 4`（范围 1-16）按包大小均衡分片传输；默认流式输出每个 worker 的完整 rsync 日志，逐包显示传输时间、相对路径、字节数，行前缀 `[worker N/M]`；worker 启动/结束行包含编号、PID、分片包数与大小、耗时；主进程每 15 秒汇总完成进度。
@@ -306,7 +308,7 @@ bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
 - 输出 TSV 清单，字段为 `domain`、`kind`、`status`、`remote_path`、`size`、`mtime`、`local_path`、`note`；状态包括 `ok`、`duplicate_skipped`、`missing`、`size_mismatch`、`zstd_failed`、`missing_local`。
 - 前置条件：已配置 SSH 免密登录且主机公钥在 known_hosts 中；远程为 GNU find；本机有 ssh、rsync、awk、sort、find。完整选项与退出码见 `--help`。
 
-拉取后的目录布局与部署方案见[迁移包部署布局与方案](#迁移包部署布局与方案)。
+拉取后的目录布局、双列映射部署步骤与状态恢复见下文 [deploy_recovery_sites.sh](#deploy_recovery_sitessh) 与 [迁移指南](../Readme@服务器环境配置流程和迁移指南.md)。
 
 ### deploy_recovery_sites.sh
 
@@ -319,12 +321,14 @@ bash /path/to/pull_migrate_pkgs.sh -r 192.0.2.10 -u root \
 /srv/uploads/uploader/recovery/s1/<username>/deployed/<source>.sql.zst
 ```
 
-映射文件默认 `~/migrate.txt`，每行两列 `源域名 目标新域名`（空格或制表符分隔，空行与 `#`/`;` 开头的注释忽略），源域名与目标域名均需唯一且合法，例如：
+映射文件默认 `~/migrate.txt`，每行两列 `源域名 目标新域名`（空格或制表符分隔，空行与 `#`/`;` 开头的注释忽略），源域名与目标域名分别唯一且合法，例如：
 
 ```text
 source.example.com target.example.org
 shop.example.net shop.example.com
 ```
+
+该映射文件同时充当**部署白名单与改名映射**：只有列出的源域名会进入部署计划；第一列 `<source>` 对应备份包 `<source>.zst` 与 `<source>.sql.zst`，第二列 `<target>` 是部署后的新站点域名。目标新域名可与源域名相同（表示原名部署），但不能与其他行的源域名冲突。通常与 `pull_migrate_pkgs.sh` 共用同一份 `~/migrate.txt`：拉取阶段只读取第一列作为源包白名单，部署阶段读取两列映射。
 
 - 同一站的站点包 `<source>.zst` 与 SQL 包 `<source>.sql.zst` 必须位于同一 `<sN>/<user>/deployed/` 目录；同一域名同一类型存在多份包、缺包或同站两包跨层/跨用户时，计划生成失败并返回 `2`。
 - `sN` 作为 `--pack-root` 传给部署脚本；`archived` 目录不属于有效 `*/deployed/*` 路径，归档包需先移到同站另一包所在的 `deployed` 层级。
