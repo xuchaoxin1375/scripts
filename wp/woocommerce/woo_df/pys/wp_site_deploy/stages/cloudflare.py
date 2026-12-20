@@ -45,6 +45,7 @@ class CloudflareConfig:
     forward_email: str = ""
     security: bool | None = None
     optimize: bool | None = None
+    progress_interval: float = 2.0
     verbose: bool = False
 
 
@@ -309,12 +310,20 @@ def apply(
         raise StageError("Cloudflare DNS 记录需要反代服务器 IP，但当前为空。")
 
     states = context.states
-    reporter = ProgressReporter(logger, len(states), label="zone/DNS 处理")
+    reporter = ProgressReporter(
+        logger,
+        len(states),
+        label="zone/DNS 处理",
+        min_interval=config.progress_interval,
+    )
     if not states:
         reporter.finish()
         return
 
-    with ThreadPoolExecutor(max_workers=max(1, config.workers)) as pool:
+    with ThreadPoolExecutor(
+        max_workers=max(1, config.workers),
+        thread_name_prefix="cf-zone",
+    ) as pool:
         futures = {
             pool.submit(
                 _apply_one,
@@ -401,6 +410,7 @@ def provision_config_from_options(options: Any) -> CloudflareConfig:
         forward_email=options.forward_email,
         security=options.security,
         optimize=options.optimize,
+        progress_interval=options.progress_interval,
         verbose=options.verbose,
     )
 
@@ -472,7 +482,12 @@ def provision_with_updater(
         verbose=config.verbose,
     )
     targets = [state for state in states if state.zone_id]
-    reporter = ProgressReporter(logger, len(targets), label="CF provision")
+    reporter = ProgressReporter(
+        logger,
+        len(targets),
+        label="CF provision",
+        min_interval=config.progress_interval,
+    )
     if not targets:
         reporter.finish()
         return
@@ -490,7 +505,10 @@ def provision_with_updater(
             return False
         return not state.errors
 
-    with ThreadPoolExecutor(max_workers=max(1, config.workers)) as pool:
+    with ThreadPoolExecutor(
+        max_workers=max(1, config.workers),
+        thread_name_prefix="cf-provision",
+    ) as pool:
         futures = {pool.submit(_run, state): state for state in targets}
         for future in as_completed(futures):
             state = futures[future]
@@ -559,7 +577,10 @@ def backfill_deferred_email(
             state.add_error(f"provision email: {exc}")
             logger.warning("%s 邮箱转发补配失败：%s", state.domain, exc)
 
-    with ThreadPoolExecutor(max_workers=max(1, config.workers)) as pool:
+    with ThreadPoolExecutor(
+        max_workers=max(1, config.workers),
+        thread_name_prefix="cf-email",
+    ) as pool:
         futures = [pool.submit(_run, state) for state in targets]
         for future in as_completed(futures):
             future.result()
@@ -597,7 +618,10 @@ def refresh_states(
         except Exception as exc:  # noqa: BLE001 - 轮询错误保留到下一轮
             state.activation = f"error:{exc}"
 
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+    with ThreadPoolExecutor(
+        max_workers=max(1, workers),
+        thread_name_prefix="cf-activation",
+    ) as pool:
         futures = [pool.submit(_refresh, state) for state in pending]
         for future in as_completed(futures):
             future.result()

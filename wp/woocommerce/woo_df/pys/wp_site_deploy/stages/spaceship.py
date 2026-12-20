@@ -28,6 +28,7 @@ class SpaceshipConfig:
     config_path: Path
     account: str = ""
     workers: int = 5
+    progress_interval: float = 2.0
 
 
 def _account_names(config: dict[str, Any]) -> list[str]:
@@ -125,7 +126,12 @@ def update_nameservers(
     logger: StageLogger,
 ) -> None:
     targets = [state for state in states if state.nameservers_ready]
-    reporter = ProgressReporter(logger, len(targets), label="Spaceship NS")
+    reporter = ProgressReporter(
+        logger,
+        len(targets),
+        label="Spaceship NS",
+        min_interval=config.progress_interval,
+    )
     if not targets:
         reporter.finish()
         return
@@ -165,7 +171,10 @@ def update_nameservers(
             logger.warning("%s NS 更新失败：%s", state.domain, exc)
             return False
 
-    with ThreadPoolExecutor(max_workers=max(1, config.workers)) as pool:
+    with ThreadPoolExecutor(
+        max_workers=max(1, config.workers),
+        thread_name_prefix="ss-ns",
+    ) as pool:
         futures = {pool.submit(_run, state): state for state in targets}
         for future in as_completed(futures):
             state = futures[future]

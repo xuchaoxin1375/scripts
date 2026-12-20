@@ -14,6 +14,8 @@ class DeployOptions:
     ns_table: Path
     routes_map: Path
     server_config: Path
+    offset: int = 0
+    limit: int = 0
     cf_config: Path | None = None
     spaceship_config: Path | None = None
     team_json: Path | None = None
@@ -40,6 +42,8 @@ class DeployOptions:
     retry_gap: float = 30.0
     max_retries: int = 20
     wait_basic: float = 0.0
+    progress_interval: float = 2.0
+    wait_log_interval: float = 10.0
     trigger_check: bool = False
     local_debug: bool = False
     no_preflight: bool = False

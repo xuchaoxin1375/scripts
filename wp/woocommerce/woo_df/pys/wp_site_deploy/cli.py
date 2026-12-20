@@ -64,7 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--table /path/to/table.conf --skip-bt --skip-nginx\n\n"
             "  # 串行执行，便于小批量观察\n"
             "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
-            "--table /path/to/table.conf --one-by-one\n"
+            "--table /path/to/table.conf --one-by-one --limit 5\n\n"
+            "  # 分批执行并降低进度输出频率\n"
+            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
+            "--table /path/to/table.conf --offset 5 --limit 5 --progress-interval 5\n"
         ),
     )
     parser.add_argument(
@@ -131,6 +134,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--team-json",
         default="",
         help="人员到目录名的映射 JSON；默认尝试 C:/sites/wp_sites/SpiderTeam.json。",
+    )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="跳过解析后的前 N 个域名；默认 0，用于分批执行。",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="最多处理多少个域名；0 为不限，用于分批执行。",
     )
     parser.add_argument(
         "--sites-home",
@@ -285,6 +300,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="首轮激活检查前的基础等待秒数，默认 0。",
     )
     parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=2.0,
+        help="批量进度输出最小间隔（秒），默认 2.0；0 表示关闭周期性进度。",
+    )
+    parser.add_argument(
+        "--wait-log-interval",
+        type=float,
+        default=10.0,
+        help="激活等待心跳输出间隔（秒），默认 10.0；0 表示关闭中间心跳。",
+    )
+    parser.add_argument(
         "--trigger-check",
         action="store_true",
         help="等待激活时对 pending zone 触发一次激活检查。",
@@ -322,9 +349,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-nginx", action="store_true", help="跳过目标机 nginx vhost 维护。")
     parser.add_argument("--skip-activation", action="store_true", help="跳过激活等待。")
     verbosity = parser.add_mutually_exclusive_group()
-    verbosity.add_argument("--verbose", action="store_true", help="输出逐域名/逐记录详情。")
-    verbosity.add_argument("--quiet", action="store_true", help="只输出警告与错误。")
-    parser.add_argument("--log-file", default="", help="同时写 UTF-8 日志文件。")
+    verbosity.add_argument(
+        "--verbose", action="store_true", help="控制台输出调试详情（DEBUG）。"
+    )
+    verbosity.add_argument(
+        "--quiet", action="store_true", help="控制台只输出警告与错误（WARNING）。"
+    )
+    parser.add_argument(
+        "--log-file",
+        default="",
+        help="同时写 UTF-8 日志文件（DEBUG 级别，含线程名与第三方库详细日志）。",
+    )
     parser.add_argument(
         "--result-csv",
         default="",
@@ -382,6 +417,14 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         raise ConfigError("--max-retries 不能为负数。")
     if args.wait_basic < 0:
         raise ConfigError("--wait-basic 不能为负数。")
+    if args.offset < 0:
+        raise ConfigError("--offset 不能为负数。")
+    if args.limit < 0:
+        raise ConfigError("--limit 不能为负数。")
+    if args.progress_interval < 0:
+        raise ConfigError("--progress-interval 不能为负数。")
+    if args.wait_log_interval < 0:
+        raise ConfigError("--wait-log-interval 不能为负数。")
     if args.ttl < 1:
         raise ConfigError("--ttl 必须大于等于 1。")
     if args.bt_interval < 0:
@@ -424,6 +467,8 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         ns_table=Path(args.ns_table).expanduser(),
         routes_map=Path(args.routes_map).expanduser(),
         server_config=server_config,
+        offset=args.offset,
+        limit=args.limit,
         cf_config=cf_config,
         spaceship_config=spaceship_config,
         team_json=team_json,
@@ -450,6 +495,8 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         retry_gap=args.retry_gap,
         max_retries=args.max_retries,
         wait_basic=args.wait_basic,
+        progress_interval=args.progress_interval,
+        wait_log_interval=args.wait_log_interval,
         trigger_check=args.trigger_check,
         local_debug=args.local_debug,
         no_preflight=args.no_preflight,

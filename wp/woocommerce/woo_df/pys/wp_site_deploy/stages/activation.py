@@ -16,6 +16,7 @@ class ActivationConfig:
     retry_gap: float = 30.0
     max_retries: int = 20
     wait_basic: float = 0.0
+    wait_log_interval: float = 10.0
     trigger_check: bool = False
     workers: int = 5
 
@@ -46,6 +47,7 @@ def wait_for_activation(
             config.wait_basic,
             logger,
             reason="基础等待（--wait-basic）",
+            step=config.wait_log_interval,
         )
 
     triggered: set[str] = set()
@@ -87,6 +89,7 @@ def wait_for_activation(
             config.retry_gap,
             logger,
             reason=f"等待激活，剩余重试 {config.max_retries - attempt} 轮",
+            step=config.wait_log_interval,
         )
 
     logger.warning(

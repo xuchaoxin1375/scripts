@@ -116,9 +116,34 @@ class Deployment:
         self.vps = config_loader.find_vps_for_ip(
             self.server_config, self.server.reverse_ip
         )
-        self.rows, warnings = tables.parse_domain_table(self.options.table)
+        parsed_rows, warnings = tables.parse_domain_table(self.options.table)
         for message in warnings:
             self.main.warning(message)
+        offset = max(0, int(self.options.offset))
+        limit = max(0, int(self.options.limit))
+        if offset or limit:
+            selected = parsed_rows[offset:]
+            if limit:
+                selected = selected[:limit]
+            if not selected:
+                raise ConfigError(
+                    f"--offset={offset}、--limit={limit} 未选中任何域名"
+                    f"（共解析 {len(parsed_rows)} 个）。"
+                )
+            self.rows = selected
+            self.main.info(
+                "域名表=%s，解析=%d，offset=%d，limit=%d，本次处理=%d",
+                self.options.table,
+                len(parsed_rows),
+                offset,
+                limit,
+                len(self.rows),
+            )
+        else:
+            self.rows = parsed_rows
+            self.main.info(
+                "域名表=%s，目标域名=%d", self.options.table, len(self.rows)
+            )
         self.team_mapping = config_loader.load_team_mapping(self.options.team_json)
         self.main.info(
             "服务器=%s，部署 IP=%s，反代 IP=%s",
@@ -138,7 +163,6 @@ class Deployment:
                 self.vps.name,
                 self.vps.nginx_prefix or "(空)",
             )
-        self.main.info("域名表=%s，目标域名=%d", self.options.table, len(self.rows))
 
     def _prepare_local_map(self) -> None:
         routes_config = self._routes_config(skip_upload=True)
@@ -189,12 +213,15 @@ class Deployment:
             self.options.skip_activation,
         )
         self.main.info(
-            "CF provision 显式参数：ssl_mode=%s，forward_email=%s，security=%s，optimize=%s；宝塔间隔=%.2fs",
+            "CF provision 显式参数：ssl_mode=%s，forward_email=%s，security=%s，optimize=%s；"
+            "宝塔间隔=%.2fs；批量进度=%.1fs；等待心跳=%.1fs",
             self.options.ssl_mode or "(取配置)",
             self.options.forward_email or "(取配置)",
             self.options.security,
             self.options.optimize,
             self.options.bt_interval,
+            self.options.progress_interval,
+            self.options.wait_log_interval,
         )
         preview = tables.build_routes_map_lines(
             self.rows,
@@ -289,6 +316,7 @@ class Deployment:
                 sites_home=self.options.sites_home,
                 workers=self.options.bt_workers,
                 interval=self.options.bt_interval,
+                progress_interval=self.options.progress_interval,
                 team_mapping=self.team_mapping,
             )
             try:
@@ -305,6 +333,7 @@ class Deployment:
                 config_path=self.options.spaceship_config,
                 account=self.options.metadata.get("ss_account", ""),
                 workers=self.options.ss_workers,
+                progress_interval=self.options.progress_interval,
             )
             try:
                 self.ss_client = spaceship.load_client(ss_config)
@@ -412,14 +441,19 @@ class Deployment:
     # ----------------------------------------------------------- 并发执行阶段
     def _run_parallel_stages(self) -> None:
         tasks: dict[str, Future[Any]] = {}
+        task_started: dict[str, float] = {}
         stage_logger = StageLogger(self.logger, "STAGES")
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(
+            max_workers=3,
+            thread_name_prefix="stage",
+        ) as pool:
             if not self.options.skip_ns and self.cf_context is not None:
                 assert self.options.spaceship_config is not None
                 ss_config = spaceship.SpaceshipConfig(
                     config_path=self.options.spaceship_config,
                     account=self.options.metadata.get("ss_account", ""),
                     workers=self.options.ss_workers,
+                    progress_interval=self.options.progress_interval,
                 )
                 if self.ss_client is None:
                     try:
@@ -434,6 +468,7 @@ class Deployment:
                         config=ss_config,
                         logger=StageLogger(self.logger, "NS"),
                     )
+                    task_started["NS"] = time.monotonic()
             elif not self.options.skip_ns:
                 self.main.warning("没有 CF zone 上下文，跳过 NS 更新")
 
@@ -451,6 +486,7 @@ class Deployment:
                     reverse_ip=self._reverse_ip(),
                     logger=StageLogger(self.logger, "PROVISION"),
                 )
+                task_started["PROVISION"] = time.monotonic()
 
             if not self.options.skip_bt and self.server is not None:
                 bt_config = bt.BtConfig(
@@ -458,6 +494,7 @@ class Deployment:
                     sites_home=self.options.sites_home,
                     workers=self.options.bt_workers,
                     interval=self.options.bt_interval,
+                    progress_interval=self.options.progress_interval,
                     team_mapping=self.team_mapping,
                 )
                 if self.bt_client is None:
@@ -473,6 +510,7 @@ class Deployment:
                         config=bt_config,
                         logger=StageLogger(self.logger, "BT"),
                     )
+                    task_started["BT"] = time.monotonic()
 
             if not tasks:
                 stage_logger.warning("没有可执行的并行阶段")
@@ -480,6 +518,7 @@ class Deployment:
 
             stage_logger.info("并行阶段开始：%s", "、".join(tasks.keys()))
             for name, future in tasks.items():
+                started = task_started.get(name, time.monotonic())
                 try:
                     future.result()
                 except KeyboardInterrupt:
@@ -488,6 +527,11 @@ class Deployment:
                 except Exception as exc:  # noqa: BLE001 - 单阶段失败不阻断其他阶段
                     self._record_stage_error(name, exc)
                     stage_logger.error("%s 阶段失败：%s", name, exc)
+                stage_logger.info(
+                    "%s 阶段结束，耗时 %.1f 秒",
+                    name,
+                    time.monotonic() - started,
+                )
             stage_logger.info("并行阶段结束")
 
     # --------------------------------------------------------------- 后续阶段
@@ -533,6 +577,7 @@ class Deployment:
             retry_gap=self.options.retry_gap,
             max_retries=self.options.max_retries,
             wait_basic=self.options.wait_basic,
+            wait_log_interval=self.options.wait_log_interval,
             trigger_check=self.options.trigger_check,
             workers=self.options.activation_workers,
         )

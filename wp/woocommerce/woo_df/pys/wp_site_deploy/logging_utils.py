@@ -20,6 +20,7 @@ from pathlib import Path
 from types import TracebackType
 
 LOG_FORMAT_FILE = "%(asctime)s\t%(levelname)s\t%(threadName)s\t%(message)s"
+LIBRARY_LOGGERS = ("cloudflare_dns_tool", "spaceship_api", "btapi")
 
 
 class _ConsoleFormatter(logging.Formatter):
@@ -38,17 +39,34 @@ class _ConsoleFormatter(logging.Formatter):
         return message
 
 
+def _close_old_handlers(loggers: list[logging.Logger]) -> None:
+    """移除并关闭旧 handler，避免重复初始化时泄漏文件句柄。"""
+    seen: set[int] = set()
+    for item in loggers:
+        for handler in list(item.handlers):
+            item.removeHandler(handler)
+            if id(handler) not in seen:
+                seen.add(id(handler))
+                handler.close()
+
+
 def setup_logging(
     *,
     verbose: bool = False,
     quiet: bool = False,
     log_file: str = "",
 ) -> logging.Logger:
-    """初始化项目 logger，并把第三方库日志收敛到同一出口。"""
+    """初始化项目 logger，并把第三方库日志收敛到同一出口。
+
+    - 控制台级别：``quiet`` > ``WARNING``，默认 ``INFO``，``verbose`` > ``DEBUG``；
+    - ``log_file`` 始终写入 ``DEBUG`` 详细日志（含第三方库），文件与控制台级别独立；
+    - 重复初始化会关闭旧 handler，避免测试或多轮调用残留句柄。
+    """
     logger = logging.getLogger("wp_site_deploy")
-    logger.handlers.clear()
+    library_loggers = [logging.getLogger(name) for name in LIBRARY_LOGGERS]
+    _close_old_handlers([logger, *library_loggers])
     logger.propagate = False
-    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.setLevel(logging.DEBUG if (verbose or log_file) else logging.INFO)
 
     console = logging.StreamHandler(sys.stdout)
     if quiet:
@@ -77,11 +95,10 @@ def setup_logging(
     library_handlers: list[logging.Handler] = [console]
     if file_handler is not None:
         library_handlers.append(file_handler)
-    for name in ("cloudflare_dns_tool", "spaceship_api", "btapi"):
-        library_logger = logging.getLogger(name)
-        library_logger.handlers.clear()
+    library_level = logging.DEBUG if (verbose or log_file) else logging.WARNING
+    for library_logger in library_loggers:
         library_logger.propagate = False
-        library_logger.setLevel(logging.DEBUG if verbose else logging.WARNING)
+        library_logger.setLevel(library_level)
         for handler in library_handlers:
             library_logger.addHandler(handler)
 
@@ -118,7 +135,10 @@ class StageLogger:
 
 
 class ProgressReporter:
-    """线程安全的批量进度统计与节流输出。"""
+    """线程安全的批量进度统计与节流输出。
+
+    ``min_interval <= 0`` 表示关闭周期性进度输出，但 ``finish()`` 仍输出完成汇总。
+    """
 
     def __init__(
         self,
@@ -131,70 +151,85 @@ class ProgressReporter:
         self._logger = logger
         self._total = max(0, int(total))
         self._label = label
-        self._min_interval = max(0.0, min_interval)
+        self._min_interval = max(0.0, float(min_interval))
         self._lock = threading.Lock()
         self._done = 0
         self._ok = 0
         self._failed = 0
         self._started = time.monotonic()
-        self._last_emit = 0.0
+        self._last_emit = self._started
+        self._finished = False
 
     @property
     def done(self) -> int:
         with self._lock:
             return self._done
 
+    def _snapshot_locked(self, now: float) -> tuple[int, int, int, int, float]:
+        return (
+            self._done,
+            self._ok,
+            self._failed,
+            self._total,
+            max(0.001, now - self._started),
+        )
+
+    def _emit_progress(self, snapshot: tuple[int, int, int, int, float]) -> None:
+        done, ok, failed, total, elapsed = snapshot
+        if total <= 0:
+            return
+        rate = done / elapsed
+        remaining = max(0, total - done)
+        eta = remaining / rate if rate > 0 else 0.0
+        percent = done / total * 100
+        self._logger.info(
+            "%s %d/%d（%.0f%%）成功=%d 失败=%d 速率=%.1f/s 预计剩余=%.0fs",
+            self._label,
+            done,
+            total,
+            percent,
+            ok,
+            failed,
+            rate,
+            eta,
+        )
+
     def advance(self, *, ok: bool = True) -> None:
-        """记录一个条目完成；按时间节流输出进度。"""
+        """记录一个条目完成；锁外输出进度，避免日志 I/O 阻塞工作线程。"""
+        snapshot: tuple[int, int, int, int, float] | None = None
         with self._lock:
             self._done += 1
             if ok:
                 self._ok += 1
             else:
                 self._failed += 1
-            done = self._done
-            should_emit = (
-                self._min_interval == 0
-                or time.monotonic() - self._last_emit >= self._min_interval
-            )
-            if should_emit and done < self._total:
-                self._last_emit = time.monotonic()
-                self._emit_locked()
-
-    def _emit_locked(self) -> None:
-        if self._total <= 0:
-            return
-        elapsed = max(0.001, time.monotonic() - self._started)
-        rate = self._done / elapsed
-        remaining = max(0, self._total - self._done)
-        eta = remaining / rate if rate > 0 else 0.0
-        percent = self._done / self._total * 100
-        self._logger.info(
-            "%s %d/%d（%.0f%%）成功=%d 失败=%d 速率=%.1f/s 预计剩余=%.0fs",
-            self._label,
-            self._done,
-            self._total,
-            percent,
-            self._ok,
-            self._failed,
-            rate,
-            eta,
-        )
+            if self._min_interval > 0 and self._done < self._total:
+                now = time.monotonic()
+                if now - self._last_emit >= self._min_interval:
+                    self._last_emit = now
+                    snapshot = self._snapshot_locked(now)
+        if snapshot is not None:
+            self._emit_progress(snapshot)
 
     def finish(self) -> None:
+        snapshot: tuple[int, int, int, int, float] | None = None
         with self._lock:
-            elapsed = max(0.001, time.monotonic() - self._started)
-            rate = self._done / elapsed
-            self._logger.info(
-                "%s完成：%d/%d，成功=%d，失败=%d，总耗时=%.1fs，平均=%.1f/s",
-                self._label,
-                self._done,
-                self._total,
-                self._ok,
-                self._failed,
-                elapsed,
-                rate,
-            )
+            if self._finished:
+                return
+            self._finished = True
+            snapshot = self._snapshot_locked(time.monotonic())
+            done, ok, failed, total, elapsed = snapshot
+        rate = done / elapsed
+        self._logger.info(
+            "%s完成：%d/%d，成功=%d，失败=%d，总耗时=%.1fs，平均=%.1f/s",
+            self._label,
+            done,
+            total,
+            ok,
+            failed,
+            elapsed,
+            rate,
+        )
 
 
 @contextmanager
@@ -215,12 +250,15 @@ def sleep_with_progress(
     reason: str = "等待",
     step: float = 10.0,
 ) -> None:
-    """可中断的长等待，按 10 秒输出一次剩余时间。"""
+    """可中断的长等待；按 ``step`` 输出剩余时间，``step <= 0`` 关闭中间心跳。"""
     remaining = max(0.0, float(seconds))
     if remaining <= 0:
         return
     logger.info("%s：%.0f 秒", reason, remaining)
-    step = max(1.0, step)
+    step = float(step)
+    if step <= 0:
+        time.sleep(remaining)
+        return
     while remaining > 0:
         chunk = min(step, remaining)
         time.sleep(chunk)

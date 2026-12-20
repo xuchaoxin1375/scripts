@@ -237,7 +237,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 
 - 宝塔阶段通过 API 创建 PHP 站点（目录形如 `/www/wwwroot/<人员目录>/<域名>/wordpress`，域名列表包含 `www.<域名>` 与 `*.<域名>`）并写入 WordPress 伪静态。
 - 建站前会调用 `get_sites` 预查现有站点；已存在的域名记为 `exists`，跳过创建与伪静态写入，避免重复创建和覆盖已有站点的伪静态配置。
-- `add_site` 与伪静态写入受 `--bt-interval` 控制（默认 0.5 秒）；并发由 `--bt-workers` 控制（默认跟随 `--workers` 为 5）。一次性大批量高并发可能导致宝塔创建失败率升高、卡住或出现带 `_80` 后缀的站点，建议小批量试跑并适当降低并发与加大间隔。当前主 CLI 没有 `--limit`/`--offset`，分批处理可拆分域名表。
+- `add_site` 与伪静态写入受 `--bt-interval` 控制（默认 0.5 秒）；并发由 `--bt-workers` 控制（默认跟随 `--workers` 为 5）。一次性大批量高并发可能导致宝塔创建失败率升高、卡住或出现带 `_80` 后缀的站点，建议小批量试跑并适当降低并发与加大间隔；可用 `--offset`/`--limit` 对同一份清单分批处理，例如先 `--limit 5`，确认后再 `--offset 5 --limit 5`。
 - 预检会调用宝塔 `check_connection()` 检查面板连通性；面板不可达或 IP 白名单错误会在写入阶段前失败。
 - 缺少人员列或人员未映射的行会跳过宝塔建站并输出警告；缺少人员列不记为失败项，请关注日志与结果 CSV 的 `bt_status=skipped`。
 - 站点数据是否上传并解压/部署不在本流程范围内；本流程只创建空站点、维护路由与 nginx，默认显示宝塔“站点创建成功”提示页不代表站点数据已上传。
@@ -248,7 +248,8 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - **明确表格 IP 的语义**：当前架构是“Cloudflare DNS 指向反代 VPS（`ip_reverse`），反代按 `routes.map` 把域名转发到表格行 IP 或 CSV `backend_ip` 对应的后端服务器”。不要把表格行 IP 当作 Cloudflare DNS 目标；如果希望按域名直接把 Cloudflare DNS 指向不同服务器，需要单独设计“源站/反代目标 IP”列并显式区分两种语义，避免一个 IP 列同时承担两种含义。
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
-- **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行，并避免一次性创建过多站点导致面板卡住或失败率升高。
+- **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
+- **控制日志与进度输出**：控制台级别由 `--verbose`、默认 `INFO`、`--quiet` 控制；`--progress-interval` 控制批量进度间隔，`--wait-log-interval` 控制激活等待心跳间隔，设为 `0` 可关闭对应周期性输出；`--log-file` 始终记录 DEBUG 级别与线程名，适合后台运行或排查并发问题。
 - **手动改 NS 时形成闭环**：以 NS 表或结果 CSV 中 `ns_action=manual` 的行作为待办，在注册商控制台保存后用公共解析器核对，再运行激活检查；不要把 `manual` 当作失败，也不要重复创建 zone。
 - **区分两套邮件链路**：网站域名邮箱转发交给 Cloudflare Email Routing；Cloudflare 投诉通知由 CF 账号注册邮箱接收，需要在邮箱侧单独监控或归档。
 - **证书延迟以等待为主**：`flexible` 模式下边缘证书签发需要时间，激活完成不等于 HTTPS 立即可用；更换 CF 账号会伴随 zone 重建、NS 重新修改与再次等待，应在确认极端延迟后再手动执行。
@@ -261,7 +262,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
 - **域名表的 IP 没有出现在 Cloudflare DNS 中**：完整部署的 CF DNS 目标取 `server_config.json` 的 `ip_reverse`，行内 IP 只用于 `routes.map`。
 - **非 Spaceship 域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用激活检查工具复核；如不希望自动调用 Spaceship，可使用 `--skip-ns`。
-- **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval` 并拆分为小批量域名表；已存在站点会跳过，不会覆盖其伪静态。
+- **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。
 - **多级公共后缀域名**：旧 `table.conf` 会按最后两段把 `example.co.uk` 归一化为 `co.uk`；使用此类后缀时请改用 CSV 清单，CSV 会保留完整域名。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 不暴露 `--skip-*`、`--trigger-check`、`--workers`、`--ssl-mode` 等完整 Python 选项；需要这些能力时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑或调整 `--retry-gap`、`--max-retries`。

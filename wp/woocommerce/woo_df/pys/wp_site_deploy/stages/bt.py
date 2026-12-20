@@ -32,6 +32,7 @@ class BtConfig:
     sites_home: str = "/www/wwwroot"
     workers: int = 5
     interval: float = 0.5
+    progress_interval: float = 2.0
     team_mapping: Mapping[str, str] | None = None
 
 
@@ -129,7 +130,12 @@ def create_sites(
         targets.append(state)
     unmapped_user = {state.user for state in targets if state.user not in mapping}
 
-    reporter = ProgressReporter(logger, len(targets), label="宝塔建站")
+    reporter = ProgressReporter(
+        logger,
+        len(targets),
+        label="宝塔建站",
+        min_interval=config.progress_interval,
+    )
     if not targets:
         reporter.finish()
         if missing_user:
@@ -222,7 +228,10 @@ def create_sites(
         logger.debug("%s 建站成功：%s", state.domain, path)
         return True
 
-    with ThreadPoolExecutor(max_workers=max(1, config.workers)) as pool:
+    with ThreadPoolExecutor(
+        max_workers=max(1, config.workers),
+        thread_name_prefix="bt-site",
+    ) as pool:
         futures = {pool.submit(_run, state): state for state in targets}
         for future in as_completed(futures):
             state = futures[future]

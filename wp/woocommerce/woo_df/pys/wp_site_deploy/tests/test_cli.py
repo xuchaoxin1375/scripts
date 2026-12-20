@@ -249,6 +249,93 @@ def test_invalid_workers(tmp_path: Path) -> None:
         build_options(args)
 
 
+def test_local_debug_offset_and_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    with table.open("a", encoding="utf-8") as handle:
+        handle.write("example.net 王五 1.fr\n")
+    routes_map = tmp_path / "routes.map.conf"
+    exit_code = main(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--routes-map",
+            str(routes_map),
+            "--ns-table",
+            str(tmp_path / "ns.csv"),
+            "--reverse-mode",
+            "tenants",
+            "--admin-id",
+            "admin1",
+            "--offset",
+            "1",
+            "--limit",
+            "1",
+            "--local-debug",
+            "--no-result-csv",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    content = routes_map.read_text(encoding="utf-8")
+    assert ".example.org 198.51.100.30;" in content
+    assert "example.com" not in content
+    assert "example.net" not in content
+    assert "offset=1，limit=1，本次处理=1" in captured.out
+
+
+def test_offset_limit_validation(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    for option, value in (
+        ("--offset", "-1"),
+        ("--limit", "-1"),
+        ("--progress-interval", "-0.1"),
+        ("--wait-log-interval", "-1"),
+    ):
+        args = build_parser().parse_args(
+            [
+                "--server",
+                "server2",
+                "--table",
+                str(table),
+                "--server-config",
+                str(server_config),
+                "--local-debug",
+                option,
+                value,
+            ]
+        )
+        with pytest.raises(ConfigError):
+            build_options(args)
+
+
+def test_logging_and_progress_options(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--progress-interval",
+            "5",
+            "--wait-log-interval",
+            "0",
+        ]
+    )
+    options = build_options(args)
+    assert options.progress_interval == 5
+    assert options.wait_log_interval == 0
+
+
 def test_provision_and_bt_options(tmp_path: Path) -> None:
     table, server_config = _prepare_inputs(tmp_path)
     args = build_parser().parse_args(
