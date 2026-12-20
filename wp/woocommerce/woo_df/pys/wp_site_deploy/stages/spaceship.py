@@ -114,6 +114,9 @@ def _fetch_current(
     return _normalize_hosts(info.get("nameservers")), owner
 
 
+_NOT_IN_SPACESHIP_MARKER = "不在任何 Spaceship 账号"
+
+
 def update_nameservers(
     *,
     client: Any,
@@ -149,6 +152,14 @@ def update_nameservers(
             state.ns_action = "updated"
             return True
         except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
+            if _NOT_IN_SPACESHIP_MARKER in str(exc):
+                state.ns_action = "manual"
+                logger.info(
+                    "%s 不在任何 Spaceship 账号中，已标记为手动改 NS；"
+                    "请按 NS 表到注册商控制台修改",
+                    state.domain,
+                )
+                return True
             state.ns_action = "error"
             state.add_error(f"ns: {exc}")
             logger.warning("%s NS 更新失败：%s", state.domain, exc)
@@ -169,5 +180,12 @@ def update_nameservers(
 
     updated = sum(1 for state in targets if state.ns_action == "updated")
     unchanged = sum(1 for state in targets if state.ns_action == "unchanged")
+    manual = sum(1 for state in targets if state.ns_action == "manual")
     failed = sum(1 for state in targets if state.ns_action == "error")
-    logger.info("NS 汇总：更新=%d，未变=%d，失败=%d", updated, unchanged, failed)
+    logger.info(
+        "NS 汇总：更新=%d，未变=%d，需手动=%d，失败=%d",
+        updated,
+        unchanged,
+        manual,
+        failed,
+    )

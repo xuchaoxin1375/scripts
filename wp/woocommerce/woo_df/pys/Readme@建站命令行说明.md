@@ -1,123 +1,218 @@
 [toc]
 
+## 概述
 
+在当前的批量建站方案下，建站人员需要做的工作已大幅减少，早期需要人工点击的操作基本实现了脚本化和自动化，包括：
 
-## abstract
+- 收集并统一采集人员提交的域名到在线表格（Google 表格、金山表格等，腾讯表格起步较晚且功能不完整）；
+- 域名提交购买（这一步通常手动，或由购买人员定期查看在线表格，购买后把状态改为待部署）；
+- 在宝塔面板中添加对应网站（通过 API 批量添加，并一并写入 WordPress 伪静态）；
+- 在 Cloudflare（简称 CF）中添加域名、配置 DNS、SSL、安全与加速选项，必要时配置网站域名邮箱转发；
+- 通过 API（优先，如 Spaceship）或在注册商控制台手动修改域名的 DNS 服务器（nameservers，简称 NS）为 Cloudflare 分配的 NS；
+- 等待 Cloudflare 检查并激活域名后，网站即可通过 HTTPS 访问。
 
-在当前的批量建站方案下,建站人员需要做的工作已经大幅减少,早期需要人工点击的操作基本全面实现了脚本化和自动化,这包括:
+当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
 
-- 收集并统一采集人员提交的域名到**在线表格**(google表格或者金山表格,腾讯表格起步较晚,功能不是那么完善不推荐)
+本流程不包含：网站数据上传、解压与部署（通常通过 SFTP 传输到服务器合适位置，再由服务器侧脚本定时或手动解压部署），以及 Cloudflare 证书签发状态查询和跨账号迁移自动化。
 
-- 域名提交购买(这一步只能手动,或者麻烦购买人员帮忙定期看在线表格,购买后修改状态为**待部署**)
+## 建站主流程
 
-- 宝塔面板中添加对应的网站(可以通过api批量添加,无需手动添加,联通相应的伪静态都一并配置好)
+1. 准备域名表、服务器配置、Cloudflare 配置、Spaceship 配置（如需自动改 NS）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
+2. 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并写回 `domains_nameservers.csv`。DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
+3. 并行执行 Spaceship NS 更新、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
+4. 上传并合并反代服务器的 `routes.map`，上传站点表并维护目标机 nginx。
+5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
+6. 输出结果 CSV 与控制台汇总。之后由用户通过 SFTP 等方式上传站点数据并部署（本流程不处理）。
 
-- cloudflare(简称cf)中的域名设置(此环节脚本实现,无需手动,但是注意api执行可能出现失败,如果检查网站打不开,可以再次执行或排查其他问题)
+部分步骤不严格分先后：Cloudflare 的 DNS、SSL、基础安全与加速配置可在 zone 为 `pending` 时写入；Spaceship NS 更新、Cloudflare provision 与宝塔建站在同一阶段并行执行。以下两类操作有明确前置条件：
 
-  - 往cloudflare账号面板中添加刚购买的域名
+- **Cloudflare 邮箱转发**要求 zone 已激活（`active`）且目标邮箱已验证；zone 尚未激活时会在首次 provision 中记为 `deferred:requires-active-zone`，由激活后的补配步骤继续；目标邮箱未验证时记为 `pending_verification`，需要人工点击验证邮件后重跑。
+- **Cloudflare 边缘证书**在 SSL 模式设为 `flexible` 后仍需等待 Cloudflare 签发，常见为几分钟到数小时，少数情况更久；等待期间 HTTPS 访问可能失败，工具会等待 zone 激活，但不会等待证书签发完成。
 
-    > 其实这一步不需要域名已购买,但是购买后添加方便和后续步骤连续操作,建议是购买后在执行此步骤);
+## 快速开始
 
-    > 这个步骤结束后可以获取到激活cf域名代理保护所需要的域名服务器组合(nameservers),比如(jeremy.ns.cloudflare.com ,aitana.ns.cloudflare.com)
-
-  - 配置域名邮箱,安全相关的开关
-
-- 域名供应商中的域名dns修改(以spaceship为例,此环节可以通过脚本调用api实现配置),就是利用前面cf中查询到的`nameservers`组合,然后稍等几分钟(少数情况会更久),cloudflare就可以验证你对域名的所有权,从而激活cf代理保护,隐藏服务器的真实ip
-
-部署经过累次迭代，上述流程已经收敛为一条命令。当前推荐使用 Python 主实现，它不依赖 PowerShell，并支持并发、阶段跳过、日志文件与结果 CSV。`$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径：
+`$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。`deploy_wpsitesonline.py` 可从任意工作目录执行：
 
 ```powershell
-python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf
+python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
+  --table /path/to/table.conf
 ```
 
-`deploy_wpsitesonline.py` 可从任意工作目录执行；使用模块入口 `python -m wp_site_deploy` 时需要先进入 `$pys` 目录或设置 `PYTHONPATH`。直接调用 Python 时不读取 PowerShell 会话变量 `$cf_config`、`$spaceship_config` 等，配置文件路径通过命令行参数或 `DESKTOP`、`DEPLOY_CONFIGS`、`SP_CONFIG_PATH`、`WP_TEAM_JSON` 环境变量指定，完整规则见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
+首次使用或修改域名表后，建议先做只解析本地配置的调试运行：
 
-PowerShell 的 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，参数名不变，只暴露原命令参数；完整能力请直接使用 Python 入口：
+```powershell
+python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
+  --table /path/to/table.conf --local-debug
+```
+
+PowerShell 包装入口：
 
 ```powershell
 Deploy-WpSitesOnline -HostName server2 -CfAccount account2
 ```
 
-完整参数、默认值、退出码与阶段说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
+直接调用 Python 时不读取 PowerShell 会话变量 `$cf_config`、`$spaceship_config` 等；配置路径通过命令行参数或 `DESKTOP`、`DEPLOY_CONFIGS`、`SP_CONFIG_PATH`、`WP_TEAM_JSON` 环境变量指定。详细参数、默认值与阶段说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
 
-为了支持多服务器多 Cloudflare 账号,且为了准确添加站点到指定服务器上,需要用户指定服务器和 Cloudflare 账户。
+### 依赖与代码准备
 
-为了支持多服务器之间的灵活选择和切换,请在相关的配置文件(cf_config 和 server_config)中填写必要的信息(账号名,密钥,api key等)。
-
-此命令依赖于如下配置。
-
-### 代码下载或克隆
-
-代码无论是采集还是建站,都从仓库下载
+代码从仓库获取：
 
 ```powershell
 git clone --recursive --depth 1 --shallow-submodules https://gitee.com/xuchaoxin1375/scripts.git C:/repos/scripts
 setx PsModulePath C:/repos/scripts/PS
-
 ```
 
-直接调用 Python 入口还需要准备以下环境：
+直接调用 Python 需要准备以下环境：
 
 - Python 3.11 或更高版本；
 - 必需依赖 `requests`；Cloudflare 配置使用 CSV 时需要 `pandas`，使用 Excel 时还需要对应的 pandas 读取引擎（如 `openpyxl`）；Spaceship 配置为 `.xlsx` 时需要 `openpyxl`；
-- 本机 `ssh`、`scp` 命令可用，并已为部署服务器与反代服务器配置 SSH 公钥登录。
+- 本机 `ssh`、`scp` 命令可用，已为部署服务器与反代服务器配置 SSH 公钥登录；
+- 宝塔面板 API 已开启，当前出口 IP 在面板 IP 白名单中。
 
-详情参考: [ReadMe.md(woo_df)](..\ReadMe.md) 
+详情参考 [Readme@Env.md](../Readme@Env.md)。
 
-### 相关配置
+## 配置文件与域名表
 
-- 小组人员拼音映射
+### 域名表 table.conf
 
-  创建一个`spiderTeam.json`配置文件,便于将人员名字映射成拼音缩写(或者其他规则也行),例如
+域名表默认位于桌面 `table.conf`。当前解析规则如下：
 
-  ```json
-  {
-      "张三": "zs",
-      "李四": "ls",
-      "DFTableStructure": "Domain,User"
-  }
-  ```
+- 忽略空行与以 `#` 开头的注释；
+- 使用空白、逗号或分号拆分为多个 token；
+- 第一列：域名或 URL，归一化时去掉协议、路径、`www.`、`*.`，并取最后两段；
+- 第二列：人员名，用于人员映射和宝塔站点目录；
+- 第三列：模板代号（本地批量建站使用，在线部署不使用）；
+- 最后一个 token：可选 IP，支持 `192.0.2.10`、`4(192.0.2.10)`、`A(2001:db8::1)` 等写法；
+- 同一域名只保留第一次出现的行。
 
-  在线部署的 Python 入口默认查找位置与覆盖方式见 [wp_site_deploy/README.md](wp_site_deploy/README.md)，也可以用 `--team-json` 或 `WP_TEAM_JSON` 显式指定；人员映射文件缺失时会保留域名表中的原始人员名并输出警告。
-  
-  
-  
-- 相关api的配置(宝塔,cloudflare,spaceship提供的密钥组合)
+示例：
 
-  - 其中宝塔和spaceship的密钥填写在各自的json配置文件中(写在配置文件中的好处是便于多账号管理和切换),务必存放在本地,不要上传到可能泄露的地方
-
-  - Cloudflare 账号凭据写入配置文件（JSON、CSV 或 Excel），由 `deploy_wpsitesonline.py` 通过 `--cf-config` 或默认配置发现顺序读取；`wp_site_deploy` 的 Cloudflare 阶段不读取 `CF_API_EMAIL`、`CF_API_KEY` 等环境变量。仓库内其它 Cloudflare 工具可能支持环境变量，使用时以对应文档为准。
-
-- 域名表(默认位置为桌面的`table.conf`文件中),最少3列,最多4列,分别是[域名/url,域名申请人,模板代号,网站标题)
-
-  ```conf
-  https://www.domain1.com	张三	7.es	Descubre libros que ....undo
-  https://www.domain2.com	李四	2.us	
-  ```
-
-  其中网站标题是可选的,如果有,则在本地批量部署的时候会将其设置为站点标题,例如上述例子配置了2个站,第一个站域名是`domain1.com`,人员是'张三',将使用`7.es`这个模板,站点标题为`Descubre libros que ....undo`
-
-  在线部署的 `deploy_wpsitesonline.py` 使用第一列域名和第二列人员，第三列模板代号不参与在线部署；最后一列若包含 IP 则写入 `routes.map`，否则回退到反代 IP。Python 入口的域名表与配置解析细节见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
-
-## 在 Cloudflare 账号中添加域名并激活
-
-如果要把一批域名加入指定 Cloudflare 账号，并继续取回 CF 分配的 NS、在注册商侧改 NS、等待激活，完整流程见 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。
-
-仅建 zone 的最小命令：
-
-```powershell
-Set-CFCredentials -CfConfig $cf_config -Account account1
-Add-CFZoneDNSRecords -Domains /path/to/domains.conf
+```conf
+https://www.example.com	张三	7.es	4(192.0.2.10)
+https://www.example.org	李四	2.us
 ```
 
-激活还需要取 NS、在注册商改 NS 并等待 CF 状态变为 `active`；这些步骤、状态含义与失败处理都在专文中。批量或重复执行使用 `cf_batch_activate.py` 或 PowerShell 入口 `Invoke-CFBatchActivate`：默认真实写入，`--what-if`/`-WhatIf` 只预览，用法见专文第七节。
+**IP 字段的实际语义**：
 
-## FAQ
+- 行内 IP 当前只写入反代服务器的 `routes.map`，作为该域名在反代上的后端目标；未提供时回退到反代 IP。
+- Cloudflare DNS 记录统一指向 `server_config.json` 中的 `ip_reverse`（缺失时取 `ip`），不会逐行使用域名表中的 IP。
+- 站点标题等第四列文本不参与在线部署；由于表格按空白拆列，标题中含空格会被拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时请把 IP 放在最后一列。
+- 归一化规则取最后两段，`example.co.uk` 会被归一化为 `co.uk`，使用多级公共后缀时需先核对域名表或调整输入。
 
-在环境配置正确,并且执行命令`Deploy-WpSitesOnline`或直接运行 `python $pys/deploy_wpsitesonline.py` 顺利的理想情况下,公网(https)链接马上就能访问网站了(无论网站是不是已经有上传的网站还是默认的'站点创建成功'提示,都标明此环节部署成功)
+### 服务器配置、CF 与 Spaceship 配置
 
-但是cloudflare的证书生效有延迟(ssl加密模式目前脚本默认设置为**灵活**,如果不是(默认可能是**完全**),会要求你自己部署证书,否则访问网站的时候会**404**或其他错误,比如500系列的服务器错误);
+为了支持多服务器、多 Cloudflare 账号，需要在配置文件中填写必要信息（账号名、密钥、API Key 等），务必存放在本地且不要提交到仓库。默认查找位置、环境变量覆盖规则和 `server_config.json` 字段示例见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
 
-- 如果浏览器访问网站时提示ssl相关错误,则一般等待几分钟到半天不等,证书激活后就可以访问(解决:等待就行,部分怎么等都不行的可以换个账号手动配置)
-- 但是如果cloudflare配置不完整(脚本调用api执行过程中有异常),则可能导致访问错误提示404/520..这类错误(解决:手动运行命令行`Add-CFZoneConfig`,触发从新配置cloudflare,然后重新访问)
+需要特别注意 Cloudflare 配置格式的差异：
 
+- `wp_site_deploy` 默认优先查找 `cf_config.csv`，其次才是 `cf_config.json`；
+- `cf_config.csv`/`.xlsx`/`.xls` 只提供账号凭证，不包含顶层全局字段；
+- `ssl_mode`、`default_forward_email`、`security_mode` 只从 JSON 配置顶层读取，也可以通过命令行 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 指定；
+- 使用 CSV 配置且未传上述参数时，SSL 设置会被跳过、邮箱转发目标为空、基础安全不开启；免费加速默认开启。启动时如果发现缺少这些配置，命令会输出警告。
+
+Cloudflare 配置 JSON 顶层字段示例：
+
+```json
+{
+  "ssl_mode": "flexible",
+  "security_mode": 1,
+  "default_forward_email": "inbox@example.com",
+  "accounts": {
+    "account1": {
+      "cf_api_token": "your_api_token"
+    }
+  }
+}
+```
+
+人员映射文件 `SpiderTeam.json` 把人员名映射为目录名，文件缺失时会保留原始人员名并输出警告：
+
+```json
+{
+  "张三": "zs",
+  "李四": "ls",
+  "DFTableStructure": "Domain,User"
+}
+```
+
+## Cloudflare 域名添加、NS 修改与激活
+
+如果要把一批域名加入指定 Cloudflare 账号，并取回 CF 分配的 NS、在注册商侧改 NS、等待与核对激活，完整流程与边界见 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。独立批量脚本 `cf_batch_activate.py` 与 PowerShell 入口 `Invoke-CFBatchActivate` 只处理 zone、NS 与激活，默认真实写入，`--what-if`/`-WhatIf` 只预览；用法见该文档。
+
+### 自动改 NS（Spaceship）
+
+Spaceship 账号可以通过 API 自动改 NS：完整部署中的 NS 阶段读取 Spaceship 各账号，比较当前 NS 与目标 NS，不一致才提交更新；独立脚本 `update_nameservers.py` 也可配合 NS 表使用。NS 是按 zone 分配的，不能使用 JSON 配置里的统一默认 NS 套用到不同域名。
+
+### 手动改 NS（无可用 API 的注册商）
+
+对于拿不到可用 API、需要登录注册商账号控制台修改 NS 的域名：
+
+- 直接运行完整部署时，不在任何 Spaceship 账号中的域名会被标记为 `ns_action=manual`，不会中断批次，其余域名继续处理；汇总会提示这些域名需要手动修改。
+- 也可以使用 `--skip-ns` 跳过全部自动 NS 更新，或使用 `cf_batch_activate.py --skip-ns` 只创建 zone 并取回 NS。
+- 手动操作依据 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行；登录注册商控制台，把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS 后保存。
+- 修改后用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS。
+- 手动修改完成后，可用 `cf_batch_activate.py --skip-ns --wait --trigger-check` 或 `cloudflare_dns_tool.py --list-zones --zone-status all` 检查激活状态。
+
+详细控制台步骤与混合批次处理见 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。
+
+## Cloudflare 域名配置与邮件
+
+Cloudflare provision 阶段实际配置以下内容，详细说明、前置条件与状态字段见 [ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)：
+
+- DNS 记录：`@`、`www`、`*` 指向 `ip_reverse`（或回退的 `ip`），默认开启橙云代理，TTL 默认 Auto；
+- SSL 模式：`ssl_mode`，模板默认 `flexible`；由 Cloudflare 颁发边缘证书，源站不需要自建证书；证书生效需要等待；
+- 基础安全：`always_use_https`、`browser_check`、`security_level=medium`（需要 `security_mode` 或 `--security` 开启）；
+- 免费加速：`speed_brain`、`0rtt`、`early_hints`（默认开启，可用 `--no-optimize` 关闭）；
+- 网站域名邮箱转发：通过 Cloudflare Email Routing 把所有发往网站域名的邮件 catch-all 转发到 `default_forward_email`；需要 zone `active` 且目标邮箱完成验证。目标邮箱验证邮件会发送到该目标邮箱，需要人工点击验证链接。
+
+**网站域名邮箱转发与 Cloudflare 投诉通知的区别**：
+
+- 网站域名邮箱转发处理的是发往网站域名地址的邮件，由域名 MX 与 Cloudflare Email Routing 规则转发到目标邮箱。
+- Cloudflare 投诉/滥用通知由 Cloudflare 发送到 Cloudflare 账号本身的注册邮箱，不经过网站域名的 Email Routing；即使关闭网站域名邮箱转发，投诉通知仍会发到该账号邮箱。
+- 投诉邮件处理脚本 [get_cf_complaint_emails_summary.py](get_cf_complaint_emails_summary.py) 只解析从该账号邮箱导出的本地 `.eml` 文件，不自动登录邮箱收取。
+
+### SSL 生效延迟与更换 Cloudflare 账号
+
+- `flexible` 模式下，Cloudflare 为域名签发边缘证书需要时间，常见为几分钟到数小时，少数情况更久；等待期间 HTTPS 访问可能出现证书错误，这属于等待期现象。
+- 激活等待只判断 zone 是否 `active`，不代表证书已经可用；如果长时间仍不可用，可考虑更换 Cloudflare 账号。更换账号没有自动化命令，步骤包括：在旧账号删除或转移 zone（会移除旧账号内 DNS/设置）、在新账号重新加入并指定新的 `--cf-account`、取得新 zone 分配的新 NS、回到注册商重新改 NS、等待激活并复核 HTTPS 与邮箱。详细说明见 [ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+
+## 宝塔建站、并发与站点数据
+
+- 宝塔阶段通过 API 创建 PHP 站点（目录形如 `/www/wwwroot/<人员目录>/<域名>/wordpress`，域名列表包含 `www.<域名>` 与 `*.<域名>`）并写入 WordPress 伪静态。
+- 建站前会调用 `get_sites` 预查现有站点；已存在的域名记为 `exists`，跳过创建与伪静态写入，避免重复创建和覆盖已有站点的伪静态配置。
+- `add_site` 与伪静态写入受 `--bt-interval` 控制（默认 0.5 秒）；并发由 `--bt-workers` 控制（默认跟随 `--workers` 为 5）。一次性大批量高并发可能导致宝塔创建失败率升高、卡住或出现带 `_80` 后缀的站点，建议小批量试跑并适当降低并发与加大间隔。当前主 CLI 没有 `--limit`/`--offset`，分批处理可拆分域名表。
+- 预检会调用宝塔 `check_connection()` 检查面板连通性；面板不可达或 IP 白名单错误会在写入阶段前失败。
+- 缺少人员列或人员未映射的行会跳过宝塔建站并输出警告；缺少人员列不记为失败项，请关注日志与结果 CSV 的 `bt_status=skipped`。
+- 站点数据是否上传并解压/部署不在本流程范围内；本流程只创建空站点、维护路由与 nginx，默认显示宝塔“站点创建成功”提示页不代表站点数据已上传。
+
+## 流程与操作建议
+
+- **明确表格 IP 的语义**：当前架构是“Cloudflare DNS 指向反代 VPS（`ip_reverse`），反代按 `routes.map` 把域名转发到表格行 IP 对应的后端服务器”。不要把表格行 IP 当作 Cloudflare DNS 目标；如果希望按域名直接把 Cloudflare DNS 指向不同服务器，需要单独设计“源站/反代目标 IP”列并显式区分两种语义，避免一个 IP 列同时承担两种含义。
+- **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
+- **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
+- **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行，并避免一次性创建过多站点导致面板卡住或失败率升高。
+- **手动改 NS 时形成闭环**：以 NS 表或结果 CSV 中 `ns_action=manual` 的行作为待办，在注册商控制台保存后用公共解析器核对，再运行激活检查；不要把 `manual` 当作失败，也不要重复创建 zone。
+- **区分两套邮件链路**：网站域名邮箱转发交给 Cloudflare Email Routing；Cloudflare 投诉通知由 CF 账号注册邮箱接收，需要在邮箱侧单独监控或归档。
+- **证书延迟以等待为主**：`flexible` 模式下边缘证书签发需要时间，激活完成不等于 HTTPS 立即可用；更换 CF 账号会伴随 zone 重建、NS 重新修改与再次等待，应在确认极端延迟后再手动执行。
+
+## 常见问题与已知限制
+
+- **HTTPS 证书错误或等待很久**：确认 SSL 模式为 `flexible` 且 `provision_ssl` 已设置；证书签发需要等待，不要反复重建 zone；极端情况更换账号需按上述流程手动操作。
+- **网站访问出现 404/520 等错误**：可能是 Cloudflare 配置未完整写入，可重新运行部署命令（已有 zone 会复用，按幂等补齐）或使用 `cloudflare_dns_tool.py --provision` 指定 `--ssl-mode`、`--forward-email`、`--security` 等参数补配。
+- **SSL/邮箱/基础安全没有生效**：优先检查是否使用 `cf_config.csv` 且没有传命令行参数；改用 JSON 配置或传入 `--ssl-mode`、`--forward-email`、`--security`。
+- **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
+- **域名表的 IP 没有出现在 Cloudflare DNS 中**：完整部署的 CF DNS 目标取 `server_config.json` 的 `ip_reverse`，行内 IP 只用于 `routes.map`。
+- **非 Spaceship 域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用激活检查工具复核；如不希望自动调用 Spaceship，可使用 `--skip-ns`。
+- **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval` 并拆分为小批量域名表；已存在站点会跳过，不会覆盖其伪静态。
+- **多级公共后缀域名**：如 `example.co.uk` 会按最后两段归一化为 `co.uk`，使用前请核对域名表。
+- **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 不暴露 `--skip-*`、`--trigger-check`、`--workers`、`--ssl-mode` 等完整 Python 选项；需要这些能力时直接调用 `python $pys/deploy_wpsitesonline.py`。
+- **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑或调整 `--retry-gap`、`--max-retries`。
+
+更多细节见：
+
+- [wp_site_deploy 部署说明](wp_site_deploy/README.md)
+- [Cloudflare 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md)
+- [Cloudflare 域名配置、SSL、邮箱转发与投诉邮件](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)
+- [Cloudflare DNS 工具说明](cf_api/ReadMe.md)
+- [Spaceship NS 更新说明](spaceship_api/README@update_nameservers.md)
+- [域名差集修复工具](domain_fix/README.md)

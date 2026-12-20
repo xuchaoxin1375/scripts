@@ -70,16 +70,19 @@ def clean_domain(raw_domain):
     # 1. 还原混淆字符 [.] -> .
     domain = raw_domain.replace("[.]", ".")
 
-    # 2. 移除协议头
-    domain = re.sub(r"^h?xxps?://", "", domain)
+    # 2. 移除协议头（兼容 http/https 与 hxxp/hxxps 混淆写法）
+    domain = re.sub(r"^(?:https?|hxxps?)://", "", domain, flags=re.IGNORECASE)
 
     # 3. 只保留合法的域名字符
-    match = re.match(r"^([a-zA-Z0-9\-\.]+)", domain)
+    match = re.match(r"^([a-zA-Z0-9\-.]+)", domain)
     if match:
         domain = match.group(1)
 
-    # 4. 去除多余部分
-    domain = domain.strip("www").strip(".")
+    # 4. 去除前缀 www. 与多余的点
+    domain = domain.strip(".")
+    if domain.lower().startswith("www."):
+        domain = domain[4:]
+    domain = domain.strip(".")
 
     return domain if domain else None
 

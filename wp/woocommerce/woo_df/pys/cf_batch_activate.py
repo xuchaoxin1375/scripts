@@ -465,6 +465,13 @@ def update_nameservers_for_rows(
             row.ns_action = "updated"
             log(f"[ns] {label} NS 已更新")
         except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
+            if "不在任何 Spaceship 账号" in str(exc):
+                row.ns_action = "manual"
+                log(
+                    f"[ns] {label} 不在任何 Spaceship 账号中，已标记为手动改 NS；"
+                    f"请按结果 CSV 中的 NS 到注册商控制台修改"
+                )
+                return
             row.ns_action = "error"
             row.add_error(f"ns: {exc}")
             log(f"[ns] {label} NS 更新失败：{exc}", level=logging.ERROR)

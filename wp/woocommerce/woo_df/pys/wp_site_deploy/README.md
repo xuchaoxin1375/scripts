@@ -1,19 +1,31 @@
 # wp_site_deploy — Deploy-WpSitesOnline 的 Python 主实现
 
-本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，
-把域名加入指定 Cloudflare 账号，写 NS 结果表，更新 Spaceship 的 nameservers，在宝塔创建
-空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare
-激活并输出结果 CSV。
+本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，把域名加入指定 Cloudflare 账号，写 DNS 记录与 NS 结果表，更新 Spaceship 的 nameservers，在宝塔创建空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare 激活并输出结果 CSV。
 
-当前仓库中的 PowerShell 命令 `Deploy-WpSitesOnline` 是调用本包的薄包装，保留原命令名与
-部分参数；完整能力以 Python CLI 为准。原独立 PowerShell 实现不在当前仓库版本中；是否
-长期保留包装入口或恢复新旧实现共存，需要在验收 Python 主实现后由用户明确确认。
+当前仓库中的 PowerShell 命令 `Deploy-WpSitesOnline` 是调用本包的薄包装，保留原命令名与部分参数；完整能力以 Python CLI 为准。原独立 PowerShell 实现不在当前仓库版本中；是否长期保留包装入口或恢复新旧实现共存，需要在验收 Python 主实现后由用户明确确认。
+
+## 范围与边界
+
+本流程覆盖：
+
+- 读取域名表、服务器配置、Cloudflare 配置、Spaceship 配置和人员映射；
+- 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并取回 CF 分配的 NS；
+- 更新 Spaceship 域名 nameservers，或通过 `--skip-ns` 跳过自动更新并配合手动修改 NS；
+- 执行 Cloudflare provision：DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的网站域名邮箱转发；
+- 通过宝塔 API 创建空站点并写入 WordPress 伪静态；
+- 合并反代服务器 `routes.map`、上传站点表并维护目标机 nginx；
+- 等待 Cloudflare zone 激活，写出结构化结果 CSV。
+
+本流程不覆盖：
+
+- 网站数据上传、解压、部署（通常由 SFTP 和服务器侧脚本另行处理）；
+- Cloudflare 证书签发状态查询与等待，以及更换 Cloudflare 账号的自动化迁移；
+- 非 Spaceship 注册商控制台中的 NS 修改（由用户手动操作）；
+- Cloudflare 投诉通知邮件的接收与归档（见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 中的区别说明）。
 
 ## 快速开始
 
-`$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。
-`deploy_wpsitesonline.py` 会把包目录加入 `sys.path`，因此使用 `python $pys/deploy_wpsitesonline.py`
-可以从任意工作目录运行：
+`$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。`deploy_wpsitesonline.py` 会把包目录加入 `sys.path`，因此使用 `python $pys/deploy_wpsitesonline.py` 可以从任意工作目录运行：
 
 ```powershell
 python $pys/deploy_wpsitesonline.py --help
@@ -25,8 +37,7 @@ python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
   --table /path/to/table.conf --local-debug
 ```
 
-在 Bash 等环境中把续行符换成 `\`，其余参数相同。模块入口 `python -m wp_site_deploy` 要求
-当前目录是 `$pys` 或已将 `$pys` 加入 `PYTHONPATH`：
+在 Bash 等环境中把续行符换成 `\`，其余参数相同。模块入口 `python -m wp_site_deploy` 要求当前目录是 `$pys` 或已将 `$pys` 加入 `PYTHONPATH`：
 
 ```powershell
 Set-Location $pys
@@ -34,36 +45,31 @@ python -m wp_site_deploy --server server2 --cf-account account2 `
   --table /path/to/table.conf
 ```
 
-配置不在默认位置时，可直接显式传入全部路径：
+配置不在默认位置时，可直接显式传入路径：
 
 ```powershell
 python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
   --table /path/to/table.conf `
   --server-config /path/to/server_config.json `
-  --cf-config /path/to/cf_config.csv `
+  --cf-config /path/to/cf_config.json `
   --spaceship-config /path/to/spaceship_config.csv `
   --team-json /path/to/SpiderTeam.json
 ```
 
-直接调用 Python 时不读取 PowerShell 会话变量（如 `$cf_config`、`$spaceship_config`），也
-不使用 `PYS`、`PYTHON` 环境变量（这两个变量只供 PowerShell 包装定位包目录与解释器）；
-配置路径按下方“配置发现顺序”解析，或通过命令行参数显式传入。
+直接调用 Python 时不读取 PowerShell 会话变量（如 `$cf_config`、`$spaceship_config`），也不使用 `PYS`、`PYTHON` 环境变量（这两个变量只供 PowerShell 包装定位包目录与解释器）；配置路径按下方“配置发现顺序”解析，或通过命令行参数显式传入。
 
-首次使用前请确认：
+## 前置条件与依赖
 
-- 已安装 Python 3.11 或更高版本（`spaceship_api` 使用 `datetime.UTC` 与 `typing.Self`）；
-- 已安装 Python 依赖 `requests`；
-- Cloudflare 配置为 CSV 时需要 `pandas`；为 Excel 时还需要 pandas 对应的读取引擎（`.xlsx` 常用 `openpyxl`，`.xls` 常用 `xlrd`）；Spaceship 配置为 `.xlsx` 时需要 `openpyxl`；
-- 本机 `ssh`、`scp` 命令可用，目标服务器与反代服务器已配置 SSH 公钥登录；
+- Python 3.11 或更高版本（`spaceship_api` 使用 `datetime.UTC` 与 `typing.Self`）；
+- 必需依赖 `requests`；Cloudflare 配置为 CSV/Excel 时需要 `pandas`，为 Excel 时还需要对应的 pandas 读取引擎（`.xlsx` 常用 `openpyxl`，`.xls` 常用 `xlrd`）；Spaceship 配置为 `.xlsx` 时需要 `openpyxl`；
+- 本机 `ssh`、`scp` 命令可用，目标服务器与反代服务器已配置 SSH 公钥登录（SSH 使用 `BatchMode=yes`，密钥不可用时立即失败而不是停在密码提示）；
 - `server_config.json`、Cloudflare 配置、Spaceship 配置可用；人员映射文件可选，缺失时保留域名表中的原始人员名并输出警告；
-- 宝塔面板 API 已开启，并允许当前出口 IP 访问。
+- 宝塔面板 API 已开启，输出 IP 在 IP 白名单中，并且服务器配置中的 `bt_panel` 与 `bt_key` 可用；
+- 使用 Cloudflare provision 配置 SSL、邮箱转发或基础安全时，需要 JSON 格式的 `cf_config` 提供顶层默认字段（见下方说明）。
 
 ## 配置发现顺序
 
-命令行显式路径优先；未指定时按下列位置解析。没有真实配置时会在开始写入前报错，不会带着
-空配置进入部署阶段。上述环境变量是 Python CLI 的解析入口；直接调用 Python 时不会读取
-PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。`wp_site_deploy` 的 Cloudflare
-阶段从配置文件读取账号，不读取 `CF_API_EMAIL`、`CF_API_KEY` 等环境变量。
+命令行显式路径优先；未指定时按下列位置解析。没有真实配置时会在开始写入前报错，不会带着空配置进入部署阶段。下列环境变量是 Python CLI 的解析入口；直接调用 Python 时不会读取 PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。`wp_site_deploy` 的 Cloudflare 阶段从配置文件读取账号，不读取 `CF_API_EMAIL`、`CF_API_KEY` 等环境变量。
 
 | 配置 | 默认解析 |
 | --- | --- |
@@ -75,7 +81,102 @@ PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。`wp_site_dep
 | NS 结果表 | 桌面 `domains_nameservers.csv` |
 | 本地 routes.map | 桌面 `routes.map.conf` |
 
-人员映射把域名表第二列的人员名转换为服务器上的目录名；缺少映射时保留原值并输出警告。
+**Cloudflare 配置格式的关键差异**：
+
+- `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls` 只提供账号凭证，没有顶层全局字段；
+- `load_cf_globals()` 只读取 JSON 配置的顶层字段 `ssl_mode`、`security_mode`、`default_forward_email`；
+- 因此默认优先找到 `cf_config.csv` 时，即使配置了账号，`provision` 也读不到 SSL 模式、邮箱转发目标和基础安全开关：结果中通常出现 `provision_ssl=skipped`、`provision_email=no-forward-email`，并且基础安全不开启；免费加速仍然开启；
+- 需要完整配置 SSL 模式、邮箱转发与基础安全时，可使用 JSON 格式的 `cf_config.json` 提供顶层字段，也可以直接给 `wp_site_deploy` 传入 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 覆盖或补齐；未配置的必需项会在启动时输出警告。详细字段、默认值与行为见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+
+### 服务器配置 server_config.json 结构
+
+`--server` 指定的服务器以及反代 VPS 都来自该文件。当前实现读取的字段如下：
+
+```json
+{
+  "servers": {
+    "server2": {
+      "ip": "192.0.2.20",
+      "ip_reverse": "198.51.100.30",
+      "ssh": {
+        "user": "root",
+        "port": 22
+      },
+      "bt": {
+        "bt_panel": "http://192.0.2.20:8888",
+        "bt_key": "your_bt_key"
+      }
+    }
+  },
+  "vps": {
+    "vps_set": {
+      "vps1": {
+        "ips": ["198.51.100.30"],
+        "ssh": {
+          "user": "root",
+          "port": 22
+        },
+        "nginx": {
+          "prefix": "/etc/nginx"
+        }
+      }
+    }
+  }
+}
+```
+
+字段说明：
+
+- `servers.<name>.ip`：目标服务器 IP，用于 SSH 执行 nginx vhost 维护脚本以及作为反代链路的部署结果目标；
+- `servers.<name>.ip_reverse`：反代服务器 IP，也是 Cloudflare DNS 记录 `@`、`www`、`*` 的统一目标；未填写时回退为 `ip`；
+- `servers.<name>.ssh.user` / `ssh.port`：目标服务器 SSH 登录参数，默认 `root` / `22`；
+- `servers.<name>.bt.bt_panel` / `bt.bt_key`：宝塔面板地址与 API 密钥；兼容旧的顶层 `bt_panel` / `bt_key` 写法；
+- `vps.vps_set.<name>.ips`：反代服务器 IP 列表，按 `ip_reverse` 匹配；`ssh` 为反代服务器 SSH 参数，`nginx.prefix` 为反代 nginx 配置前缀；
+- 未找到匹配的反代配置时，会输出警告；`routes` 阶段需要 `nginx.prefix` 或 `--reverse-nginx-conf-dir`，否则在写入前报错。
+
+模板文件位于 [deploy_configs_templates/server_config.json](../deploy_configs_templates/server_config.json)。模板只给出字段骨架，使用前应替换占位内容。
+
+### 团队人员映射
+
+人员映射把域名表第二列的人员名转换为服务器上的目录名。JSON 文件示例：
+
+```json
+{
+  "张三": "zs",
+  "李四": "ls",
+  "DFTableStructure": "Domain,User"
+}
+```
+
+缺失人员映射文件时，流程保留域名表中的原始人员名并输出警告；`DFTableStructure` 等键会被忽略，不参与人员映射。
+
+### 域名表格式与 IP 语义
+
+域名表沿用现有 PowerShell 流程的格式，当前解析规则如下：
+
+- 忽略空行与以 `#` 开头的注释；
+- 使用空白、逗号或分号拆分为多个 token；
+- 第一列：域名或 URL，归一化时去掉协议、路径、`www.`、`*.`，并取最后两段；
+- 第二列：人员名；
+- 第三列：模板代号（在线部署不使用）；
+- 最后一个 token：可选的 IP，支持 `192.0.2.10`、`4(192.0.2.10)`、`A(2001:db8::1)` 或其中嵌入的 IPv4；
+- 同一域名只保留第一次出现的行；解析不到域名的行输出警告并跳过。
+
+示例：
+
+```conf
+https://www.example.com	张三	7.es	4(192.0.2.10)
+https://www.example.org	李四	2.us
+```
+
+**IP 列的实际用途**：
+
+- 每行最后一个 token 中解析出的 IP 只写入本地生成的 `routes.map`，作为该域名在反代服务器上的后端目标；未提供时回退到反代 IP；
+- Cloudflare DNS 阶段和 provision 阶段统一使用 `server_config.json` 中的 `ip_reverse`（缺失时为 `ip`），不会逐行使用域名表中的 IP；
+- 站点标题等第四列文本不参与在线部署；由于表按空白拆列，标题中含空格时会拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时，把 IP 放在最后一列或最后一个 token；
+- `normalize_domain()` 取最后两段，属于与旧 PowerShell 流程一致的已知限制：`example.co.uk` 会被归一化为 `co.uk`。使用多级公共后缀时请先核对域名表或调整表格。
+
+完整参数表、模板与模式说明见 [Readme@建站命令行说明.md](../Readme@建站命令行说明.md)。
 
 ## 常用参数
 
@@ -85,7 +186,7 @@ PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。`wp_site_dep
 | --- | --- | --- |
 | `--server` | 必填 | `server_config.json` 中的服务器名称，例如 `server2` |
 | `--cf-account` | `account1` | Cloudflare 账号名、邮箱或序号 |
-| `--table` | 桌面 `table.conf` | 域名表；至少两列，最后一列可带 IP |
+| `--table` | 桌面 `table.conf` | 域名表；至少两列 |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |
 | `--routes-map` | 桌面 `routes.map.conf` | 本地生成的 map 文件 |
 | `--server-config` | 自动发现 | 服务器配置路径 |
@@ -93,18 +194,6 @@ PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。`wp_site_dep
 | `--spaceship-config` | 自动发现 | Spaceship 配置路径 |
 | `--ss-account` | 配置默认账号 | Spaceship 账号名 |
 | `--team-json` | 自动发现 | 人员到目录名的映射 JSON |
-
-域名表沿用 PowerShell 流程的格式：
-
-```text
-https://www.example.com	张三	7.es	4(192.0.2.10)
-https://www.example.org	李四	2.us
-```
-
-第一列是域名或 URL，第二列是人员，第三列是模板代号（线上部署不使用），最后一列若包含 IP
-则写入 `routes.map`，否则回退到反代 IP。域名会做与 `Get-MainDomain` 一致的处理：去掉协议、
-路径、`www.`、`*.`，并取最后两段。该规则对 `example.co.uk` 会得到 `co.uk`，属于与原
-PowerShell 流程一致的已知限制；使用多级公共后缀时请先确认域名表。
 
 ### 反代与 nginx
 
@@ -125,6 +214,10 @@ PowerShell 流程一致的已知限制；使用多级公共后缀时请先确认
 | `--record-type` | `auto` | DNS 记录类型：`auto`、`A`、`AAAA` |
 | `--no-proxied` | 关闭 | 记录不开启 Cloudflare 代理；默认开启 |
 | `--ttl` | `1` | DNS TTL，`1` 表示 Auto |
+| `--ssl-mode` | 空 | Cloudflare SSL 模式；`flexible`、`full`、`strict`、`off`；默认读取 JSON 配置 `ssl_mode` |
+| `--forward-email` | 空 | 网站域名邮箱转发目标；默认读取 JSON 配置 `default_forward_email` |
+| `--security` / `--no-security` | 未指定 | 开启或关闭基础安全设置；默认读取 JSON 配置 `security_mode` |
+| `--optimize` / `--no-optimize` | 开启 | 开启或关闭免费加速设置；默认开启 |
 | `--cf-rate-interval` | `0.5` | Cloudflare API 最小请求间隔（秒） |
 | `--retry-gap` | `30` | 激活轮询间隔（秒） |
 | `--max-retries` | `20` | 激活轮询最大轮数；首轮检查之外最多再等待 20 轮 |
@@ -139,27 +232,27 @@ PowerShell 流程一致的已知限制；使用多级公共后缀时请先确认
 | `--cf-workers` | 跟随 `--workers` | Cloudflare zone/DNS 并发 |
 | `--ss-workers` | 跟随 `--workers` | Spaceship NS 并发 |
 | `--bt-workers` | 跟随 `--workers` | 宝塔建站并发 |
+| `--bt-interval` | `0.5` | 宝塔 API 调用最小间隔（秒）；`0` 表示不额外等待 |
 | `--activation-workers` | 跟随 `--workers` | 激活状态查询并发 |
 | `--one-by-one` | 关闭 | 所有阶段串行，等价于各并发数为 1 |
 
-Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` 或拆分域名表；并发数不是越高
-越好，实际吞吐还受 API 限速、SSH 连接与目标机负载影响。
+Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` 或拆分域名表。宝塔建站并发过高可能导致建站失败率增加或出现带 `_80` 后缀的站点，建议先小批量、低并发试跑；当前 CLI 没有 `--limit`/`--offset`，分批处理请拆分域名表。
 
 ### 跳过阶段
 
 | 参数 | 说明 |
 | --- | --- |
 | `--skip-routes` | 不更新远端 `routes.map` |
-| `--skip-cf` | 不创建 zone、不写 DNS；会连带跳过 NS、provision 与激活等待 |
+| `--skip-cf` | 不创建 zone、不写 DNS；会自动连带跳过 NS、provision 与激活等待 |
 | `--skip-ns` | 不更新 Spaceship nameservers |
-| `--skip-provision` | 不执行 CF 的 SSL/邮箱/安全/加速配置 |
+| `--skip-provision` | 不执行 CF 的 DNS 补齐、SSL、邮箱、安全、加速配置 |
 | `--skip-bt` | 不在宝塔建站 |
 | `--skip-nginx` | 不上传站点表、不维护目标机 nginx |
 | `--skip-activation` | 不等待 Cloudflare 激活 |
 | `--no-wait` | 同上，保留给“完成即返回”的用法 |
 | `--no-preflight` | 跳过 SSH 连通性检查；仍检查本机 `ssh`/`scp` 是否存在 |
 
-所有阶段都被跳过时会直接报错，避免一次“什么都没做”的运行被误认为成功。
+所有阶段都被跳过时会直接报错，避免一次“什么都没做”的运行被误认为成功。注意 `--skip-cf` 会自动打开 `--skip-ns`、`--skip-provision`、`--skip-activation`；只想跳过自动改 NS 时使用 `--skip-ns`，不要使用 `--skip-cf`。
 
 ### 输出与调试
 
@@ -172,44 +265,70 @@ Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` �
 | `--no-result-csv` | 关闭 | 不写结果 CSV |
 | `--local-debug` | 关闭 | 只做本地解析与 `routes.map` 生成，不联网、不写远端 |
 
-`--local-debug` 适合在接入新机器或修改域名表后先确认：服务器解析、人员映射、反代路径、
-`routes.map` 内容与并发设置是否符合预期。
+`--local-debug` 适合在接入新机器或修改域名表后先确认：服务器解析、人员映射、反代路径、`routes.map` 内容与并发设置是否符合预期。
 
-## 阶段顺序
+## 阶段顺序与行为
 
 各阶段按下列顺序执行；标为并行的阶段共享同一个进程，但使用独立线程池。
 
 1. 读取服务器配置、域名表与人员映射，生成本地 `routes.map`。
-2. 预检 `ssh`/`scp`、SSH 连通性、宝塔与 Spaceship 配置；预检失败不进入写入阶段。
+2. 预检 `ssh`/`scp`、SSH 连通性、宝塔与 Spaceship 配置；SSH 与配置解析失败会在写入前中止。宝塔预检会构造 `BtApi` 客户端并调用 `check_connection()` 检查面板连通性，面板不可达或 IP 白名单错误会在写入前失败。
 3. 读取 Cloudflare 账号下的现有 zone，同时验证凭据；此时不创建任何资源。
 4. 凭据通过后，后台上传并合并反代服务器的 `routes.map`。
-5. 并发创建缺失 zone、补齐 `@`/`www`/`*` 的 DNS 记录。
-6. 写 `domains_nameservers.csv`。
+5. 并发创建缺失 zone、补齐 `@`/`www`/`*` 的 DNS 记录，目标均为 `ip_reverse`（或回退的 `ip`）；记录默认开启代理。
+6. 写 `domains_nameservers.csv` 结果表。
 7. 并行执行 Spaceship NS 更新、Cloudflare provision、宝塔建站。
 8. 等待 routes 后台任务结束，上传站点表并维护目标机 nginx。
-9. 轮询未激活 zone，按 `--retry-gap` 与 `--max-retries` 等待。
-10. 写结果 CSV，输出汇总与失败明细。
+9. 轮询未激活 zone，按 `--retry-gap` 与 `--max-retries` 等待；默认约 10 分钟窗口（首轮检查 + 最多 20 轮，每轮间隔 30 秒）。
+10. 对激活后仍为 `deferred:requires-active-zone` 的域名自动补配一次邮箱转发。
+11. 写结果 CSV，输出汇总与失败明细。
 
-与旧 PowerShell 实现相比，Python 版修正了几处行为：`--wait-basic` 会真正等待；激活轮询只
-查询未激活的 zone，不会反复拉取全账号列表；不再为每个域名启动一个 Python 子进程；SSH
-默认使用 `BatchMode=yes`，密钥不可用时立即失败而不是停在密码提示。
+关键行为与限制：
+
+- **Cloudflare provision 在激活等待之前执行**：新 zone 此时通常为 `pending`，Email Routing 要求 zone 为 `active`，因此邮箱转发在首次运行中通常先记为 `deferred:requires-active-zone`；激活等待结束后，流程会对此前延期且已激活的域名自动补配一次邮箱转发，无需手工重跑整条命令。目标邮箱若未验证，会停在 `pending_verification`，需要人工点击验证邮件后重跑；详见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+- **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`default_forward_email`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、邮箱转发为 `no-forward-email`、基础安全不开启；免费加速默认开启。使用 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
+- **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
+- **非 Spaceship 注册商**：NS 阶段读取 Spaceship 账号；域名不在任何 Spaceship 账号中时标记为 `ns_action=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。NS 表与结果 CSV 可作为手动待办清单；`--skip-ns` 可整体跳过自动更新。
+- **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
+- **激活轮询失败**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，可稍后重跑，已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行。
+
+## 手动修改 NS（非 Spaceship 注册商）
+
+注册商不提供可用 API、或需要在浏览器控制台修改 NS 时，可按以下方式使用本流程：
+
+1. 直接运行完整部署，或先用 `--skip-ns` 运行，或使用 `cf_batch_activate.py --skip-ns` 只创建 zone 并取回 NS。直接运行时，不在任何 Spaceship 账号中的域名会被标记为 `ns_action=manual` 并在汇总中提示；`--skip-ns` 则跳过全部 Spaceship NS 更新。
+2. 使用 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行作为手动待办清单。
+3. 到注册商控制台把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS；NS 是按 zone 分配的，不能使用统一默认 NS。
+4. 用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对解析结果；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS。
+5. 激活检查可使用 `cf_batch_activate.py --skip-ns --wait --trigger-check`（不修改注册商，仅查询并轮询状态），或 `cloudflare_dns_tool.py --list-zones --zone-status all`。
+6. 同一批表中同时包含 Spaceship 与其他注册商域名时，不在任何 Spaceship 账号中的域名自动记为 `manual`，其余流程继续执行；也可以拆分为两个域名表分别处理，或整批使用 `--skip-ns` 后手动处理全部域名。详细控制台操作与混合批次说明见 [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)。
 
 ## 日志与结果
 
 控制台日志格式为：
 
-```text
+```shell
 [09:15:30] [MAIN] 服务器=server2，部署 IP=192.0.2.20，反代 IP=198.51.100.30
 [09:15:30] [CF] 现有 zone=10，待创建=2，目标域名=12
 [09:15:31] [BT] 宝塔建站 5/12（42%）成功=5 失败=0 速率=1.2/s 预计剩余=6s
 ```
 
-长任务按时间节流输出完成数、失败数、速率与预计剩余时间；并发阶段用 `[CF]`、`[NS]`、
-`[BT]`、`[ACTIVATE]` 等前缀区分来源。`--log-file` 写出的文件额外包含时间戳、级别与线程名，
-便于排查并发问题。
+长任务按时间节流输出完成数、失败数、速率与预计剩余时间；并发阶段用 `[CF]`、`[NS]`、`[BT]`、`[ACTIVATE]` 等前缀区分来源。`--log-file` 写出的文件额外包含时间戳、级别与线程名，便于排查并发问题。
 
-结果 CSV 默认写在域名表同目录，字段包括域名、人员、zone 状态、NS、DNS、provision、宝塔、
-激活与错误列表。失败汇总在控制台只预览前若干条，完整信息以 CSV 为准。
+结果 CSV 默认写在域名表同目录，字段包括域名、人员、zone 动作与状态、NS、DNS、NS 动作、provision 各子项、宝塔、激活与错误列表：
+
+- `zone_action`：`created` / `reused` / `error` 等
+- `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`
+- `nameserver1`、`nameserver2`：CF 分配的 NS
+- `dns_status`：CF 阶段 `@`、`www`、`*` 记录结果
+- `ns_action`：`updated` / `unchanged` / `manual` / `error` / `skipped`
+- `provision_activation`：完整部署中固定为 `skipped`，以 `activation` 列为准
+- `provision_dns`、`provision_email`、`provision_ssl`、`provision_security`、`provision_error`：provision 各子项结果
+- `bt_status`：`created` / `exists` / `error` / `skipped`
+- `activation`：激活等待结果，例如 `active` 或 `pending:pending`
+- `errors`：域名级错误汇总（分号分隔）
+
+失败汇总在控制台只预览前若干条，完整信息以 CSV 为准。
 
 ## 退出码
 
@@ -221,8 +340,7 @@ Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` �
 | `3` | 部署完成，但激活等待达到上限 |
 | `130` | 用户中断 |
 
-PowerShell 包装对退出码 `3` 输出警告并返回 `$false`；对其它非零退出码输出错误并返回
-`$false`。需要精确退出码时直接调用 Python 入口。
+PowerShell 包装对退出码 `3` 输出警告并返回 `$false`；对其它非零退出码输出错误并返回 `$false`。需要精确退出码时直接调用 Python 入口。
 
 ## PowerShell 包装
 
@@ -233,38 +351,23 @@ Deploy-WpSitesOnline -HostName server2 -CfAccount account2
 Deploy-WpSitesOnline -HostName server2 -CfAccount account2 -LocalDebug
 ```
 
-包装通过环境变量 `PYS`（PowerShell 中为 `$env:PYS`）定位本包目录，未设置时按模块位置回退到仓库路径；Python 解释器默认
-使用 `python`，可用 `PYTHON` 环境变量覆盖。这里的 `PYS` 与命令行示例中用于简化路径的 shell 变量 `$pys` 不是同一个机制。
-包装只暴露原命令参数，完整选项请直接使用 Python 入口。
+包装通过环境变量 `PYS`（PowerShell 中为 `$env:PYS`）定位本包目录，未设置时按模块位置回退到仓库路径；Python 解释器默认使用 `python`，可用 `PYTHON` 环境变量覆盖。这里的 `PYS` 与命令行示例中用于简化路径的 shell 变量 `$pys` 不是同一个机制。包装只暴露原命令的既有参数，不提供 `--skip-*`、`--trigger-check`、`--workers` 等 Python CLI 选项；需要完整能力时直接调用 Python 入口。
 
 ## 目录结构
 
-```text
-pys/
-├── deploy_wpsitesonline.py          # 跨平台入口
-└── wp_site_deploy/
-    ├── __main__.py                  # python -m wp_site_deploy
-    ├── cli.py                       # 参数解析与退出码
-    ├── options.py                   # DeployOptions
-    ├── pipeline.py                  # 阶段编排
-    ├── config.py                    # 服务器/VPS/人员映射
-    ├── tables.py                    # 域名表、routes.map、结果 CSV
-    ├── paths.py                     # 默认路径与环境变量
-    ├── remote.py                    # SSH/SCP 封装
-    ├── logging_utils.py             # 日志、进度、等待
-    ├── report.py                    # 结果 CSV 与汇总
-    ├── deps.py                      # 复用现有工具库
-    └── stages/
-        ├── routes.py                # routes.map 上传/合并
-        ├── cloudflare.py            # zone/DNS/provision/激活刷新
-        ├── spaceship.py             # NS 检查与更新
-        ├── bt.py                    # 宝塔建站与伪静态
-        ├── nginx.py                 # 目标机 nginx 维护
-        └── activation.py            # 激活等待
-```
+`wp_site_deploy/` 不再列出完整文件树，按职责分组如下（可按需运行 `fd` 或 `ls` 查看实时列表）：
 
-各阶段只依赖 `models`、`errors`、`logging_utils` 与对应工具库；需要调整某一阶段时不必改
-动 CLI 或主流程。
+| 路径 | 职责 |
+| --- | --- |
+| `deploy_wpsitesonline.py` | 跨平台入口，可从任意工作目录运行 |
+| `wp_site_deploy/__main__.py`、`cli.py`、`options.py` | `python -m wp_site_deploy` 入口、参数解析与选项模型 |
+| `wp_site_deploy/pipeline.py`、`paths.py`、`config.py` | 阶段编排、默认路径发现、配置解析 |
+| `wp_site_deploy/tables.py`、`models.py`、`report.py` | 域名表与结果表解析、运行时状态模型、结果 CSV 与汇总 |
+| `wp_site_deploy/remote.py`、`logging_utils.py`、`deps.py` | SSH/SCP 封装、日志与进度、复用现有工具库 |
+| `wp_site_deploy/stages/cloudflare.py`、`spaceship.py`、`bt.py`、`nginx.py`、`routes.py`、`activation.py` | 各阶段实现 |
+| `wp_site_deploy/tests/` | 离线测试集，不访问真实 API |
+
+各阶段只依赖 `models`、`errors`、`logging_utils` 与对应工具库；需要调整某一阶段时不必改动 CLI 或主流程。
 
 ## 验证
 
@@ -278,13 +381,14 @@ python deploy_wpsitesonline.py --server server2 --cf-account account2 \
   --table /path/to/table.conf --local-debug
 ```
 
-测试覆盖域名表解析、配置解析、CLI 默认值、routes.map、NS/结果 CSV，以及 Cloudflare、
-Spaceship、宝塔与激活阶段的并发逻辑；不访问真实 API。
+现有离线测试覆盖域名表解析、配置解析、CLI 默认值、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态；测试不访问真实 API。真实 Cloudflare 与宝塔接口的完整端到端行为仍需在测试环境验证。
 
 ## 相关文档
 
 - [建站命令行说明](../Readme@建站命令行说明.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)
-- [Cloudflare DNS 工具](../../cf_api/cloudflare_dns_tool.py)
-- [Spaceship API](../../spaceship_api/spaceship_api.py)
-- [宝塔 API](../../bt_api/btapi.py)
+- [Cloudflare 域名配置、SSL、邮箱转发与投诉邮件](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)
+- [Cloudflare DNS 工具](../cf_api/cloudflare_dns_tool.py)
+- [Cloudflare DNS 工具说明](../cf_api/ReadMe.md)
+- [Spaceship API](../spaceship_api/spaceship_api.py)
+- [宝塔 API](../bt_api/btapi.py)

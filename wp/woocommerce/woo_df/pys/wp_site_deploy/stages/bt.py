@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,7 +31,28 @@ class BtConfig:
     server: ServerInfo
     sites_home: str = "/www/wwwroot"
     workers: int = 5
+    interval: float = 0.5
     team_mapping: Mapping[str, str] | None = None
+
+
+class _RequestPacer:
+    """限制宝塔 API 调用的最小间隔，降低并发创建失败率。"""
+
+    def __init__(self, interval: float):
+        self._interval = max(0.0, float(interval))
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self) -> None:
+        if self._interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next)
+            self._next = scheduled + self._interval
+            delay = scheduled - now
+        if delay > 0:
+            time.sleep(delay)
 
 
 def make_client(config: BtConfig) -> Any:
@@ -58,6 +80,34 @@ def _response_error(response: Any) -> str:
     return ""
 
 
+def _normalize_site_name(item: Any) -> str:
+    if isinstance(item, dict):
+        for key in ("name", "domain", "webname"):
+            value = str(item.get(key) or "").strip().lower()
+            if value:
+                return value
+        return ""
+    return str(item or "").strip().lower()
+
+
+def _load_existing_domains(client: Any, logger: StageLogger) -> set[str] | None:
+    """读取宝塔现有站点集合；接口不可用或失败时返回 None 以退回响应判断。"""
+    get_sites = getattr(client, "get_sites", None)
+    if not callable(get_sites):
+        return None
+    try:
+        sites = get_sites(limit=0)
+    except Exception as exc:  # noqa: BLE001 - 预查失败不应阻断建站
+        logger.warning("读取宝塔现有站点失败，改用 add_site 响应判断是否已存在：%s", exc)
+        return None
+    domains: set[str] = set()
+    for item in sites or []:
+        name = _normalize_site_name(item)
+        if name:
+            domains.add(name)
+    return domains
+
+
 def create_sites(
     *,
     client: Any,
@@ -69,6 +119,7 @@ def create_sites(
     sites_home = config.sites_home.rstrip("/") or "/www/wwwroot"
     created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
     missing_user: list[str] = []
+    pacer = _RequestPacer(config.interval)
 
     targets: list[ZoneState] = []
     for state in states:
@@ -89,18 +140,31 @@ def create_sites(
             )
         return
 
+    existing_domains = _load_existing_domains(client, logger)
+    if existing_domains is None:
+        existing_hint = "预查不可用"
+    else:
+        existing_hint = f"现有站点={len(existing_domains)}"
     logger.info(
-        "宝塔目标=%s，站点总目录=%s，并发=%d，待建站=%d",
+        "宝塔目标=%s，站点总目录=%s，并发=%d，调用间隔=%.2fs，待建站=%d，%s",
         config.server.name,
         sites_home,
         config.workers,
+        max(0.0, config.interval),
         len(targets),
+        existing_hint,
     )
 
     def _run(state: ZoneState) -> bool:
+        domain_key = state.domain.strip().lower()
         user = mapping.get(state.user, state.user)
         path = f"{sites_home}/{user}/{state.domain}/wordpress"
+        if existing_domains is not None and domain_key in existing_domains:
+            state.bt_status = "exists"
+            logger.info("%s 宝塔站点已存在，跳过创建与伪静态写入", state.domain)
+            return True
         try:
+            pacer.wait()
             response = client.add_site(
                 webname={
                     "domain": state.domain,
@@ -125,22 +189,25 @@ def create_sites(
             if api_error:
                 if _is_exists_error(RuntimeError(api_error)):
                     state.bt_status = "exists"
-                    logger.info("%s 宝塔站点已存在，跳过创建", state.domain)
-                else:
-                    raise RuntimeError(api_error)
+                    logger.info(
+                        "%s 宝塔站点已存在，跳过创建与伪静态写入", state.domain
+                    )
+                    return True
+                raise RuntimeError(api_error)
             else:
                 state.bt_status = "created"
         except Exception as exc:  # noqa: BLE001 - 单个站点失败不阻断批次
             if _is_exists_error(exc):
                 state.bt_status = "exists"
-                logger.info("%s 宝塔站点已存在，跳过创建", state.domain)
-            else:
-                state.bt_status = "error"
-                state.add_error(f"bt: {exc}")
-                logger.warning("%s 宝塔建站失败：%s", state.domain, exc)
-                return False
+                logger.info("%s 宝塔站点已存在，跳过创建与伪静态写入", state.domain)
+                return True
+            state.bt_status = "error"
+            state.add_error(f"bt: {exc}")
+            logger.warning("%s 宝塔建站失败：%s", state.domain, exc)
+            return False
 
         try:
+            pacer.wait()
             response = client.set_filebody(
                 f"/www/server/panel/vhost/rewrite/{state.domain}.conf",
                 REWRITE_CONTENT_WP,

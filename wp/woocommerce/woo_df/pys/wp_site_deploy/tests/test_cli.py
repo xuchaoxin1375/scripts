@@ -148,3 +148,32 @@ def test_invalid_workers(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError):
         build_options(args)
+
+
+def test_provision_and_bt_options(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--ssl-mode",
+            "flexible",
+            "--forward-email",
+            "owner@example.com",
+            "--security",
+            "--no-optimize",
+            "--bt-interval",
+            "0.2",
+        ]
+    )
+    options = build_options(args)
+    assert options.ssl_mode == "flexible"
+    assert options.forward_email == "owner@example.com"
+    assert options.security is True
+    assert options.optimize is False
+    assert options.bt_interval == 0.2

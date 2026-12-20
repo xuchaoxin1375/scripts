@@ -183,6 +183,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="DNS TTL；1 表示 Auto，默认 1。",
     )
     parser.add_argument(
+        "--ssl-mode",
+        choices=("flexible", "full", "strict", "off"),
+        default="",
+        help="Cloudflare SSL 模式；默认读取 cf_config JSON 顶层 ssl_mode。",
+    )
+    parser.add_argument(
+        "--forward-email",
+        default="",
+        help="网站域名邮箱转发目标地址；默认读取 cf_config JSON 顶层 default_forward_email。",
+    )
+    security_group = parser.add_mutually_exclusive_group()
+    security_group.add_argument(
+        "--security",
+        dest="security",
+        action="store_true",
+        default=None,
+        help="启用 Cloudflare 基础安全设置（always_use_https/browser_check/security_level）。",
+    )
+    security_group.add_argument(
+        "--no-security",
+        dest="security",
+        action="store_false",
+        help="不修改 Cloudflare 基础安全设置；覆盖 cf_config JSON 的 security_mode。",
+    )
+    optimize_group = parser.add_mutually_exclusive_group()
+    optimize_group.add_argument(
+        "--optimize",
+        dest="optimize",
+        action="store_true",
+        default=None,
+        help="启用 Cloudflare 免费加速设置（默认开启）。",
+    )
+    optimize_group.add_argument(
+        "--no-optimize",
+        dest="optimize",
+        action="store_false",
+        help="不修改 Cloudflare 免费加速设置。",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=5,
@@ -211,6 +250,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="激活状态查询并发；默认跟随 --workers。",
+    )
+    parser.add_argument(
+        "--bt-interval",
+        type=float,
+        default=0.5,
+        help="宝塔 API 调用最小间隔（秒），默认 0.5；0 表示不额外等待。",
     )
     parser.add_argument(
         "--cf-rate-interval",
@@ -269,7 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-routes", action="store_true", help="跳过 routes.map 远端更新。")
     parser.add_argument("--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。")
     parser.add_argument("--skip-ns", action="store_true", help="跳过 Spaceship NS 更新。")
-    parser.add_argument("--skip-provision", action="store_true", help="跳过 CF provision（SSL/邮箱/安全）。")
+    parser.add_argument("--skip-provision", action="store_true", help="跳过 CF provision（DNS 补齐/SSL/邮箱/安全/加速）。")
     parser.add_argument("--skip-bt", action="store_true", help="跳过宝塔建站。")
     parser.add_argument("--skip-nginx", action="store_true", help="跳过目标机 nginx vhost 维护。")
     parser.add_argument("--skip-activation", action="store_true", help="跳过激活等待。")
@@ -336,6 +381,10 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         raise ConfigError("--wait-basic 不能为负数。")
     if args.ttl < 1:
         raise ConfigError("--ttl 必须大于等于 1。")
+    if args.bt_interval < 0:
+        raise ConfigError("--bt-interval 不能为负数。")
+    ssl_mode = str(args.ssl_mode or "").strip()
+    forward_email = str(args.forward_email or "").strip()
 
     table = Path(args.table).expanduser()
     if not table.exists():
@@ -384,10 +433,15 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         record_type=args.record_type,
         proxied=args.proxied,
         ttl=args.ttl,
+        ssl_mode=ssl_mode,
+        forward_email=forward_email,
+        security=args.security,
+        optimize=args.optimize,
         workers=workers,
         cf_workers=cf_workers,
         ss_workers=ss_workers,
         bt_workers=bt_workers,
+        bt_interval=args.bt_interval,
         activation_workers=activation_workers,
         cf_rate_interval=args.cf_rate_interval,
         retry_gap=args.retry_gap,

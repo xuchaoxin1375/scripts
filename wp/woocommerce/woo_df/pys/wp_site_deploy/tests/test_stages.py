@@ -179,7 +179,8 @@ def test_spaceship_update_nameservers() -> None:
 
     assert states[0].ns_action == "unchanged"
     assert states[1].ns_action == "updated"
-    assert states[2].ns_action == "error"
+    assert states[2].ns_action == "manual"
+    assert states[2].errors == []
     assert states[3].ns_action == "skipped"
     assert client.updates == [
         (
@@ -194,6 +195,11 @@ class FakeBtClient:
     def __init__(self) -> None:
         self.sites: list[tuple[str, str]] = []
         self.rewrites: list[tuple[str, str]] = []
+        self.list_calls = 0
+
+    def get_sites(self, limit: int = 0, **_: Any) -> list[dict[str, Any]]:
+        self.list_calls += 1
+        return [{"name": "exists.com"}]
 
     def add_site(self, webname: dict[str, Any], path: str, **_: Any) -> dict[str, Any]:
         domain = str(webname.get("domain"))
@@ -209,7 +215,7 @@ class FakeBtClient:
         return {"status": True}
 
 
-def test_bt_create_sites_maps_users_and_keeps_rewrite_for_existing() -> None:
+def test_bt_create_sites_prechecks_existing_without_rewrite() -> None:
     client = FakeBtClient()
     states = [
         ZoneState(domain="example.com", user="张三"),
@@ -229,18 +235,21 @@ def test_bt_create_sites_maps_users_and_keeps_rewrite_for_existing() -> None:
                 bt_key="key",
             ),
             workers=2,
+            interval=0,
             team_mapping={"张三": "zs"},
         ),
         logger=_logger("BT"),
     )
 
+    assert client.list_calls == 1
     assert states[0].bt_status == "created"
     assert states[1].bt_status == "exists"
     assert states[2].bt_status == "error"
     assert states[3].bt_status == "skipped"
     assert ("example.com", "/www/wwwroot/zs/example.com/wordpress") in client.sites
+    assert all(domain != "exists.com" for domain, _ in client.sites)
     rewrite_domains = {Path(path).stem for path, _ in client.rewrites}
-    assert rewrite_domains == {"example.com", "exists.com"}
+    assert rewrite_domains == {"example.com"}
 
 
 class FakeActivationUpdater:
@@ -284,3 +293,97 @@ def test_activation_reports_timeout() -> None:
     )
     assert ok is False
     assert state.activation.startswith("pending:")
+
+
+def test_provision_settings_precedence(tmp_path: Path) -> None:
+    json_config = tmp_path / "cf_config.json"
+    json_config.write_text(
+        '{"ssl_mode": "strict", "security_mode": 1, '
+        '"default_forward_email": "config@example.com"}',
+        encoding="utf-8",
+    )
+    config = cloudflare.CloudflareConfig(
+        config_path=json_config, account_selector="account1"
+    )
+    settings = cloudflare.resolve_provision_settings(config)
+    assert settings.ssl_mode == "strict"
+    assert settings.security is True
+    assert settings.optimize is True
+    assert settings.forward_email == "config@example.com"
+
+    override = cloudflare.CloudflareConfig(
+        config_path=json_config,
+        account_selector="account1",
+        ssl_mode="flexible",
+        forward_email="cli@example.com",
+        security=False,
+        optimize=False,
+    )
+    cli_settings = cloudflare.resolve_provision_settings(override)
+    assert cli_settings.ssl_mode == "flexible"
+    assert cli_settings.forward_email == "cli@example.com"
+    assert cli_settings.security is False
+    assert cli_settings.optimize is False
+
+    csv_config = cloudflare.CloudflareConfig(
+        config_path=tmp_path / "cf_config.csv", account_selector="account1"
+    )
+    csv_settings = cloudflare.resolve_provision_settings(csv_config)
+    assert csv_settings.ssl_mode == ""
+    assert csv_settings.forward_email == ""
+    assert csv_settings.security is False
+    assert csv_settings.optimize is True
+    assert cloudflare.missing_provision_settings(csv_config)
+
+
+class FakeEmailUpdater:
+    def __init__(self, status: str = "ok") -> None:
+        self.status = status
+        self.calls: list[tuple[str, str, str]] = []
+
+    def configure_email_routing(
+        self, zone_id: str, zone_name: str, forward_email: str
+    ) -> tuple[str, str, list[str]]:
+        self.calls.append((zone_id, zone_name, forward_email))
+        return self.status, "message", []
+
+
+def test_backfill_deferred_email_only_active_deferred() -> None:
+    updater = FakeEmailUpdater()
+    states = [
+        ZoneState(
+            domain="active.com",
+            zone_id="id-active",
+            activation="active",
+            provision={"email_status": "deferred:requires-active-zone"},
+        ),
+        ZoneState(
+            domain="pending.com",
+            zone_id="id-pending",
+            activation="pending:pending",
+            provision={"email_status": "deferred:requires-active-zone"},
+        ),
+        ZoneState(
+            domain="done.com",
+            zone_id="id-done",
+            activation="active",
+            provision={"email_status": "ok"},
+        ),
+    ]
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        forward_email="owner@example.com",
+        workers=1,
+    )
+    count = cloudflare.backfill_deferred_email(
+        updater=updater,
+        states=states,
+        config=config,
+        logger=_logger("PROVISION"),
+    )
+    assert count == 1
+    assert updater.calls == [("id-active", "active.com", "owner@example.com")]
+    assert states[0].provision["email_status"] == "ok"
+    assert states[1].provision["email_status"] == "deferred:requires-active-zone"
+    assert states[2].provision["email_status"] == "ok"

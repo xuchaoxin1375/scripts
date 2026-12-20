@@ -453,9 +453,9 @@ JSON 读取上述旧字段（账号来源仍以 `--cf-config` 为准）。命令
   UTF-8）。文件内含三类内容：`log_print` 的结构化行（`时间\t级别\t线程\t消息`，受 `-G`
   过滤）、底层库经 stdout/stderr 的裸输出、以及异常 traceback；默认追加，`--log-overwrite`
   覆盖。Ctrl+C 强制退出路径也会先刷新日志，尽量不丢。
-- 手动催激活：`flarectl zone check --zone <域名>`（需 `CF_API_TOKEN`），或直接
-  `PUT /zones/{id}/activation_check`；与回访时的自动触发等价，二者都只是把 zone 放进
-  优先重查队列，不保证立即激活。
+- 手动催激活：调用 `PUT /zones/{id}/activation_check`（`wp_site_deploy --trigger-check` 与
+  `cf_batch_activate.py --trigger-check` 也会调用该端点），或在 Cloudflare 面板 pending zone 中点击
+  “Check nameservers now”；与回访时的自动触发等价，都只是把 zone 放进优先重查队列，不保证立即激活。
 - 续跑/补配：已重新添加并激活的域名不再属于“差集”，**重算差集不会包含它**；要补邮箱或
   续跑，务必用 `--missing-csv <清单>` 喂回（详见第三节“续跑 / 补配必须用 --missing-csv 喂回”）。
 - 已知限制：邮箱所需记录（MX/SPF/DKIM）在 `configure_email_routing` 内逐条 upsert，某条失败
@@ -466,3 +466,5 @@ JSON 读取上述旧字段（账号来源仍以 `--cf-config` 为准）。命令
 
 - [../spaceship_api/README.md](../spaceship_api/README.md)：spaceship 命令行工具总说明。
 - [../cf_api/ReadMe.md](../cf_api/ReadMe.md)：Cloudflare DNS 工具说明（含 `--list-zones` 与邮箱转发/设置等底层能力）。
+- [../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)：SSL、安全加速、网站域名邮箱转发与投诉邮件的完整说明。
+- [../Readme@建站命令行说明.md](../Readme@建站命令行说明.md)：在线批量建站流程总入口。

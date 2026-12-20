@@ -26,10 +26,15 @@ class DeployOptions:
     record_type: str = "auto"
     proxied: bool = True
     ttl: int = 1
+    ssl_mode: str = ""
+    forward_email: str = ""
+    security: bool | None = None
+    optimize: bool | None = None
     workers: int = 5
     cf_workers: int = 5
     ss_workers: int = 5
     bt_workers: int = 5
+    bt_interval: float = 0.5
     activation_workers: int = 5
     cf_rate_interval: float = 0.5
     retry_gap: float = 30.0

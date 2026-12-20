@@ -21,6 +21,7 @@
         "server0": {
             "comment": "这个结点填写共用备份服务器,可以不写,但是不能删除结点",
             "ip": " ",
+            "ip_reverse": " ",
             "bt_key": " ",
             "bt_panel": " ",
             "bt_account": " ",
@@ -46,6 +47,7 @@
         },
         "server1": {
             "ip": " ",
+            "ip_reverse": " ",
             "bt_key": " ",
             "bt_panel": " ",
             "bt_account": " ",
@@ -72,6 +74,7 @@
         },
         "server2": {
             "ip": " ",
+            "ip_reverse": " ",
             "bt_key": " ",
             "bt_panel": " ",
             "bt_account": " ",
@@ -93,6 +96,21 @@
                 "cf_api_email": " ",
                 "cf_api_key": " ",
                 "is_global_key": true
+            }
+        }
+    },
+    "vps": {
+        "comment": "反代服务器配置；ips 与 servers.<name>.ip_reverse 对应，nginx.prefix 用于 routes.map 与目标机 nginx 维护",
+        "vps_set": {
+            "vps1": {
+                "ips": [" "],
+                "ssh": {
+                    "user": "root",
+                    "port": " "
+                },
+                "nginx": {
+                    "prefix": "/etc/nginx"
+                }
             }
         }
     }

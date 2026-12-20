@@ -22,6 +22,8 @@ json中配置spaceship的密钥,以及你的常用或默认域名服务器,比�
 
 `--config` 也支持 CSV/XLSX，每行一个账号，表头 `account,api_key,api_secret`，第一行数据为默认账号；表格配置只提供账号凭证，`nameserver1`/`nameserver2` 默认值仍需写在域名表格中，或继续使用 JSON 配置。本脚本的 `-c/--config` 现在按 CSV 优先解析：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；`DEPLOY_CONFIGS` 环境变量可覆盖配置目录。详见主 README 的「配置文件格式」。
 
+> **Cloudflare 新 zone 注意**：Cloudflare 为每个 zone 分配的两条 NS 是逐域名不同的；批量修改 CF 域名的 NS 时，必须使用 Cloudflare 生成的 `domains_nameservers.csv`（每行带该域名自己的 `nameserver1/nameserver2`），不要把 JSON 配置里的固定默认 NS 套用到多个域名。表格中 NS 为空时脚本会回填 JSON 默认 NS，容易造成错误配置；`cf_batch_activate.py` 与 `wp_site_deploy` 已按 zone 实际 NS 调用 API。
+
 库层 `APIClient.update_nameservers(..., account=...)` 在已知归属账号时会跳过全账号扫描；`cf_batch_activate.py` 已使用该模式，批量脚本可减少一次账号探测。
 
 ### 配置需要更改域名服务器的文件

@@ -41,7 +41,19 @@ class CloudflareConfig:
     record_type: str = "auto"
     proxied: bool = True
     ttl: int = 1
+    ssl_mode: str = ""
+    forward_email: str = ""
+    security: bool | None = None
+    optimize: bool | None = None
     verbose: bool = False
+
+
+@dataclass
+class ProvisionSettings:
+    ssl_mode: str = ""
+    forward_email: str = ""
+    security: bool = False
+    optimize: bool = True
 
 
 @dataclass
@@ -337,6 +349,62 @@ def load_globals(config_path: Path) -> dict[str, Any]:
     return cloudflare.load_cf_globals(str(config_path))
 
 
+def resolve_provision_settings(config: CloudflareConfig) -> ProvisionSettings:
+    """合并命令行显式值与 cf_config JSON 顶层默认值。
+
+    优先级：命令行选项 > JSON 顶层字段 > 内置默认值。
+    CSV/Excel 配置没有顶层字段，未传命令行选项时对应步骤保持关闭。
+    """
+    globals_ = load_globals(config.config_path)
+    ssl_mode = str(config.ssl_mode or globals_.get("ssl_mode") or "").strip()
+    forward_email = str(
+        config.forward_email or globals_.get("default_forward_email") or ""
+    ).strip()
+    security = (
+        bool(config.security)
+        if config.security is not None
+        else bool(globals_.get("security_mode", 0))
+    )
+    optimize = True if config.optimize is None else bool(config.optimize)
+    return ProvisionSettings(
+        ssl_mode=ssl_mode,
+        forward_email=forward_email,
+        security=security,
+        optimize=optimize,
+    )
+
+
+def missing_provision_settings(config: CloudflareConfig) -> list[str]:
+    """列出未配置的 provision 默认项，供启动阶段提示用户。"""
+    settings = resolve_provision_settings(config)
+    missing: list[str] = []
+    if not settings.ssl_mode:
+        missing.append("ssl_mode（可用 --ssl-mode 指定）")
+    if not settings.forward_email:
+        missing.append("default_forward_email（可用 --forward-email 指定）")
+    if config.security is None and not settings.security:
+        missing.append("security_mode（可用 --security 开启）")
+    return missing
+
+
+def provision_config_from_options(options: Any) -> CloudflareConfig:
+    """由 DeployOptions 构造 provision 阶段使用的 CloudflareConfig。"""
+    return CloudflareConfig(
+        config_path=options.cf_config,
+        account_selector=options.cf_account,
+        workers=options.cf_workers,
+        rate_interval=options.cf_rate_interval,
+        record_type=options.record_type,
+        proxied=options.proxied,
+        ttl=options.ttl,
+        ssl_mode=options.ssl_mode,
+        forward_email=options.forward_email,
+        security=options.security,
+        optimize=options.optimize,
+        verbose=options.verbose,
+    )
+
+
 def _provision_one(
     *,
     cloudflare: Any,
@@ -367,10 +435,10 @@ def provision_with_updater(
 ) -> None:
     """``provision`` 的实际实现；单独暴露 updater 便于 pipeline 复用连接。"""
     cloudflare = deps.cloudflare()
-    globals_ = load_globals(config.config_path)
-    forward_email = str(globals_.get("default_forward_email") or "").strip()
-    ssl_mode = str(globals_.get("ssl_mode") or "").strip()
-    security = bool(globals_.get("security_mode", 0))
+    settings = resolve_provision_settings(config)
+    forward_email = settings.forward_email
+    ssl_mode = settings.ssl_mode
+    security = settings.security
     record_type = _resolve_record_type(reverse_ip, config.record_type)
     records = [
         {
@@ -399,7 +467,7 @@ def provision_with_updater(
         do_email=True,
         do_ssl=bool(ssl_mode),
         do_security=security,
-        do_optimize=True,
+        do_optimize=settings.optimize,
         allow_multi_value=False,
         verbose=config.verbose,
     )
@@ -435,6 +503,67 @@ def provision_with_updater(
                 logger.warning("%s provision 失败：%s", state.domain, state.error_text())
             reporter.advance(ok=ok)
     reporter.finish()
+
+
+def backfill_deferred_email(
+    *,
+    updater: Any,
+    states: Sequence[ZoneState],
+    config: CloudflareConfig,
+    logger: StageLogger,
+) -> int:
+    """在 zone 激活后补配此前因 pending 被延期的邮箱转发。
+
+    只处理 ``email_status == deferred:requires-active-zone`` 且当前 zone 已激活的条目；
+    目标邮箱未验证时会被 Cloudflare 记为 ``pending_verification``，需要人工验证后重跑。
+    """
+    settings = resolve_provision_settings(config)
+    forward_email = settings.forward_email
+    if not forward_email:
+        return 0
+    targets = [
+        state
+        for state in states
+        if state.zone_id
+        and state.activation == "active"
+        and state.provision.get("email_status") == "deferred:requires-active-zone"
+    ]
+    if not targets:
+        return 0
+
+    logger.info("zone 已激活，补配邮箱转发：%d 个域名", len(targets))
+
+    def _run(state: ZoneState) -> None:
+        try:
+            status, message, records = updater.configure_email_routing(
+                state.zone_id, state.domain, forward_email
+            )
+            value = status if status == "ok" else f"{status}:{message}"
+            state.provision["email_status"] = value
+            if status == "ok":
+                logger.info("%s 邮箱转发已补配到 %s", state.domain, forward_email)
+                if config.verbose:
+                    for item in records:
+                        logger.info("%s 邮箱记录：%s", state.domain, item)
+            elif status == "pending_verification":
+                logger.warning(
+                    "%s 邮箱转发等待目标邮箱验证：%s；完成验证后重跑部署",
+                    state.domain,
+                    value,
+                )
+            else:
+                state.add_error(f"provision email: {value}")
+                logger.warning("%s 邮箱转发补配失败：%s", state.domain, value)
+        except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断其它域名
+            state.provision["email_status"] = f"error:{exc}"
+            state.add_error(f"provision email: {exc}")
+            logger.warning("%s 邮箱转发补配失败：%s", state.domain, exc)
+
+    with ThreadPoolExecutor(max_workers=max(1, config.workers)) as pool:
+        futures = [pool.submit(_run, state) for state in targets]
+        for future in as_completed(futures):
+            future.result()
+    return len(targets)
 
 
 def refresh_states(

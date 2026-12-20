@@ -100,6 +100,7 @@ class Deployment:
         self._join_routes()
         self._run_nginx()
         self._run_activation()
+        self._backfill_email()
         self._finish_report()
         return self._exit_code()
 
@@ -185,6 +186,14 @@ class Deployment:
             self.options.skip_bt,
             self.options.skip_nginx,
             self.options.skip_activation,
+        )
+        self.main.info(
+            "CF provision 显式参数：ssl_mode=%s，forward_email=%s，security=%s，optimize=%s；宝塔间隔=%.2fs",
+            self.options.ssl_mode or "(取配置)",
+            self.options.forward_email or "(取配置)",
+            self.options.security,
+            self.options.optimize,
+            self.options.bt_interval,
         )
         preview = tables.build_routes_map_lines(
             self.rows,
@@ -278,10 +287,14 @@ class Deployment:
                 server=self.server,
                 sites_home=self.options.sites_home,
                 workers=self.options.bt_workers,
+                interval=self.options.bt_interval,
                 team_mapping=self.team_mapping,
             )
             try:
                 self.bt_client = bt.make_client(bt_config)
+                check_connection = getattr(self.bt_client, "check_connection", None)
+                if callable(check_connection):
+                    check_connection()
             except Exception as exc:
                 raise PreflightError(
                     f"宝塔预检失败（{self.server.name}）：{exc}"
@@ -307,17 +320,16 @@ class Deployment:
             return
 
         assert self.options.cf_config is not None
-        cf_config = cloudflare.CloudflareConfig(
-            config_path=self.options.cf_config,
-            account_selector=self.options.cf_account,
-            workers=self.options.cf_workers,
-            rate_interval=self.options.cf_rate_interval,
-            record_type=self.options.record_type,
-            proxied=self.options.proxied,
-            ttl=self.options.ttl,
-            verbose=self.options.verbose,
-        )
+        cf_config = cloudflare.provision_config_from_options(self.options)
         cf_logger = StageLogger(self.logger, "CF")
+        if not self.options.skip_provision:
+            missing = cloudflare.missing_provision_settings(cf_config)
+            if missing:
+                cf_logger.warning(
+                    "以下 CF provision 配置为空，相关步骤将跳过：%s。"
+                    "CSV/Excel 配置不提供顶层全局字段，可改用 JSON 配置或传入对应命令行参数。",
+                    "、".join(missing),
+                )
         try:
             self.cf_context = cloudflare.prepare(
                 self.rows, cf_config, self.stop_event, cf_logger
@@ -429,16 +441,7 @@ class Deployment:
                 and self.cf_context is not None
                 and self.options.cf_config is not None
             ):
-                cf_config = cloudflare.CloudflareConfig(
-                    config_path=self.options.cf_config,
-                    account_selector=self.options.cf_account,
-                    workers=self.options.cf_workers,
-                    rate_interval=self.options.cf_rate_interval,
-                    record_type=self.options.record_type,
-                    proxied=self.options.proxied,
-                    ttl=self.options.ttl,
-                    verbose=self.options.verbose,
-                )
+                cf_config = cloudflare.provision_config_from_options(self.options)
                 tasks["PROVISION"] = pool.submit(
                     cloudflare.provision_with_updater,
                     updater=self.cf_context.updater,
@@ -453,6 +456,7 @@ class Deployment:
                     server=self.server,
                     sites_home=self.options.sites_home,
                     workers=self.options.bt_workers,
+                    interval=self.options.bt_interval,
                     team_mapping=self.team_mapping,
                 )
                 if self.bt_client is None:
@@ -540,6 +544,26 @@ class Deployment:
             self._record_stage_error("ACTIVATE", exc)
             self.logger.error("[ACTIVATE] 等待失败：%s", exc)
             self.activation_timeout = True
+
+    def _backfill_email(self) -> None:
+        if self.options.skip_provision or self.options.skip_cf:
+            return
+        if self.cf_context is None or self.options.cf_config is None:
+            return
+        cf_config = cloudflare.provision_config_from_options(self.options)
+        try:
+            cloudflare.backfill_deferred_email(
+                updater=self.cf_context.updater,
+                states=self.states,
+                config=cf_config,
+                logger=StageLogger(self.logger, "PROVISION"),
+            )
+        except KeyboardInterrupt:
+            self.stop_event.set()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._record_stage_error("PROVISION_EMAIL", exc)
+            self.logger.error("[PROVISION] 邮箱补配失败：%s", exc)
 
     # ------------------------------------------------------------------ 汇总
     def _finish_report(self) -> None:

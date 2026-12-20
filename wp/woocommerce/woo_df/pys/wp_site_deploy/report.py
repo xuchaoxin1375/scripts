@@ -47,6 +47,7 @@ def print_summary(
     pending = sum(
         1 for state in states if state.zone_id and state.activation != "active"
     )
+    manual_ns = [state.domain for state in states if state.ns_action == "manual"]
     failed = [state for state in states if state.errors]
 
     logger.info("========== 部署汇总 ==========")
@@ -59,6 +60,13 @@ def print_summary(
         active,
         pending,
     )
+    if manual_ns:
+        logger.warning(
+            "%d 个域名需要手动到注册商控制台修改 NS：%s%s",
+            len(manual_ns),
+            "、".join(manual_ns[:10]),
+            " 等" if len(manual_ns) > 10 else "",
+        )
     if ns_table is not None:
         logger.info("NS 表：%s", ns_table)
     if result_csv is not None:

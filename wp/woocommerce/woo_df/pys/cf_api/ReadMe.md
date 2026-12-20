@@ -139,6 +139,28 @@ CF_CONFIG_PATH=/path/to/cf_config.json python cloudflare_dns_tool.py -l
 1. API Token，推荐
 2. Email + Global API Key，兼容旧方式
 
+### 顶层全局字段（--provision 与 wp_site_deploy）
+
+JSON 配置可以在顶层提供 `--provision` 和 `wp_site_deploy` 使用的默认值：
+
+```json
+{
+  "ssl_mode": "flexible",
+  "security_mode": 1,
+  "default_forward_email": "inbox@example.com",
+  "accounts": {
+    "account-a": {
+      "cf_api_token": "token_xxx"
+    }
+  }
+}
+```
+
+- `load_cf_globals()` 只读取 JSON 格式的顶层字段 `ssl_mode`、`security_mode`、`default_forward_email`；CSV/Excel 配置只有账号凭证，没有顶层全局字段。
+- `--provision` 可通过 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 覆盖或补齐；未传时取 JSON 顶层字段。
+- `wp_site_deploy` 同样支持这组命令行参数；若使用 CSV/Excel 且未传对应参数，SSL 设置跳过、邮箱转发不配置、基础安全不开启，启动时会输出缺失项警告。
+- 邮箱转发、SSL 生效延迟、更换 CF 账号及投诉邮箱区别的完整说明见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+
 ---
 
 ## 快速开始
@@ -729,6 +751,17 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 | `--no-dns` / `--no-email` / `--no-ssl` / `--no-activation` | 关闭 | 关闭对应步骤 |
 | `--create-zone` | 关闭 | zone 不存在时创建 |
 | `--activation-timeout` / `--activation-interval` | `300` / `5` | 激活等待 |
+
+实际设置内容与边界：
+
+- DNS：生成 `@` 与 `www` 的 `A`/`AAAA` 记录；`ip` 取域名表格的 `ip` 列、`--server-ip` 或账号配置 `default_server_ip`；默认开启代理（`proxied`），可用 `--no-proxied` 关闭；TTL 默认 `1`（Auto）。
+- SSL：当 `ssl_mode` 非空时设置 zone 的 `ssl` ，模板默认 `flexible`；为空时 `ssl_status` 为 `no-ssl-mode`。
+- 基础安全：`always_use_https=on`、`browser_check=on`、`security_level=medium`。
+- 免费加速：`speed_brain=on`、`0rtt=on`、`early_hints=on`。
+- 单项设置失败记录在结果 CSV 的 `security_status` 中（例如 `ok=4/6;errors=...`），不会中断其它项目。
+- 邮箱转发：仅当 `forward_email` 非空时执行；Email Routing 要求 zone 为 `active` 且目标邮箱已验证。zone 未激活时记 `deferred:requires-active-zone`；目标邮箱未验证时记 `pending_verification`，且不会修改 DNS/MX/路由。已知限制：MX/SPF/DKIM 某条写入失败只在 `verbose` 详情日志体现，不会改变 `email_status` 的 `ok` 状态。
+- 顶层全局字段只从 JSON 读取；CSV/Excel 配置需用命令行参数显式提供 `--forward-email`、`--ssl-mode`、`--security` 等。
+- 建站流程中的“网站域名邮箱转发”与“Cloudflare 投诉通知邮件发往 CF 账号注册邮箱”的区别见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 
 库层面对应 `ZoneProvisionOptions` + `provision_zone(updater, zone_id, zone_name, domain, options)`，供 `../domain_fix/domain_fix.py` 与 PS 模块复用；结果 CSV 列见 `PROVISION_CSV_FIELDNAMES`。`ZoneProvisionOptions.verbose=True` 时会逐条打印 DNS 记录（名/类型/内容/状态与原因）与邮箱所需记录/结果，便于审计（默认关闭，不影响 CLI/PS 复用）。
 
