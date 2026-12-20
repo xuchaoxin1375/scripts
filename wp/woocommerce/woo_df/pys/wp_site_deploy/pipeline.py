@@ -20,6 +20,7 @@ PowerShell 版本在激活循环里只对未激活域名重复查询，且 `-Wai
 from __future__ import annotations
 
 import ipaddress
+import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -502,11 +503,18 @@ class Deployment:
             force=self.options.force_nginx,
         )
         try:
-            nginx.update_nginx_vhosts(
-                local_table=self.options.table,
-                config=nginx_config,
-                logger=StageLogger(self.logger, "NGINX"),
-            )
+            with tempfile.TemporaryDirectory(
+                prefix="wp_site_deploy_nginx_"
+            ) as temp_dir:
+                site_table = tables.write_legacy_site_table(
+                    Path(temp_dir) / "site_table.conf",
+                    self.rows,
+                )
+                nginx.update_nginx_vhosts(
+                    local_table=site_table,
+                    config=nginx_config,
+                    logger=StageLogger(self.logger, "NGINX"),
+                )
         except KeyboardInterrupt:
             self.stop_event.set()
             raise

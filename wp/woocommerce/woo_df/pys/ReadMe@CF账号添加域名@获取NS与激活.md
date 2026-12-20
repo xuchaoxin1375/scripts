@@ -53,7 +53,7 @@ python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
 - 域名已在注册商购买且状态正常（未过期、未暂停、未被 `clientHold`），并允许修改 NS；部分注册商可能有转移锁定期或面板限制，具体以注册商提示为准。
 - PowerShell 路线使用 `cf_config.json`（`accounts` 对象）；Python 路线使用 `--config`，支持 JSON、CSV 与 Excel 表格。
 - 需要同时配置 SSL、邮箱转发或基础安全时，注意 CF 配置的顶层默认字段只从 JSON 读取，CSV/Excel 需要使用命令行参数或单独运行 `--provision` 补配；详见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
-- 域名表可用：每行一个根域名，或沿用现有 `table.conf`（第一列域名）。建议直接写根域名（如 `example.com`），不要带 `https://` 或 `www.`；PowerShell 的 DF 表解析只对部分 URL 形式做归一化。
+- 域名表可用：每行一个根域名、现有 `table.conf` 或结构化 CSV（表头 `domain,user,template,backend_ip,notes`，仅 `domain` 必需）。建议直接写根域名（如 `example.com`）；`cf_batch_activate.py` 的结构化 CSV 输入兼容 URL 并保留完整后缀，严格校验重复与非法行，规则见 [建站命令行说明](Readme@建站命令行说明.md)。PowerShell 的 DF 表解析只对部分 URL 形式做归一化。
 - 注册商为 Spaceship 并准备自动改 NS 时，已配置 `spaceship_config.csv`、`spaceship_config.json` 或 Excel；默认按 CSV 优先查找 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`，也可以用 `--ss-config`/`-SsConfig` 显式指定。`update_nameservers.py` 依赖 `pandas`。JSON 与 CSV 的账号集合可能不同，选包含本批域名的那个配置。
 - 使用 PowerShell 路线时，当前会话已加载 `$cf_config`、`$spaceship_config` 与 `$pys`，并已加载 `SpiderTeam.json` 的 `DFTableStructure` 与申请人映射；纯域名单列或 Python 路线不依赖申请人映射。
 - 本机 `python` 命令可用；底层调用 `pys/cf_api/cloudflare_dns_tool.py` 与 `pys/spaceship_api/update_nameservers.py`。
@@ -305,6 +305,7 @@ python $pys/cf_batch_activate.py `
 - 催激活设计：`--trigger-check` 仅与 `--wait` 同用；对每个 pending 域名调用一次 Cloudflare `PUT /zones/{zone_id}/activation_check`，同一运行内每个域名最多触发一次，触发成功或失败都会逐域名提示；触发失败只记警告，不把该域名判为失败。
 - Spaceship 配置默认按 CSV 优先查找：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；`--ss-config` 显式指定优先。
 - `--skip-ns` 只建 zone 并取 NS，不碰注册商；可和 `--wait` 同用，用于手动改 NS 后检查激活。
+- `--domains` 支持 `.conf`/`.txt` 旧域名表、结构化 CSV 与旧 `--provision` CSV（`domain,ip,forward,security,ssl,Note`）；结构化 CSV 的未知列、非法行与重复域名会在写入前直接报错。
 - `--wait` 才轮询激活；默认只查询一次状态并写入 CSV。
 - 结果 CSV 字段：`account,domain,zone_id,zone_action,zone_status,nameserver1,nameserver2,ns_action,activation,error,timestamp`。
 - 不在任何 Spaceship 账号中的域名记为 `ns_action=manual`，不写入 `error`，需要手动改 NS；其余域名继续处理。未启用 `--wait` 时退出码可能为 0，启用 `--wait` 且未激活会按超时返回 2，请同时核对结果 CSV 的 `ns_action` 列。

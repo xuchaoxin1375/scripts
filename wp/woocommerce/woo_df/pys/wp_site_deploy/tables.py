@@ -12,12 +12,16 @@ from __future__ import annotations
 import csv
 import ipaddress
 import re
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .errors import ConfigError
 from .models import DomainRow, ZoneState
+
+CSV_COLUMNS = ("domain", "user", "template", "backend_ip", "notes")
+CSV_REQUIRED_COLUMNS = ("domain",)
 
 _IPV4_PATTERN = re.compile(
     r"(?<![0-9A-Fa-f:.])((?:25[0-5]|2[0-4]\d|[01]?\d\d?)"
@@ -26,6 +30,7 @@ _IPV4_PATTERN = re.compile(
 _PAREN_PATTERN = re.compile(r"\(([^()]*)\)")
 _SPLIT_PATTERN = re.compile(r"[\s,;]+")
 _HOST_PART_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]*$", re.IGNORECASE)
+_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def normalize_domain(value: object) -> str:
@@ -56,6 +61,175 @@ def normalize_domain(value: object) -> str:
         return ""
     # 保留现有行为：取最后两段，避免把子域名当作独立 zone。
     return ".".join(parts[-2:])
+
+
+def normalize_domain_full(value: object) -> str:
+    """把 URL/域名归一化为完整主机名（CSV 输入使用）。
+
+    去掉协议、路径、端口、末尾点、``www.`` 与 ``*.`` 前缀，保留完整后缀，
+    例如 ``https://www.example.co.uk/path`` 会得到 ``example.co.uk``，不会
+    像旧 ``normalize_domain`` 那样截断为最后两段。非法域名返回空字符串。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        try:
+            host = urlsplit(text).hostname or ""
+        except ValueError:
+            return ""
+    else:
+        text = _SPLIT_PATTERN.split(text, maxsplit=1)[0]
+        text = text.split("/", 1)[0]
+        if "@" in text:
+            text = text.rsplit("@", 1)[1]
+        if text.count(":") == 1:
+            text = text.split(":", 1)[0]
+        host = text
+
+    host = host.strip().strip(".").lower()
+    host = host.removeprefix("*.").removeprefix("www.")
+    if not host or len(host) > 253:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return ""
+    labels = host.split(".")
+    if len(labels) < 2 or any(
+        not _LABEL_PATTERN.fullmatch(label) for label in labels
+    ):
+        return ""
+    return host
+
+
+def _normalize_backend_ip(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    candidate = text.strip("[]")
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError as exc:
+        raise ConfigError(f"backend_ip 不是合法 IP：{text}") from exc
+
+
+def parse_domain_csv(source: str | Path) -> tuple[list[DomainRow], list[str]]:
+    """解析带表头的结构化 CSV 建站清单。
+
+    允许的列：``domain``、``user``、``template``、``backend_ip``、``notes``；
+    仅 ``domain`` 必填。校验失败时抛出 ``ConfigError``，不静默跳过异常行。
+    """
+    path = Path(str(source)).expanduser()
+    if not path.exists() or not path.is_file():
+        raise ConfigError(f"域名表不存在：{path}")
+
+    rows: list[DomainRow] = []
+    errors: list[str] = []
+    seen: dict[str, int] = {}
+    header: list[str] | None = None
+
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle, strict=True)
+            for raw_row in reader:
+                line_no = reader.line_num
+                if not any(str(cell).strip() for cell in raw_row):
+                    continue
+                if header is None:
+                    header = [str(cell).strip().lower() for cell in raw_row]
+                    if not header or any(not name for name in header):
+                        raise ConfigError(f"{path} 第 {line_no} 行表头存在空列名。")
+                    duplicates = [
+                        name
+                        for name, count in Counter(header).items()
+                        if count > 1
+                    ]
+                    if duplicates:
+                        raise ConfigError(
+                            f"{path} 第 {line_no} 行表头存在重复列："
+                            f"{'、'.join(duplicates)}"
+                        )
+                    unknown = [name for name in header if name not in CSV_COLUMNS]
+                    if unknown:
+                        raise ConfigError(
+                            f"{path} 第 {line_no} 行包含未知列：{'、'.join(unknown)}；"
+                            f"允许的列：{'、'.join(CSV_COLUMNS)}"
+                        )
+                    missing = [
+                        name for name in CSV_REQUIRED_COLUMNS if name not in header
+                    ]
+                    if missing:
+                        raise ConfigError(
+                            f"{path} 第 {line_no} 行缺少必需列："
+                            f"{'、'.join(missing)}"
+                        )
+                    continue
+
+                if len(raw_row) > len(header):
+                    errors.append(
+                        f"第 {line_no} 行字段数({len(raw_row)})多于表头列数"
+                        f"({len(header)})，请检查逗号或引号"
+                    )
+                    continue
+                values = {
+                    header[index]: (
+                        str(raw_row[index]).strip()
+                        if index < len(raw_row)
+                        else ""
+                    )
+                    for index in range(len(header))
+                }
+                raw_domain = values.get("domain", "")
+                if not raw_domain:
+                    errors.append(f"第 {line_no} 行 domain 为空")
+                    continue
+                domain = normalize_domain_full(raw_domain)
+                if not domain:
+                    errors.append(
+                        f"第 {line_no} 行 domain 无法解析为有效域名：{raw_domain}"
+                    )
+                    continue
+                if domain in seen:
+                    errors.append(
+                        f"第 {line_no} 行 domain 重复：{domain}"
+                        f"（首次出现在第 {seen[domain]} 行）"
+                    )
+                    continue
+                seen[domain] = line_no
+
+                ip_text = values.get("backend_ip", "")
+                try:
+                    backend_ip = _normalize_backend_ip(ip_text)
+                except ConfigError as exc:
+                    errors.append(f"第 {line_no} 行 {exc}")
+                    continue
+
+                rows.append(
+                    DomainRow(
+                        domain=domain,
+                        user=values.get("user", ""),
+                        template=values.get("template", ""),
+                        ip=backend_ip,
+                        raw=",".join(str(cell).strip() for cell in raw_row),
+                    )
+                )
+    except OSError as exc:
+        raise ConfigError(f"读取域名表失败：{path}（{exc}）") from exc
+    except csv.Error as exc:
+        raise ConfigError(f"解析 CSV 失败（{path}）：{exc}") from exc
+
+    if header is None:
+        raise ConfigError(f"CSV 文件为空或缺少表头：{path}")
+    if errors:
+        detail = "\n".join(f"- {item}" for item in errors[:20])
+        more = f"\n- 其余 {len(errors) - 20} 项略" if len(errors) > 20 else ""
+        raise ConfigError(f"CSV 域名表校验失败（{path}）：\n{detail}{more}")
+    if not rows:
+        raise ConfigError(f"未从 {path} 解析到任何域名，请检查表格内容。")
+    return rows, []
 
 
 def extract_ip(value: object) -> str:
@@ -103,7 +277,15 @@ def read_table_text(source: str | Path) -> tuple[str, str]:
 
 
 def parse_domain_table(source: str | Path) -> tuple[list[DomainRow], list[str]]:
-    """解析域名表；返回去重后的行与警告列表。"""
+    """解析域名表；返回去重后的行与警告列表。
+
+    ``.csv`` 文件按带表头的结构化清单解析；其它扩展名或内联文本沿用旧
+    ``table.conf`` 规则。
+    """
+    candidate = Path(str(source)).expanduser()
+    if candidate.suffix.lower() == ".csv":
+        return parse_domain_csv(candidate)
+
     text, origin = read_table_text(source)
     rows: list[DomainRow] = []
     warnings: list[str] = []
@@ -191,6 +373,18 @@ def write_text_lf(path: str | Path, lines: Iterable[str]) -> Path:
         content += "\n"
     output.write_text(content, encoding="utf-8", newline="\n")
     return output
+
+
+def write_legacy_site_table(
+    path: str | Path,
+    rows: Sequence[DomainRow],
+) -> Path:
+    """生成目标机 ``maintain_nginx_vhosts.py`` 可读取的兼容站点表。
+
+    远端脚本按每行第一个 token 解析域名，不支持 CSV 表头；因此上传前统一
+    由已解析的域名行生成每行一个根域名的文本文件。
+    """
+    return write_text_lf(path, [row.domain for row in rows])
 
 
 def write_nameservers_csv(

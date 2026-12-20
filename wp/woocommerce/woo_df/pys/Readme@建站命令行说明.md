@@ -24,6 +24,29 @@
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
 6. 输出结果 CSV 与控制台汇总。之后由用户通过 SFTP 等方式上传站点数据并部署（本流程不处理）。
 
+主流程与并行阶段可用下图概括：
+
+```mermaid
+flowchart TB
+    A["准备配置与域名表<br>生成 routes.map"] --> B["读取 CF 账号<br>创建或复用 zone<br>写入 DNS 记录"]
+    B --> C["写 NS 结果表<br>domains_nameservers.csv"]
+    C --> P
+    subgraph P["并行阶段"]
+        direction LR
+        N["更新 NS<br>非 Spaceship<br>记 manual"]
+        V["CF provision<br>SSL / 邮箱 / 安全"]
+        T["宝塔建站<br>预查并写伪静态"]
+    end
+    P --> R["上传合并 routes.map<br>维护目标机 nginx"]
+    R --> W["轮询 CF 激活"]
+    W --> E{"是否存在待补配<br>邮箱转发？"}
+    E -->|是| F["自动补配邮箱转发"]
+    E -->|否| G["输出结果 CSV<br>与汇总"]
+    F --> G
+```
+
+图中的并行阶段由线程池同时执行；邮箱转发要求 zone 为 `active`，因此在首次 provision 中通常先记为延期，再由激活后的补配步骤处理。
+
 部分步骤不严格分先后：Cloudflare 的 DNS、SSL、基础安全与加速配置可在 zone 为 `pending` 时写入；Spaceship NS 更新、Cloudflare provision 与宝塔建站在同一阶段并行执行。以下两类操作有明确前置条件：
 
 - **Cloudflare 邮箱转发**要求 zone 已激活（`active`）且目标邮箱已验证；zone 尚未激活时会在首次 provision 中记为 `deferred:requires-active-zone`，由激活后的补配步骤继续；目标邮箱未验证时记为 `pending_verification`，需要人工点击验证邮件后重跑。
@@ -73,9 +96,14 @@ setx PsModulePath C:/repos/scripts/PS
 
 ## 配置文件与域名表
 
-### 域名表 table.conf
+### 域名表：table.conf 与 CSV
 
-域名表默认位于桌面 `table.conf`。当前解析规则如下：
+域名表默认位于桌面 `table.conf`。输入格式按扩展名区分：
+
+- `.conf` / `.txt`：沿用旧 `table.conf` 规则；
+- `.csv`：带表头的结构化建站清单，推荐新批次使用。
+
+旧 `table.conf` 解析规则：
 
 - 忽略空行与以 `#` 开头的注释；
 - 使用空白、逗号或分号拆分为多个 token；
@@ -92,12 +120,41 @@ https://www.example.com	张三	7.es	4(192.0.2.10)
 https://www.example.org	李四	2.us
 ```
 
+#### 结构化 CSV 清单
+
+CSV 使用 UTF-8 编码（可带 BOM），第一行有效内容为表头，允许的列固定为：
+
+| 列名 | 是否必需 | 说明 |
+| --- | --- | --- |
+| `domain` | 必需 | 域名或 URL，自动归一化为完整主机名 |
+| `user` | 可选 | 人员名，用于人员映射和宝塔站点目录 |
+| `template` | 可选 | 模板代号；在线部署不使用，保留给本地工具 |
+| `backend_ip` | 可选 | 反代后端 IP，只写入 `routes.map`；留空时回退到反代 IP |
+| `notes` | 可选 | 备注；不参与部署，仅供人工维护和后续导出 |
+
+示例：
+
+```csv
+domain,user,template,backend_ip,notes
+https://www.example.com/path,张三,7.es,192.0.2.10,主站
+https://www.example.org,李四,2.us,,备用
+```
+
+CSV 行为与校验规则：
+
+- `domain` 兼容 URL 或裸域名：去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀，并小写化；与旧 `table.conf` 不同，**保留完整后缀**，`https://www.example.co.uk/path` 会得到 `example.co.uk`，不再截断为 `co.uk`。
+- `backend_ip` 接受 IPv4 或 IPv6 地址；写错会直接报错，不会回退到默认 IP。
+- 未知列、缺少 `domain` 列、空域名、无法解析的域名、重复域名、非法 `backend_ip` 或字段数多于表头时，命令会在联网写入前报错并给出行号，不会静默跳过异常行。
+- 空行会被忽略；每个文件至少要有表头与一条有效数据。
+- 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始 CSV 原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
+- `cf_batch_activate.py --domains` 也支持同一套结构化 CSV；旧的 `--provision` CSV 格式（`domain,ip,forward,security,ssl,Note`）仍保持兼容。
+- 模板示例见 [deploy_configs_templates/sites_template.csv](deploy_configs_templates/sites_template.csv)。
+
 **IP 字段的实际语义**：
 
-- 行内 IP 当前只写入反代服务器的 `routes.map`，作为该域名在反代上的后端目标；未提供时回退到反代 IP。
+- 旧 `table.conf` 行内 IP 与 CSV `backend_ip` 当前只写入反代服务器的 `routes.map`，作为该域名在反代上的后端目标；未提供时回退到反代 IP。
 - Cloudflare DNS 记录统一指向 `server_config.json` 中的 `ip_reverse`（缺失时取 `ip`），不会逐行使用域名表中的 IP。
-- 站点标题等第四列文本不参与在线部署；由于表格按空白拆列，标题中含空格会被拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时请把 IP 放在最后一列。
-- 归一化规则取最后两段，`example.co.uk` 会被归一化为 `co.uk`，使用多级公共后缀时需先核对域名表或调整输入。
+- 旧 `table.conf` 中站点标题等第四列文本不参与在线部署；由于表格按空白拆列，标题中含空格会被拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时请把 IP 放在最后一列；结构化 CSV 请使用 `notes` 列。
 
 ### 服务器配置、CF 与 Spaceship 配置
 
@@ -187,7 +244,8 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 
 ## 流程与操作建议
 
-- **明确表格 IP 的语义**：当前架构是“Cloudflare DNS 指向反代 VPS（`ip_reverse`），反代按 `routes.map` 把域名转发到表格行 IP 对应的后端服务器”。不要把表格行 IP 当作 Cloudflare DNS 目标；如果希望按域名直接把 Cloudflare DNS 指向不同服务器，需要单独设计“源站/反代目标 IP”列并显式区分两种语义，避免一个 IP 列同时承担两种含义。
+- **新批次优先使用结构化 CSV 清单**：CSV 带明确表头、严格校验与完整后缀归一化，比空白分隔的 `table.conf` 更容易维护；旧 `table.conf` 仍可直接使用。
+- **明确表格 IP 的语义**：当前架构是“Cloudflare DNS 指向反代 VPS（`ip_reverse`），反代按 `routes.map` 把域名转发到表格行 IP 或 CSV `backend_ip` 对应的后端服务器”。不要把表格行 IP 当作 Cloudflare DNS 目标；如果希望按域名直接把 Cloudflare DNS 指向不同服务器，需要单独设计“源站/反代目标 IP”列并显式区分两种语义，避免一个 IP 列同时承担两种含义。
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行，并避免一次性创建过多站点导致面板卡住或失败率升高。
@@ -204,7 +262,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - **域名表的 IP 没有出现在 Cloudflare DNS 中**：完整部署的 CF DNS 目标取 `server_config.json` 的 `ip_reverse`，行内 IP 只用于 `routes.map`。
 - **非 Spaceship 域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用激活检查工具复核；如不希望自动调用 Spaceship，可使用 `--skip-ns`。
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval` 并拆分为小批量域名表；已存在站点会跳过，不会覆盖其伪静态。
-- **多级公共后缀域名**：如 `example.co.uk` 会按最后两段归一化为 `co.uk`，使用前请核对域名表。
+- **多级公共后缀域名**：旧 `table.conf` 会按最后两段把 `example.co.uk` 归一化为 `co.uk`；使用此类后缀时请改用 CSV 清单，CSV 会保留完整域名。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 不暴露 `--skip-*`、`--trigger-check`、`--workers`、`--ssl-mode` 等完整 Python 选项；需要这些能力时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑或调整 `--retry-gap`、`--max-retries`。
 

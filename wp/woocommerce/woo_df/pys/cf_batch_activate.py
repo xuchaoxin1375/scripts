@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent
-for _path in (ROOT / "cf_api", ROOT / "spaceship_api"):
+for _path in (ROOT, ROOT / "cf_api", ROOT / "spaceship_api"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
@@ -46,6 +46,7 @@ from cloudflare_dns_tool import (
     get_cf_accounts,
     load_provision_table,
 )
+
 from spaceship_api import (
     DEPLOY_CONFIGS as SS_DEPLOY_CONFIGS,
 )
@@ -54,6 +55,8 @@ from spaceship_api import (
     get_auth,
     load_config,
 )
+from wp_site_deploy.errors import ConfigError as DomainTableError
+from wp_site_deploy.tables import parse_domain_csv
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -155,15 +158,53 @@ def looks_like_domain(value: str) -> bool:
     return bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+", value))
 
 
+_LEGACY_PROVISION_CSV_COLUMNS = {
+    "domain",
+    "ip",
+    "forward",
+    "security",
+    "ssl",
+    "note",
+}
+
+
+def _is_legacy_provision_csv(path: str) -> bool:
+    """旧 --provision CSV 格式（domain,ip,forward,security,ssl,Note）继续兼容。"""
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+            for row in csv.reader(handle):
+                if not any(str(cell).strip() for cell in row):
+                    continue
+                header = {str(cell).strip().lower() for cell in row}
+                return bool(
+                    header & {"ip", "forward", "security", "ssl", "note"}
+                ) and header <= _LEGACY_PROVISION_CSV_COLUMNS
+    except (OSError, csv.Error):
+        return False
+    return False
+
+
 def load_domains(path: str, limit: int = 0, offset: int = 0) -> list[str]:
-    table = load_provision_table(path)
-    domains: list[str] = []
-    for raw in table:
-        domain = str(raw).strip().lower().rstrip(".")
-        if not looks_like_domain(domain):
-            continue
-        if domain not in domains:
-            domains.append(domain)
+    source = Path(path)
+    if (
+        source.suffix.lower() == ".csv"
+        and source.exists()
+        and not _is_legacy_provision_csv(path)
+    ):
+        try:
+            rows, _ = parse_domain_csv(source)
+        except DomainTableError as exc:
+            raise ValueError(str(exc)) from exc
+        domains = [row.domain for row in rows]
+    else:
+        table = load_provision_table(path)
+        domains = []
+        for raw in table:
+            domain = str(raw).strip().lower().rstrip(".")
+            if not looks_like_domain(domain):
+                continue
+            if domain not in domains:
+                domains.append(domain)
     if offset and offset > 0:
         domains = domains[offset:]
     if limit and limit > 0:
@@ -780,7 +821,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--domains",
         required=True,
-        help="域名表路径：conf/txt 取每行首列；csv 需 domain 列",
+        help=(
+            "域名表路径：conf/txt 取每行首列；csv 使用结构化表头"
+            "（domain,user,template,backend_ip,notes），也兼容旧 --provision CSV"
+        ),
     )
     parser.add_argument(
         "--ss-config",

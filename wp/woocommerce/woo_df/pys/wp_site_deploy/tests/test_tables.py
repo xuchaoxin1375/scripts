@@ -4,13 +4,17 @@ import csv
 from pathlib import Path
 
 import pytest
+
 from wp_site_deploy.errors import ConfigError
 from wp_site_deploy.models import DomainRow, ZoneState
 from wp_site_deploy.tables import (
     build_routes_map_lines,
     extract_ip,
     normalize_domain,
+    normalize_domain_full,
+    parse_domain_csv,
     parse_domain_table,
+    write_legacy_site_table,
     write_nameservers_csv,
     write_result_csv,
 )
@@ -65,6 +69,79 @@ def test_parse_domain_table_empty(tmp_path: Path) -> None:
     table.write_text("# only comment\n\n", encoding="utf-8")
     with pytest.raises(ConfigError):
         parse_domain_table(table)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://www.Example.co.uk/path", "example.co.uk"),
+        ("https://sub.example.org/path", "sub.example.org"),
+        ("*.example.net", "example.net"),
+        ("example.com.", "example.com"),
+        ("example.com:8080", "example.com"),
+        ("192.0.2.10", ""),
+        ("not-a-domain", ""),
+    ],
+)
+def test_normalize_domain_full(raw: str, expected: str) -> None:
+    assert normalize_domain_full(raw) == expected
+
+
+def test_parse_domain_csv(tmp_path: Path) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,user,template,backend_ip,notes\n"
+        "https://www.Example.co.uk/path,张三,7.es,192.0.2.10,\"主站,备注\"\n"
+        "*.example.org,李四,2.us,,\n",
+        encoding="utf-8-sig",
+    )
+    rows, warnings = parse_domain_table(table)
+    assert warnings == []
+    assert [row.domain for row in rows] == ["example.co.uk", "example.org"]
+    assert rows[0].user == "张三"
+    assert rows[0].template == "7.es"
+    assert rows[0].ip == "192.0.2.10"
+    assert rows[1].ip == ""
+
+
+def test_parse_domain_csv_header_case_and_optional_columns(tmp_path: Path) -> None:
+    table = tmp_path / "minimal.csv"
+    table.write_text("Domain\nExample.COM\n", encoding="utf-8")
+    rows, warnings = parse_domain_csv(table)
+    assert warnings == []
+    assert [(row.domain, row.user, row.ip) for row in rows] == [
+        ("example.com", "", "")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("domain,unknown\nexample.com,x\n", "未知列"),
+        ("domain,user\n", "解析到任何域名"),
+        ("domain\nexample.com\nexample.com\n", "重复"),
+        ("domain\nnot-a-domain\n", "无法解析"),
+        ("domain,backend_ip\nexample.com,999.1.1.1\n", "backend_ip"),
+        ("user\nexample.com\n", "缺少必需列"),
+        ("domain,user\nexample.com,a,b\n", "字段数"),
+    ],
+)
+def test_parse_domain_csv_rejects_invalid_rows(
+    tmp_path: Path, content: str, message: str
+) -> None:
+    table = tmp_path / "bad.csv"
+    table.write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError, match=message):
+        parse_domain_csv(table)
+
+
+def test_write_legacy_site_table(tmp_path: Path) -> None:
+    rows = [
+        DomainRow(domain="example.com", user="张三"),
+        DomainRow(domain="example.org", user="李四", ip="192.0.2.10"),
+    ]
+    output = write_legacy_site_table(tmp_path / "site_table.conf", rows)
+    assert output.read_text(encoding="utf-8") == "example.com\nexample.org\n"
 
 
 def test_build_routes_map_lines() -> None:

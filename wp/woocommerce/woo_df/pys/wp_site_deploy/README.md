@@ -2,6 +2,19 @@
 
 本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，把域名加入指定 Cloudflare 账号，写 DNS 记录与 NS 结果表，更新 Spaceship 的 nameservers，在宝塔创建空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare 激活并输出结果 CSV。
 
+阶段顺序可概括为：
+
+```mermaid
+flowchart LR
+    A["本地解析与预检"] --> B["读取现有 zone<br>后台上传 routes.map"]
+    B --> C["创建或复用 zone<br>写入 DNS 记录"]
+    C --> D["并行执行<br>NS / provision / 宝塔"]
+    D --> E["目标机 nginx<br>轮询 CF 激活<br>补配邮箱转发"]
+    E --> F["结果 CSV 与汇总"]
+```
+
+图中并行阶段由独立线程池同时执行；任一阶段失败会记录到结果字段与汇总，但不会阻断其余已开始的阶段。
+
 当前仓库中的 PowerShell 命令 `Deploy-WpSitesOnline` 是调用本包的薄包装，保留原命令名与部分参数；完整能力以 Python CLI 为准。原独立 PowerShell 实现不在当前仓库版本中；是否长期保留包装入口或恢复新旧实现共存，需要在验收 Python 主实现后由用户明确确认。
 
 ## 范围与边界
@@ -22,6 +35,12 @@
 - Cloudflare 证书签发状态查询与等待，以及更换 Cloudflare 账号的自动化迁移；
 - 非 Spaceship 注册商控制台中的 NS 修改（由用户手动操作）；
 - Cloudflare 投诉通知邮件的接收与归档（见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 中的区别说明）。
+
+实现边界：
+
+- 本地编排、Cloudflare / Spaceship / 宝塔 API 调用、域名表解析与结果输出均为 Python，不依赖 PowerShell。
+- SSH 与 SCP 通过本机 `ssh`、`scp` 命令执行，需要 OpenSSH 客户端与公钥登录。
+- 目标机 nginx 维护仍执行现有远端脚本（`update_nginx_vhosts_conf.sh`、`update_nginx_vhosts_log_format.sh`、`update_user_ini.sh`、`maintain_nginx_vhosts.py` 与 `nginx -t && nginx -s reload`），反代合并执行 `merge_routes_map.sh`；因此远端仍需具备仓库脚本、`python3`/`pandas` 与 nginx 环境，不是单文件自包含部署。
 
 ## 快速开始
 
@@ -152,7 +171,12 @@ python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
 
 ### 域名表格式与 IP 语义
 
-域名表沿用现有 PowerShell 流程的格式，当前解析规则如下：
+`--table` 支持旧 `table.conf` 与带表头的结构化 CSV；按文件扩展名区分：
+
+- `.conf` / `.txt`：沿用现有 PowerShell 流程的解析规则；
+- `.csv`：结构化建站清单，使用固定表头并在写入前严格校验。
+
+旧 `table.conf` 解析规则：
 
 - 忽略空行与以 `#` 开头的注释；
 - 使用空白、逗号或分号拆分为多个 token；
@@ -169,12 +193,28 @@ https://www.example.com	张三	7.es	4(192.0.2.10)
 https://www.example.org	李四	2.us
 ```
 
+结构化 CSV 使用 UTF-8 编码（可带 BOM），允许的列为 `domain`、`user`、`template`、`backend_ip`、`notes`，仅 `domain` 必填；示例见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
+
+```csv
+domain,user,template,backend_ip,notes
+https://www.example.com/path,张三,7.es,192.0.2.10,主站
+https://www.example.org,李四,2.us,,备用
+```
+
+CSV 校验与解析规则：
+
+- `domain` 兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀，不截断多级公共后缀；
+- `backend_ip` 接受 IPv4 或 IPv6 地址，留空时回退到反代 IP；
+- 缺少必需列、未知列、空域名、非法域名、重复域名、非法 `backend_ip` 或字段数多于表头时直接抛出配置错误，报告行号并在联网写入前中止；
+- `notes` 不参与部署；`template` 与旧表第三列一样在线部署不使用；
+- 目标机站点表上传前会由已解析域名重新生成每行一个根域名的兼容文件，不直接上传原始 CSV。
+
 **IP 列的实际用途**：
 
-- 每行最后一个 token 中解析出的 IP 只写入本地生成的 `routes.map`，作为该域名在反代服务器上的后端目标；未提供时回退到反代 IP；
+- 旧表每行最后一个 token 解析出的 IP 或 CSV 的 `backend_ip` 只写入本地生成的 `routes.map`，作为该域名在反代服务器上的后端目标；未提供时回退到反代 IP；
 - Cloudflare DNS 阶段和 provision 阶段统一使用 `server_config.json` 中的 `ip_reverse`（缺失时为 `ip`），不会逐行使用域名表中的 IP；
-- 站点标题等第四列文本不参与在线部署；由于表按空白拆列，标题中含空格时会拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时，把 IP 放在最后一列或最后一个 token；
-- `normalize_domain()` 取最后两段，属于与旧 PowerShell 流程一致的已知限制：`example.co.uk` 会被归一化为 `co.uk`。使用多级公共后缀时请先核对域名表或调整表格。
+- 旧表中站点标题等第四列文本不参与在线部署；由于表按空白拆列，标题中含空格时会拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时，把 IP 放在最后一列或最后一个 token；CSV 请使用 `notes`；
+- 旧 `normalize_domain()` 取最后两段，属于与旧 PowerShell 流程一致的已知限制：`example.co.uk` 会被归一化为 `co.uk`；使用多级公共后缀时请改用 CSV。
 
 完整参数表、模板与模式说明见 [Readme@建站命令行说明.md](../Readme@建站命令行说明.md)。
 
@@ -186,7 +226,7 @@ https://www.example.org	李四	2.us
 | --- | --- | --- |
 | `--server` | 必填 | `server_config.json` 中的服务器名称，例如 `server2` |
 | `--cf-account` | `account1` | Cloudflare 账号名、邮箱或序号 |
-| `--table` | 桌面 `table.conf` | 域名表；至少两列 |
+| `--table` | 桌面 `table.conf` | 域名表：旧 `table.conf` 或带表头 CSV；CSV 允许列为 `domain,user,template,backend_ip,notes` |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |
 | `--routes-map` | 桌面 `routes.map.conf` | 本地生成的 map 文件 |
 | `--server-config` | 自动发现 | 服务器配置路径 |
@@ -278,7 +318,7 @@ Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` �
 5. 并发创建缺失 zone、补齐 `@`/`www`/`*` 的 DNS 记录，目标均为 `ip_reverse`（或回退的 `ip`）；记录默认开启代理。
 6. 写 `domains_nameservers.csv` 结果表。
 7. 并行执行 Spaceship NS 更新、Cloudflare provision、宝塔建站。
-8. 等待 routes 后台任务结束，上传站点表并维护目标机 nginx。
+8. 等待 routes 后台任务结束，上传由解析结果生成的兼容站点表并维护目标机 nginx（不直接上传 CSV 原文）。
 9. 轮询未激活 zone，按 `--retry-gap` 与 `--max-retries` 等待；默认约 10 分钟窗口（首轮检查 + 最多 20 轮，每轮间隔 30 秒）。
 10. 对激活后仍为 `deferred:requires-active-zone` 的域名自动补配一次邮箱转发。
 11. 写结果 CSV，输出汇总与失败明细。
@@ -381,7 +421,7 @@ python deploy_wpsitesonline.py --server server2 --cf-account account2 \
   --table /path/to/table.conf --local-debug
 ```
 
-现有离线测试覆盖域名表解析、配置解析、CLI 默认值、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态；测试不访问真实 API。真实 Cloudflare 与宝塔接口的完整端到端行为仍需在测试环境验证。
+现有离线测试覆盖旧域名表与结构化 CSV 解析、CSV 校验与远端站点表生成、配置解析、CLI 默认值、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态；测试不访问真实 API。真实 Cloudflare 与宝塔接口的完整端到端行为仍需在测试环境验证。
 
 ## 相关文档
 

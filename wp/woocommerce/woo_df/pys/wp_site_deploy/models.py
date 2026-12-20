@@ -13,12 +13,15 @@ from dataclasses import dataclass, field
 class DomainRow:
     """域名表中的一行。
 
-    表格约定（与现有 PowerShell 流程一致）：
+    旧 ``table.conf`` 约定（与现有 PowerShell 流程一致）：
     - 第一列：域名或 URL；
     - 第二列：申请人/人员；
     - 第三列：模板代号（线上部署不使用）；
     - 最后一列若包含 IP（如 ``4(192.0.2.10)``），用于 routes.map；
       否则 routes.map 回退到反代服务器 IP。
+
+    CSV 输入使用带表头的列：``domain``、``user``、``template``、
+    ``backend_ip``、``notes``；其中 ``backend_ip`` 对应 ``ip`` 字段。
     """
 
     domain: str

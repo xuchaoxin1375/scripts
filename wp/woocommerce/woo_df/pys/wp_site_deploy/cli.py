@@ -88,7 +88,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--from-table",
         dest="table",
         default=str(default_table_path()),
-        help="域名表路径；默认桌面 table.conf。",
+        help=(
+            "域名表路径：旧 table.conf 或带表头 CSV"
+            "（domain,user,template,backend_ip,notes）；默认桌面 table.conf。"
+        ),
     )
     parser.add_argument(
         "--ns-table",

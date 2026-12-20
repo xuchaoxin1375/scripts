@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
+
+from wp_site_deploy import tables
 from wp_site_deploy.cli import build_options, build_parser, main
 from wp_site_deploy.errors import ConfigError
+from wp_site_deploy.models import ServerInfo
+from wp_site_deploy.pipeline import Deployment
 from wp_site_deploy.stages.routes import remote_routes_path
 
 
@@ -113,6 +118,100 @@ def test_local_debug_main(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert ".example.com 192.0.2.10;" in routes_map.read_text(encoding="utf-8")
     assert ".example.org 198.51.100.30;" in routes_map.read_text(encoding="utf-8")
     assert "LocalDebug" in captured.out
+
+
+def test_local_debug_main_with_csv_table(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, server_config = _prepare_inputs(tmp_path)
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,user,template,backend_ip,notes\n"
+        "https://www.example.co.uk/path,张三,7.es,192.0.2.10,主站\n"
+        "example.org,李四,2.us,,\n",
+        encoding="utf-8",
+    )
+    routes_map = tmp_path / "routes.map.conf"
+    exit_code = main(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--routes-map",
+            str(routes_map),
+            "--ns-table",
+            str(tmp_path / "ns.csv"),
+            "--reverse-mode",
+            "tenants",
+            "--admin-id",
+            "admin1",
+            "--local-debug",
+            "--no-result-csv",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    content = routes_map.read_text(encoding="utf-8")
+    assert ".example.co.uk 192.0.2.10;" in content
+    assert ".example.org 198.51.100.30;" in content
+    assert "LocalDebug" in captured.out
+
+
+def test_nginx_stage_uploads_legacy_site_table_for_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, server_config = _prepare_inputs(tmp_path)
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,user,template,backend_ip,notes\n"
+        "https://www.example.co.uk/path,张三,7.es,192.0.2.10,主站\n"
+        "example.org,李四,2.us,,\n",
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--routes-map",
+            str(tmp_path / "routes.map.conf"),
+            "--ns-table",
+            str(tmp_path / "ns.csv"),
+            "--skip-cf",
+            "--skip-ns",
+            "--skip-bt",
+            "--skip-routes",
+            "--skip-activation",
+            "--no-result-csv",
+        ]
+    )
+    options = build_options(args)
+    rows, _ = tables.parse_domain_table(table)
+    logger = logging.getLogger("wp_site_deploy.tests")
+    logger.addHandler(logging.NullHandler())
+    deployment = Deployment(options, logger)
+    deployment.rows = rows
+    deployment.server = ServerInfo(
+        name="server2",
+        ip="192.0.2.20",
+        reverse_ip="198.51.100.30",
+    )
+    uploaded: list[str] = []
+
+    def fake_update(*, local_table: Path, config: object, logger: object) -> None:
+        uploaded.append(local_table.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(
+        "wp_site_deploy.pipeline.nginx.update_nginx_vhosts", fake_update
+    )
+    deployment._run_nginx()
+    assert uploaded == ["example.co.uk\nexample.org\n"]
 
 
 def test_main_missing_table(tmp_path: Path) -> None:

@@ -1,0 +1,3 @@
+domain,user,template,backend_ip,notes
+https://www.example.com/path,张三,7.es,192.0.2.10,主站
+https://www.example.org,李四,2.us,,备用

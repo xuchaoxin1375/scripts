@@ -166,6 +166,49 @@ class TestDomainLoading(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_load_structured_csv(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "domain,user,template,backend_ip,notes\n"
+                "https://www.Example.co.uk/path,张三,7.es,192.0.2.10,主站\n"
+                "example.org,李四,2.us,,\n"
+            )
+            path = handle.name
+        try:
+            self.assertEqual(
+                batch.load_domains(path), ["example.co.uk", "example.org"]
+            )
+        finally:
+            os.unlink(path)
+
+    def test_load_structured_csv_rejects_duplicates(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write("domain\nexample.com\nexample.com\n")
+            path = handle.name
+        try:
+            with self.assertRaisesRegex(ValueError, "重复"):
+                batch.load_domains(path)
+        finally:
+            os.unlink(path)
+
+    def test_load_legacy_provision_csv(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "domain,ip,forward,security,ssl,Note\n"
+                "example.com,192.0.2.10,,,,note\n"
+            )
+            path = handle.name
+        try:
+            self.assertEqual(batch.load_domains(path), ["example.com"])
+        finally:
+            os.unlink(path)
+
 
 class TestNameserverComparison(unittest.TestCase):
     def test_normalize_and_equal(self):
