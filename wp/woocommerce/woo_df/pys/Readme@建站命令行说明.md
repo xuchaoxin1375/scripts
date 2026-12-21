@@ -15,7 +15,7 @@
 
 当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
 
-只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx`）。
+只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-zone-dns`、`cf-remove-moved`、`cf-provision`、`bt`、`routes`、`nginx`）。
 
 本流程不包含：网站数据上传、解压与部署（通常通过 SFTP 传输到服务器合适位置，再由服务器侧脚本定时或手动解压部署），以及 Cloudflare 证书签发状态查询和跨账号迁移自动化。
 
@@ -140,7 +140,8 @@ https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
 
 **服务器列与 IP 语义**：
 
-- 目标服务器解析后的 `ip` 写入本地生成的 `routes.map`，作为该域名在反代服务器上的后端目标；所有行的后端目标均为该服务器 IP。
+- `ip_reverse` 表示 Cloudflare DNS 记录要指向的 IP；它可以是独立反代服务器 IP，也可以等于目标服务器 `ip`（或省略让其回退到 `ip`），此时目标服务器直接作为后端/回源服务器。
+- 使用独立反代时，目标服务器解析后的 `ip` 写入本地 `routes.map`，作为反代服务器上的后端目标；反代服务器按 `vps.vps_set` 匹配 `ip_reverse`。直接后端场景不需要配置 `vps.vps_set`，完整部署加 `--skip-routes` 跳过 `routes.map`；Cloudflare DNS 直接指向目标服务器，宝塔建站与目标机 nginx 维护仍在目标服务器上执行。
 - Cloudflare DNS 记录统一指向该服务器的 `ip_reverse`（缺失时取 `ip`），不会逐行使用域名表中的 IP。
 - 只读预检与导出使用 `python $pys/wp_site_table.py validate --table /path/to/table.csv` 与 `python $pys/wp_site_table.py export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`。
 
@@ -213,6 +214,28 @@ python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv 
 - **等待 DS 缓存**：关闭 DNSSEC 后不要立刻改 NS，等待 DS 缓存过期（常见 24–48 小时）后再运行 `ns` 阶段；回读只证明 OpenProvider 侧记录已关闭，不代表注册局 DS 立即消失。
 - **NS 阶段门禁**：`ns` 阶段与完整部署在改 NS 前检查声明 `dnssec.read` 的适配器（当前 OpenProvider）；状态为 `enabled` / `unknown` 时记 `ns_action=blocked`、写入 `errors` 并阻止更新该域名，状态为 `disabled` 或 NS 已一致时正常处理。确认风险仍要继续改 NS 时可显式加 `--allow-dnssec-risk` 放行，并在 `dnssec_status` 记录状态；不推荐在 DS 缓存可能未过期时使用。
 
+### Cloudflare zone 名额与 moved zone 清理
+
+Cloudflare 创建新 zone 返回 `HTTP 429`、`code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，账号中大量 `status=moved` 的旧 zone 可能占用了名额。使用独立阶段清理前先预览，确认后再实际删除：
+
+```powershell
+# 只读预览：列出 account 中的 moved zone 并写结果 CSV，不发送删除请求
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
+  --result-csv /path/to/moved-preview.csv
+
+# 确认清单后实际删除；可先用 --limit 1 验证单个条目
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
+  --execute --limit 1 --result-csv /path/to/moved-execute.csv
+
+# 删除全部 moved zone
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
+```
+
+- 删除动作必须显式指定单个 `--cf-account`；默认只读预览，`--execute` 才发送删除请求；支持 `--offset`/`--limit`、`--workers`、`--cf-rate-interval` 与 `--log-file`。
+- 实际删除前逐个回读 zone 详情确认仍为 `moved`；状态已变化记 `skipped-not-moved` 不删除，删除失败记 `error` 并继续其它项；删除完成后会回查剩余 `moved` 数量。
+- 只处理 `moved` zone，不会删除 `active` 或 `pending`；结果 CSV 的 `zone_action` 取值为 `would-remove` / `removed` / `skipped-not-moved` / `error`。
+- 清理完成后重新运行 `cf-zone-dns` 或完整部署；账户中 `moved` zone 是否占用名额以 Cloudflare 实际返回为准，遇到 `moved` 删除错误（例如个别孤立 moved zone 被上游拒绝）请查看结果 CSV 的 `errors`。
+
 ### 手动改 NS（无可用 API 的注册商）
 
 对于拿不到可用 API、尚未接入适配器、需要登录注册商账号控制台修改 NS 的域名：
@@ -258,7 +281,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 ## 流程与操作建议
 
 - **统一使用中文主表并先预检**：`--table` 显式传入主表，先用 `wp_site_table.py validate` 与 `--local-debug` 校验表头、注册商别名、服务器映射与行数；旧无表头表与旧英文 CSV 不再支持，检测到后会直接报错。
-- **明确服务器列与 IP 的语义**：当前架构是“Cloudflare DNS 指向反代 VPS（`ip_reverse`），反代按 `routes.map` 把域名转发到主表服务器解析出的服务器 `ip`”。`服务器` 列是批次目标服务器，不要把 Cloudflare DNS 目标与源站目标混用；同一批需要多服务器时按服务器拆表。
+- **明确服务器列与 IP 的语义**：`ip_reverse` 是 Cloudflare DNS 记录指向的 IP，不一定是独立反代服务器——它可以是独立反代 VPS（由反代按 `routes.map` 转发到主表服务器解析出的后端 `ip`），也可以等于目标服务器 `ip` 或留空回退为 `ip`，表示目标服务器直接作为后端/回源服务器。直接后端批次不需要配置 `vps.vps_set`，完整部署加 `--skip-routes` 即可（本地调试不会再为缺少 `vps_set` 警告）。`服务器` 列是批次目标服务器，同一批需要多服务器时按服务器拆表。
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
@@ -280,6 +303,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - **旧格式表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一中文表头主表（参考 [sites_template.csv](deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或旧英文表头 CSV 不再处理。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 不暴露 `--skip-*`、`--trigger-check`、`--workers`、`--ssl-mode` 等完整 Python 选项；需要这些能力时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑或调整 `--retry-gap`、`--max-retries`。
+- **Cloudflare 添加 zone 报 `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）**：账号可能被大量 `moved` 旧 zone 占用名额。先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone，再重跑部署；该动作只处理 `moved`，不会动 `active`/`pending`。个别 `moved` zone 删除被上游拒绝时记录在结果 CSV 的 `errors`，不代表其它 zone 也失败。
 
 更多细节见：
 

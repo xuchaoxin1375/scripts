@@ -246,7 +246,7 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 状态不是 `active` 时，按以下顺序排查：
 
 - **`pending`**：注册商是否真的保存了两条 NS；是否还保留旧 NS；NS 名称是否与 CF 返回值完全一致；等待解析传播后重试。
-- **`moved`**：zone 是否被移动到其他账号或服务商；注册商 NS 是否仍指向旧服务商。
+- **`moved`**：zone 是否被移动到其他账号或服务商；注册商 NS 是否仍指向旧服务商。旧账号中残留的 `moved` zone 可能占用 zone 名额并导致新建 zone 返回 `429 code 1118`；确认不再需要后，可用 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览，确认后加 `--execute` 删除仍为 `moved` 的旧记录（默认只预览，不触碰 `active`/`pending`）。
 - **注册商侧限制**：域名是否过期、被暂停、处于 `clientHold`，或注册商不允许修改 NS。
 - **DNSSEC**：注册商是否仍启用旧 DNSSEC/DS 配置；先处理再重试。
 - **API 限流**：CF 返回 429 时降低查询频率，等待冷却后重试。
@@ -384,7 +384,8 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.conf -SsAccount d
 - **域名不在 Spaceship 账号中**：完整部署与 `cf_batch_activate.py` 会记为 `ns_action=manual`，需要到注册商控制台手动改 NS；如果实际是 Spaceship 域名，先确认配置包含对应账号或补上账号后重跑。
 - **注册商 NS 未保存**：`Update-SSNameServers` 成功只代表 API 调用成功，仍需用 `Resolve-DnsName` 或注册商面板复核。
 - **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。
-- **限流**：CF API 返回 429 时，底层工具按限流与重试策略处理；仍失败时缩小单批域名数量或降低轮询频率。
+- **限流与 zone 名额不足**：CF API 返回 429 时，底层工具按限流与重试策略处理；若错误体为 `code 1118` / `You have exceeded the limit for adding zones. Please activate some zones.`，不是普通请求频率限流，而是账号 zone 名额受限。先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对 `moved` zone 清单，确认后加 `--execute` 删除仍为 `moved` 的旧记录再重试；其它普通 429 仍应缩小单批数量或降低频率。
+- **直接后端服务器**：`ip_reverse` 不一定是独立反代服务器，也可以是目标服务器本身（或留空回退为 `ip`）；此时 Cloudflare DNS 直接指向目标服务器，不需要 `vps.vps_set`，完整部署加 `--skip-routes`，结果 CSV 中出现 `would-update`/`updated` 等 NS 状态正常。
 
 ## 验收
 

@@ -209,7 +209,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reverse-nginx-conf-dir",
         default="",
-        help="反代 nginx 配置前缀；默认从 vps.vps_set 的 nginx.prefix 读取。",
+        help=(
+            "独立反代 nginx 配置前缀；默认从 vps.vps_set 的 nginx.prefix 读取。"
+            "目标服务器直接作为后端时无需配置，改用 --skip-routes。"
+        ),
     )
     parser.add_argument(
         "--record-type",
@@ -371,7 +374,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="各阶段内部并发数设为 1（NS、provision、宝塔阶段仍并行）。",
     )
-    parser.add_argument("--skip-routes", action="store_true", help="跳过 routes.map 远端更新。")
+    parser.add_argument(
+        "--skip-routes",
+        action="store_true",
+        help="跳过 routes.map 远端更新（目标服务器直接作为后端、无独立反代时使用）。",
+    )
     parser.add_argument("--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。")
     parser.add_argument("--skip-ns", action="store_true", help="跳过 API 域名商 NS 更新。")
     parser.add_argument(

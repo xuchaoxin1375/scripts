@@ -486,3 +486,97 @@ def test_ns_stage_optional_table_supplies_registrar_hints(tmp_path: Path) -> Non
     stage_cli._apply_registrar_hints(args, states, StageLogger(logger, "NS"))
     assert states[0].registrar_hint == "spaceship"
     assert states[1].registrar_hint == ""
+
+
+class StageFakeMovedUpdater:
+    def __init__(self) -> None:
+        self.zones = [
+            {"id": "id-a", "name": "a.example.com", "status": "moved"},
+            {"id": "id-b", "name": "b.example.com", "status": "moved"},
+            {"id": "id-active", "name": "active.example.com", "status": "active"},
+        ]
+        self.deleted: list[str] = []
+
+    def get_all_zones(self) -> list[dict[str, Any]]:
+        return [dict(zone) for zone in self.zones]
+
+    def get_zone(self, zone_id: str) -> dict[str, Any]:
+        for zone in self.zones:
+            if zone["id"] == zone_id:
+                return {"success": True, "result": dict(zone)}
+        return {"success": True, "result": {}}
+
+    def delete_zone(self, zone_id: str) -> dict[str, Any]:
+        self.deleted.append(zone_id)
+        self.zones = [zone for zone in self.zones if zone["id"] != zone_id]
+        return {"success": True, "result": {"id": zone_id}}
+
+
+def test_cf_remove_moved_stage_preview_then_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parser = stage_cli.build_parser()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["cf-remove-moved"])
+    assert exc.value.code == 2
+
+    cf_config = tmp_path / "cf_config.csv"
+    cf_config.write_text(
+        "account,cf_api_email,password,cf_api_key\\n"
+        "cf20,owner@example.com,,token\\n",
+        encoding="utf-8",
+    )
+    updater = StageFakeMovedUpdater()
+    monkeypatch.setattr(cloudflare, "load_accounts", lambda path: [{"name": "cf20"}])
+    monkeypatch.setattr(
+        cloudflare, "pick_account", lambda accounts, selector: accounts[0]
+    )
+    monkeypatch.setattr(
+        cloudflare, "make_updater", lambda account, config, stop_event: updater
+    )
+
+    preview_csv = tmp_path / "preview.csv"
+    preview_code = stage_cli.main(
+        [
+            "cf-remove-moved",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "cf20",
+            "--result-csv",
+            str(preview_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert preview_code == 0
+    assert updater.deleted == []
+    preview_rows = _read_csv(preview_csv)
+    assert [row["domain"] for row in preview_rows] == [
+        "a.example.com",
+        "b.example.com",
+    ]
+    assert all(row["zone_action"] == "would-remove" for row in preview_rows)
+
+    execute_csv = tmp_path / "execute.csv"
+    execute_code = stage_cli.main(
+        [
+            "cf-remove-moved",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "cf20",
+            "--execute",
+            "--limit",
+            "1",
+            "--result-csv",
+            str(execute_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert execute_code == 0
+    assert updater.deleted == ["id-a"]
+    execute_rows = _read_csv(execute_csv)
+    assert [row["domain"] for row in execute_rows] == ["a.example.com"]
+    assert execute_rows[0]["zone_action"] == "removed"

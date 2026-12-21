@@ -651,6 +651,63 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
     )
 
 
+def _run_cf_remove_moved(args: argparse.Namespace, logger: logging.Logger) -> int:
+    started = time.monotonic()
+    _validate_common_numbers(args)
+    if args.cf_rate_interval < 0:
+        raise ConfigError("--cf-rate-interval 不能为负数。")
+    stage_log = _logger_for(logger, "CF-MOVED")
+    cf_path = config.resolve_cf_config_path(args.cf_config or None)
+    cf_config = cloudflare.CloudflareConfig(
+        config_path=cf_path,
+        account_selector=args.cf_account,
+        workers=args.workers,
+        rate_interval=args.cf_rate_interval,
+        progress_interval=args.progress_interval,
+        verbose=bool(args.verbose),
+    )
+    stop_event = threading.Event()
+    try:
+        accounts = cloudflare.load_accounts(cf_config.config_path)
+        account = cloudflare.pick_account(accounts, cf_config.account_selector)
+        account_name = str(account.get("name") or account.get("email") or "unknown")
+        updater = cloudflare.make_updater(account, cf_config, stop_event)
+    except Exception as exc:
+        raise StageError(f"Cloudflare 账号准备失败：{exc}") from exc
+    stage_log.info(
+        "账号=%s，配置=%s，zone 并发=%d，请求间隔=%.2fs，模式=%s",
+        account_name,
+        cf_config.config_path,
+        cf_config.workers,
+        cf_config.rate_interval,
+        "执行删除" if args.execute else "预览（不删除）",
+    )
+    try:
+        states = cloudflare.remove_moved_zones(
+            updater=updater,
+            config=cf_config,
+            dry_run=not bool(args.execute),
+            offset=args.offset,
+            limit=args.limit,
+            logger=stage_log,
+        )
+    except KeyboardInterrupt:
+        stop_event.set()
+        raise
+    except DeployError:
+        raise
+    except Exception as exc:
+        raise StageError(f"移除 moved zone 失败：{exc}") from exc
+    return _finish_stage(
+        stage="cf-remove-moved",
+        states=states,
+        args=args,
+        source=cf_config.config_path,
+        logger=logger,
+        started=started,
+    )
+
+
 def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
     started = time.monotonic()
     _validate_common_numbers(args)
@@ -772,7 +829,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="wp_site_stage",
         description=(
             "批量建站独立阶段执行器：按需单独运行 DNSSEC 检查/关闭、NS 更新、"
-            "CF zone/DNS、CF provision、宝塔建站、routes.map、目标机 nginx 与激活等待。"
+            "CF zone/DNS、CF moved zone 清理、CF provision、宝塔建站、routes.map、"
+            "目标机 nginx 与激活等待。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -930,6 +988,37 @@ def build_parser() -> argparse.ArgumentParser:
     _add_logging_options(prov)
     prov.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
     prov.set_defaults(handler=_run_cf_provision)
+
+    # cf-remove-moved
+    moved = sub.add_parser(
+        "cf-remove-moved",
+        help="预览或删除 CF 账号中状态为 moved 的 zone，释放 zone 名额",
+        description=(
+            "读取指定 Cloudflare 账号（必须显式指定单个 --cf-account）的 zone 列表，"
+            "筛选 status=moved 的域名。默认只预览并写结果 CSV，不发送删除请求；"
+            "传入 --execute 才实际调用删除接口。删除前逐个回读确认仍为 moved，"
+            "状态已变化的 zone 会跳过；只处理 moved，不触碰 active/pending 等其它状态。"
+        ),
+    )
+    moved.add_argument("--cf-config", default="", help="Cloudflare 配置路径（JSON/CSV/Excel）。")
+    moved.add_argument(
+        "--cf-account",
+        required=True,
+        help="Cloudflare 账号名、邮箱或序号；删除操作必须显式指定单个账号。",
+    )
+    moved.add_argument(
+        "--execute",
+        action="store_true",
+        help="实际删除 moved zone；默认只预览并写结果 CSV，不发送删除请求。",
+    )
+    moved.add_argument("--offset", type=int, default=0, help="跳过前 N 个 moved zone（按域名排序）；默认 0。")
+    moved.add_argument("--limit", type=int, default=0, help="最多处理 N 个 moved zone；0 为不限。")
+    moved.add_argument("--workers", type=int, default=5, help="删除并发（1-20），默认 5。")
+    moved.add_argument("--cf-rate-interval", type=float, default=0.5, help="CF API 最小请求间隔（秒），默认 0.5。")
+    _add_output_options(moved)
+    _add_logging_options(moved)
+    moved.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
+    moved.set_defaults(handler=_run_cf_remove_moved)
 
     # bt
     bt_parser = sub.add_parser(

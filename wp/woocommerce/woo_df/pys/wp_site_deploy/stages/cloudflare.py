@@ -358,6 +358,175 @@ def apply(
     logger.info("zone 汇总：创建=%d，复用=%d，失败=%d", created, reused, failed)
 
 
+def _zone_status_text(zone: dict[str, Any]) -> str:
+    return str(zone.get("status") or "").strip().lower()
+
+
+def _is_not_found_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "http 404" in text or "not found" in text
+
+
+def remove_moved_zones(
+    *,
+    updater: Any,
+    config: CloudflareConfig,
+    dry_run: bool = True,
+    offset: int = 0,
+    limit: int = 0,
+    logger: StageLogger,
+) -> list[ZoneState]:
+    """预览或删除当前账号中状态为 ``moved`` 的 zone。
+
+    - 默认 ``dry_run=True`` 只读预览，不发送删除请求；
+    - 实际删除前逐个回读 zone 详情，确认状态仍为 ``moved`` 才调用删除；
+    - 删除结果写入返回的 ``ZoneState`` 列表，供结果 CSV 与汇总使用；
+    - 操作只针对 ``moved`` 状态，不触碰 ``active`` / ``pending`` 等其他状态。
+    """
+    zones = updater.get_all_zones()
+    moved = sorted(
+        [zone for zone in zones if _zone_status_text(zone) == "moved"],
+        key=lambda zone: str(zone.get("name") or "").strip().lower(),
+    )
+    total_moved = len(moved)
+    selected = moved[max(0, int(offset)) :]
+    if limit and int(limit) > 0:
+        selected = selected[: int(limit)]
+    if total_moved and not selected:
+        raise ConfigError(
+            f"--offset={offset}、--limit={limit} 未选中任何 moved zone"
+            f"（账号中共 {total_moved} 个 moved zone）。"
+        )
+
+    logger.info(
+        "账号 zone 总数=%d，moved=%d，本次候选=%d，模式=%s",
+        len(zones),
+        total_moved,
+        len(selected),
+        "预览（不删除）" if dry_run else "执行删除",
+    )
+    if not selected:
+        if total_moved == 0:
+            logger.info("没有状态为 moved 的 zone，无需清理")
+        return []
+
+    states = [
+        ZoneState(
+            domain=str(zone.get("name") or ""),
+            zone_id=str(zone.get("id") or ""),
+            zone_status="moved",
+            zone_action="would-remove" if dry_run else "pending",
+        )
+        for zone in selected
+    ]
+    if dry_run:
+        logger.info(
+            "moved zone 预览完成：将删除 %d 个 moved zone；未发送删除请求，"
+            "完整清单见结果 CSV",
+            len(states),
+        )
+        return states
+
+    reporter = ProgressReporter(
+        logger,
+        len(states),
+        label="移除 moved zone",
+        min_interval=config.progress_interval,
+    )
+
+    def _remove_one(state: ZoneState) -> bool:
+        if not state.zone_id:
+            state.zone_action = "error"
+            state.add_error("remove-moved: 缺少 zone_id")
+            return False
+        try:
+            response = updater.get_zone(state.zone_id) or {}
+        except Exception as exc:  # noqa: BLE001 - 单 zone 回读失败不阻断其它项
+            state.zone_action = "error"
+            state.add_error(f"remove-moved 回读失败: {exc}")
+            return False
+        detail = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(detail, dict):
+            detail = {}
+        current_status = _zone_status_text(detail)
+        if not current_status:
+            state.zone_action = "error"
+            state.add_error("remove-moved: 回读未返回 zone 状态，未删除")
+            return False
+        state.zone_status = current_status
+        if current_status != "moved":
+            state.zone_action = "skipped-not-moved"
+            logger.warning(
+                "%s 当前状态=%s，不再是 moved，已跳过删除",
+                state.domain,
+                current_status,
+            )
+            return True
+        try:
+            updater.delete_zone(state.zone_id)
+        except Exception as exc:  # noqa: BLE001 - 单 zone 删除失败继续其它项
+            if _is_not_found_error(exc):
+                state.zone_action = "removed"
+                logger.warning(
+                    "%s 删除时返回不存在，按已移除处理：%s",
+                    state.domain,
+                    exc,
+                )
+                return True
+            state.zone_action = "error"
+            state.add_error(f"remove-moved: {exc}")
+            return False
+        state.zone_action = "removed"
+        logger.info("%s 已删除 moved zone（id=%s）", state.domain, state.zone_id)
+        return True
+
+    with ThreadPoolExecutor(
+        max_workers=max(1, config.workers),
+        thread_name_prefix="cf-moved",
+    ) as pool:
+        futures = {pool.submit(_remove_one, state): state for state in states}
+        for future in as_completed(futures):
+            state = futures[future]
+            try:
+                ok = bool(future.result())
+            except Exception as exc:  # noqa: BLE001 - 兜底，避免单线程异常中断整批
+                state.zone_action = "error"
+                state.add_error(f"remove-moved: {exc}")
+                ok = False
+            if not ok:
+                logger.warning(
+                    "%s 移除 moved zone 失败：%s",
+                    state.domain,
+                    state.error_text(),
+                )
+            reporter.advance(ok=ok)
+    reporter.finish()
+
+    removed = sum(1 for state in states if state.zone_action == "removed")
+    skipped = sum(1 for state in states if state.zone_action == "skipped-not-moved")
+    failed = sum(1 for state in states if state.zone_action == "error")
+    logger.info(
+        "moved zone 清理汇总：候选=%d，已删除=%d，跳过=%d，失败=%d",
+        len(states),
+        removed,
+        skipped,
+        failed,
+    )
+    try:
+        remaining = updater.get_all_zones()
+        remaining_moved = sum(
+            1 for zone in remaining if _zone_status_text(zone) == "moved"
+        )
+        logger.info(
+            "删除后回查：账号 zone 总数=%d，剩余 moved=%d",
+            len(remaining),
+            remaining_moved,
+        )
+    except Exception as exc:  # noqa: BLE001 - 回查失败不改变已执行结果
+        logger.warning("删除后回查 zone 列表失败：%s", exc)
+    return states
+
+
 def load_globals(config_path: Path) -> dict[str, Any]:
     cloudflare = deps.cloudflare()
     return cloudflare.load_cf_globals(str(config_path))

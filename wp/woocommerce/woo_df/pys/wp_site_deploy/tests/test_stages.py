@@ -418,3 +418,109 @@ def test_cloudflare_create_zone_error_reconciles_existing_zone() -> None:
     assert states[0].zone_action == "reused"
     assert states[0].zone_id == "id-new.com"
     assert states[0].errors == []
+
+
+class FakeMovedUpdater:
+    def __init__(self, zones: list[dict[str, Any]]) -> None:
+        self.zones = {str(zone["id"]): dict(zone) for zone in zones}
+        self.deleted: list[str] = []
+        self.get_zone_calls: list[str] = []
+        self.status_overrides: dict[str, str] = {}
+        self.delete_errors: dict[str, Exception] = {}
+
+    def get_all_zones(self) -> list[dict[str, Any]]:
+        return [dict(zone) for zone in self.zones.values()]
+
+    def get_zone(self, zone_id: str) -> dict[str, Any]:
+        self.get_zone_calls.append(zone_id)
+        zone = dict(self.zones[zone_id])
+        override = self.status_overrides.get(zone_id)
+        if override:
+            zone["status"] = override
+        return {"success": True, "result": zone}
+
+    def delete_zone(self, zone_id: str) -> dict[str, Any]:
+        error = self.delete_errors.get(zone_id)
+        if error is not None:
+            raise error
+        self.deleted.append(zone_id)
+        self.zones.pop(zone_id, None)
+        return {"success": True, "result": {"id": zone_id}}
+
+
+def _moved_config(workers: int = 2) -> cloudflare.CloudflareConfig:
+    return cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        workers=workers,
+        rate_interval=0.0,
+        progress_interval=0.0,
+    )
+
+
+def test_remove_moved_zones_preview_is_read_only() -> None:
+    updater = FakeMovedUpdater(
+        [
+            {"id": "id-moved", "name": "moved.example.com", "status": "moved"},
+            {"id": "id-active", "name": "active.example.com", "status": "active"},
+            {"id": "id-pending", "name": "pending.example.com", "status": "pending"},
+        ]
+    )
+    states = cloudflare.remove_moved_zones(
+        updater=updater,
+        config=_moved_config(),
+        dry_run=True,
+        logger=_logger("CF-MOVED"),
+    )
+    assert [state.domain for state in states] == ["moved.example.com"]
+    assert states[0].zone_action == "would-remove"
+    assert updater.deleted == []
+    assert updater.get_zone_calls == []
+
+
+def test_remove_moved_zones_execute_rechecks_and_only_deletes_moved() -> None:
+    updater = FakeMovedUpdater(
+        [
+            {"id": "id-a", "name": "a.example.com", "status": "moved"},
+            {"id": "id-b", "name": "b.example.com", "status": "moved"},
+            {"id": "id-active", "name": "active.example.com", "status": "active"},
+        ]
+    )
+    updater.status_overrides["id-b"] = "active"
+
+    states = cloudflare.remove_moved_zones(
+        updater=updater,
+        config=_moved_config(workers=1),
+        dry_run=False,
+        logger=_logger("CF-MOVED"),
+    )
+    by_domain = {state.domain: state for state in states}
+    assert sorted(by_domain) == ["a.example.com", "b.example.com"]
+    assert by_domain["a.example.com"].zone_action == "removed"
+    assert by_domain["b.example.com"].zone_action == "skipped-not-moved"
+    assert by_domain["b.example.com"].zone_status == "active"
+    assert updater.deleted == ["id-a"]
+    assert set(updater.get_zone_calls) == {"id-a", "id-b"}
+
+
+def test_remove_moved_zones_records_delete_error_and_supports_limit() -> None:
+    updater = FakeMovedUpdater(
+        [
+            {"id": "id-a", "name": "a.example.com", "status": "moved"},
+            {"id": "id-b", "name": "b.example.com", "status": "moved"},
+            {"id": "id-c", "name": "c.example.com", "status": "moved"},
+        ]
+    )
+    updater.delete_errors["id-a"] = RuntimeError("HTTP 500: upstream error")
+    states = cloudflare.remove_moved_zones(
+        updater=updater,
+        config=_moved_config(workers=1),
+        dry_run=False,
+        offset=0,
+        limit=1,
+        logger=_logger("CF-MOVED"),
+    )
+    assert [state.domain for state in states] == ["a.example.com"]
+    assert states[0].zone_action == "error"
+    assert "upstream error" in states[0].error_text()
+    assert updater.deleted == []

@@ -166,12 +166,14 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 字段说明：
 
-- `servers.<name>.ip`：目标服务器 IP，用于 SSH 执行 nginx vhost 维护脚本以及作为反代链路的部署结果目标；
-- `servers.<name>.ip_reverse`：反代服务器 IP，也是 Cloudflare DNS 记录 `@`、`www`、`*` 的统一目标；未填写时回退为 `ip`；
+- `servers.<name>.ip`：目标服务器 IP，用于 SSH 执行宝塔建站与 nginx vhost 维护脚本；在独立反代链路中同时作为 `routes.map` 的后端目标；
+- `servers.<name>.ip_reverse`：Cloudflare DNS 记录 `@`、`www`、`*` 的统一目标；可以是独立反代服务器 IP，也可以等于 `ip` 或留空（回退为 `ip`），表示目标服务器直接作为后端/回源服务器；
 - `servers.<name>.ssh.user` / `ssh.port`：目标服务器 SSH 登录参数，默认 `root` / `22`；
 - `servers.<name>.bt.bt_panel` / `bt.bt_key`：宝塔面板地址与 API 密钥；兼容旧的顶层 `bt_panel` / `bt_key` 写法；
-- `vps.vps_set.<name>.ips`：反代服务器 IP 列表，按 `ip_reverse` 匹配；`ssh` 为反代服务器 SSH 参数，`nginx.prefix` 为反代 nginx 配置前缀；
-- 未找到匹配的反代配置时，会输出警告；`routes` 阶段需要 `nginx.prefix` 或 `--reverse-nginx-conf-dir`，否则在写入前报错。
+- `vps.vps_set.<name>.ips`：独立反代服务器 IP 列表，按 `ip_reverse` 匹配；`ssh` 为反代服务器 SSH 参数，`nginx.prefix` 为反代 nginx 配置前缀；仅在确实使用独立反代时需要；
+- 未找到匹配的反代配置时，如果执行 routes 阶段会输出警告并在写入前报错（需要 `nginx.prefix` 或 `--reverse-nginx-conf-dir`）；直接后端场景使用 `--skip-routes`，不要求 `vps.vps_set` 包含目标服务器。
+
+**直接后端与独立反代**：`ip_reverse` 不一定指向反代服务器。目标服务器直接作为后端时，将 `ip_reverse` 设为该服务器 IP（或省略让其回退到 `ip`），不需要配置 `vps.vps_set`，完整部署加 `--skip-routes` 跳过 `routes.map` 上传；Cloudflare DNS 直接指向目标服务器，宝塔建站与目标机 nginx 维护仍在 `servers.<name>.ip` 上执行。只有使用独立反代服务器时，才需要把反代服务器登记到 `vps.vps_set` 并执行 routes 阶段。
 
 模板文件位于 [deploy_configs_templates/server_config.json](../deploy_configs_templates/server_config.json)。模板只给出字段骨架，使用前应替换占位内容。
 
@@ -332,6 +334,7 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 | `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`、`--allow-dnssec-risk`；OpenProvider 启用/未知 DNSSEC 默认记 `blocked`；不需要 CF 或服务器配置 |
 | `activation` | 只轮询 CF 账号中现有 zone 的激活状态 | `--cf-config`、`--cf-account`、`--table` | 结果 CSV | 不创建 zone、不写 DNS；缺失 zone 记 `missing-zone` 错误；可用 `--trigger-check` |
 | `cf-zone-dns` | 创建/复用 zone 并补齐 `@`/`www`/`*` DNS，输出 NS 表 | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF zone/DNS、NS 表、结果 CSV | 与完整部署的 CF 阶段共用实现 |
+| `cf-remove-moved` | 预览或删除 CF 账号中 `status=moved` 的 zone，释放 zone 名额 | `--cf-account`（必须显式指定单个账号）、`--cf-config`、可选 `--offset/--limit` | 默认只读预览并写结果 CSV；加 `--execute` 才逐个回读确认 `moved` 后删除 | 不触碰 `active`/`pending` 等其它状态；删除前状态变化记 `skipped-not-moved`；与 `cf-zone-dns` 配合解决 `429 code 1118` 名额不足 |
 | `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF 配置、结果 CSV | 不创建 zone；缺失 zone 记错误 |
 | `bt` | 只在宝塔创建空站并写 WordPress 伪静态 | `--table`、人员映射、服务器（由主表推导） | 宝塔站点、结果 CSV | 预查现有站点；受 `--bt-interval` 与并发控制 |
 | `routes` | 生成并推送反代 `routes.map`，合并后 reload 反代 nginx | `--table`、`--admin-id`（tenants 模式）、服务器（由主表推导） | 反代配置、结果 CSV | 同完整部署的 routes 阶段 |
@@ -352,6 +355,11 @@ python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --ta
 # 只建 CF zone/DNS 并写 NS 表
 python $pys/wp_site_stage.py cf-zone-dns --cf-account account2 `
   --table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv
+
+# 预览 CF 账号中的 moved zone（不删除）；确认后再加 --execute 实际删除
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
+  --result-csv /path/to/moved-preview.csv
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
 
 # 只对已激活 zone 补配 provision
 python $pys/wp_site_stage.py cf-provision --cf-account account2 `
@@ -387,6 +395,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
 - **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），主表 `注册商` 列对应适配器优先；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求成功但无法回读或回读不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对（Ultahost 固定为未确认）；NS 表与结果 CSV 可作为手动或核对清单；`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
 - **API 幂等与恢复**：NS 阶段当前 NS 与目标一致时记 `unchanged` 且不发写请求；写请求响应异常但回读已确认时按 `updated` 处理，回读不一致/不可用记 `unverified` 而不是重复写入；Cloudflare 创建 zone 或写 DNS 记录返回异常时会回查已存在资源，POST 不自动重发；DNSSEC 关闭先读后写，原本已关闭不发写请求；宝塔已有站点保留现有跳过策略，不覆盖伪静态。
+- **Cloudflare zone 名额与 moved 清理**：账户中大量 `status=moved` 的 zone 可能占用 zone 名额，导致创建新 zone 返回 `HTTP 429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）。使用 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 先预览当前账号的 moved zone 并写出结果 CSV，确认后加 `--execute` 才逐个回读确认仍为 `moved` 并调用删除接口；状态已变化的 zone 记 `skipped-not-moved` 不删除，删除失败的记 `error` 并继续其它项，删除成功后可回查账号剩余 moved 数量。支持 `--offset/--limit` 分批验证、`--workers` 与 `--cf-rate-interval` 控制请求节奏；`zone_action` 可能为 `would-remove` / `removed` / `skipped-not-moved` / `error`。该动作只处理当前指定账号中的 `moved` 记录，不会删除 `active` 或 `pending` zone。
 - **DNSSEC 门禁与独立关闭**：完整部署与 `ns` 阶段在需要改 NS 且适配器声明 `dnssec.read`（当前 OpenProvider）时先实时读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `ns_action=blocked` 并写入 `errors`，阻止该域名更新 NS；`disabled` 继续。需先用 `wp_site_stage.py dnssec --ns-table ... --disable` 关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再改 NS，或用 `--allow-dnssec-risk` 显式放行（会在 `dnssec_status` 记录风险状态）。`dnssec` 阶段默认只读，`--disable` 才写；先实时读取状态，原本已关闭的域名幂等跳过写请求，仅 `enabled` / `unknown` 提交关闭并回读，回读失败或回读仍非关闭记 `unverified`。完整部署不会自动把关闭 DNSSEC 与切换 NS 合并执行，也不提供重新开启。
 - **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
 - **激活轮询失败**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，可稍后重跑，已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行。
@@ -416,8 +425,8 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 
 结果 CSV 默认写在域名表同目录，字段包括域名、人员、zone 动作与状态、NS、DNS、NS 动作、provision 各子项、宝塔、激活与错误列表：
 
-- `zone_action`：`created` / `reused` / `error` 等
-- `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`
+- `zone_action`：`created` / `reused` / `error`，以及 `cf-remove-moved` 阶段的 `would-remove` / `removed` / `skipped-not-moved` / `error`
+- `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`；`cf-remove-moved` 删除前会更新为回读到的状态
 - `nameserver1`、`nameserver2`：CF 分配的 NS
 - `dns_status`：CF 阶段 `@`、`www`、`*` 记录结果
 - `ns_action`：`updated`（已回读确认）/ `unchanged` / `would-update`（仅 `--dry-run`）/ `blocked`（DNSSEC 为 `enabled` 或 `unknown` 且未放行）/ `unverified`（写入已受理但无法回读或回读不一致）/ `manual` / `error` / `skipped`
@@ -491,7 +500,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商别名、字段校验、服务器解析与预检导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证。
+现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商别名、字段校验、服务器解析与预检导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单。
 
 ## 相关文档
 

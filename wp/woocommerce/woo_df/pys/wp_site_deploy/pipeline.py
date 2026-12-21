@@ -161,11 +161,19 @@ class Deployment:
             self.server.reverse_ip,
         )
         if self.vps is None:
-            self.main.warning(
-                "反代 IP %s 未出现在 vps.vps_set 中；"
-                "请确认 server_config.json 或使用 --reverse-nginx-conf-dir。",
-                self.server.reverse_ip,
-            )
+            if self.options.skip_routes:
+                self.main.info(
+                    "IP %s 未匹配独立反代 vps.vps_set；已按 --skip-routes "
+                    "跳过 routes.map，按该服务器直接作为后端处理",
+                    self.server.reverse_ip,
+                )
+            else:
+                self.main.warning(
+                    "反代 IP %s 未出现在 vps.vps_set 中；若该服务器直接作为后端"
+                    "（无独立反代），请加 --skip-routes 跳过 routes.map；"
+                    "否则请确认 server_config.json 或使用 --reverse-nginx-conf-dir。",
+                    self.server.reverse_ip,
+                )
         else:
             self.main.info(
                 "反代 VPS=%s，nginx.prefix=%s",
@@ -186,18 +194,21 @@ class Deployment:
         self.main.info("========== [LocalDebug] 本地计划 ==========")
         self.main.info("代理/反代 IP：%s", self._reverse_ip())
         self.main.info("本地 routes.map：%s", self.local_map)
-        try:
-            remote_map = routes.remote_routes_path(
-                reverse_mode=self.options.reverse_mode,
-                nginx_prefix=(
-                    self.options.reverse_nginx_conf_dir
-                    or (self.vps.nginx_prefix if self.vps else "")
-                ),
-                admin_id=self.options.admin_id,
-            )
-            self.main.info("远端 routes.map：%s", remote_map)
-        except ConfigError as exc:
-            self.main.warning("远端 routes.map 路径未解析：%s", exc)
+        if self.options.skip_routes:
+            self.main.info("远端 routes.map：已按 --skip-routes 跳过（目标服务器直接作为后端）")
+        else:
+            try:
+                remote_map = routes.remote_routes_path(
+                    reverse_mode=self.options.reverse_mode,
+                    nginx_prefix=(
+                        self.options.reverse_nginx_conf_dir
+                        or (self.vps.nginx_prefix if self.vps else "")
+                    ),
+                    admin_id=self.options.admin_id,
+                )
+                self.main.info("远端 routes.map：%s", remote_map)
+            except ConfigError as exc:
+                self.main.warning("远端 routes.map 路径未解析：%s", exc)
         self.main.info(
             "CF 账号=%s，配置=%s",
             self.options.cf_account,

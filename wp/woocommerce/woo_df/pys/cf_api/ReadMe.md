@@ -689,6 +689,24 @@ python cloudflare_dns_tool.py --add-domain domain.com \
 
 ---
 
+## 清理 moved zone（独立阶段）
+
+当 Cloudflare 创建新 zone 返回 `429 code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，账号中残留的 `status=moved` zone 可能占用名额。使用 `wp_site_stage.py cf-remove-moved` 定向清理，默认先预览：
+
+```powershell
+# 只读预览当前账号的 moved zone，并写结果 CSV
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
+  --result-csv /path/to/moved-preview.csv
+
+# 确认后实际删除（可先用 --limit 1 验证）
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
+  --execute --limit 1 --result-csv /path/to/moved-execute.csv
+```
+
+该动作必须显式指定单个 `--cf-account`；只处理 `moved` 状态，删除前逐个回读确认仍为 `moved`，状态变化记 `skipped-not-moved` 并跳过，不会触碰 `active`/`pending`。`--execute` 才发送删除请求；支持 `--offset/--limit`、`--workers`、`--cf-rate-interval` 与 `--log-file`。结果 CSV 的 `zone_action` 为 `would-remove` / `removed` / `skipped-not-moved` / `error`；删除后会回查账号剩余 `moved` 数量。完整流程说明见 [建站命令行说明](../Readme@建站命令行说明.md) 与 [wp_site_deploy 部署说明](../wp_site_deploy/README.md)。
+
+---
+
 ## 域名激活、邮箱转发与设置（库能力）
 
 以下能力以 `CloudflareDNSUpdater` 方法形式提供，主要供跨工具脚本

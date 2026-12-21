@@ -49,7 +49,8 @@ flowchart TB
 | 环节 | 作用 | 主要输入 | 主要输出 | 独立入口 |
 | --- | --- | --- | --- | --- |
 | 本地计划 | 解析配置与域名表、生成本地 `routes.map`，不联网 | 域名表、`server_config.json`、人员映射 | 控制台计划、本地 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
-| CF zone/DNS | 创建或复用 zone，幂等写入 `@`、`www`、`*` DNS 记录 | 域名表、CF 配置、反代 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV | `wp_site_stage.py cf-zone-dns` |
+| CF zone/DNS | 创建或复用 zone，幂等写入 `@`、`www`、`*` DNS 记录 | 域名表、CF 配置、DNS 目标 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV | `wp_site_stage.py cf-zone-dns` |
+| CF moved zone 清理 | 删除指定 CF 账号中 `status=moved` 的旧 zone，释放 zone 名额；默认只预览，`--execute` 才删除 | CF 配置、`--cf-account`（必须显式指定单个账号）、可选 `--offset/--limit` | 结果 CSV（`zone_action=would-remove/removed/skipped-not-moved/error`） | `wp_site_stage.py cf-remove-moved` |
 | DNSSEC 检查/关闭 | 检查域名 DNSSEC 状态；显式 `--disable` 时关闭已开启或状态未知的域名并回读确认（当前仅 OpenProvider） | 与 `ns` 相同的 NS 表、域名商配置 | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | `wp_site_stage.py dnssec` |
 | 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、域名商配置（可选） | 结果 CSV（`ns_action`、`ns_provider`、`dnssec_*`） | `wp_site_stage.py ns` |
 | CF provision | 对已有 zone 补齐 DNS、SSL 模式、基础安全、加速与邮箱转发 | 域名表、CF 配置、反代 IP | 结果 CSV 的 `provision_*` 字段 | `wp_site_stage.py cf-provision` |
@@ -67,6 +68,7 @@ flowchart TB
 | --- | --- | --- |
 | 必须串行 | 本地解析/预检 → 远端写入 | 解析配置与域名表、生成本地 `routes.map`，预检 SSH、宝塔、API 域名商与 CF 凭据；CF 读取现有 zone 并校验凭据通过后才开始写 zone 和上传 routes。 |
 | 必须串行 | CF zone/DNS → NS 表 → NS/DNSSEC 阶段 | `cf-zone-dns` 创建或复用 zone、写 DNS 并生成含每个 zone NS 的 `domains_nameservers.csv`；`ns` 与 `dnssec` 读取该表，已有完整 NS 表时可直接运行。 |
+| 建议串行 | CF 账号名额不足 → `cf-remove-moved` 预览/删除 → `cf-zone-dns` | 账号已有大量 `moved` zone 时创建新 zone 会返回 `429 code 1118`；先运行 `cf-remove-moved` 默认预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone 释放名额，再重试创建。 |
 | 必须串行 | 存在 zone → `cf-provision` / `activation` | `cf-provision` 与 `activation` 只处理 CF 账号中已有的 zone；`cf-provision` 对缺失 zone 的域名报错并提示先运行 `cf-zone-dns`，`activation` 将缺失 zone 记为 `activation=missing-zone` 并写入错误。 |
 | 必须串行 | OpenProvider DNSSEC 关闭 → 等待 DS 缓存过期 → NS 更新 | 未关闭且未使用 `--allow-dnssec-risk` 时，`ns` 对 `enabled` / `unknown` 记 `ns_action=blocked` 并阻止改 NS；先用 `dnssec --disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再改 NS。完整部署不会自动合并这两步。 |
 | 必须串行 | NS 修改（API 或手动）→ 传播 → CF 激活 | 修改后用公共解析器核对 NS；再运行激活等待或完整流程。`--trigger-check` 只触发 CF 优先检查，不代表立即 `active`。 |
@@ -113,6 +115,10 @@ python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --ta
 
 python $pys/wp_site_stage.py cf-zone-dns --cf-account account2 --table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv
 
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --result-csv /path/to/moved-preview.csv
+
+python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
+
 python $pys/wp_site_stage.py cf-provision --cf-account account2 --table /path/to/table.csv --ssl-mode flexible --forward-email inbox@example.com
 
 python $pys/wp_site_stage.py bt --table /path/to/table.csv
@@ -150,6 +156,8 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf
 - **自动改 NS 的顺序与节流**：显式 `--registrar-config` 先按指定顺序；自动发现默认先 Spaceship、再按名称排序其余适配器。适配器按账号串行限速（Spaceship 1.0 秒/请求、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒）；主表 `注册商` 提示对应适配器优先。Hostinger、NameSilo、OpenProvider、Ultahost 首次查询会按账号缓存域名列表或集合，Spaceship 首次查询用 3 个线程拉取允许账号的域名列表并建立本地索引，后续域名不再逐个对全部账号请求详情。
 - **读请求重试与写请求对账**：遵循参考项目 `domain-dashboard` 的原则——只对幂等读请求在连接错误/429 时做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或重试耗尽即失败并熔断）；写请求不自动重发，超时/5xx/422 等结果不明时先回读核对，回读与目标一致才确认 `updated`，否则记 `unverified`；Ultahost 无回读接口，写入响应异常或受理回显只能作为未确认结果。401/403/429 会触发账号级熔断，本次运行内不再请求该账号；其他账号与域名商继续执行。
 - **配置缺失与输出细节**：自动发现到但缺少密钥/格式无效的域名商配置会输出警告并跳过，显式指定的配置仍严格报错；未配置对应 API 的域名转 `manual`。NS/DNSSEC 阶段启动日志会列出各域名商账号数、节流间隔与能力（如 `ultahost[账号=1/1，间隔=1.00s，无回读]`），结束汇总显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；`--log-file` 保留第三方库 DEBUG，控制台默认隐藏库的 INFO 日志，`--verbose` 才显示。
+- **CF moved zone 清理**：Cloudflare 创建新 zone 返回 `429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，常见原因是账号内积累了大量 `status=moved` 的旧 zone 占用名额。`wp_site_stage.py cf-remove-moved --cf-account <账号>` 默认只读取并预览 `moved` zone、写结果 CSV，不发送删除请求；显式加 `--execute` 才逐个回读确认仍为 `moved` 后删除，回读状态已变化记 `skipped-not-moved` 并跳过，删除失败记 `error` 并继续其它项。只处理 `moved`，不会删除 `active`/`pending`；支持 `--offset/--limit` 先验证少量条目，`--workers` 与 `--cf-rate-interval` 控制并发和请求间隔。
+- **直接后端与独立反代**：`server_config.json` 的 `ip_reverse` 是 Cloudflare DNS 指向的 IP，不一定是独立反代服务器；它可以是独立反代 VPS，也可以等于目标服务器 `ip` 或留空回退 `ip`，表示目标服务器直接作为后端/回源服务器。直接后端批次不需要 `vps.vps_set` 中的反代条目，完整部署使用 `--skip-routes` 跳过 `routes.map`，宝塔与目标机 nginx 仍在目标服务器上维护，Cloudflare DNS 直接指向该服务器。
 - **回读与未确认**：`updated` 只在写入后回读确认 NS 与目标一致时记录；无法回读、回读失败或回读不一致记为 `unverified` 并写入 `errors`；Ultahost 无回读接口，写入响应回显只作为受理确认，固定记为 `unverified`，需到控制台核对。
 - **DNSSEC 检查与关闭（当前 OpenProvider）**：`wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 默认只读检查并输出结果；支持 `--disable` 时先实时读取 OpenProvider 状态，原本已关闭的域名直接记 `unchanged`（不发 PUT），仅对 `enabled` / `unknown` 提交 `{is_dnssec_enabled:false, dnssec_keys:[]}` 并回读确认，回读失败或仍非关闭记 `unverified` 并写入 `errors`。关闭后等待 DS 缓存过期（常见 24–48 小时）再跑 `ns`；`ns` 阶段对 OpenProvider `enabled` / `unknown` 记 `ns_action=blocked`，需先处理 DNSSEC 或显式使用 `--allow-dnssec-risk` 放行。未接入 DNSSEC API 的域名记为 `manual`；DNSSEC 关闭的真实写入与请求体语义需用测试域名验证。
 - **Cloudflare 配置格式**：CSV/Excel 只提供账号凭证，不包含 `ssl_mode`、`default_forward_email`、`security_mode` 等顶层字段；完整 provision 建议使用 JSON 配置或显式命令行参数。
@@ -261,7 +269,7 @@ flowchart TD
 
 | 维度 | 原有设计与限制 | 本次梳理与改进 | 仍然存在的边界 |
 | --- | --- | --- | --- |
-| 阶段拆分 | `pipeline.py` 按完整流程编排，用 `--skip-*` 跳过阶段；部分阶段依赖前序上下文（如激活等待需要 CF 上下文） | 新增 `wp_site_stage.py`，提供 `cf-zone-dns`、`ns`、`cf-provision`、`bt`、`routes`、`nginx`、`activation` 独立子命令，只要求本阶段输入 | 完整部署入口仍保留原编排；某些配置校验仍偏保守；旧独立脚本未合并 |
+| 阶段拆分 | `pipeline.py` 按完整流程编排，用 `--skip-*` 跳过阶段；部分阶段依赖前序上下文（如激活等待需要 CF 上下文） | 新增 `wp_site_stage.py`，提供 `cf-zone-dns`、`cf-remove-moved`、`ns`、`cf-provision`、`bt`、`routes`、`nginx`、`activation` 独立子命令，只要求本阶段输入 | 完整部署入口仍保留原编排；某些配置校验仍偏保守；旧独立脚本未合并 |
 | 域名商接入 | NS 阶段硬编码 Spaceship，未配置 Spaceship 时需 `--skip-ns`；只读/多域名商场景没有统一入口 | 新增 `registrars` 适配层与内置适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；支持配置复用 `domain_accounts`、账号级限速/熔断、当前 NS 未知与写后回读/未确认语义 | Wix 因平台权限阻塞暂缓；GoDaddy、Namecheap、阿里云等其他域名商需按约定新增适配器 |
 | NS 阶段输入输出 | 只能消费 CF 内存状态；手动任务与自动更新混在一起 | `ns` 子命令支持 NS 表与结果 CSV 回灌、`--dry-run`、`--offset/--limit`；结果新增 `ns_provider`；区分 `updated`/`unchanged`/`would-update`/`blocked`/`unverified`/`manual`/`error` | 旧 `spaceship_api/update_nameservers.py` 未修改，仍不跳过一致 NS；Wix 暂未接入 |
 | DNSSEC 处理 | 仅文档提示人工先关闭 DNSSEC，无 API 操作 | 新增 `dnssec` 独立阶段与 OpenProvider 读取/幂等关闭/回读；`ns` 阶段门禁阻止未知或启用状态，支持 `--allow-dnssec-risk` 显式放行；结果 CSV 新增 `dnssec_*` 字段 | 仅 OpenProvider 支持；不重新开启或编辑 DNSKEY；关闭后等待 DS 缓存过期需人工/另行安排；真实写入未实测 |
