@@ -114,6 +114,19 @@ DEFAULT_REGISTRAR_ALIASES = {
     "hostinger": "hostinger",
     "namesilo": "namesilo",
     "openprovider": "openprovider",
+    # 尚未接入 API 适配器的常见注册商：允许进入主表并按 manual 待办处理，
+    # 不代表已接入 API；新增适配器时沿用这些标识即可自动升级为 API 处理。
+    normalize_registrar_alias("西部数码"): "westcn",
+    "west.cn": "westcn",
+    "westcn": "westcn",
+    "wix": "wix",
+    "truehost": "truehost",
+    "godaddy": "godaddy",
+    "namecheap": "namecheap",
+    normalize_registrar_alias("阿里云"): "aliyun",
+    "aliyun": "aliyun",
+    normalize_registrar_alias("腾讯云"): "tencentcloud",
+    "tencentcloud": "tencentcloud",
 }
 
 
@@ -420,7 +433,9 @@ def _parse_unified_text(
                     aliases = "、".join(sorted(config.registrar_aliases))
                     errors.append(
                         f"第 {line_no} 行注册商无法识别：{registrar_raw}；"
-                        f"可用别名：{aliases}；可在 site_table.json 的 registrars 中配置"
+                        f"可用别名：{aliases}；未接入 API 的域名商可在 "
+                        "site_table.json 的 registrars 中映射为自定义标识"
+                        "（如 \"我的注册商\": \"westcn\"），程序会按 manual 待办处理"
                     )
                     continue
 

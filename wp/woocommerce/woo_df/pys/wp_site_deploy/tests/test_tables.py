@@ -10,12 +10,14 @@ from wp_site_deploy.models import DomainRow, ZoneState
 from wp_site_deploy.tables import (
     build_routes_map_lines,
     extract_ip,
+    manual_ns_todo_path,
     normalize_domain,
     normalize_domain_full,
     parse_domain_csv,
     parse_domain_table,
     read_nameservers_csv,
     write_legacy_site_table,
+    write_manual_ns_todo,
     write_nameservers_csv,
     write_result_csv,
 )
@@ -227,8 +229,22 @@ def test_write_nameservers_csv(tmp_path: Path) -> None:
     ]
 
 
+def test_read_nameservers_csv_preserves_result_registrar_and_user(tmp_path: Path) -> None:
+    source = tmp_path / "result.csv"
+    source.write_text(
+        "domain,user,registrar,ns_action,nameserver1,nameserver2\n"
+        "example.com,张三,westcn,manual,ns1.example.net,ns2.example.net\n",
+        encoding="utf-8-sig",
+    )
+    states, warnings = read_nameservers_csv(source)
+    assert warnings == []
+    assert states[0].user == "张三"
+    assert states[0].registrar_hint == "westcn"
+    assert states[0].nameservers == ("ns1.example.net", "ns2.example.net")
+
+
 def test_write_result_csv(tmp_path: Path) -> None:
-    state = ZoneState(domain="example.com", user="张三")
+    state = ZoneState(domain="example.com", user="张三", registrar_hint="spaceship")
     state.zone_action = "created"
     state.dns_status = "@:added;www:added;*:added"
     state.ns_action = "updated"
@@ -238,7 +254,45 @@ def test_write_result_csv(tmp_path: Path) -> None:
     with output.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert rows[0]["domain"] == "example.com"
+    assert rows[0]["registrar"] == "spaceship"
     assert rows[0]["zone_action"] == "created"
     assert rows[0]["ns_action"] == "updated"
     assert rows[0]["ns_provider"] == "spaceship:account1"
+    assert rows[0]["ns_manual_reason"] == ""
     assert "bt: boom" in rows[0]["errors"]
+
+
+def test_write_manual_ns_todo_only_includes_manual_rows(tmp_path: Path) -> None:
+    manual = ZoneState(
+        domain="west.example",
+        user="张三",
+        registrar_hint="westcn",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+    )
+    manual.ns_action = "manual"
+    manual.ns_manual_reason = "registrar-not-integrated"
+    updated = ZoneState(
+        domain="ok.example",
+        user="李四",
+        registrar_hint="spaceship",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+    )
+    updated.ns_action = "updated"
+    result_csv = tmp_path / "result.csv"
+    output, count = write_manual_ns_todo(result_csv, [manual, updated])
+    assert output == manual_ns_todo_path(result_csv)
+    assert output.name == "result-manual-ns.csv"
+    assert count == 1
+    with output.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["domain"] == "west.example"
+    assert row["nameserver1"] == "ns1.example.net"
+    assert row["nameserver2"] == "ns2.example.net"
+    assert row["registrar"] == "westcn"
+    assert row["registrar_name"] == "西部数码"
+    assert row["user"] == "张三"
+    assert row["ns_manual_reason"] == "registrar-not-integrated"
+    assert "注册商未接入 API 适配器" in row["ns_manual_reason_text"]
+    assert "--trigger-check" in row["next_step"]

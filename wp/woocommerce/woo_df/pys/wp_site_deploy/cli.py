@@ -49,13 +49,16 @@ def build_parser() -> argparse.ArgumentParser:
         prog="deploy_wpsitesonline",
         description=(
             "Deploy-WpSitesOnline 的 Python 主实现：把一批域名加入指定 Cloudflare 账号、"
-            "写 NS 表、通过 API 域名商更新 NS、在宝塔建空站、维护反代 routes.map 与 nginx，"
+            "写 NS 表、通过 API 域名商更新 NS（无 API 或账号未覆盖时标 manual、"
+            "记录 ns_manual_reason 并生成手动待办 CSV）、在宝塔建空站、维护反代 routes.map 与 nginx，"
             "并等待 CF 激活。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "退出码：0=完成；1=存在失败项；3=激活等待超时；130=用户中断。\n"
-            "日志与结果分流：进度写终端，结构化结果写 --result-csv；默认不打印任何密钥。\n\n"
+            "日志与结果分流：进度写终端，结构化结果写 --result-csv；默认不打印任何密钥。\n"
+            "存在 manual NS 待办时自动生成 <结果名>-manual-ns.csv；汇总会按原因与注册商分组，\n"
+            "并给出后续 activation --trigger-check 与 cf-provision 命令。\n\n"
             "示例：\n"
             "  # 本地调试：只解析配置、生成 routes.map，不联网\n"
             "  python deploy_wpsitesonline.py --cf-account account2 "

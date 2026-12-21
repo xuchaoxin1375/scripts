@@ -73,6 +73,7 @@ class ZoneState:
     dns_status: str = "skipped"
     ns_action: str = "skipped"
     ns_provider: str = ""
+    ns_manual_reason: str = ""
     dnssec_action: str = "skipped"
     dnssec_provider: str = ""
     dnssec_status: str = ""
@@ -105,6 +106,7 @@ class ZoneState:
         return {
             "domain": self.domain,
             "user": self.user,
+            "registrar": self.registrar_hint,
             "zone_id": self.zone_id,
             "zone_action": self.zone_action,
             "zone_status": self.zone_status,
@@ -113,6 +115,7 @@ class ZoneState:
             "dns_status": self.dns_status,
             "ns_action": self.ns_action,
             "ns_provider": self.ns_provider,
+            "ns_manual_reason": self.ns_manual_reason,
             "dnssec_action": self.dnssec_action,
             "dnssec_provider": self.dnssec_provider,
             "dnssec_status": self.dnssec_status,

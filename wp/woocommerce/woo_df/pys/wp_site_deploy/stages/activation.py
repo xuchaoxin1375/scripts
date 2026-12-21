@@ -93,7 +93,8 @@ def wait_for_activation(
         )
 
     logger.warning(
-        "激活等待达到上限：%d 轮 × %.0f 秒；未激活域名：%s",
+        "激活等待达到上限：%d 轮 × %.0f 秒；未激活域名：%s；"
+        "可重跑并加 --trigger-check 触发 CF 激活检查",
         max(0, config.max_retries) + 1,
         config.retry_gap,
         _preview_pending(targets),

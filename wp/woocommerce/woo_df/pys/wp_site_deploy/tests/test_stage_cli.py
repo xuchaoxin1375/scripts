@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from wp_site_deploy import stage_cli
+from wp_site_deploy import report, stage_cli
 from wp_site_deploy.errors import ConfigError
-from wp_site_deploy.logging_utils import StageLogger
+from wp_site_deploy.logging_utils import StageLogger, setup_logging
 from wp_site_deploy.models import DomainRow, ZoneState
 from wp_site_deploy.registrars.base import (
     RegistrarDnssecResult,
@@ -116,6 +116,7 @@ def test_ns_stage_manual_only_without_provider(
 ) -> None:
     monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path / "empty_configs"))
     monkeypatch.delenv("SP_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(stage_cli, "build_providers", lambda *a, **k: [])
     ns_table = tmp_path / "ns.csv"
     _write_ns_table(ns_table)
     result = tmp_path / "ns_result.csv"
@@ -134,10 +135,89 @@ def test_ns_stage_manual_only_without_provider(
     out = capsys.readouterr().out
     assert code == 0
     assert "manual" in out
+    assert "手动 NS 待办清单" in out
+    assert "activation" in out and "--trigger-check" in out
     rows = _read_csv(result)
     assert [row["domain"] for row in rows] == ["example.com", "example.org"]
     assert all(row["ns_action"] == "manual" for row in rows)
     assert all(row["ns_provider"] == "manual" for row in rows)
+    assert all(row["ns_manual_reason"] == "no-api-provider" for row in rows)
+    todo = result.with_name("ns_result-manual-ns.csv")
+    assert todo.exists()
+    todo_rows = _read_csv(todo)
+    assert [row["domain"] for row in todo_rows] == ["example.com", "example.org"]
+    assert all("未配置可用的 API 域名商" in row["ns_manual_reason_text"] for row in todo_rows)
+
+
+def test_ns_stage_reports_manual_reasons_and_generates_todo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path / "empty_configs"))
+    monkeypatch.delenv("SP_CONFIG_PATH", raising=False)
+
+    class SpaceshipFake(FakeProvider):
+        name = "spaceship"
+
+    provider = SpaceshipFake({})
+    monkeypatch.setattr(stage_cli, "build_providers", lambda *a, **k: [provider])
+    table = tmp_path / "table.tsv"
+    table.write_text(
+        "域名\t注册商\t数据采集员\t模板\t网站标题\t限制品类等级\t服务器\n"
+        "example.com\t西部数码\t张三\t1.fr\t\t0\t192.0.2.20\n"
+        "example.org\tultahost\t李四\t2.uk\t\t0\t192.0.2.20\n"
+        "example.net\t飞船\t王五\t3.us\t\t0\t192.0.2.20\n",
+        encoding="utf-8",
+    )
+    ns_table = tmp_path / "ns.csv"
+    ns_table.write_text(
+        "domain,nameserver1,nameserver2\n"
+        "example.com,ns1.example.net,ns2.example.net\n"
+        "example.org,ns1.example.net,ns2.example.net\n"
+        "example.net,ns1.example.net,ns2.example.net\n",
+        encoding="utf-8",
+    )
+    result = tmp_path / "mixed-result.csv"
+    code = stage_cli.main(
+        [
+            "ns",
+            "--ns-table",
+            str(ns_table),
+            "--table",
+            str(table),
+            "--result-csv",
+            str(result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    rows = {row["domain"]: row for row in _read_csv(result)}
+    assert rows["example.com"]["registrar"] == "westcn"
+    assert rows["example.com"]["ns_manual_reason"] == "registrar-not-integrated"
+    assert rows["example.org"]["registrar"] == "ultahost"
+    assert rows["example.org"]["ns_manual_reason"] == "provider-not-configured"
+    assert rows["example.net"]["registrar"] == "spaceship"
+    assert rows["example.net"]["ns_manual_reason"] == "account-not-covered"
+    assert all(row["ns_action"] == "manual" for row in rows.values())
+
+    todo = result.with_name("mixed-result-manual-ns.csv")
+    assert todo.exists()
+    todo_rows = {row["domain"]: row for row in _read_csv(todo)}
+    assert todo_rows["example.com"]["registrar_name"] == "西部数码"
+    assert todo_rows["example.com"]["user"] == "张三"
+    assert todo_rows["example.org"]["registrar_name"] == "Ultahost"
+    assert todo_rows["example.net"]["registrar_name"] == "Spaceship"
+    assert "注册商未接入 API 适配器" in todo_rows["example.com"]["ns_manual_reason_text"]
+    assert all("--trigger-check" in row["next_step"] for row in todo_rows.values())
+
+    assert "注册商=西部数码；数量=1" in out
+    assert "手动 NS 待办清单" in out
+    assert "wp_site_stage.py activation" in out
+    assert "wp_site_stage.py cf-provision" in out
+    assert "--trigger-check" in out
 
 
 def test_ns_stage_updates_via_provider_and_supports_dry_run(
@@ -407,6 +487,47 @@ def test_activation_stage_uses_existing_zones_without_server_config(
     assert "zone not found" in rows["missing.com"]["errors"]
 
 
+def test_summary_manual_groups_and_activation_timeout_hint(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manual = ZoneState(
+        domain="west.example",
+        registrar_hint="westcn",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+    )
+    manual.ns_action = "manual"
+    manual.ns_manual_reason = "registrar-not-integrated"
+    pending = ZoneState(domain="pending.example", zone_id="zone-1")
+    pending.activation = "pending:pending"
+    logger = setup_logging()
+    result_csv = tmp_path / "result.csv"
+    todo_csv = tmp_path / "result-manual-ns.csv"
+    report.print_summary(
+        states=[manual, pending],
+        stage_errors={},
+        activation_timeout=True,
+        ns_table=None,
+        result_csv=result_csv,
+        manual_ns_csv=todo_csv,
+        logger=StageLogger(logger, "SUMMARY"),
+        elapsed=1.0,
+        cf_account="cf10",
+        cf_config="cf_config.csv",
+        table_path="table.csv",
+    )
+    out = capsys.readouterr().out
+    assert "注册商=西部数码；数量=1" in out
+    assert f"手动 NS 待办清单：{todo_csv}" in out
+    assert (
+        "python wp_site_stage.py activation --cf-config cf_config.csv "
+        "--cf-account cf10 --table table.csv --trigger-check"
+    ) in out
+    assert "python wp_site_stage.py cf-provision" in out
+    assert "存在未激活域名" in out
+    assert out.count("--trigger-check") >= 2
+
+
 def test_stage_helpers_validate_workers_and_slice() -> None:
     parser = stage_cli.build_parser()
     args = parser.parse_args(["ns", "--workers", "0"])
@@ -485,7 +606,9 @@ def test_ns_stage_optional_table_supplies_registrar_hints(tmp_path: Path) -> Non
     logger.addHandler(logging.NullHandler())
     stage_cli._apply_registrar_hints(args, states, StageLogger(logger, "NS"))
     assert states[0].registrar_hint == "spaceship"
+    assert states[0].user == "张三"
     assert states[1].registrar_hint == ""
+    assert states[1].user == ""
 
 
 class StageFakeMovedUpdater:

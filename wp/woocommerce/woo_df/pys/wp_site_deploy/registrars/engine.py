@@ -17,6 +17,15 @@ from .base import (
     RegistrarUpdateResult,
     normalize_nameservers,
 )
+from .labels import (
+    MANUAL_REASON_ACCOUNT_NOT_COVERED,
+    MANUAL_REASON_NO_API_PROVIDER,
+    MANUAL_REASON_PROVIDER_NOT_CONFIGURED,
+    MANUAL_REASON_READ_ONLY_PROVIDER,
+    MANUAL_REASON_REGISTRAR_NOT_INTEGRATED,
+    MANUAL_REASON_UNMATCHED_PROVIDER,
+)
+from .registry import available_providers
 
 
 @dataclass(frozen=True)
@@ -106,6 +115,25 @@ def _find_owner(
         if info is not None:
             return provider, info, errors
     return None, None, errors
+
+
+def _manual_reason(
+    *,
+    registrar_hint: str,
+    configured_names: set[str],
+    registered_names: set[str],
+) -> str:
+    """区分 manual 的具体阻碍，便于汇总分组和生成待办。"""
+    hint = str(registrar_hint or "").strip().lower()
+    if hint and hint not in registered_names and hint not in configured_names:
+        return MANUAL_REASON_REGISTRAR_NOT_INTEGRATED
+    if hint and hint in registered_names and hint not in configured_names:
+        return MANUAL_REASON_PROVIDER_NOT_CONFIGURED
+    if not configured_names:
+        return MANUAL_REASON_NO_API_PROVIDER
+    if hint:
+        return MANUAL_REASON_ACCOUNT_NOT_COVERED
+    return MANUAL_REASON_UNMATCHED_PROVIDER
 
 
 def _provider_has(provider: RegistrarProvider, capability: str, method: str) -> bool:
@@ -250,6 +278,7 @@ def update_nameservers(
     - ``blocked``：域名商声明支持 DNSSEC 读取且状态为 ``enabled`` / ``unknown``，
       未显式放行时阻止更新 NS，会写入 ``state.errors``；
     - ``manual``：没有任何已配置 API 域名商管理该域名，或域名商仅提供只读能力；
+      ``state.ns_manual_reason`` 记录具体原因代码；
     - ``error``：域名商查询/更新或 DNSSEC 状态读取失败（凭据、网络等），
       会写入 ``state.errors``；
     - ``skipped``：目标 NS 不完整，未处理。
@@ -272,6 +301,12 @@ def update_nameservers(
         len(targets),
         "，dry-run" if dry_run else "",
     )
+    configured_names = {
+        str(getattr(provider, "name", "")).strip().lower()
+        for provider in providers
+        if getattr(provider, "name", "")
+    }
+    registered_names = set(available_providers()) | configured_names
 
     def _run(state: ZoneState) -> bool:
         target = normalize_nameservers([state.nameservers[0], state.nameservers[1]])
@@ -293,10 +328,16 @@ def update_nameservers(
                 return False
             state.ns_action = "manual"
             state.ns_provider = "manual"
+            state.ns_manual_reason = _manual_reason(
+                registrar_hint=hint,
+                configured_names=configured_names,
+                registered_names=registered_names,
+            )
             logger.debug(
-                "%s 未被已配置的 API 域名商管理，已标记为手动改 NS；"
+                "%s 未被已配置的 API 域名商管理（%s），已标记为手动改 NS；"
                 "请按 NS 表到注册商控制台修改",
                 state.domain,
+                state.ns_manual_reason,
             )
             return True
 
@@ -331,6 +372,7 @@ def update_nameservers(
 
         if "nameservers.update" not in provider.capabilities:
             state.ns_action = "manual"
+            state.ns_manual_reason = MANUAL_REASON_READ_ONLY_PROVIDER
             logger.info(
                 "%s 的域名商 %s 未提供 NS 更新能力，已标记为手动改 NS",
                 state.domain,

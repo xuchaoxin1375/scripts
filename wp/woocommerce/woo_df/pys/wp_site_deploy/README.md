@@ -28,7 +28,7 @@ flowchart TB
 
 - 读取域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）和人员映射；
 - 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并取回 CF 分配的 NS；
-- 通过 API 域名商适配器更新域名 nameservers；未被任何已配置适配器管理的域名记为 `ns_action=manual`，也可通过 `--skip-ns` 跳过自动更新并配合手动修改 NS；
+- 通过 API 域名商适配器更新域名 nameservers；未被任何已配置适配器管理的域名记为 `ns_action=manual` 并记录 `ns_manual_reason`，存在手动待办时自动生成 `<结果名>-manual-ns.csv`，也可通过 `--skip-ns` 跳过自动更新并配合手动修改 NS；
 - 通过 API 域名商适配器检查 DNSSEC 状态（当前 OpenProvider）并在显式 `--disable` 时幂等关闭；NS 阶段对 OpenProvider 启用或未知 DNSSEC 默认阻止改 NS，`--allow-dnssec-risk` 可显式放行；
 - 执行 Cloudflare provision：DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的网站域名邮箱转发；
 - 通过宝塔 API 创建空站点并写入 WordPress 伪静态；
@@ -393,23 +393,24 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - **Cloudflare provision 在激活等待之前执行**：新 zone 此时通常为 `pending`，Email Routing 要求 zone 为 `active`，因此邮箱转发在首次运行中通常先记为 `deferred:requires-active-zone`；激活等待结束后，流程会对此前延期且已激活的域名自动补配一次邮箱转发，无需手工重跑整条命令。目标邮箱若未验证，会停在 `pending_verification`，需要人工点击验证邮件后重跑；详见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`default_forward_email`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、邮箱转发为 `no-forward-email`、基础安全不开启；免费加速默认开启。使用 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
 - **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
-- **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），主表 `注册商` 列对应适配器优先；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求结果不明、无法确认成功或回读不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`。NS 表与结果 CSV 可作为手动或核对清单；`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
+- **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），主表 `注册商` 列对应适配器优先；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在结果 CSV 的 `ns_manual_reason` 区分具体阻碍：`registrar-not-integrated`（注册商未接入适配器，如西部数码）、`provider-not-configured`（已注册适配器但本次未加载可用配置）、`account-not-covered`（已接入 API 但当前配置账号未找到该域名）、`no-api-provider`（未配置任何 API 域名商）、`unmatched-provider`（无注册商提示且未命中任何适配器）、`read-only-provider`（适配器只读）。主表内置 `西部数码`/`west.cn`（规范为 `westcn`）、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入 API 的常见注册商别名，未知名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识；这些别名只用于主表解析与 manual 待办，不代表已接入 API。汇总按“手动原因 + 注册商”分组并输出待办文件与后续命令；结果 CSV 记录 `registrar`（主表规范化标识）与 `ns_manual_reason`，存在 `manual` 行时自动生成同目录的 `<结果名>-manual-ns.csv`（含 `domain`、`nameserver1`、`nameserver2`、`registrar`、`registrar_name`、`user`、`ns_manual_reason`、`ns_manual_reason_text`、`next_step`）。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求结果不明、无法确认成功或回读/回显不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`。`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
 - **API 幂等与恢复**：NS 阶段当前 NS 与目标一致时记 `unchanged` 且不发写请求；写请求响应异常但回读已确认时按 `updated` 处理，回读不一致/不可用记 `unverified` 而不是重复写入；Cloudflare 创建 zone 或写 DNS 记录返回异常时会回查已存在资源，POST 不自动重发；DNSSEC 关闭先读后写，原本已关闭不发写请求；宝塔已有站点保留现有跳过策略，不覆盖伪静态。
 - **Cloudflare zone 名额与 moved 清理**：账户中大量 `status=moved` 的 zone 可能占用 zone 名额，导致创建新 zone 返回 `HTTP 429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）。使用 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 先预览当前账号的 moved zone 并写出结果 CSV，确认后加 `--execute` 才逐个回读确认仍为 `moved` 并调用删除接口；状态已变化的 zone 记 `skipped-not-moved` 不删除，删除失败的记 `error` 并继续其它项，删除成功后可回查账号剩余 moved 数量。支持 `--offset/--limit` 分批验证、`--workers` 与 `--cf-rate-interval` 控制请求节奏；`zone_action` 可能为 `would-remove` / `removed` / `skipped-not-moved` / `error`。该动作只处理当前指定账号中的 `moved` 记录，不会删除 `active` 或 `pending` zone。
 - **DNSSEC 门禁与独立关闭**：完整部署与 `ns` 阶段在需要改 NS 且适配器声明 `dnssec.read`（当前 OpenProvider）时先实时读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `ns_action=blocked` 并写入 `errors`，阻止该域名更新 NS；`disabled` 继续。需先用 `wp_site_stage.py dnssec --ns-table ... --disable` 关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再改 NS，或用 `--allow-dnssec-risk` 显式放行（会在 `dnssec_status` 记录风险状态）。`dnssec` 阶段默认只读，`--disable` 才写；先实时读取状态，原本已关闭的域名幂等跳过写请求，仅 `enabled` / `unknown` 提交关闭并回读，回读失败或回读仍非关闭记 `unverified`。完整部署不会自动把关闭 DNSSEC 与切换 NS 合并执行，也不提供重新开启。
 - **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
-- **激活轮询失败**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，可稍后重跑，已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行。
+- **激活轮询失败与催激活**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，激活阶段超时日志与汇总都会提示重跑时加 `--trigger-check` 触发一次 Cloudflare `activation_check`（只是进入优先检查队列，不代表立即 `active`）。已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行；请先确认注册商侧 NS 已修改并传播，再催激活。
 
 ## 手动修改 NS（无可用 API 的域名商）
 
 注册商不提供可用 API、尚未接入适配器、或需要在浏览器控制台修改 NS 时，可按以下方式配合完成；完整流程见 [批量建站总览](../Readme@批量建站总览.md)：
 
 1. 先用 `wp_site_stage.py cf-zone-dns` 创建/复用 zone 并生成 NS 表，或在完整部署中加 `--skip-ns --no-wait`，或使用 `cf_batch_activate.py --skip-ns`。直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual` 并在汇总中提示；`--skip-ns` 则跳过全部 API 域名商 NS 更新。
-2. 使用 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行作为手动待办清单；也可以运行 `wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv`（未配置 API 域名商时全部记 `manual`）生成结果 CSV。
-3. 到注册商控制台把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS；NS 是按 zone 分配的，不能使用统一默认 NS。结果 CSV 的 `ns_provider=manual` 可辅助筛选待办。
+2. 运行 `wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv` 生成结果 CSV；也可以直接使用完整部署结果 CSV 中 `ns_action=manual` 的行。存在 `manual` 行时会自动在同目录生成 `<结果名>-manual-ns.csv`，列包含 `domain`、`nameserver1`、`nameserver2`、`registrar`、`registrar_name`、`user`、`ns_manual_reason`、`ns_manual_reason_text` 与 `next_step`，可直接作为逐域名待办。未配置 API 域名商时全部记 `manual`。
+3. 按 `manual-ns.csv` 或结果 CSV 中 `ns_action=manual` 的行，登录对应注册商控制台，把每个域名的 nameservers 改为该行实际分配的两条 NS，移除旧 NS；NS 是按 zone 分配的，不能使用统一默认 NS。`ns_manual_reason` 说明阻碍类型，例如 `registrar-not-integrated` 表示注册商未接入 API（如西部数码），`provider-not-configured` 表示已有适配器但未加载可用配置，`account-not-covered` 表示已接入 API 但当前配置账号未覆盖该域名。结果 CSV 的 `ns_provider=manual` 可辅助筛选待办。
 4. 用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对解析结果；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS（OpenProvider 可用 `wp_site_stage.py dnssec` 检查并 `--disable` 关闭，关闭后等待 DS 缓存过期）。
-5. 激活检查可使用 `wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check`，或 `cf_batch_activate.py --skip-ns --wait --trigger-check`，或 `cloudflare_dns_tool.py --list-zones --zone-status all`。
-6. 同一批表中同时包含已接入 API 域名商与其他域名商域名时，未被任何适配器管理的域名自动记为 `manual`，其余流程继续执行；也可以拆分为两个域名表分别处理，或整批使用 `--skip-ns` 后手动处理全部域名。详细控制台操作与混合批次说明见 [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)。
+5. 改完 NS 并确认传播后运行激活检查：`wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check`，或 `cf_batch_activate.py --skip-ns --wait --trigger-check`，或 `cloudflare_dns_tool.py --list-zones --zone-status all`。汇总中会直接打印带当前账号与主表路径的 `activation --trigger-check` 与 `cf-provision` 下一步命令；`--trigger-check` 只触发 CF 优先检查队列，不代表立即 `active`。
+6. 激活后运行 `cf-provision` 补配此前延期的邮箱转发，或按原参数幂等重跑完整部署；如等待超时，先核对注册商侧 NS 与 DNSSEC，再用 `--trigger-check` 重试。
+7. 同一批表中同时包含已接入 API 域名商与其他域名商域名时，未被任何适配器管理的域名自动记为 `manual`，其余流程继续执行；也可以拆分为两个域名表分别处理，或整批使用 `--skip-ns` 后手动处理全部域名。未知注册商名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识（如 `"我的商": "westcn"`），程序会按 manual 待办处理。详细控制台操作与混合批次说明见 [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)。
 
 ## 日志与结果
 
@@ -423,14 +424,16 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 
 长任务按 `--progress-interval` 节流输出完成数、失败数、速率与预计剩余时间；激活等待按 `--wait-log-interval` 输出心跳；并发阶段用 `[CF]`、`[NS]`、`[BT]`、`[ACTIVATE]` 等前缀区分来源，并在每个并行阶段结束时输出耗时。NS/DNSSEC 阶段启动日志会显示各域名商账号数与节流间隔，结束汇总会显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；默认控制台只显示第三方库 WARNING 及以上，`--verbose` 才显示库 INFO。`--log-file` 写出的文件固定记录 DEBUG 级别、完整时间戳、级别与阶段线程名（如 `cf-zone`、`ns-update`、`bt-site`）并保留第三方库日志，控制台级别仍由 `--verbose`、默认 `INFO`、`--quiet` 控制。`--quiet` 适合在后台批处理时减少终端输出，同时通过日志文件和结果 CSV 保留完整明细。
 
-结果 CSV 默认写在域名表同目录，字段包括域名、人员、zone 动作与状态、NS、DNS、NS 动作、provision 各子项、宝塔、激活与错误列表：
+结果 CSV 默认写在域名表同目录，字段包括域名、人员、注册商、zone 动作与状态、NS、DNS、NS 动作、手动原因、provision 各子项、宝塔、激活与错误列表：
 
+- `registrar`：主表 `注册商` 列规范化后的标识，如 `spaceship`、`ultahost`、`westcn`；未填写为空
 - `zone_action`：`created` / `reused` / `error`，以及 `cf-remove-moved` 阶段的 `would-remove` / `removed` / `skipped-not-moved` / `error`
 - `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`；`cf-remove-moved` 删除前会更新为回读到的状态
 - `nameserver1`、`nameserver2`：CF 分配的 NS
 - `dns_status`：CF 阶段 `@`、`www`、`*` 记录结果
 - `ns_action`：`updated`（已回读确认，或如 Ultahost 请求成功且响应回显一致）/ `unchanged` / `would-update`（仅 `--dry-run`）/ `blocked`（DNSSEC 为 `enabled` 或 `unknown` 且未放行）/ `unverified`（写入结果不明、无法确认成功或回读/回显不一致）/ `manual` / `error` / `skipped`
 - `ns_provider`：命中的 API 域名商与账号（如 `spaceship:account1`），人工兜底为 `manual`，未处理为空
+- `ns_manual_reason`：仅 `manual` 时记录原因代码：`registrar-not-integrated`（注册商未接入 API 适配器）、`provider-not-configured`（该注册商有适配器但本次未加载可用配置）、`account-not-covered`（当前配置账号未覆盖该域名）、`no-api-provider`（未配置可用 API 域名商）、`unmatched-provider`（无注册商提示且未命中任何已配置适配器）、`read-only-provider`（适配器只读）
 - `dnssec_action`：`disabled`（本次关闭并回读确认）/ `unchanged`（原本已关闭或幂等跳过）/ `would-disable`（只读检查发现 `enabled` 或 `unknown`）/ `unverified`（关闭已提交但回读未确认）/ `manual` / `error` / `skipped`
 - `dnssec_provider`：DNSSEC 阶段或 NS 门禁命中的 API 域名商与账号，人工兜底为 `manual`，未处理为空
 - `dnssec_status`：观察到的 DNSSEC 状态：`enabled` / `disabled` / `unknown`
@@ -439,6 +442,8 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - `bt_status`：`created` / `exists` / `error` / `skipped`
 - `activation`：激活等待结果，例如 `active` 或 `pending:pending`
 - `errors`：域名级错误汇总（分号分隔）
+
+存在 `ns_action=manual` 时，同目录还会生成 `<结果名>-manual-ns.csv` 手动待办文件；终端汇总按“手动原因 + 注册商”分组，列出待办文件路径与后续 `activation --trigger-check`、`cf-provision` 命令。未启用结果 CSV（`--no-result-csv`）时不生成待办文件。
 
 失败汇总在控制台只预览前若干条，完整信息以 CSV 为准。
 

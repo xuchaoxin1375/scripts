@@ -52,7 +52,7 @@ flowchart TB
 | CF zone/DNS | 创建或复用 zone，幂等写入 `@`、`www`、`*` DNS 记录 | 域名表、CF 配置、DNS 目标 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV | `wp_site_stage.py cf-zone-dns` |
 | CF moved zone 清理 | 删除指定 CF 账号中 `status=moved` 的旧 zone，释放 zone 名额；默认只预览，`--execute` 才删除 | CF 配置、`--cf-account`（必须显式指定单个账号）、可选 `--offset/--limit` | 结果 CSV（`zone_action=would-remove/removed/skipped-not-moved/error`） | `wp_site_stage.py cf-remove-moved` |
 | DNSSEC 检查/关闭 | 检查域名 DNSSEC 状态；显式 `--disable` 时关闭已开启或状态未知的域名并回读确认（当前仅 OpenProvider） | 与 `ns` 相同的 NS 表、域名商配置 | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | `wp_site_stage.py dnssec` |
-| 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、域名商配置（可选） | 结果 CSV（`ns_action`、`ns_provider`、`dnssec_*`） | `wp_site_stage.py ns` |
+| 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一中文主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |
 | CF provision | 对已有 zone 补齐 DNS、SSL 模式、基础安全、加速与邮箱转发 | 域名表、CF 配置、反代 IP | 结果 CSV 的 `provision_*` 字段 | `wp_site_stage.py cf-provision` |
 | 宝塔建站 | 在目标服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
 | 反代路由 | 生成并上传 `routes.map`，合并后 reload 反代 nginx | 域名表、`server_config.json` | 远端 `routes.map`、结果 CSV | `wp_site_stage.py routes` |
@@ -96,7 +96,7 @@ flowchart LR
 
 补充说明：
 
-- **NS 阶段不依赖 CF 或服务器配置**：直接读取 NS 表即可；结果 CSV 可回灌为输入（兼容 `domain,nameserver1,nameserver2` 加额外列）。
+- **NS 阶段不依赖 CF 或服务器配置**：直接读取 NS 表即可；结果 CSV 可回灌为输入（兼容 `domain,nameserver1,nameserver2` 加额外列，并保留已有的 `registrar`、`user` 字段供手动原因判断与待办清单使用）。
 - **DNSSEC 阶段与 NS 阶段分离**：`dnssec` 默认只读检查，`--disable` 才关闭 OpenProvider 状态为 `enabled` / `unknown` 的域名并回读确认，原本已关闭的域名不发出写请求；关闭后等待 DS 缓存过期（常见 24–48 小时）再改 NS。`ns` 阶段遇到 OpenProvider DNSSEC 为 `enabled` / `unknown` 时记为 `ns_action=blocked` 并阻止改 NS，显式 `--allow-dnssec-risk` 才放行；其他域名商保持原行为。
 - **`dnssec` 默认只读，`ns --dry-run` 只读**：`dnssec` 不传 `--disable` 时只输出 `would-disable` / `unchanged` / `manual` / `error`；`ns --dry-run` 只读取当前 NS 与 DNSSEC 风险并写出 `unchanged` / `would-update` / `blocked` / `manual` / `error`，均不提交修改。
 - **失败互不阻断**：单域名或单阶段失败写入结果 CSV 与汇总；退出码 `0` 表示无失败，`1` 表示存在失败或配置/预检错误，`3` 表示激活等待超时，`130` 表示用户中断。
@@ -137,7 +137,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf
 
 ## 已接入的域名商与平台
 
-当前批量建站内置以下 API 域名商适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost。Cloudflare 是 DNS/代理与域名配置平台，不等同于这里的注册商 NS 修改 API；Wix 在 `domain-dashboard` 调研中受平台权限（403）阻塞，本轮暂未接入；其他未接入域名商按无 API 流程人工处理，除非先按下一节约定新增适配器。
+当前批量建站内置以下 API 域名商适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost。Cloudflare 是 DNS/代理与域名配置平台，不等同于这里的注册商 NS 修改 API；Wix 在 `domain-dashboard` 调研中受平台权限（403）阻塞，Truehost 缺少可用凭据/经销商前提，西部数码需要经销商资质，本轮均暂未接入；其他未接入域名商按无 API 流程人工处理，除非先按下一节约定新增适配器。
 
 | 名称 | 接入角色与能力 | 配置与入口 | 边界与说明 |
 | --- | --- | --- | --- |
@@ -147,7 +147,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf
 | OpenProvider | API 域名商：按账号分页缓存域名列表、读取当前 NS、更新并回读；2–6 个 NS；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启） | `providers/openprovider.py`；默认发现 `domain_accounts/openprovider.csv`（`account,password,endpoint`），或改用 API Token；也支持 JSON 或显式 `--registrar-config openprovider=/path/to/config` | 支持用户名/密码登录换 Token（进程内缓存约 47 小时）或直接 Token；`endpoint` 仅允许生产/沙箱主机；使用 `ns_group` 的域名会清空分组，该路径未真实写入验证；DNSSEC 关闭前实时读取、原本已关闭时幂等跳过写请求，写入后回读确认，真实写请求体语义未实测 |
 | Ultahost | API 域名商：查询域名归属、更新 NS（2–5 个）；不返回当前 NS、无法回读 | `providers/ultahost.py`；默认发现 `domain_accounts/ultahost.csv`（`account,password,api_key`），也支持 JSON 或显式 `--registrar-config ultahost=/path/to/config` | 单 API Key（`x-api-key`）；写入请求成功且响应 `domainid`/`ns1..ns5` 回显与目标一致时按成功处理，记 `ns_action=updated`（日志标明无回读）；请求异常、结果不明或回显不一致才记未确认；直连被 Cloudflare 挑战时可配置 `ULTAHOST_PROXY` |
 | Cloudflare | DNS 与代理平台：zone 创建/复用、DNS 记录、SSL 模式、基础安全、免费加速、Email Routing、激活状态与激活检查 | `wp_site_deploy/stages/cloudflare.py`、`cf_api/cloudflare_dns_tool.py`；`--cf-config`、`--cf-account` | 负责把域名接入 CF 并等待 zone 激活；**不提供注册商侧 NS 修改**。Cloudflare Registrar 的注册/转移/NS 修改未接入 |
-| 无 API 或未接入适配器的域名商 | 人工改 NS 流程：结果标记 `ns_action=manual`，提供 NS 表与结果 CSV 作为待办清单 | `wp_site_stage.py ns`（无 API 域名商配置时全部记 `manual`）；`cf_batch_activate.py --skip-ns`；完整部署 `--skip-ns` | 包括 Wix（平台权限受限暂缓）、GoDaddy、Namecheap、阿里云、腾讯云等当前未实现适配器的域名商；不要声称已接入，用户需按控制台流程修改 NS |
+| 无 API 或未接入适配器的域名商 | 人工改 NS 流程：结果标记 `ns_action=manual` 并记录 `ns_manual_reason`，提供 NS 表、结果 CSV 与自动生成的 `<结果名>-manual-ns.csv` 待办清单 | `wp_site_stage.py ns`（无 API 域名商配置时全部记 `manual`）；`cf_batch_activate.py --skip-ns`；完整部署 `--skip-ns` | 包括西部数码（`西部数码`/`west.cn` → `westcn`）、Wix、Truehost、GoDaddy、Namecheap、阿里云、腾讯云等当前未实现适配器的域名商；这些名称默认可在主表解析并按 manual 待办处理，但不代表已接入 API，用户需按控制台流程修改 NS |
 
 补充说明：
 
@@ -155,7 +155,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf
 - **配置复用**：Hostinger、NameSilo、OpenProvider、Ultahost 的默认发现兼容 `domain_accounts` 下的同名 CSV（Hostinger 兼容 `hostiginer.csv`），可直接复用 `domain-dashboard` 使用的账号目录，无需复制凭据；也支持 JSON 配置与 `--registrar-account NAME=ACCOUNT` 指定单个账号。
 - **自动改 NS 的顺序与节流**：显式 `--registrar-config` 先按指定顺序；自动发现默认先 Spaceship、再按名称排序其余适配器。适配器按账号串行限速（Spaceship 1.0 秒/请求、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒）；主表 `注册商` 提示对应适配器优先。Hostinger、NameSilo、OpenProvider、Ultahost 首次查询会按账号缓存域名列表或集合，Spaceship 首次查询用 3 个线程拉取允许账号的域名列表并建立本地索引，后续域名不再逐个对全部账号请求详情。
 - **读请求重试与写请求对账**：遵循参考项目 `domain-dashboard` 的原则——只对幂等读请求在连接错误/429 时做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或重试耗尽即失败并熔断）；写请求不自动重发，超时/5xx/422 等结果不明时先回读核对，回读与目标一致才确认 `updated`，否则记 `unverified`；Ultahost 无回读接口，通常以更新请求是否成功返回并校验收货回显为准：请求成功且响应 `domainid`/`ns1..ns5` 与目标一致即记 `updated`，只有请求异常、结果不明或回显不一致才记 `unverified`。401/403/429 会触发账号级熔断，本次运行内不再请求该账号；其他账号与域名商继续执行。
-- **配置缺失与输出细节**：自动发现到但缺少密钥/格式无效的域名商配置会输出警告并跳过，显式指定的配置仍严格报错；未配置对应 API 的域名转 `manual`。NS/DNSSEC 阶段启动日志会列出各域名商账号数、节流间隔与能力（如 `ultahost[账号=1/1，间隔=1.00s，无回读]`），结束汇总显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；`--log-file` 保留第三方库 DEBUG，控制台默认隐藏库的 INFO 日志，`--verbose` 才显示。
+- **配置缺失与输出细节**：自动发现到但缺少密钥/格式无效的域名商配置会输出警告并跳过，显式指定的配置仍严格报错；未配置对应 API 的域名转 `manual`。NS 阶段结果 CSV 新增 `registrar` 与 `ns_manual_reason`：`registrar-not-integrated`（注册商未接入，如西部数码）、`provider-not-configured`（已有适配器但未加载配置）、`account-not-covered`（已接入 API 但当前账号未找到域名）、`no-api-provider`（无可用 API 配置）、`unmatched-provider`（无注册商提示且未命中）、`read-only-provider`（适配器只读）；存在 manual 行时自动生成 `<结果名>-manual-ns.csv`，汇总按“手动原因 + 注册商”分组并打印待办文件与下一步 `activation --trigger-check`、`cf-provision` 命令。NS/DNSSEC 阶段启动日志会列出各域名商账号数、节流间隔与能力（如 `ultahost[账号=1/1，间隔=1.00s，无回读]`），结束汇总显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；`--log-file` 保留第三方库 DEBUG，控制台默认隐藏库的 INFO 日志，`--verbose` 才显示。
 - **CF moved zone 清理**：Cloudflare 创建新 zone 返回 `429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，常见原因是账号内积累了大量 `status=moved` 的旧 zone 占用名额。`wp_site_stage.py cf-remove-moved --cf-account <账号>` 默认只读取并预览 `moved` zone、写结果 CSV，不发送删除请求；显式加 `--execute` 才逐个回读确认仍为 `moved` 后删除，回读状态已变化记 `skipped-not-moved` 并跳过，删除失败记 `error` 并继续其它项。只处理 `moved`，不会删除 `active`/`pending`；支持 `--offset/--limit` 先验证少量条目，`--workers` 与 `--cf-rate-interval` 控制并发和请求间隔。
 - **直接后端与独立反代**：`server_config.json` 的 `ip_reverse` 是 Cloudflare DNS 指向的 IP，不一定是独立反代服务器；它可以是独立反代 VPS，也可以等于目标服务器 `ip` 或留空回退 `ip`，表示目标服务器直接作为后端/回源服务器。直接后端批次不需要 `vps.vps_set` 中的反代条目，完整部署使用 `--skip-routes` 跳过 `routes.map`，宝塔与目标机 nginx 仍在目标服务器上维护，Cloudflare DNS 直接指向该服务器。
 - **回读与未确认**：`updated` 在写入后回读确认 NS 与目标一致时记录；支持回读的适配器若回读失败或回读不一致记为 `unverified` 并写入 `errors`；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`，请求异常、结果不明或回显不一致才记 `unverified`，需要到控制台核对。
@@ -231,13 +231,15 @@ flowchart TD
 
    也可以先运行完整部署并加 `--skip-ns --no-wait`，或使用 `cf_batch_activate.py --skip-ns`。
 
-2. 生成手动待办结果 CSV：无 API 域名商配置时运行 `ns` 阶段，全部域名会标记 `ns_action=manual`；混合批次中未被任何 API 域名商管理的域名也会标为 `manual`。
+2. 生成手动待办结果 CSV：无 API 域名商配置时运行 `ns` 阶段，全部域名会标记 `ns_action=manual`；混合批次中未被任何 API 域名商管理的域名也会标为 `manual`，并区分 `registrar-not-integrated` / `provider-not-configured` / `account-not-covered` / `no-api-provider` / `unmatched-provider` / `read-only-provider` 原因。
 
    ```shell
-   python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --result-csv /path/to/manual_tasks.csv
+   python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --result-csv /path/to/manual_tasks.csv
    ```
 
-3. 按 `domains_nameservers.csv` 或结果 CSV 中 `ns_action=manual` 的行，登录各注册商控制台，把每个域名的 nameservers 改为该行对应的 `nameserver1`、`nameserver2`，移除旧 NS 后保存。结果 CSV 的 `ns_provider=manual` 可辅助筛选。
+   同时自动生成 `manual_tasks-manual-ns.csv`（列含域名、两条 NS、注册商标识与展示名、人员、原因代码与说明、下一步），汇总会打印该文件路径与后续命令。若主表含 `西部数码`、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入注册商，可直接解析并按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。
+
+3. 按自动生成的 `manual-ns.csv` 或结果 CSV 中 `ns_action=manual` 的行，登录各注册商控制台，把每个域名的 nameservers 改为该行对应的 `nameserver1`、`nameserver2`，移除旧 NS 后保存。结果 CSV 的 `ns_provider=manual` 与 `registrar`、`ns_manual_reason` 可辅助筛选；不要把手动原因当成 API 故障。
 
 4. 修改后用公共解析器核对，等待 TTL 生效：
 
@@ -251,27 +253,28 @@ flowchart TD
 
    若返回仍是旧 NS，检查是否保存成功、是否存在多组 NS 残留或 DNSSEC 配置阻止。
 
-5. 核对一致后运行激活等待；需要更快检查时可加 `--trigger-check`（只是触发 CF 优先检查队列，不代表立即 `active`）：
+5. 核对一致后运行激活等待；需要更快检查时可加 `--trigger-check`（只是触发 CF 优先检查队列，不代表立即 `active`；单次运行内每个 pending 域名最多触发一次；等待超时汇总也会提示加该参数重试）：
 
    ```shell
    python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check
    ```
 
-6. 激活后如需补配邮箱转发或复核配置，对已激活 zone 运行 `cf-provision`，或重跑完整部署；完整部署对已存在 zone 与 DNS 采用幂等复用逻辑。
+6. 激活后如需补配邮箱转发或复核配置，对已激活 zone 运行 `cf-provision`，或重跑完整部署；完整部署对已存在 zone 与 DNS 采用幂等复用逻辑。手动待办汇总会直接打印带当前账号/主表路径的后续命令示例。
 
 混合批次处理：
 
-- 同一批表中同时存在已接入 API 域名商与无 API 域名商时，直接运行完整部署或 `wp_site_stage.py ns`：已接入域名按 API 结果记为 `updated`/`unchanged`/`unverified`，其余域名记为 `manual`，不会中断批次；
+- 同一批表中同时存在已接入 API 域名商与无 API 域名商时，直接运行完整部署或 `wp_site_stage.py ns`：已接入域名按 API 结果记为 `updated`/`unchanged`/`unverified`，其余域名记为 `manual`，不会中断批次；结果 CSV 与自动生成的 `manual-ns.csv` 区分原因，汇总按注册商分组；
+- 若整批没有任何可用 API 域名商配置，完整部署会在预检阶段报错并列出本表注册商，提示改用 `--skip-ns` 继续或运行 `ns --ns-table ... --table ...` 生成带原因的手动待办；独立 `ns` 阶段不会中断，会将全部域名标为 `manual`；
 - 也可以拆成两个域名表分别处理，或整批使用 `--skip-ns` 后全部人工修改；
-- 不要把 `manual` 当作失败；它表示需要用户手动完成，结果 CSV 与 NS 表就是待办清单。
+- 不要把 `manual` 当作失败；它表示需要用户手动完成，自动生成的 `manual-ns.csv` 即逐域名待办清单。使用 `--no-wait` 时仍有 manual/pending 也可能退出码为 0，请同时查看汇总与结果 CSV。
 
 ## 当前灵活性与实现情况
 
 | 维度 | 原有设计与限制 | 本次梳理与改进 | 仍然存在的边界 |
 | --- | --- | --- | --- |
 | 阶段拆分 | `pipeline.py` 按完整流程编排，用 `--skip-*` 跳过阶段；部分阶段依赖前序上下文（如激活等待需要 CF 上下文） | 新增 `wp_site_stage.py`，提供 `cf-zone-dns`、`cf-remove-moved`、`ns`、`cf-provision`、`bt`、`routes`、`nginx`、`activation` 独立子命令，只要求本阶段输入 | 完整部署入口仍保留原编排；某些配置校验仍偏保守；旧独立脚本未合并 |
-| 域名商接入 | NS 阶段硬编码 Spaceship，未配置 Spaceship 时需 `--skip-ns`；只读/多域名商场景没有统一入口 | 新增 `registrars` 适配层与内置适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；支持配置复用 `domain_accounts`、账号级限速/熔断、当前 NS 未知与写后回读/未确认语义 | Wix 因平台权限阻塞暂缓；GoDaddy、Namecheap、阿里云等其他域名商需按约定新增适配器 |
-| NS 阶段输入输出 | 只能消费 CF 内存状态；手动任务与自动更新混在一起 | `ns` 子命令支持 NS 表与结果 CSV 回灌、`--dry-run`、`--offset/--limit`；结果新增 `ns_provider`；区分 `updated`/`unchanged`/`would-update`/`blocked`/`unverified`/`manual`/`error` | 旧 `spaceship_api/update_nameservers.py` 未修改，仍不跳过一致 NS；Wix 暂未接入 |
+| 域名商接入 | NS 阶段硬编码 Spaceship，未配置 Spaceship 时需 `--skip-ns`；只读/多域名商场景没有统一入口 | 新增 `registrars` 适配层与内置适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；支持配置复用 `domain_accounts`、账号级限速/熔断、当前 NS 未知与写后回读/未确认语义；未接入域名商可解析为 manual 并区分子类原因 | Wix、Truehost、西部数码暂缓接入；GoDaddy、Namecheap、阿里云等其他域名商需按约定新增适配器 |
+| NS 阶段输入输出 | 只能消费 CF 内存状态；手动任务与自动更新混在一起 | `ns` 子命令支持 NS 表与结果 CSV 回灌、`--dry-run`、`--offset/--limit`；结果新增 `registrar`、`ns_provider`、`ns_manual_reason`；自动生成 `<结果名>-manual-ns.csv` 并在汇总输出原因分组与后续命令；区分 `updated`/`unchanged`/`would-update`/`blocked`/`unverified`/`manual`/`error` | 旧 `spaceship_api/update_nameservers.py` 未修改，仍不跳过一致 NS；Wix、Truehost、西部数码暂未接入 API，仅按 manual 处理 |
 | DNSSEC 处理 | 仅文档提示人工先关闭 DNSSEC，无 API 操作 | 新增 `dnssec` 独立阶段与 OpenProvider 读取/幂等关闭/回读；`ns` 阶段门禁阻止未知或启用状态，支持 `--allow-dnssec-risk` 显式放行；结果 CSV 新增 `dnssec_*` 字段 | 仅 OpenProvider 支持；不重新开启或编辑 DNSKEY；关闭后等待 DS 缓存过期需人工/另行安排；真实写入未实测 |
 | 幂等与失败处理 | CF zone/DNS 与宝塔已做复用/预查；单域名失败不阻断批次 | 适配器查询错误不再被当成“未归属”从而误标手动；只读能力与错误分别处理 | 证书签发状态仍需人工等待；跨 CF 账号迁移未自动化 |
 | 日志、并发、结果 | 完整部署支持分阶段线程池、日志文件与结果 CSV | 独立阶段复用同一日志、进度、结果 CSV 与退出码约定；NS 更新可单独 `--dry-run` 预览 | 不同阶段独立运行时不会自动串联结果，需要按文档用 NS 表/结果 CSV 交接 |

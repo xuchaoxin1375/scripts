@@ -20,6 +20,10 @@ from urllib.parse import urlsplit
 
 from .errors import ConfigError
 from .models import DomainRow, ZoneState
+from .registrars.labels import (
+    manual_reason_text,
+    registrar_display_name,
+)
 
 if TYPE_CHECKING:
     from .site_table import SiteTableConfig
@@ -488,7 +492,12 @@ def read_nameservers_csv(
                     )
                     continue
                 states.append(
-                    ZoneState(domain=domain, nameservers=(ns1, ns2))
+                    ZoneState(
+                        domain=domain,
+                        user=values.get("user", ""),
+                        nameservers=(ns1, ns2),
+                        registrar_hint=values.get("registrar", "").strip().lower(),
+                    )
                 )
     except OSError as exc:
         raise ConfigError(f"读取 NS 表失败：{path}（{exc}）") from exc
@@ -537,6 +546,7 @@ def write_nameservers_csv(
 RESULT_FIELDS = [
     "domain",
     "user",
+    "registrar",
     "zone_id",
     "zone_action",
     "zone_status",
@@ -545,6 +555,7 @@ RESULT_FIELDS = [
     "dns_status",
     "ns_action",
     "ns_provider",
+    "ns_manual_reason",
     "dnssec_action",
     "dnssec_provider",
     "dnssec_status",
@@ -559,6 +570,28 @@ RESULT_FIELDS = [
     "errors",
 ]
 
+MANUAL_NS_FIELDS = [
+    "domain",
+    "nameserver1",
+    "nameserver2",
+    "registrar",
+    "registrar_name",
+    "user",
+    "ns_manual_reason",
+    "ns_manual_reason_text",
+    "next_step",
+]
+MANUAL_NS_NEXT_STEP = (
+    "到注册商控制台把 NS 改为本行 nameserver1/nameserver2，移除旧 NS；"
+    "传播并核对后运行 activation --trigger-check，激活后补配邮箱转发"
+)
+
+
+def manual_ns_todo_path(result_csv: str | Path) -> Path:
+    """手动 NS 待办文件与结果 CSV 同目录，按结果文件名派生。"""
+    result = Path(result_csv).expanduser()
+    return result.with_name(f"{result.stem}-manual-ns.csv")
+
 
 def write_result_csv(path: str | Path, states: Sequence[ZoneState]) -> Path:
     output = Path(path).expanduser()
@@ -570,3 +603,33 @@ def write_result_csv(path: str | Path, states: Sequence[ZoneState]) -> Path:
         for state in states:
             writer.writerow(state.as_csv())
     return output
+
+
+def write_manual_ns_todo(
+    result_csv: str | Path,
+    states: Sequence[ZoneState],
+) -> tuple[Path, int]:
+    """写出 ``ns_action=manual`` 的待办 CSV，返回路径与行数。"""
+    output = manual_ns_todo_path(result_csv)
+    manual = [state for state in states if state.ns_action == "manual"]
+    with output.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=MANUAL_NS_FIELDS, lineterminator="\n"
+        )
+        writer.writeheader()
+        for state in manual:
+            reason = state.ns_manual_reason
+            writer.writerow(
+                {
+                    "domain": state.domain,
+                    "nameserver1": state.nameservers[0],
+                    "nameserver2": state.nameservers[1],
+                    "registrar": state.registrar_hint,
+                    "registrar_name": registrar_display_name(state.registrar_hint),
+                    "user": state.user,
+                    "ns_manual_reason": reason,
+                    "ns_manual_reason_text": manual_reason_text(reason),
+                    "next_step": MANUAL_NS_NEXT_STEP,
+                }
+            )
+    return output, len(manual)

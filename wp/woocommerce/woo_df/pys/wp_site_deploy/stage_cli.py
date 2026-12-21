@@ -270,14 +270,17 @@ def _finish_stage(
             f"stage_{stage}-{source.stem}-{run_stamp()}.csv"
         )
     written: Path | None = None
+    manual_ns_csv: Path | None = None
     report_log = StageLogger(logger, "REPORT")
     summary_log = StageLogger(logger, "SUMMARY")
     try:
-        written = report.write_report(
+        output = report.write_report(
             states=states,
             result_csv=result_csv,
             logger=report_log,
         )
+        written = output.result_csv
+        manual_ns_csv = output.manual_ns_csv
     except DeployError as exc:
         errors["REPORT"] = str(exc)
         report_log.error("写结果 CSV 失败：%s", exc)
@@ -287,9 +290,13 @@ def _finish_stage(
         activation_timeout=activation_timeout,
         ns_table=ns_table,
         result_csv=written,
+        manual_ns_csv=manual_ns_csv,
         logger=summary_log,
         elapsed=time.monotonic() - started,
         title=f"{stage} 阶段汇总",
+        cf_account=str(getattr(args, "cf_account", "") or ""),
+        cf_config=str(getattr(args, "cf_config", "") or ""),
+        table_path=str(getattr(args, "table", "") or ""),
     )
     has_errors = any(state.errors for state in states) or bool(errors)
     if has_errors:
@@ -347,15 +354,19 @@ def _apply_registrar_hints(
     )
     for message in warnings:
         logger.warning(message)
-    hints = {row.domain: row.registrar for row in rows if row.registrar}
+    rows_by_domain = {row.domain: row for row in rows}
     matched = 0
     for state in states:
-        hint = hints.get(state.domain)
-        if hint:
-            state.registrar_hint = hint
+        row = rows_by_domain.get(state.domain)
+        if row is None:
+            continue
+        if row.registrar:
+            state.registrar_hint = row.registrar
             matched += 1
+        if row.user and not state.user:
+            state.user = row.user
     logger.info(
-        "已从主表补充注册商提示：%s（匹配 %d/%d）",
+        "已从主表补充注册商提示与人员信息：%s（匹配 %d/%d）",
         table_path,
         matched,
         len(states),
@@ -840,8 +851,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  python wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv\n\n"
             "  # 显式关闭 OpenProvider 已开启或状态未知的 DNSSEC 并回读确认\n"
             "  python wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv --disable\n\n"
-            "  # 仅按 NS 表更新域名商 NS（无 API 域名商时全部标记 manual 并写结果 CSV）\n"
-            "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv\n\n"
+            "  # 仅按 NS 表更新域名商 NS（无 API 时全部标记 manual，写结果 CSV 与 manual-ns 待办）\n"
+            "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv "
+            "--table /path/to/table.csv\n\n"
             "  # 只预览 NS 更新，不提交修改\n"
             "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run\n\n"
             "  # 只创建 CF zone 并写入 DNS，输出 NS 表（服务器由主表推导）\n"
@@ -862,12 +874,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="按 NS 表更新 API 域名商 nameservers；无 API 域名商标记为 manual",
         description=(
             "读取 domain,nameserver1,nameserver2 表（也兼容带额外列的结果 CSV），"
-            "通过已配置的 API 域名商适配器读取/更新 NS。"
-            "未配置任何 API 域名商时全部域名标记 manual 并提供待办结果 CSV。"
+            "通过已配置的 API 域名商适配器读取/更新 NS，并区分注册商未接入、"
+            "适配器未配置、当前账号未覆盖与只读等原因。"
+            "未配置任何 API 域名商时全部域名标记 manual；"
+            "结果 CSV 记录 registrar、ns_manual_reason，"
+            "存在 manual 行时自动生成同目录的 <结果名>-manual-ns.csv 待办清单，"
+            "并在汇总中输出后续 activation --trigger-check 与 cf-provision 命令。"
         ),
     )
     ns.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
-    ns.add_argument("--table", default="", help="可选统一中文主表，用于按域名补充注册商提示以优先调用对应适配器。")
+    ns.add_argument("--table", default="", help="可选统一中文主表，用于按域名补充注册商提示以优先调用对应适配器，并写入 manual 原因与待办清单。")
     ns.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；仅在传入 --table 时使用。")
     _add_registrar_options(ns)
     ns.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")

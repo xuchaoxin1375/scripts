@@ -23,6 +23,7 @@ import ipaddress
 import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from .models import DomainRow, ServerInfo, VpsInfo, ZoneState
 from .options import DeployOptions
 from .registrars import engine as registrar_engine
 from .registrars.base import RegistrarConfigError
+from .registrars.labels import registrar_display_name
 from .registrars.options import specs_from_options
 from .registrars.registry import build_providers, close_providers
 from .remote import SshTarget, check_ssh, require_command
@@ -64,6 +66,7 @@ class Deployment:
         self.ns_count = 0
         self.routes_thread: threading.Thread | None = None
         self.result_csv: Path | None = None
+        self.manual_ns_csv: Path | None = None
         self.reported = False
 
     # ------------------------------------------------------------------ 入口
@@ -364,11 +367,23 @@ class Deployment:
             except Exception as exc:
                 raise PreflightError(f"域名商预检失败：{exc}") from exc
             if not self.registrar_providers:
+                registrar_counts = ", ".join(
+                    f"{registrar_display_name(name)}={count}"
+                    for name, count in Counter(
+                        row.registrar for row in self.rows if row.registrar
+                    ).most_common()
+                )
+                table_hint = (
+                    f"本表注册商：{registrar_counts}。" if registrar_counts else ""
+                )
                 raise ConfigError(
                     "执行 NS 更新需要可自动发现的 API 域名商配置（如 "
                     "domain_accounts 下的 hostiginer.csv/spaceship.csv/openprovider.csv/"
                     "namesilo.csv/ultahost.csv）或 --registrar-config；"
-                    "无 API 域名商时可改用 --skip-ns 或 wp_site_stage.py ns 生成 manual 待办清单。"
+                    f"{table_hint}"
+                    "若表中注册商均未接入 API 适配器，请加 --skip-ns 后重试，"
+                    "或改用 wp_site_stage.py ns --ns-table ... --table ... "
+                    "生成带手动原因与待办清单的 manual 结果。"
                 )
 
     # --------------------------------------------------------------- CF 阶段
@@ -684,11 +699,13 @@ class Deployment:
         self.reported = True
         if self.options.result_csv is not None:
             try:
-                self.result_csv = report.write_report(
+                output = report.write_report(
                     states=self.states,
                     result_csv=self.options.result_csv,
                     logger=StageLogger(self.logger, "REPORT"),
                 )
+                self.result_csv = output.result_csv
+                self.manual_ns_csv = output.manual_ns_csv
             except DeployError as exc:
                 self._record_stage_error("REPORT", exc)
         report.print_summary(
@@ -703,6 +720,10 @@ class Deployment:
             result_csv=self.result_csv,
             logger=StageLogger(self.logger, "SUMMARY"),
             elapsed=time.monotonic() - self.started,
+            manual_ns_csv=self.manual_ns_csv,
+            cf_account=self.options.cf_account,
+            cf_config=self.options.cf_config,
+            table_path=self.options.table,
         )
         if self.registrar_providers:
             close_providers(self.registrar_providers)

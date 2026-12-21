@@ -51,6 +51,22 @@ def test_parse_chinese_tsv_with_quoted_newline_header(tmp_path: Path) -> None:
     assert rows[2].title == "example.net"
 
 
+def test_parse_unsupported_registrar_aliases_for_manual_flow(tmp_path: Path) -> None:
+    table = _write_tsv(
+        tmp_path / "table.csv",
+        [
+            "example.com\t西部数码\t张三\t1.fr\t\t0\t192.0.2.20",
+            "example.org\tWix\t李四\t2.uk\t\t1\t192.0.2.20",
+            "example.net\ttruehost\t王五\t3.us\t\t0\t192.0.2.20",
+        ],
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert warnings == []
+    assert [row.registrar for row in rows] == ["westcn", "wix", "truehost"]
+    assert load_site_table_config().resolve_registrar("西部数码") == "westcn"
+    assert load_site_table_config().resolve_registrar("west.cn") == "westcn"
+
+
 def test_parse_chinese_comma_csv_and_gb18030(tmp_path: Path) -> None:
     csv_table = tmp_path / "table.csv"
     csv_table.write_text(

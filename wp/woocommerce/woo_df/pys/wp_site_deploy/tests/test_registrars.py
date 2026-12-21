@@ -148,6 +148,7 @@ def test_engine_updates_unchanged_manual_and_skips_missing_ns() -> None:
     assert states[1].ns_action == "updated"
     assert states[2].ns_action == "manual"
     assert states[2].ns_provider == "manual"
+    assert states[2].ns_manual_reason == "unmatched-provider"
     assert states[2].errors == []
     assert states[3].ns_action == "skipped"
     assert provider.updates == [
@@ -193,8 +194,62 @@ def test_engine_manual_when_no_providers_configured() -> None:
     )
     assert state.ns_action == "manual"
     assert state.ns_provider == "manual"
+    assert state.ns_manual_reason == "no-api-provider"
     assert state.errors == []
     assert summary.manual == 1
+
+
+def test_engine_manual_reasons_distinguish_registrar_and_account() -> None:
+    provider = _provider("spaceship", domains={})
+    states = [
+        ZoneState(
+            domain="west.example",
+            nameservers=("ns1.example.net", "ns2.example.net"),
+            registrar_hint="westcn",
+        ),
+        ZoneState(
+            domain="ultra.example",
+            nameservers=("ns1.example.net", "ns2.example.net"),
+            registrar_hint="ultahost",
+        ),
+        ZoneState(
+            domain="spaceship-missing.example",
+            nameservers=("ns1.example.net", "ns2.example.net"),
+            registrar_hint="spaceship",
+        ),
+        ZoneState(
+            domain="unknown.example",
+            nameservers=("ns1.example.net", "ns2.example.net"),
+        ),
+    ]
+    summary = engine.update_nameservers(
+        providers=[provider],
+        states=states,
+        progress_interval=0,
+        logger=_logger(),
+    )
+    reasons = {state.domain: state.ns_manual_reason for state in states}
+    assert reasons == {
+        "west.example": "registrar-not-integrated",
+        "ultra.example": "provider-not-configured",
+        "spaceship-missing.example": "account-not-covered",
+        "unknown.example": "unmatched-provider",
+    }
+    assert all(state.ns_action == "manual" for state in states)
+    assert summary.manual == 4
+
+    no_provider_state = ZoneState(
+        domain="ultra2.example",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+        registrar_hint="ultahost",
+    )
+    engine.update_nameservers(
+        providers=[],
+        states=[no_provider_state],
+        progress_interval=0,
+        logger=_logger(),
+    )
+    assert no_provider_state.ns_manual_reason == "provider-not-configured"
 
 
 def test_engine_registrar_hint_tries_preferred_first_and_falls_back() -> None:
@@ -325,6 +380,7 @@ def test_engine_update_failure_marks_error_and_read_only_provider_marks_manual()
     )
     assert state2.ns_action == "manual"
     assert state2.ns_provider == "readonly:account1"
+    assert state2.ns_manual_reason == "read-only-provider"
     assert read_only.updates == []
 
 

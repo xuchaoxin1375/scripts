@@ -128,7 +128,7 @@ Get-CFZoneInfoFromTable -Account cf10 -Table /path/to/domains.conf |
 
 #### Spaceship 账号（API）
 
-批量建站流程推荐使用独立阶段入口，先预览再执行；它按 NS 表处理，跳过当前已一致的域名，并在结果 CSV 中记录 `ns_action` 与 `ns_provider`：
+批量建站流程推荐使用独立阶段入口，先预览再执行；它按 NS 表处理，跳过当前已一致的域名，并在结果 CSV 中记录 `registrar`、`ns_action`、`ns_provider` 与 `ns_manual_reason`：
 
 ```powershell
 # 预览：只读取当前 NS，不提交修改
@@ -183,10 +183,12 @@ Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
 
 #### 混合批次与手动待办
 
-- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入结果不明、无法确认成功或回读/回显不一致时记为 `unverified`，需要到注册商控制台核对；Ultahost 无回读接口但请求成功且响应回显与目标一致时按成功处理并记 `updated`。OpenProvider 域名 DNSSEC 为 `enabled` / `unknown` 时记 `blocked`，需先运行 `dnssec --disable` 并等待 DS 过期，或显式 `--allow-dnssec-risk` 放行。
+- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾按“手动原因 + 注册商”分组提示；结果 CSV 的 `registrar` 与 `ns_manual_reason` 区分阻碍类型：`registrar-not-integrated`（注册商未接入，如西部数码）、`provider-not-configured`（已有适配器但本次未加载可用配置）、`account-not-covered`（已接入 API 但当前配置账号未找到域名）、`no-api-provider`、`unmatched-provider`、`read-only-provider`。存在 `manual` 行时自动生成 `<结果名>-manual-ns.csv` 待办清单（含两条 NS、注册商、人员、原因与下一步），汇总会打印文件路径与后续 `activation --trigger-check`、`cf-provision` 命令。鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入结果不明、无法确认成功或回读/回显不一致时记为 `unverified`，需要到注册商控制台核对；Ultahost 无回读接口但请求成功且响应回显与目标一致时按成功处理并记 `updated`。OpenProvider 域名 DNSSEC 为 `enabled` / `unknown` 时记 `blocked`，需先运行 `dnssec --disable` 并等待 DS 过期，或显式 `--allow-dnssec-risk` 放行。
+- 主表 `注册商` 可直接填写 `西部数码`/`west.cn`（规范为 `westcn`）、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入注册商，程序会按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。这些别名不代表已接入 API，也不要因为 `manual` 就认为程序出错。
+- 如果整批都没有可用 API 域名商配置，完整部署会在预检阶段报错并列出本表注册商，提示改用 `--skip-ns` 或先运行 `wp_site_stage.py ns` 生成带原因的待办；独立 `ns` 阶段不会中断，会将全部域名标为 `manual`。
 - `cf_batch_activate.py` 遇到同样情况也会在结果 CSV 中记为 `ns_action=manual`。
-- 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表；只跑单个环节时可用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV。
-- 手动修改完成后，可用下面的命令检查并等待激活（不修改注册商 NS）：
+- 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表；只跑单个环节时可用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用 `wp_site_stage.py ns --ns-table ... --table ...` 生成带原因的 `manual` 待办结果 CSV 与 `<结果名>-manual-ns.csv`。使用 `--no-wait` 时仍有 manual/pending 也可能退出码为 0，请同时核对汇总与结果 CSV。
+- 手动修改并确认传播后，可用下面的命令检查并等待激活（不修改注册商 NS）；激活阶段与结果汇总在超时后会提示加 `--trigger-check` 重试，但催激活只是进入 Cloudflare 优先检查队列，不代表立即 `active`：
 
 ```powershell
 # 仅查询 zone 状态
@@ -381,7 +383,7 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.conf -SsAccount d
 - **`Add-CFZoneCheckActivation` 的默认账号**：`-Account` 默认是 `account2`，不是当前会话已选的账号；调用时会重新 `Set-CFCredentials` 并切换凭据。必须显式传入目标账号，否则会查到另一个账号，或查不到本批域名。
 - **跨账号**：同一域名只能存在于一个 CF 账号；在另一个账号执行 `--add-domain` 会报已存在，工具不会自动迁移。更换账号需要先在旧账号删除或转移，操作步骤见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - **配置账号集合不一致**：`spaceship_config.json` 与 `spaceship_config.csv` 可能各自包含不同账号；先用 `spaceship_api.py --config <配置> get-domain --all-accounts --domain <域名>` 确认归属，再用包含该账号的配置重跑。
-- **域名不在 Spaceship 账号中**：完整部署与 `cf_batch_activate.py` 会记为 `ns_action=manual`，需要到注册商控制台手动改 NS；如果实际是 Spaceship 域名，先确认配置包含对应账号或补上账号后重跑。
+- **域名不在 Spaceship 账号中**：完整部署与 `cf_batch_activate.py` 会记为 `ns_action=manual`，需要到注册商控制台手动改 NS；在 `wp_site_deploy` 中查看结果 CSV 的 `ns_manual_reason` 与 `<结果名>-manual-ns.csv` 待办清单：若是「已接入 API 但当前配置账号未找到该域名」，而实际是 Spaceship/Ultahost 等已接入域名，先确认配置包含对应账号或补上账号后重跑；若注册商是西部数码等在 `registrar-not-integrated` 原因下，则直接按待办手动改 NS。
 - **注册商 NS 未保存**：`Update-SSNameServers` 成功只代表 API 调用成功，仍需用 `Resolve-DnsName` 或注册商面板复核。
 - **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。
 - **限流与 zone 名额不足**：CF API 返回 429 时，底层工具按限流与重试策略处理；若错误体为 `code 1118` / `You have exceeded the limit for adding zones. Please activate some zones.`，不是普通请求频率限流，而是账号 zone 名额受限。先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对 `moved` zone 清单，确认后加 `--execute` 删除仍为 `moved` 的旧记录再重试；其它普通 429 仍应缩小单批数量或降低频率。

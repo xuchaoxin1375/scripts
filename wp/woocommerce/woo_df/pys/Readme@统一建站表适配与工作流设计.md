@@ -95,7 +95,7 @@ flowchart LR
 
 主要触及位置：
 
-- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`title`、`remove_mall`；`ZoneState` 增加注册商提示字段；结果 CSV 字段保持不变；
+- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`title`、`remove_mall`；`ZoneState` 增加注册商提示、NS 手动原因字段；结果 CSV 增加 `registrar` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Wix`/`Truehost` 等未接入注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
 - `wp_site_deploy/site_table.py`、`tables.py`：编码与分隔符识别、表头别名、别名配置、逐行校验；新入口启用严格模式拒绝旧格式，低层旧解析分支仅用于内部辅助路径与离线测试；
 - `wp_site_deploy/paths.py`、`cli.py`、`stage_cli.py`、`options.py`：`--table` 改为必填；`--server` 可省略并由主表推导；表格类阶段统一解析与一致性检查；
 - `wp_site_deploy/config.py`：根据服务器 IP 或服务器名在 `server_config.json` 中解析唯一服务器，并校验显式 `--server` 一致性；

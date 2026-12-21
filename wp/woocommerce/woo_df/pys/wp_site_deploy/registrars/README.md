@@ -126,7 +126,7 @@ CLI 指定方式：
 - `--registrar-config NAME=PATH`：显式指定某个适配器的配置文件，可重复；
 - `--registrar-account NAME=ACCOUNT`：指定账号，可重复；不指定时多账号配置会依次尝试全部账号；
 - `--spaceship-config PATH` 与 `--ss-account ACCOUNT`：Spaceship 兼容选项，等价于 `NAME=spaceship`；
-- 未显式指定时，注册表按 `default_config_candidates()` 自动发现已存在的配置；显式配置先于自动发现、且决定该域名商最先尝试；自动发现顺序默认 Spaceship 优先，其余按名称排序；没有任何配置时，`ns` 阶段会把全部域名标记为 `manual`，不会报错中断。
+- 未显式指定时，注册表按 `default_config_candidates()` 自动发现已存在的配置；显式配置先于自动发现、且决定该域名商最先尝试；自动发现顺序默认 Spaceship 优先，其余按名称排序；没有任何配置时，`ns` 阶段会把全部域名标记为 `manual`（无注册商提示时为 `no-api-provider`；若主表已标明已接入的注册商则为 `provider-not-configured`，标明未接入注册商则为 `registrar-not-integrated`），不会报错中断。
 
 ## 结果语义
 
@@ -139,7 +139,7 @@ CLI 指定方式：
 | `would-update` | `dry_run=True` 下预计会更新（当前 NS 未知时也按待更新预览），未提交修改 | 否 |
 | `blocked` | 域名商声明支持 DNSSEC 读取且状态为 `enabled` 或 `unknown`，未显式使用 `--allow-dnssec-risk` 时阻止更新 NS；`dnssec_status` 记录观察到的状态 | 是 |
 | `unverified` | 写入请求结果不明、无法确认成功，或回读/响应不一致，需要人工核对 | 是（提示信息，退出码非 0） |
-| `manual` | 未被任何已配置 API 域名商管理，或适配器只读，需人工控制台修改 | 否 |
+| `manual` | 未被任何已配置 API 域名商管理，或适配器只读，需人工控制台修改；原因写入 `ns_manual_reason`，并自动生成 `<结果名>-manual-ns.csv` 待办清单 | 否 |
 | `error` | 域名商查询/更新失败（鉴权、网络、限流、NS 数量限制、DNSSEC 状态读取失败等） | 是 |
 | `skipped` | 目标 NS 不完整，未处理 | 否 |
 
@@ -149,6 +149,8 @@ CLI 指定方式：
 - 某适配器抛出查询错误时继续尝试其他适配器；若后续适配器命中该域名，按命中结果记录；
 - 全部未命中且没有查询错误 → `manual`；全部未命中且存在查询错误 → `error`；
 - `ns_provider` 记录命中的适配器与账号（如 `hostinger:acc1`），人工兜底固定为 `manual`；
+- `ns_manual_reason` 区分 manual 原因：`registrar-not-integrated`（主表注册商不在已注册适配器中，如 `westcn` 西部数码）、`provider-not-configured`（已注册适配器但本次未加载可用配置）、`account-not-covered`（适配器已配置但当前账号未找到域名）、`no-api-provider`（未配置任何 API 域名商且无注册商提示）、`unmatched-provider`（无注册商提示且未命中任何已配置适配器）、`read-only-provider`（命中适配器但不声明 `nameservers.update`）；
+- 未接入 API 的常见注册商可在统一主表 `注册商` 列直接填写（如 `西部数码`/`west.cn` → `westcn`、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云`）；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识，程序会按 manual 待办处理，不代表新增 API 适配器；
 - 命中声明 `dnssec.read` 的适配器且 NS 需要变更时，先读取 DNSSEC 状态：`disabled` 才继续，`enabled` / `unknown` 默认记 `blocked`；仅 `--allow-dnssec-risk` 显式放行后才继续更新 NS，并在 `dnssec_status` 记录风险状态。NS 已一致（`unchanged`）时不触发 DNSSEC 检查。
 
 ## DNSSEC 检查与关闭
