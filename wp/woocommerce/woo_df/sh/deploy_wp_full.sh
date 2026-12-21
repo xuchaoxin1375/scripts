@@ -489,6 +489,80 @@ update_wp_config() {
     return 1
 }
 export -f update_wp_config
+
+# === 函数：按最终域名更新 robots.txt 的 Sitemap 指令 ===
+# 若 robots.txt 不存在，则优先从模板 $SH/robots.txt 初始化（模板仅含 ASCII 英文规则）；
+# 若存在，则移除旧 Sitemap 行并按最终域名追加三条 Sitemap，保留其余自定义规则。
+update_robots_sitemap() {
+    local site_root="$1"
+    local domain="$2"
+    local robots_file="$site_root/robots.txt"
+    local template_file="$SH/robots.txt"
+    local site_url="https://www.${domain}"
+    local tmp_file
+
+    if [[ -z "$site_root" || -z "$domain" ]]; then
+        log "Warning⚠️ 更新 robots.txt 参数无效: site_root=[$site_root], domain=[$domain]"
+        return 1
+    fi
+
+    if [[ ! -f "$robots_file" ]]; then
+        if [[ -f "$template_file" ]]; then
+            log "ℹ️ 未找到 robots.txt，使用模板初始化: $template_file"
+            if ! cp "$template_file" "$robots_file"; then
+                log "Error❌ 复制 robots.txt 模板失败: $template_file -> $robots_file"
+                return 1
+            fi
+        else
+            log "Warning⚠️ 未找到 robots.txt 与模板[$template_file]，将只写入 Sitemap 行"
+            if ! : >"$robots_file"; then
+                log "Error❌ 创建 robots.txt 失败: $robots_file"
+                return 1
+            fi
+        fi
+    fi
+
+    tmp_file=$(mktemp "${robots_file}.XXXXXX") || {
+        log "Error❌ 创建 robots.txt 临时文件失败: $robots_file"
+        return 1
+    }
+    if ! awk '
+        {
+            sub(/\r$/, "")
+            if (tolower($0) ~ /^[[:space:]]*sitemap[[:space:]]*:/) next
+            lines[++n] = $0
+        }
+        END {
+            while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+            for (i = 1; i <= n; i++) print lines[i]
+        }
+    ' "$robots_file" >"$tmp_file"; then
+        log "Error❌ 处理 robots.txt 失败: $robots_file"
+        rm -f "$tmp_file"
+        return 1
+    fi
+
+    local prefix=""
+    if [[ -s "$tmp_file" ]]; then
+        prefix=$'\n'
+    fi
+    if ! printf '%sSitemap: %s/sitemap_index.xml\nSitemap: %s/sitemap_more.xml\nSitemap: %s/sitemap_new.xml\n' \
+        "$prefix" "$site_url" "$site_url" "$site_url" >>"$tmp_file"; then
+        log "Error❌ 写入 robots.txt 失败: $robots_file"
+        rm -f "$tmp_file"
+        return 1
+    fi
+
+    if ! mv -f "$tmp_file" "$robots_file"; then
+        log "Error❌ 替换 robots.txt 失败: $robots_file"
+        rm -f "$tmp_file"
+        return 1
+    fi
+    log "✅ robots.txt Sitemap 已更新: $site_url"
+    return 0
+}
+export -f update_robots_sitemap
+
 ######################################
 # === 函数：导入 SQL 文件到对应数据库 ===
 # Description:
@@ -1113,6 +1187,9 @@ WHERE option_name IN ('home', 'siteurl');
         else
             log "⚠️ 未找到 wp-config.php 文件，跳过 HTTPS 配置"
         fi
+
+        # === 按最终域名更新 robots.txt 的 Sitemap（兼容 -N 更名部署）===
+        update_robots_sitemap "$site_root" "$final_domain_name" || log "Warning⚠️ robots.txt Sitemap 更新失败，继续处理站点"
 
         log "===修改element 容器背景广告图链接"
         sed -i "s/http:\/\/$domain_name/https:\/\/www.$final_domain_name/g" "$site_root"/wp-content/uploads/elementor/css/post-*.css

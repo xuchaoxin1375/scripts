@@ -1,0 +1,105 @@
+# robots.txt template for WooCommerce sites
+# Keep this file ASCII-only to avoid encoding problems.
+# Sitemap directives are appended per site by the local and server deployment scripts.
+
+# Block all crawlers by default. Search engine crawlers allowed below use their own groups.
+User-agent: *
+Disallow: /
+
+# Search engine crawlers allowed to index the store.
+User-agent: Googlebot
+User-agent: Googlebot-Image
+User-agent: AdsBot-Google
+User-agent: AdsBot-Google-Mobile
+User-agent: Bingbot
+User-agent: YandexBot
+User-agent: DuckDuckBot
+User-agent: DuckDuckGo-Favicons-Bot
+Allow: /
+Disallow: /wp-admin/
+Allow: /wp-admin/admin-ajax.php
+Disallow: /wp-login.php
+Disallow: /wp-register.php
+Disallow: /xmlrpc.php
+Disallow: /readme.html
+Disallow: /license.txt
+Disallow: /cart/
+Disallow: /checkout/
+Disallow: /my-account/
+Disallow: /wishlist/
+Disallow: /add-to-cart/
+Disallow: /account/
+Disallow: /search/
+# Block all query-string URLs (search, filters, cart actions, tracking parameters).
+Disallow: /*?*
+
+# AI training and data collection crawlers.
+User-agent: GPTBot
+User-agent: ClaudeBot
+User-agent: Google-Extended
+User-agent: GoogleOther
+User-agent: GoogleOther-Image
+User-agent: GoogleOther-Video
+User-agent: Google-CloudVertexBot
+User-agent: Applebot-Extended
+User-agent: CCBot
+User-agent: Bytespider
+User-agent: TikTokSpider
+User-agent: Amazonbot
+User-agent: cohere-ai
+User-agent: cohere-training-data-crawler
+User-agent: meta-externalagent
+User-agent: MistralAI-Training
+User-agent: AI2Bot
+User-agent: Ai2Bot-Dolma
+User-agent: Diffbot
+User-agent: ImagesiftBot
+User-agent: Omgilibot
+User-agent: omgili
+User-agent: YouBot
+User-agent: Timpibot
+User-agent: magpie-crawler
+User-agent: PanguBot
+Disallow: /
+
+# AI search and assistant fetchers.
+User-agent: OAI-SearchBot
+User-agent: ChatGPT-User
+User-agent: Claude-SearchBot
+User-agent: Claude-User
+User-agent: Claude-Agent
+User-agent: Claude-Web
+User-agent: anthropic-ai
+User-agent: PerplexityBot
+User-agent: Perplexity-User
+User-agent: Google-Agent
+User-agent: Google-GeminiNotebook
+User-agent: DuckAssistBot
+User-agent: meta-externalfetcher
+User-agent: meta-webindexer
+User-agent: MistralAI-Index
+User-agent: MistralAI-User
+User-agent: Amzn-SearchBot
+User-agent: Amzn-User
+Disallow: /
+
+# SEO, marketing and scraping bots.
+User-agent: AhrefsBot
+User-agent: AhrefsSiteAudit
+User-agent: SemrushBot
+User-agent: SemrushBot-BA
+User-agent: MJ12bot
+User-agent: DotBot
+User-agent: BLEXBot
+User-agent: DataForSeoBot
+User-agent: PetalBot
+User-agent: MauiBot
+User-agent: serpstatbot
+User-agent: SiteAuditBot
+User-agent: SEOkicks
+User-agent: Barkrowler
+User-agent: ZoominfoBot
+User-agent: rogerbot
+User-agent: Scrapy
+User-agent: HTTrack
+Disallow: /

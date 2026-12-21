@@ -15,3 +15,9 @@
   - 向更灵活,准确的表示方式看齐,那么对于符合规律的路径指定的方式虽然紧凑但是显然是要更严格的;
   - 我们考虑将提供完整路径情况下,解析其中的所属人员,域名等信息,并生成一个统一表示,再根据这个统一表示进行部署操作;
 为了代码逻辑更加统一,减少代码嵌套深度,即便将内部循环搬出来,在外部遍历任务列表
+
+## robots.txt 模板与 Sitemap 更新
+
+- 站点规则模板为同目录的 [robots.txt](robots.txt)，仅使用 ASCII 英文，不包含 `Sitemap` 行；默认拒绝未列出的爬虫，只允许 Googlebot、AdsBot-Google、Bingbot、YandexBot、DuckDuckBot 等搜索引擎爬虫访问商品页，同时屏蔽后台、购物车、结账、账户、搜索页和带查询参数的链接。
+- 本地建站继续由 `Update-WpSitesRobots` 追加当前域名的三条 `Sitemap`；服务端在 `deploy_wp_full.sh` 解压站点根目录后调用 `update_robots_sitemap`，按最终域名（包括 `-N` 指定的新域名）重写已有 `Sitemap` 行。
+- 若站点根目录缺少 `robots.txt`，`update_robots_sitemap` 会先复制 `$SH/robots.txt` 模板再写入 `Sitemap`；模板缺失时仍会创建仅含 `Sitemap` 行的文件并记录警告。
