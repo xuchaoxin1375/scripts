@@ -141,26 +141,22 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     rows, warnings = tables.parse_domain_table(
         args.table,
         table_config=args.table_config or None,
-        require_unified=True,
     )
     warning_messages = list(warnings)
 
     server = None
-    if rows and rows[0].unified:
-        try:
-            server_config_path = config.resolve_server_config_path(
-                args.server_config or None
-            )
-        except ConfigError:
-            if args.server_config:
-                raise
-            warning_messages.append("未找到 server_config.json，跳过服务器映射校验")
-            server_config_path = None
-        if server_config_path is not None:
-            raw = config.load_json(server_config_path, label="服务器配置文件")
-            server = config.resolve_site_server(rows, raw, "")
-    elif args.server_config:
-        warning_messages.append("旧格式域名表不含服务器列，跳过服务器映射校验")
+    try:
+        server_config_path = config.resolve_server_config_path(
+            args.server_config or None
+        )
+    except ConfigError:
+        if args.server_config:
+            raise
+        warning_messages.append("未找到 server_config.json，跳过服务器映射校验")
+        server_config_path = None
+    if server_config_path is not None:
+        raw = config.load_json(server_config_path, label="服务器配置文件")
+        server = config.resolve_site_server(rows, raw, "")
 
     team_path = config.resolve_team_json_path(args.team_json or None)
     if team_path is not None:
@@ -186,9 +182,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             raise ConfigError(f"本地建站模板校验失败：\n{detail}{more}")
 
     _print_warnings(warning_messages)
-    kind = "统一中文主表" if rows and rows[0].unified else "旧格式兼容"
     print(f"建站表：{Path(args.table).expanduser()}")
-    print(f"格式：{kind}")
+    print("格式：统一中文主表")
     print(f"解析行数：{len(rows)}")
     if server is not None:
         print(
@@ -197,7 +192,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     registrar_counts = Counter(row.registrar or "(空)" for row in rows)
     print(
         "注册商："
-        + ("，".join(f"{key}={value}" for key, value in sorted(registrar_counts.items())))
+        + (
+            "，".join(
+                f"{key}={value}" for key, value in sorted(registrar_counts.items())
+            )
+        )
     )
     if any(not row.user for row in rows):
         print(f"缺少数据采集员的行：{sum(1 for row in rows if not row.user)}")
@@ -224,7 +223,6 @@ def _cmd_export(args: argparse.Namespace) -> int:
     rows, warnings = tables.parse_domain_table(
         args.table,
         table_config=args.table_config or None,
-        require_unified=True,
     )
     _print_warnings(warnings)
     records = site_table.export_rows(rows)

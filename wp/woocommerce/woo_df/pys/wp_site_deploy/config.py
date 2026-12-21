@@ -183,26 +183,14 @@ def resolve_site_server(
 
     - 统一主表要求服务器列存在且所有行指向同一个服务器；解析后把每行
       ``ip`` 设为该服务器的 ``ip``，用于 routes.map 后端目标；
-    - 显式 ``--server`` 必须与主表推导结果一致；
-    - 旧格式域名表未包含服务器列时仍要求显式 ``--server``。
+    - 显式 ``--server`` 必须与主表推导结果一致。
     """
     if not rows:
         raise ConfigError("域名表为空，无法解析服务器。")
     explicit = str(explicit_server or "").strip()
 
-    if not rows[0].unified:
-        if not explicit:
-            raise ConfigError(
-                "旧格式域名表未包含服务器列，请使用 --server 指定服务器，"
-                "或改用统一中文主表。"
-            )
-        return resolve_server(server_config, explicit)
-
     if not rows[0].has_server_column:
-        raise ConfigError(
-            "统一主表缺少服务器列；线上部署阶段需要服务器列，"
-            "或改用旧格式表并显式传入 --server。"
-        )
+        raise ConfigError("统一主表缺少服务器列；线上部署阶段需要服务器列。")
     resolved_names: list[str] = []
     for row in rows:
         if not str(row.server or "").strip():
@@ -245,7 +233,9 @@ def find_vps_for_ip(config: dict[str, Any], ip: str) -> VpsInfo | None:
         if not isinstance(raw, dict):
             continue
         ips = raw.get("ips")
-        if not isinstance(ips, list) or target not in {str(item).strip() for item in ips}:
+        if not isinstance(ips, list) or target not in {
+            str(item).strip() for item in ips
+        }:
             continue
         ssh_raw = raw.get("ssh")
         ssh = ssh_raw if isinstance(ssh_raw, dict) else {}

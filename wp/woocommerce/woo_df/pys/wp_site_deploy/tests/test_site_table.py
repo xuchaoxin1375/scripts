@@ -11,7 +11,7 @@ from wp_site_deploy.models import DomainRow
 from wp_site_deploy.site_table import load_site_table_config
 
 HEADER_TSV = (
-    '域名\t注册商\t数据采集员\t模板\t网站标题\t'
+    "域名\t注册商\t数据采集员\t模板\t网站标题\t"
     '"mallpay/xpaid品类\r\n限制移除插件2"\t服务器\r\n'
 )
 
@@ -35,7 +35,7 @@ def test_parse_chinese_tsv_with_quoted_newline_header(tmp_path: Path) -> None:
     rows, warnings = tables.parse_domain_table(table)
     assert warnings == []
     assert [row.domain for row in rows] == ["example.com", "example.org", "example.net"]
-    assert all(row.unified and row.has_server_column for row in rows)
+    assert all(row.has_server_column for row in rows)
     assert rows[0].registrar == "spaceship"
     assert rows[0].user == "张三"
     assert rows[0].template == "1.fr"
@@ -80,7 +80,11 @@ def test_parse_chinese_comma_csv_and_gb18030(tmp_path: Path) -> None:
     assert rows[0].title == "example.com"
 
     gbk_table = tmp_path / "gbk.conf"
-    gbk_table.write_bytes((HEADER_TSV + "example.com\t飞船\t张三\t1.fr\t\t0\t192.0.2.20\r\n").encode("gb18030"))
+    gbk_table.write_bytes(
+        (HEADER_TSV + "example.com\t飞船\t张三\t1.fr\t\t0\t192.0.2.20\r\n").encode(
+            "gb18030"
+        )
+    )
     rows, warnings = tables.parse_domain_table(gbk_table)
     assert rows[0].domain == "example.com"
     assert rows[0].registrar == "spaceship"
@@ -147,9 +151,7 @@ def test_unified_table_rejects_invalid_content(
 
 def test_invalid_table_config_rejected(tmp_path: Path) -> None:
     cfg = tmp_path / "site_table.json"
-    cfg.write_text(
-        json.dumps({"columns": {"别名": "unknown_field"}}), encoding="utf-8"
-    )
+    cfg.write_text(json.dumps({"columns": {"别名": "unknown_field"}}), encoding="utf-8")
     with pytest.raises(ConfigError, match="不合法"):
         load_site_table_config(cfg)
 
@@ -166,8 +168,13 @@ def test_resolve_site_server_from_table() -> None:
         }
     }
     rows = [
-        DomainRow(domain="example.com", server="192.0.2.20", ip="192.0.2.20", unified=True, has_server_column=True),
-        DomainRow(domain="example.org", server="server2", unified=True, has_server_column=True),
+        DomainRow(
+            domain="example.com",
+            server="192.0.2.20",
+            ip="192.0.2.20",
+            has_server_column=True,
+        ),
+        DomainRow(domain="example.org", server="server2", has_server_column=True),
     ]
     server = config.resolve_site_server(rows, server_config)
     assert server.name == "server2"
@@ -176,18 +183,11 @@ def test_resolve_site_server_from_table() -> None:
     with pytest.raises(ConfigError, match="不一致"):
         config.resolve_site_server(rows, server_config, "legacy")
 
-    legacy_rows = [DomainRow(domain="example.com")]
-    with pytest.raises(ConfigError, match="--server"):
-        config.resolve_site_server(legacy_rows, server_config)
-    assert config.resolve_site_server(legacy_rows, server_config, "server2").name == "server2"
-
-    missing_column = [DomainRow(domain="example.com", unified=True)]
+    missing_column = [DomainRow(domain="example.com")]
     with pytest.raises(ConfigError, match="缺少服务器列"):
         config.resolve_site_server(missing_column, server_config)
 
-    empty_server = [
-        DomainRow(domain="example.com", unified=True, has_server_column=True)
-    ]
+    empty_server = [DomainRow(domain="example.com", has_server_column=True)]
     with pytest.raises(ConfigError, match="服务器列为空"):
         config.resolve_site_server(empty_server, server_config)
 
@@ -195,7 +195,6 @@ def test_resolve_site_server_from_table() -> None:
         DomainRow(
             domain="example.com",
             server="192.0.2.99",
-            unified=True,
             has_server_column=True,
         )
     ]

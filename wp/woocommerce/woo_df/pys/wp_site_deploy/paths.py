@@ -67,10 +67,6 @@ def resolve_input_path(
     return next(iter(candidates))
 
 
-def default_table_path() -> Path:
-    return desktop_dir() / "table.conf"
-
-
 def default_ns_table_path() -> Path:
     return desktop_dir() / "domains_nameservers.csv"
 
@@ -108,4 +104,6 @@ def default_team_json_candidates() -> list[Path]:
 
 
 def default_result_csv(table_path: Path) -> Path:
-    return table_path.with_name(f"deploy_wpsitesonline-{table_path.stem}-{run_stamp()}.csv")
+    return table_path.with_name(
+        f"deploy_wpsitesonline-{table_path.stem}-{run_stamp()}.csv"
+    )

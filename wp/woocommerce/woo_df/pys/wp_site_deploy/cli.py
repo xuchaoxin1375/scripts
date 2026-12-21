@@ -40,7 +40,9 @@ def _scheme(value: str) -> str:
     if text in {"", "none"}:
         return ""
     if text not in {"auto", "http", "https"}:
-        raise argparse.ArgumentTypeError("--scheme 只能是 auto、http、https、none 或空值")
+        raise argparse.ArgumentTypeError(
+            "--scheme 只能是 auto、http、https、none 或空值"
+        )
     return text
 
 
@@ -101,10 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--from-table",
         dest="table",
         required=True,
-        help=(
-            "统一中文建站主表路径（CSV/TSV，显式必填）；"
-            "旧无表头 table.conf 与旧英文表头 CSV 会被拒绝。"
-        ),
+        help=("统一中文建站主表路径（CSV/TSV，显式必填）；旧格式建站表会被拒绝。"),
     )
     parser.add_argument(
         "--table-config",
@@ -388,16 +387,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="跳过 routes.map 远端更新（目标服务器直接作为后端、无独立反代时使用）。",
     )
-    parser.add_argument("--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。")
-    parser.add_argument("--skip-ns", action="store_true", help="跳过 API 域名商 NS 更新。")
+    parser.add_argument(
+        "--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。"
+    )
+    parser.add_argument(
+        "--skip-ns", action="store_true", help="跳过 API 域名商 NS 更新。"
+    )
     parser.add_argument(
         "--allow-dnssec-risk",
         action="store_true",
         help="显式放行 DNSSEC 状态为 enabled/unknown 的域名继续更新 NS（不推荐，可能导致解析中断）。",
     )
-    parser.add_argument("--skip-provision", action="store_true", help="跳过 CF provision（DNS 补齐/SSL/邮箱/安全/加速）。")
+    parser.add_argument(
+        "--skip-provision",
+        action="store_true",
+        help="跳过 CF provision（DNS 补齐/SSL/邮箱/安全/加速）。",
+    )
     parser.add_argument("--skip-bt", action="store_true", help="跳过宝塔建站。")
-    parser.add_argument("--skip-nginx", action="store_true", help="跳过目标机 nginx vhost 维护。")
+    parser.add_argument(
+        "--skip-nginx", action="store_true", help="跳过目标机 nginx vhost 维护。"
+    )
     parser.add_argument("--skip-activation", action="store_true", help="跳过激活等待。")
     verbosity = parser.add_mutually_exclusive_group()
     verbosity.add_argument(

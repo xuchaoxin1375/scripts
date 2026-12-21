@@ -2,7 +2,7 @@
 
 ## 背景与目标
 
-当前批量建站存在多套表格读取方式：Python 的 `wp_site_deploy` 只接受旧 `table.conf` 列位置或固定英文表头 CSV；PowerShell 本地建站使用 `Get-DomainUserDictFromTableLite` 按空白和固定列位置解析。实际使用的中文表头表格从 Excel 复制而来，通常是 Tab 分隔的 TSV，表头还可能包含单元格内换行，语义相同的列在不同版本中列名也会变化。按现有逻辑直接读取会发生列错位：注册商被当成人员、数据采集员被当成模板，标题和插件标记丢失。
+过去批量建站存在多套表格读取方式：Python 的 `wp_site_deploy` 只接受旧 `table.conf` 列位置或固定英文表头 CSV；PowerShell 本地建站使用 `Get-DomainUserDictFromTableLite` 按空白和固定列位置解析。实际使用的中文表头表格从 Excel 复制而来，通常是 Tab 分隔的 TSV，表头还可能包含单元格内换行，语义相同的列在不同版本中列名也会变化。按旧逻辑直接读取会发生列错位：注册商被当成人员、数据采集员被当成模板，标题和插件标记丢失。现在统一为中文表头主表，旧格式解析分支已移除，不再兼容旧格式。
 
 本设计要解决的是**一份人工维护的中文表驱动全链路批量建站**：
 
@@ -49,7 +49,7 @@
 - 不按扩展名判断格式，因为 `.csv` 文件也可能是 TSV；根据首个有效记录尝试 Tab 与逗号两种分隔符，选择能解析出多列且能映射到已知列的一种；两种都不可行时报错，要求另存为标准 CSV 或 TSV；
 - 使用标准 CSV 引号规则解析，支持表头与数据单元格中的换行、双引号转义和空行跳过；
 - 数据行字段数多于表头列数时报错并给出行号；字段数少于表头列数时缺少的尾部字段按空值处理；
-- 新工作流入口只接受统一中文主表；检测到旧的无表头 `table.conf`、旧 `table-old.conf` 或固定英文表头 CSV 时直接报错，并提示改用中文主表。旧格式解析函数仅保留在未启用严格模式的内部辅助路径与离线测试中，不对新入口承诺兼容。
+- 新工作流入口只接受统一中文主表；检测到旧的无表头 `table.conf`、旧 `table-old.conf`、固定英文表头 CSV 或旧 `--provision` CSV 时直接报错，并提示改用中文主表。旧格式解析函数已移除，仓库不再保留旧格式兼容分支。
 
 ### 预检与校验边界
 
@@ -91,16 +91,16 @@ flowchart LR
 
 - `validate --table /path/to/table.csv [--server-config /path/to/server_config.json] [--team-json /path/to/SpiderTeam.json] [--templates-dir /path/to/wp_sites_templates] [--table-config /path/to/site_table.json]`：输出解析后的行数、服务器映射、各注册商计数、警告与逐行错误；无错误退出码 `0`，有错误退出码 `1`；
 - `export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`：输出统一模型 JSON，供 PowerShell 本地建站和后续阶段消费；输出路径由调用方决定，不覆盖主表；
-- 模块归属放在 `wp_site_deploy` 包内；`parse_domain_table(..., require_unified=True)` 作为新入口的统一解析入口，只接受中文主表，旧格式直接报错；旧格式解析函数仅供未启用严格模式的内部辅助路径与离线测试使用。
+- 模块归属放在 `wp_site_deploy` 包内；`parse_domain_table(...)` 作为唯一解析入口，只接受中文主表，旧格式直接报错；旧格式解析函数已移除。
 
 主要触及位置：
 
 - [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`title`、`remove_mall`；`ZoneState` 增加注册商提示、NS 手动原因字段；结果 CSV 增加 `registrar` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Wix`/`Truehost` 等未接入注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
-- `wp_site_deploy/site_table.py`、`tables.py`：编码与分隔符识别、表头别名、别名配置、逐行校验；新入口启用严格模式拒绝旧格式，低层旧解析分支仅用于内部辅助路径与离线测试；
+- `wp_site_deploy/site_table.py`、`tables.py`：编码与分隔符识别、表头别名、别名配置、逐行校验；旧格式只做检测并直接拒绝，不再保留解析分支；
 - `wp_site_deploy/paths.py`、`cli.py`、`stage_cli.py`、`options.py`：`--table` 改为必填；`--server` 可省略并由主表推导；表格类阶段统一解析与一致性检查；
 - `wp_site_deploy/config.py`：根据服务器 IP 或服务器名在 `server_config.json` 中解析唯一服务器，并校验显式 `--server` 一致性；
 - `wp_site_deploy/pipeline.py`、`wp_site_deploy/registrars/engine.py`：把 `registrar` 提示传入 NS 阶段，按提示优先、失败回退的顺序调用适配器；
-- `cf_batch_activate.py` 的 CSV 域名输入复用统一解析入口（严格要求中文主表）；其旧 `--provision` 专用 CSV 格式保持不变；
+- `cf_batch_activate.py` 的 `--domains` 复用统一解析入口，仅接受统一中文主表，不再兼容旧 `.conf`/`.txt`、旧英文 CSV 或旧 `--provision` CSV；`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表；
 - `PS/Web/Web.psm1` 的 `Get-DomainUserDictFromTableLite`、[PS/WordPress/WordPress.psm1](../../../../PS/WordPress/WordPress.psm1) 的 `Deploy-WpSitesLocal` 与相关帮助文档：改为使用适配层导出的 JSON，删除原地写回主表逻辑；
 - PowerShell 包装 `Deploy-WpSitesOnline`：`-FromTable` 显式传入，`-HostName` 可省略或作为一致性校验；文档与示例同步更新；
 - 配置模板新增 `deploy_configs_templates/site_table.json` 作为可选别名配置骨架；用户真实别名配置留在本地 `deploy_configs/`，不提交仓库；
@@ -125,11 +125,11 @@ flowchart LR
 - **主表错误可定位**：解析错误包含表头列名、行号和原因；多条错误合并输出并截断后续明细，退出码非零；
 - **服务器冲突**：表内多服务器、服务器无法映射、显式 `--server` 不一致均在写入前中止；所有阶段共享同一解析结果，避免部分阶段跑在错误服务器上；
 - **回滚**：本设计不迁移或删除用户数据，也不改写现有结果 CSV 与远端配置；代码回滚后旧读取逻辑仍可运行；别名配置缺失时回退内置映射，删除可选配置文件不会影响已有主表读取；
-- **兼容边界**：新入口检测到旧无表头表或旧英文 CSV 时直接报错并提示转换，不再把旧格式作为受支持输入；低层旧解析函数仅保留给内部辅助路径与离线测试，不作为用户契约。
+- **兼容边界**：不兼容旧无表头表、旧英文 CSV 与旧 provision CSV；检测到旧格式时直接报错并提示转换，旧格式解析函数与兼容分支已移除。
 
 ## 验证计划
 
-- Python 离线单元测试覆盖：带引号换行/CRLF/BOM 的中文 TSV、中文逗号 CSV、自动分隔符识别、表头别名与换行归一化、可配置注册商别名、空白标题归一化为域名、插件标记三态、非法列/重复域名/非法服务器/多服务器表、`--server` 冲突、新入口拒绝旧格式；
+- Python 离线单元测试覆盖：带引号换行/CRLF/BOM 的中文 TSV、中文逗号 CSV、自动分隔符识别、表头别名与换行归一化、可配置注册商别名、空白标题归一化为域名、插件标记三态、非法列/重复域名/非法服务器/多服务器表、`--server` 冲突、旧无表头表/旧英文 CSV/旧 provision CSV 被拒绝；
 - 域名商引擎测试覆盖：注册商提示命中优先、提示未命中回退其他适配器、提示对应适配器报错后继续尝试、无提示保持原顺序；
 - CLI 测试覆盖：完整部署与各阶段 `--table` 必填、`--server` 可由主表推导、`--local-debug` 只读计划、预检命令退出码与错误输出；
 - PowerShell 适配验证：用合成中文表运行 `wp_site_table.py export`，确认 `Get-DomainUserDictFromTableLite` 字段映射、`Deploy-WpSitesLocal` 读取工作副本且不修改输入文件；

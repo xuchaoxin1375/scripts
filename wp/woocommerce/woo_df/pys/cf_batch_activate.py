@@ -12,10 +12,13 @@
     python cf_batch_activate.py \
         --cf-config C:/repos/configs/deploy_configs/cf_config.csv \
         --cf-account cfz1 \
-        --domains C:/path/to/batch.conf \
+        --domains C:/path/to/table.csv \
         --ss-config C:/repos/configs/deploy_configs/spaceship_config.csv \
         --ss-account dezhe \
         --output C:/path/to/result.csv
+
+--domains 只接受统一中文表头主表（CSV/TSV）；旧无表头 table.conf 与旧英文
+表头 CSV 会在读取阶段直接报错。
 
 Spaceship 配置默认按 CSV 优先查找：spaceship_config.csv → domain_accounts/spaceship.csv →
 spaceship_config.json；也可用 --ss-config 显式指定。加 --wait 才轮询到 active；默认只查询
@@ -48,7 +51,6 @@ from cloudflare_dns_tool import (
     ApiRateLimiter,
     CloudflareDNSUpdater,
     get_cf_accounts,
-    load_provision_table,
 )
 
 from spaceship_api import (
@@ -153,62 +155,13 @@ def row_label(row: Row) -> str:
     return row.domain
 
 
-def looks_like_domain(value: str) -> bool:
-    value = value.strip().lower().rstrip(".")
-    if not value or value == "domain" or "." not in value:
-        return False
-    if any(ch.isspace() for ch in value):
-        return False
-    return bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+", value))
-
-
-_LEGACY_PROVISION_CSV_COLUMNS = {
-    "domain",
-    "ip",
-    "forward",
-    "security",
-    "ssl",
-    "note",
-}
-
-
-def _is_legacy_provision_csv(path: str) -> bool:
-    """旧 --provision CSV 格式（domain,ip,forward,security,ssl,Note）继续兼容。"""
-    try:
-        with open(path, "r", encoding="utf-8-sig", newline="") as handle:
-            for row in csv.reader(handle):
-                if not any(str(cell).strip() for cell in row):
-                    continue
-                header = {str(cell).strip().lower() for cell in row}
-                return bool(
-                    header & {"ip", "forward", "security", "ssl", "note"}
-                ) and header <= _LEGACY_PROVISION_CSV_COLUMNS
-    except (OSError, csv.Error):
-        return False
-    return False
-
-
 def load_domains(path: str, limit: int = 0, offset: int = 0) -> list[str]:
     source = Path(path)
-    if (
-        source.suffix.lower() == ".csv"
-        and source.exists()
-        and not _is_legacy_provision_csv(path)
-    ):
-        try:
-            rows, _ = parse_domain_table(source, require_unified=True)
-        except DomainTableError as exc:
-            raise ValueError(str(exc)) from exc
-        domains = [row.domain for row in rows]
-    else:
-        table = load_provision_table(path)
-        domains = []
-        for raw in table:
-            domain = str(raw).strip().lower().rstrip(".")
-            if not looks_like_domain(domain):
-                continue
-            if domain not in domains:
-                domains.append(domain)
+    try:
+        rows, _ = parse_domain_table(source)
+    except DomainTableError as exc:
+        raise ValueError(str(exc)) from exc
+    domains = [row.domain for row in rows]
     if offset and offset > 0:
         domains = domains[offset:]
     if limit and limit > 0:
@@ -306,10 +259,14 @@ def resolve_ss_config(explicit: str = "") -> str:
 
 def make_ss_client(ss_config: str, ss_account: str) -> APIClient:
     config = load_config(ss_config)
-    accounts = [item for item in (config.get("accounts") or []) if isinstance(item, dict)]
+    accounts = [
+        item for item in (config.get("accounts") or []) if isinstance(item, dict)
+    ]
     names = [str(item.get("account") or "") for item in accounts]
     if ss_account and ss_account not in names:
-        raise ValueError(f"未找到 Spaceship 账号 {ss_account!r}；可用账号: {', '.join(names)}")
+        raise ValueError(
+            f"未找到 Spaceship 账号 {ss_account!r}；可用账号: {', '.join(names)}"
+        )
     if not ss_account and not config.get("account"):
         raise ValueError("请指定 --ss-account，或在 Spaceship 配置中设置默认 account")
     auth = get_auth(
@@ -393,9 +350,7 @@ def refresh_zone_rows(updater: Any, rows: Sequence[Row]) -> None:
     log("[zone] 刷新 zone 状态与 NS...")
     zones = updater.get_all_zones()
     by_name = {
-        str(zone.get("name") or "").lower(): zone
-        for zone in zones
-        if zone.get("name")
+        str(zone.get("name") or "").lower(): zone for zone in zones if zone.get("name")
     }
     for row in rows:
         zone = by_name.get(row.domain)
@@ -542,9 +497,7 @@ def refresh_activation(updater: Any, rows: Sequence[Row]) -> None:
                 row.add_error(f"activation: {exc}")
         return
     by_name = {
-        str(zone.get("name") or "").lower(): zone
-        for zone in zones
-        if zone.get("name")
+        str(zone.get("name") or "").lower(): zone for zone in zones if zone.get("name")
     }
     for row in rows:
         if not row.zone_id:
@@ -561,7 +514,9 @@ def refresh_activation(updater: Any, rows: Sequence[Row]) -> None:
         status = str(zone.get("status") or "")
         if status:
             row.zone_status = status
-        row.activation = "active" if status == "active" else f"pending:{status or 'unknown'}"
+        row.activation = (
+            "active" if status == "active" else f"pending:{status or 'unknown'}"
+        )
 
 
 def wait_for_activation(
@@ -694,13 +649,8 @@ def run_batch(
     updater: Any = None,
     ss_client: Any = None,
 ) -> tuple[list[Row], int]:
-    domains = load_domains(
-        options.domains, limit=options.limit, offset=options.offset
-    )
-    log(
-        f"域名: {len(domains)} 个；模式: "
-        f"{'write' if options.apply else 'preview'}"
-    )
+    domains = load_domains(options.domains, limit=options.limit, offset=options.offset)
+    log(f"域名: {len(domains)} 个；模式: {'write' if options.apply else 'preview'}")
     log(
         f"[并发] 批量线程={options.threads}；"
         f"CF 最小请求间隔={options.cf_interval}s；"
@@ -816,20 +766,24 @@ def build_parser() -> argparse.ArgumentParser:
             "示例：\n"
             "  # 只预览：不创建 zone、不改 NS\n"
             "  python cf_batch_activate.py --cf-config cf_config.csv --cf-account cfz1 "
-            "--domains table.conf --ss-account dezhe --what-if\n\n"
+            "--domains table.csv --ss-account dezhe --what-if\n\n"
             "  # 创建 zone、改 NS，并轮询激活\n"
             "  python cf_batch_activate.py --cf-config cf_config.csv --cf-account cfz1 "
-            "--domains table.conf --ss-account dezhe --wait --trigger-check\n"
+            "--domains table.csv --ss-account dezhe --wait --trigger-check\n"
         ),
     )
-    parser.add_argument("--cf-config", required=True, help="CF 配置路径（JSON/CSV/Excel）")
-    parser.add_argument("--cf-account", required=True, help="目标 CF 账号名、邮箱或序号")
+    parser.add_argument(
+        "--cf-config", required=True, help="CF 配置路径（JSON/CSV/Excel）"
+    )
+    parser.add_argument(
+        "--cf-account", required=True, help="目标 CF 账号名、邮箱或序号"
+    )
     parser.add_argument(
         "--domains",
         required=True,
         help=(
-            "域名表路径：conf/txt 取每行首列；csv 使用结构化表头"
-            "（domain,user,template,backend_ip,notes），也兼容旧 --provision CSV"
+            "统一中文表头主表路径（CSV/TSV）；"
+            "旧无表头 table.conf 与旧英文表头 CSV 会直接报错拒绝"
         ),
     )
     parser.add_argument(
@@ -840,8 +794,12 @@ def build_parser() -> argparse.ArgumentParser:
             "spaceship_config.csv → domain_accounts/spaceship.csv → spaceship_config.json"
         ),
     )
-    parser.add_argument("--ss-account", default="", help="Spaceship 账号名；默认用配置中的 account")
-    parser.add_argument("--output", default="", help="结果 CSV 路径；默认与域名表同目录并带运行时间")
+    parser.add_argument(
+        "--ss-account", default="", help="Spaceship 账号名；默认用配置中的 account"
+    )
+    parser.add_argument(
+        "--output", default="", help="结果 CSV 路径；默认与域名表同目录并带运行时间"
+    )
     parser.add_argument(
         "--what-if",
         "--dry-run",
@@ -854,8 +812,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="兼容旧命令；默认真实写入，此开关不改变行为",
     )
-    parser.add_argument("--skip-ns", action="store_true", help="只建 zone 并取 NS，不更新注册商")
-    parser.add_argument("--wait", action="store_true", help="更新 NS 后轮询到 active 或超时；默认只查一次")
+    parser.add_argument(
+        "--skip-ns", action="store_true", help="只建 zone 并取 NS，不更新注册商"
+    )
+    parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="更新 NS 后轮询到 active 或超时；默认只查一次",
+    )
     parser.add_argument(
         "--trigger-check",
         action="store_true",
@@ -867,10 +831,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=1800.0,
         help="等待激活的总预算（秒），默认 1800",
     )
-    parser.add_argument("--poll-interval", type=float, default=30.0, help="轮询间隔（秒），默认 30")
+    parser.add_argument(
+        "--poll-interval", type=float, default=30.0, help="轮询间隔（秒），默认 30"
+    )
     parser.add_argument("--offset", type=int, default=0, help="跳过前 N 个域名；默认 0")
-    parser.add_argument("--limit", type=int, default=0, help="最多处理多少个域名；0 为不限")
-    parser.add_argument("--threads", type=int, default=5, help="CF 建 zone / NS 更新并发数，默认 5")
+    parser.add_argument(
+        "--limit", type=int, default=0, help="最多处理多少个域名；0 为不限"
+    )
+    parser.add_argument(
+        "--threads", type=int, default=5, help="CF 建 zone / NS 更新并发数，默认 5"
+    )
     parser.add_argument(
         "--cf-interval",
         type=float,

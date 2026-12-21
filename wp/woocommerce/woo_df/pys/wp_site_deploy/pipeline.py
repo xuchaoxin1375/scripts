@@ -120,7 +120,6 @@ class Deployment:
         parsed_rows, warnings = tables.parse_domain_table(
             self.options.table,
             table_config=self.options.table_config,
-            require_unified=True,
         )
         for message in warnings:
             self.main.warning(message)
@@ -153,9 +152,7 @@ class Deployment:
             )
         else:
             self.rows = parsed_rows
-            self.main.info(
-                "域名表=%s，目标域名=%d", self.options.table, len(self.rows)
-            )
+            self.main.info("域名表=%s，目标域名=%d", self.options.table, len(self.rows))
         self.team_mapping = config_loader.load_team_mapping(self.options.team_json)
         self.main.info(
             "服务器=%s，部署 IP=%s，反代 IP=%s",
@@ -198,7 +195,9 @@ class Deployment:
         self.main.info("代理/反代 IP：%s", self._reverse_ip())
         self.main.info("本地 routes.map：%s", self.local_map)
         if self.options.skip_routes:
-            self.main.info("远端 routes.map：已按 --skip-routes 跳过（目标服务器直接作为后端）")
+            self.main.info(
+                "远端 routes.map：已按 --skip-routes 跳过（目标服务器直接作为后端）"
+            )
         else:
             try:
                 remote_map = routes.remote_routes_path(
@@ -224,9 +223,7 @@ class Deployment:
             )
         self.main.info(
             "API 域名商配置：%s",
-            "；".join(
-                f"{name}={path}" for name, path in registrar_configs.items()
-            )
+            "；".join(f"{name}={path}" for name, path in registrar_configs.items())
             or "(无；NS 将全部按手动处理)",
         )
         self.main.info(
@@ -292,9 +289,8 @@ class Deployment:
                 "或用 --admin-id 指定。"
             )
         if not self.options.skip_routes:
-            prefix = (
-                self.options.reverse_nginx_conf_dir
-                or (self.vps.nginx_prefix if self.vps else "")
+            prefix = self.options.reverse_nginx_conf_dir or (
+                self.vps.nginx_prefix if self.vps else ""
             )
             if not prefix:
                 raise ConfigError(
@@ -745,7 +741,9 @@ class Deployment:
         message = str(exc).strip() or exc.__class__.__name__
         existing = self.stage_errors.get(stage, "")
         self.stage_errors[stage] = (
-            f"{existing}；{message}" if existing and message not in existing else message
+            f"{existing}；{message}"
+            if existing and message not in existing
+            else message
         )
         self.logger.error("[%s] %s", stage, message)
 

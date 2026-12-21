@@ -59,7 +59,7 @@ def _add_table_options(parser: argparse.ArgumentParser) -> None:
         required=True,
         help=(
             "统一中文建站主表路径（CSV/TSV，显式必填）；"
-            "旧 table.conf 与旧英文表头 CSV 会被拒绝。"
+            "旧格式建站表会被拒绝。"
         ),
     )
     parser.add_argument(
@@ -175,7 +175,6 @@ def _load_rows(
     rows, warnings = tables.parse_domain_table(
         args.table,
         table_config=getattr(args, "table_config", "") or None,
-        require_unified=True,
     )
     for message in warnings:
         logger.warning(message)
@@ -216,18 +215,13 @@ def _resolve_reverse_ip(
     rows: Sequence[DomainRow],
 ) -> str:
     explicit = str(getattr(args, "reverse_ip", "") or "").strip()
-    explicit_server = str(getattr(args, "server", "") or "").strip()
-    unified = bool(rows and rows[0].unified)
-    if explicit and not unified and not explicit_server:
-        candidate = explicit
-    else:
-        server, _ = _load_server_context(args, rows)
-        if explicit and explicit != server.reverse_ip:
-            raise ConfigError(
-                f"--reverse-ip {explicit} 与服务器 {server.name} 的 "
-                f"ip_reverse {server.reverse_ip} 不一致"
-            )
-        candidate = server.reverse_ip
+    server, _ = _load_server_context(args, rows)
+    if explicit and explicit != server.reverse_ip:
+        raise ConfigError(
+            f"--reverse-ip {explicit} 与服务器 {server.name} 的 "
+            f"ip_reverse {server.reverse_ip} 不一致"
+        )
+    candidate = server.reverse_ip
     try:
         address = ipaddress.ip_address(candidate)
     except ValueError as exc:
@@ -350,7 +344,6 @@ def _apply_registrar_hints(
     rows, warnings = tables.parse_domain_table(
         table_path,
         table_config=str(getattr(args, "table_config", "") or "") or None,
-        require_unified=True,
     )
     for message in warnings:
         logger.warning(message)

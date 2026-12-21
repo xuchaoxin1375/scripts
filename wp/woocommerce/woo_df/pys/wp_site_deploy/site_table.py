@@ -38,8 +38,20 @@ CANONICAL_DISPLAY = {
     "remove_mall": "限制品类等级",
     "server": "服务器",
 }
+# 旧英文建站 CSV 与旧 --provision CSV 的列名；仅用于识别旧表并给出明确拒绝信息。
 LEGACY_ENGLISH_COLUMNS = frozenset(
-    {"domain", "user", "template", "backend_ip", "notes"}
+    {
+        "domain",
+        "user",
+        "template",
+        "backend_ip",
+        "notes",
+        "ip",
+        "forward",
+        "security",
+        "ssl",
+        "note",
+    }
 )
 _PROVIDER_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 _SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -287,22 +299,20 @@ def detect_table_format(
         if mapped >= 1:
             candidates.append((mapped, delimiter, header))
     if candidates:
-        candidates.sort(key=lambda item: (item[0], 1 if item[1] == "\t" else 0), reverse=True)
+        candidates.sort(
+            key=lambda item: (item[0], 1 if item[1] == "\t" else 0), reverse=True
+        )
         best = candidates[0]
         if len(candidates) > 1 and candidates[1][0] == best[0]:
             # 两种分隔符得分相同且都能映射出列时，优先首个物理行实际含有的分隔符。
-            first_line = next(
-                (line for line in text.splitlines() if line.strip()), ""
-            )
+            first_line = next((line for line in text.splitlines() if line.strip()), "")
             chosen = "\t" if "\t" in first_line else ","
             for score, delimiter, header in candidates:
                 if delimiter == chosen:
                     return TableDetection(
                         mode="unified", delimiter=delimiter, header=tuple(header)
                     )
-        return TableDetection(
-            mode="unified", delimiter=best[1], header=tuple(best[2])
-        )
+        return TableDetection(mode="unified", delimiter=best[1], header=tuple(best[2]))
 
     if suffix == ".csv":
         return TableDetection(mode="unified", delimiter=",")
@@ -402,9 +412,7 @@ def _parse_unified_text(
                 )
                 continue
             values = {
-                field: (
-                    str(raw_row[index]).strip() if index < len(raw_row) else ""
-                )
+                field: (str(raw_row[index]).strip() if index < len(raw_row) else "")
                 for field, index in mapped.items()
             }
             raw_domain = values.get("domain", "")
@@ -435,7 +443,7 @@ def _parse_unified_text(
                         f"第 {line_no} 行注册商无法识别：{registrar_raw}；"
                         f"可用别名：{aliases}；未接入 API 的域名商可在 "
                         "site_table.json 的 registrars 中映射为自定义标识"
-                        "（如 \"我的注册商\": \"westcn\"），程序会按 manual 待办处理"
+                        '（如 "我的注册商": "westcn"），程序会按 manual 待办处理'
                     )
                     continue
 
@@ -482,7 +490,6 @@ def _parse_unified_text(
                     title=title,
                     remove_mall=remove_mall,
                     server=server_value,
-                    unified=True,
                     has_server_column="server" in mapped,
                 )
             )
@@ -504,16 +511,17 @@ def parse_site_table_file(
     path: Path,
     *,
     config: str | Path | SiteTableConfig | None = None,
-) -> tuple[list[DomainRow], list[str]] | None:
-    """解析统一中文主表；返回 None 表示应交给旧格式解析分支处理。"""
+) -> tuple[list[DomainRow], list[str]]:
+    """解析统一中文主表；检测到旧格式时直接抛出 ConfigError。"""
     table_config = load_site_table_config(config)
     text, warnings = read_table_text_file(path)
     detection = detect_table_format(path, text, table_config)
-    if detection.mode == "unified":
-        return _parse_unified_text(
-            path, text, detection.delimiter, table_config, warnings
+    if detection.mode != "unified":
+        raise ConfigError(
+            f"不支持的旧格式建站表：{path}；仅支持统一中文表头主表"
+            "（CSV/TSV，参考 sites_template.csv 表头）。"
         )
-    return None
+    return _parse_unified_text(path, text, detection.delimiter, table_config, warnings)
 
 
 def export_rows(rows: list[DomainRow]) -> list[dict[str, Any]]:

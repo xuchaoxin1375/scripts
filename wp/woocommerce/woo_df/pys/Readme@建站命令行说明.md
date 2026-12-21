@@ -135,7 +135,7 @@ https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
 - 未知列、空列名、重复列名、缺少 `域名` 列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、服务器列多取值或字段数多于表头时，命令在联网写入前报错并给出行号或域名。
 - 线上部署自动由 `服务器` 列解析 `server_config.json` 的服务器名；显式 `--server` 必须与主表结果一致；表内服务器不一致时要求按服务器拆表，不做隐式分组。
 - 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始主表原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
-- `cf_batch_activate.py --domains` 的 CSV 输入复用统一解析入口；其旧 `--provision` 专用 CSV 格式（`domain,ip,forward,security,ssl,Note`）保持原行为。
+- `cf_batch_activate.py --domains` 复用统一解析入口，仅接受统一中文主表；旧 `.conf`/`.txt`、旧英文表头 CSV 与旧 `--provision` CSV 均会直接报错。`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表。
 - 模板示例见 [deploy_configs_templates/sites_template.csv](deploy_configs_templates/sites_template.csv)。
 
 **服务器列与 IP 语义**：

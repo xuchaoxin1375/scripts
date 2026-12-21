@@ -37,9 +37,7 @@ batch = load_script()
 class FakeUpdater:
     def __init__(self, zones=None, fail_create=None):
         self.account_name = "cf-test"
-        self.zones = {
-            str(zone["name"]).lower(): dict(zone) for zone in (zones or [])
-        }
+        self.zones = {str(zone["name"]).lower(): dict(zone) for zone in (zones or [])}
         self.created: list[str] = []
         self.triggered: list[str] = []
         self.fail_create = set(fail_create or [])
@@ -122,10 +120,19 @@ def make_options(domains_path, **overrides):
 
 
 def write_domains(text: str) -> str:
+    """把每行域名写入统一中文表头 CSV 主表，供批量流程测试使用。"""
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
     with tempfile.NamedTemporaryFile(
-        "w", suffix=".conf", delete=False, encoding="utf-8"
+        "w", suffix=".csv", delete=False, encoding="utf-8", newline=""
     ) as handle:
-        handle.write(text)
+        writer = csv.writer(handle)
+        writer.writerow(["域名"])
+        for line in lines:
+            writer.writerow([line])
         return handle.name
 
 
@@ -135,18 +142,10 @@ def run_quiet(options, **kwargs):
 
 
 class TestDomainLoading(unittest.TestCase):
-    def test_load_conf_normalizes_and_dedupes(self):
-        path = write_domains(
-            "# comment\n"
-            "https://www.Example.com\t张三\t7.es\n"
-            "example.org\n"
-            "example.com\n"
-            "\n"
-        )
+    def test_load_unified_table_normalizes_domains(self):
+        path = write_domains("# comment\nhttps://www.Example.com/path\nexample.org\n\n")
         try:
-            self.assertEqual(
-                batch.load_domains(path), ["example.com", "example.org"]
-            )
+            self.assertEqual(batch.load_domains(path), ["example.com", "example.org"])
         finally:
             os.unlink(path)
 
@@ -166,28 +165,26 @@ class TestDomainLoading(unittest.TestCase):
         finally:
             os.unlink(path)
 
-    def test_load_structured_csv(self):
+    def test_load_unified_chinese_csv(self):
         with tempfile.NamedTemporaryFile(
             "w", suffix=".csv", delete=False, encoding="utf-8"
         ) as handle:
             handle.write(
-                "domain,user,template,backend_ip,notes\n"
-                "https://www.Example.co.uk/path,张三,7.es,192.0.2.10,主站\n"
-                "example.org,李四,2.us,,\n"
+                "域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器\n"
+                "https://www.Example.co.uk/path,飞船,张三,7.es,,0,192.0.2.10\n"
+                "example.org,ultahost,李四,2.us,,1,192.0.2.10\n"
             )
             path = handle.name
         try:
-            self.assertEqual(
-                batch.load_domains(path), ["example.co.uk", "example.org"]
-            )
+            self.assertEqual(batch.load_domains(path), ["example.co.uk", "example.org"])
         finally:
             os.unlink(path)
 
-    def test_load_structured_csv_rejects_duplicates(self):
+    def test_load_unified_table_rejects_duplicates(self):
         with tempfile.NamedTemporaryFile(
             "w", suffix=".csv", delete=False, encoding="utf-8"
         ) as handle:
-            handle.write("domain\nexample.com\nexample.com\n")
+            handle.write("域名\nexample.com\nexample.com\n")
             path = handle.name
         try:
             with self.assertRaisesRegex(ValueError, "重复"):
@@ -195,19 +192,30 @@ class TestDomainLoading(unittest.TestCase):
         finally:
             os.unlink(path)
 
-    def test_load_legacy_provision_csv(self):
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".csv", delete=False, encoding="utf-8"
-        ) as handle:
-            handle.write(
-                "domain,ip,forward,security,ssl,Note\n"
-                "example.com,192.0.2.10,,,,note\n"
-            )
-            path = handle.name
-        try:
-            self.assertEqual(batch.load_domains(path), ["example.com"])
-        finally:
-            os.unlink(path)
+    def test_load_rejects_legacy_site_tables(self):
+        cases = {
+            "old.conf": "https://www.example.com\t张三\t7.es\n",
+            "old-english.csv": (
+                "domain,user,template,backend_ip,notes\n"
+                "example.com,张三,7.es,192.0.2.10,主站\n"
+            ),
+            "old-provision.csv": (
+                "domain,ip,forward,security,ssl,Note\nexample.com,192.0.2.10,,,,note\n"
+            ),
+        }
+        for filename, content in cases.items():
+            with self.subTest(filename=filename):
+                suffix = "." + filename.rsplit(".", 1)[1]
+                with tempfile.NamedTemporaryFile(
+                    "w", suffix=suffix, delete=False, encoding="utf-8"
+                ) as handle:
+                    handle.write(content)
+                    path = handle.name
+                try:
+                    with self.assertRaisesRegex(ValueError, "旧格式建站表"):
+                        batch.load_domains(path)
+                finally:
+                    os.unlink(path)
 
 
 class TestNameserverComparison(unittest.TestCase):

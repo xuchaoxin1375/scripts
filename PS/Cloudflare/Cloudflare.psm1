@@ -778,7 +778,7 @@ function Invoke-CFBatchActivate
     本命令只处理 zone、NS 与激活，不写 DNS 记录、不在宝塔建站、不配置 SSL/邮箱/安全。
 
     .PARAMETER Domains
-    域名表路径。conf/txt 取每行首列；csv 需要 domain 列。
+    统一中文表头主表路径（CSV/TSV）；旧无表头 conf/txt 与旧英文表头 CSV 会直接报错拒绝。
 
     .PARAMETER CfAccount
     目标 CF 账号名、邮箱或序号（cf_config 中的 accounts 键）。
@@ -834,16 +834,16 @@ function Invoke-CFBatchActivate
     输出每个域名的处理结果。
 
     .EXAMPLE
-    # 只读预览：cf10、桌面 table.conf、默认 Spaceship 账号
-    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -WhatIf
+    # 只读预览：cf10、统一中文主表、默认 Spaceship 账号
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/path/to/table.csv -SsAccount dezhe -WhatIf
 
     .EXAMPLE
     # 小批写入：先处理 5 个
-    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Limit 5
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/path/to/table.csv -SsAccount dezhe -Limit 5
 
     .EXAMPLE
     # 全量写入并等待激活
-    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/Users/Administrator/Desktop/table.conf -SsAccount dezhe -Wait -TriggerCheck
+    Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/path/to/table.csv -SsAccount dezhe -Wait -TriggerCheck
 
     .NOTES
     脚本入口：wp/woocommerce/woo_df/pys/cf_batch_activate.py

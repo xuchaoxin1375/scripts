@@ -11,20 +11,15 @@ from dataclasses import dataclass, field
 
 @dataclass
 class DomainRow:
-    """域名表中的一行。
+    """统一中文建站表中的一行。
 
-    旧 ``table.conf`` 约定（与现有 PowerShell 流程一致）：
-    - 第一列：域名或 URL；
-    - 第二列：申请人/人员；
-    - 第三列：模板代号（线上部署不使用）；
-    - 最后一列若包含 IP（如 ``4(192.0.2.10)``），用于 routes.map；
-      否则 routes.map 回退到反代服务器 IP。
+    字段对应主表列：``domain``（域名）、``registrar``（注册商）、``user``
+    （数据采集员）、``template``（模板）、``title``（网站标题）、
+    ``remove_mall``（限制品类等级）与 ``server``（服务器）。
 
-    CSV 输入使用带表头的列：``domain``、``user``、``template``、
-    ``backend_ip``、``notes``；其中 ``backend_ip`` 对应 ``ip`` 字段。
-
-    统一中文主表另外提供 ``registrar``、``title``、``remove_mall`` 与
-    ``server``；``server`` 是服务器列原始值，``ip`` 保留反代后端目标。
+    ``ip`` 保存线上部署使用的后端目标 IP（服务器列解析后的值），
+    ``raw`` 保留主表原始行文本；``has_server_column`` 标记主表是否包含
+    服务器列，供线上阶段校验。
     """
 
     domain: str
@@ -36,7 +31,6 @@ class DomainRow:
     title: str = ""
     remove_mall: bool = False
     server: str = ""
-    unified: bool = False
     has_server_column: bool = False
 
 
