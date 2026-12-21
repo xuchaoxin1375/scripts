@@ -1105,5 +1105,104 @@ class ProgressCallbackTest(unittest.TestCase):
         self.assertEqual(completed, 1)
 
 
+class ProvisionActivationOrderTest(unittest.TestCase):
+    """--provision 先写 DNS/SSL/安全/加速，再按需等待激活，最后处理邮箱。"""
+
+    class RecordingUpdater:
+        def __init__(self, status="pending", wait_result=(False, "pending")):
+            self.calls = []
+            self.status = status
+            self.wait_result = wait_result
+
+        def ensure_dns_record(self, *args, **kwargs):
+            self.calls.append(("dns", args[2], args[3]))
+            return "added", ""
+
+        def update_zone_setting(self, zone_id, setting_id, value):
+            self.calls.append(("setting", setting_id, value))
+            return {"result": {"value": value}}
+
+        def apply_zone_settings(self, zone_id, settings):
+            self.calls.append(("settings", tuple(sorted(settings))))
+            return [(name, "ok", "") for name in settings]
+
+        def wait_zone_active(self, zone_id, timeout=0.0, interval=0.0, on_tick=None):
+            self.calls.append(("wait_active", zone_id))
+            return self.wait_result
+
+        def get_zone(self, zone_id):
+            self.calls.append(("get_zone", zone_id))
+            return {"result": {"status": self.status}}
+
+        def configure_email_routing(self, zone_id, zone_name, forward_email):
+            self.calls.append(("email", forward_email))
+            return "ok", "邮箱转发已配置", []
+
+    def make_options(self, *, do_activation=True):
+        return tool.ZoneProvisionOptions(
+            records=[
+                {
+                    "name": "@",
+                    "type": "A",
+                    "content": "192.0.2.10",
+                    "proxied": True,
+                    "ttl": 1,
+                }
+            ],
+            forward_email="inbox@example.com",
+            ssl_mode="flexible",
+            do_activation=do_activation,
+            do_email=True,
+            activation_timeout=0,
+            activation_interval=0,
+        )
+
+    def test_pending_zone_writes_dns_ssl_settings_before_activation_wait(self):
+        updater = self.RecordingUpdater(
+            status="pending", wait_result=(False, "pending")
+        )
+        result = tool.provision_zone(
+            updater, "z1", "example.com", "example.com", self.make_options()
+        )
+        names = [call[0] for call in updater.calls]
+        self.assertEqual(
+            names,
+            ["dns", "setting", "settings", "wait_active", "get_zone"],
+        )
+        self.assertEqual(result["record_status"], "@:added")
+        self.assertEqual(result["ssl_status"], "flexible")
+        self.assertEqual(result["security_status"], "ok=6/6")
+        self.assertEqual(result["activation"], "pending:pending")
+        self.assertEqual(result["email_status"], "deferred:requires-active-zone")
+
+    def test_active_after_wait_configures_email_last(self):
+        updater = self.RecordingUpdater(status="active", wait_result=(True, "active"))
+        result = tool.provision_zone(
+            updater, "z1", "example.com", "example.com", self.make_options()
+        )
+        names = [call[0] for call in updater.calls]
+        self.assertEqual(
+            names,
+            ["dns", "setting", "settings", "wait_active", "get_zone", "email"],
+        )
+        self.assertEqual(result["activation"], "active")
+        self.assertEqual(result["email_status"], "ok")
+
+    def test_no_activation_skips_wait_but_still_writes_config(self):
+        updater = self.RecordingUpdater(status="pending")
+        result = tool.provision_zone(
+            updater,
+            "z1",
+            "example.com",
+            "example.com",
+            self.make_options(do_activation=False),
+        )
+        names = [call[0] for call in updater.calls]
+        self.assertEqual(names, ["dns", "setting", "settings", "get_zone"])
+        self.assertEqual(result["activation"], "skipped")
+        self.assertEqual(result["ssl_status"], "flexible")
+        self.assertEqual(result["email_status"], "deferred:requires-active-zone")
+
+
 if __name__ == "__main__":
     unittest.main()

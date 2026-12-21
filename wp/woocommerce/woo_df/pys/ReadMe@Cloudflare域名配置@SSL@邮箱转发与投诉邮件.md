@@ -72,6 +72,19 @@ JSON 配置示例（顶层全局字段 + 账号）：
 - `flexible` 模式要求源站能够通过 HTTP 正常响应，不要在没有源站证书的情况下改为 `full` 或 `strict`；需要修改为其他模式时，应先在源站部署证书。
 - 完整部署的 provision 阶段把 `do_activation` 设为关闭，结果 CSV 中的 `provision_activation` 固定为 `skipped`；激活状态由后续 `activation` 阶段写入。
 
+## 激活状态与配置时序
+
+DNS 记录、SSL 模式、基础安全与免费加速在 `pending` zone 上即可写入，不要求先激活。只有 Cloudflare Email Routing 要求 zone 为 `active`；未激活时调用返回 403/code 2009，当前实现把邮箱步骤记为 `deferred:requires-active-zone`，待激活后补配。
+
+| 入口 | DNS、SSL、基础安全/加速 | 激活等待 | 邮箱转发 |
+| --- | --- | --- | --- |
+| 完整部署 `wp_site_deploy` | provision 阶段在激活等待之前执行，`do_activation=False`，新 zone 此时通常为 `pending` | 后续 activation 阶段轮询，默认约 10 分钟窗口 | 首次未激活记 `deferred:requires-active-zone`，激活等待后自动补配一次 |
+| PowerShell `Add-CFZoneConfig` | 调用 `--provision --no-activation`，立即写入 | 不等待 | 未激活记 `deferred:requires-active-zone`，激活后重新运行命令补配 |
+| 单独运行 `cloudflare_dns_tool.py --provision` | 先写入 DNS、SSL、基础安全/加速 | 配置写入之后、邮箱配置之前轮询到 `active` 或超时，默认 300 秒、每 5 秒一次 | 等待到 `active` 才配置；超时仍为未激活时记 `deferred:requires-active-zone` |
+| 单独运行 `cloudflare_dns_tool.py --provision --no-activation` | 立即写入 | 跳过 | 未激活时直接记 `deferred:requires-active-zone` |
+
+`--no-activation` 只跳过激活等待，不会跳过 DNS、SSL、基础安全或加速配置。`provision_zone` 的步骤顺序固定为 DNS → SSL 模式 → 基础安全/加速 → 可选激活等待 → 邮箱转发，单项失败只写入对应状态列，不中断其它步骤。
+
 ## 网站域名邮箱转发
 
 Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按规则转发到目标邮箱。当前实现设置的是 catch-all 规则：把所有收件地址转发到 `default_forward_email`。
@@ -91,9 +104,9 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
    - 验证邮件会发送到目标邮箱，需要人工点击验证链接后重新运行配置。
 4. 目标邮箱验证通过后，脚本会查询 Cloudflare 要求的 MX/SPF/DKIM 记录并逐条幂等写入，启用 Email Routing，再把 catch-all 转发规则指向目标邮箱。
 
-### 在完整部署中的时序限制
+### 在完整部署中的时序
 
-`wp_site_deploy` 的阶段顺序是：创建/复用 zone 并写 DNS → 并行执行 NS 更新、CF provision、宝塔建站 → 维护 nginx → 等待激活。
+`wp_site_deploy` 的阶段顺序是：创建/复用 zone 并写 DNS → 并行执行 NS 更新、CF provision、宝塔建站 → 维护 nginx → 等待激活。DNS、SSL 模式、基础安全与加速在 provision 阶段直接写入，不等待激活；只有邮箱转发延后到激活后，各入口差异见上文 **激活状态与配置时序**。
 
 因此：
 
@@ -117,7 +130,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 ### 证书生效延迟
 
-- 把 SSL 模式设置为 `flexible` 是 zone 级设置，可在 `pending` 状态写入；但 Cloudflare 为域名签发边缘证书需要时间，常见为几分钟到数小时，少数情况更久。
+- 把 SSL 模式设置为 `flexible` 是 zone 级设置，可在 `pending` 状态写入；`provision_zone` 先写 SSL、基础安全与加速，再按需等待激活，因此单独运行 `--provision` 时 SSL 也不会被激活等待阻塞。但 Cloudflare 为域名签发边缘证书需要时间，常见为几分钟到数小时，少数情况更久。
 - 证书签发完成前，即使 zone 已经是 `active`，浏览器访问 HTTPS 也可能出现证书错误或握手失败；这属于等待期的现象，不是每次都要修改配置。
 - 当前工具没有查询证书签发状态的步骤，也不等待证书生效；激活等待只判断 zone 状态是否为 `active`。
 - 等待期间不要反复删除重加 zone 或频繁改配置；如果配置 API 有失败，按 provision 结果中的 `provision_ssl` / `provision_security` 字段补齐。
@@ -177,7 +190,7 @@ python $pys/cf_api/cloudflare_dns_tool.py --list-zones --zone-status all
 # 查看某个域名的 DNS 记录（核对 @、www、*、MX、SPF、DKIM）
 python $pys/cf_api/cloudflare_dns_tool.py --list-dns example.com
 
-# 单独补配配置；使用 JSON 配置或显式参数
+# 单独补配配置；--no-activation 只跳过激活等待，DNS/SSL/安全/加速仍会写入
 python $pys/cf_api/cloudflare_dns_tool.py --provision `
   --provision-table /path/to/domains.csv `
   --config /path/to/cf_config.json `

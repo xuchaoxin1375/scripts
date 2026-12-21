@@ -344,10 +344,14 @@ function Add-CFZoneDNSRecords
 
 function Add-CFZoneConfig
 {
-    <# 
+    <#
     .SYNOPSIS
-    利用cloudflare API配置cloudflare账户(包括ssl加密方式(灵活)等并且配置邮箱转发和安全选项启用)
-    目前只要cloudflare账户添加了域名(即便还没有验证和激活),也可以进行此环节的配置
+    利用 Cloudflare API 配置域名的 DNS、SSL 模式、基础安全、加速与邮箱转发。
+
+    .DESCRIPTION
+    调用 cloudflare_dns_tool.py 的 --provision --no-activation 模式，不等待 zone 激活。
+    DNS、SSL 模式、基础安全与加速在 zone 未激活（pending）时即可写入；邮箱转发要求 zone 已激活，
+    未激活时结果记为 deferred:requires-active-zone，待 zone 激活后重新运行本命令补配。
     #>
     [CmdletBinding()]
     param(

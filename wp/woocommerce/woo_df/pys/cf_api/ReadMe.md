@@ -729,9 +729,8 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
 说明：
 
 - 邮箱转发目标地址必须先在 Cloudflare 完成验证；未验证时 `configure_email_routing` 只确保目标地址存在并返回 `pending_verification`，不修改 DNS、MX 或路由，避免 catch-all 未生效就切换收信。
-- DNS 记录与 SSL/安全设置在 `pending` zone 上即可写入；但 **Email Routing 要求 zone 为 `active`**
-  （否则 API 报 403/code 2009）。`provision_zone` 会在配邮箱前先查 zone 状态，未激活时记
-  `deferred:requires-active-zone` 而非 error，待激活后重跑补配。
+- DNS 记录、SSL 模式、基础安全与加速在 `pending` zone 上即可写入，不等待激活；只有 **Email Routing 要求 zone 为 `active`**（否则 API 报 403/code 2009）。`provision_zone` 的顺序是 DNS → SSL → 基础安全/加速 → 可选激活等待 → 邮箱；邮箱配置前会检查 zone 状态，未激活时记 `deferred:requires-active-zone` 而非 error，待激活后重跑补配。
+- `provision_zone` 的 `do_activation` 只控制配置写入之后的激活等待：开启时先写入 DNS、SSL、基础安全与加速，再轮询到 `active` 或超时，随后尝试邮箱；关闭时跳过等待，邮箱在 `pending` 状态下直接记延期。PS 的 `Add-CFZoneConfig` 与 `wp_site_deploy` 均关闭该等待，完整部署由后续 activation 阶段等待并在激活后补配邮箱。
 - `get_cf_accounts()` 现在会透传旧配置里的 `default_server_ip` 与 `email_routing_verified`。
 - 旧脚本 `legacy/cf_config_api.py` 依赖已不可用的 `cloudflare` SDK；其邮箱转发/SSL/安全等
   能力已用纯 `requests` 在上述方法中重建，不再需要该 SDK。
@@ -740,7 +739,9 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
 
 ## 域名批量配置（--provision）
 
-`--provision` 是旧 `cf_config_api.py configure` 的替代：按表格对域名配置 DNS、邮箱转发、SSL、基础安全与加速。它先在各账号中定位 zone（未找到且加 `--create-zone` 时在首个账号创建），再逐项配置。
+`--provision` 是旧 `cf_config_api.py configure` 的替代：按表格对域名配置 DNS、SSL 模式、基础安全、加速与邮箱转发。它先在各账号中定位 zone（未找到且加 `--create-zone` 时在首个账号创建），再逐项配置。
+
+执行顺序固定为 DNS → SSL 模式 → 基础安全/加速 → 可选激活等待 → 邮箱转发。DNS、SSL 模式、基础安全与加速不依赖 zone 激活状态，在 `pending` zone 上也会先写入；`--no-activation` 只跳过配置写入后的激活等待，不会跳过这些配置写入。邮箱转发要求 zone 为 `active`，未激活时记 `deferred:requires-active-zone`。
 
 ```bash
 # 对 table.csv 中的域名配置（默认账号配置里的 ssl_mode/security_mode/default_forward_email）
@@ -749,6 +750,10 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv
 # 指定账号与默认服务器 IP，结果导出 CSV
 python cloudflare_dns_tool.py --provision --provision-table table.csv \
     --select-account account2 --server-ip 1.2.3.4 --provision-output provision.csv
+
+# 立即写入 DNS/SSL/安全/加速，不等待激活；邮箱在 pending 时记 deferred
+python cloudflare_dns_tool.py --provision --provision-table table.csv \
+    --ssl-mode flexible --forward-email inbox@example.com --no-activation
 
 # 只加 zone 与 DNS，不碰邮箱/SSL/安全，也不等待激活
 python cloudflare_dns_tool.py --provision --provision-table table.csv \
@@ -766,18 +771,19 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 | `--ssl-mode` | 配置 `ssl_mode` | `flexible`/`full`/`strict`/`off` |
 | `--security` / `--no-security` | 取 `security_mode` | 基础安全开关 |
 | `--optimize` / `--no-optimize` | 开启 | 加速增益开关 |
-| `--no-dns` / `--no-email` / `--no-ssl` / `--no-activation` | 关闭 | 关闭对应步骤 |
+| `--no-dns` / `--no-email` / `--no-ssl` | 关闭 | 关闭对应步骤 |
+| `--no-activation` | 关闭 | 只跳过激活等待；DNS/SSL/安全/加速照常写入，邮箱未激活时记 `deferred:requires-active-zone` |
 | `--create-zone` | 关闭 | zone 不存在时创建 |
-| `--activation-timeout` / `--activation-interval` | `300` / `5` | 激活等待 |
+| `--activation-timeout` / `--activation-interval` | `300` / `5` | 激活等待；位于配置写入之后、邮箱配置之前 |
 
 实际设置内容与边界：
 
 - DNS：生成 `@` 与 `www` 的 `A`/`AAAA` 记录；`ip` 取域名表格的 `ip` 列、`--server-ip` 或账号配置 `default_server_ip`；默认开启代理（`proxied`），可用 `--no-proxied` 关闭；TTL 默认 `1`（Auto）。
-- SSL：当 `ssl_mode` 非空时设置 zone 的 `ssl` ，模板默认 `flexible`；为空时 `ssl_status` 为 `no-ssl-mode`。
+- SSL：当 `ssl_mode` 非空时设置 zone 的 `ssl`，模板默认 `flexible`；为空时 `ssl_status` 为 `no-ssl-mode`。SSL 设置在 zone 未激活时也会执行，不等待激活。
 - 基础安全：`always_use_https=on`、`browser_check=on`、`security_level=medium`。
 - 免费加速：`speed_brain=on`、`0rtt=on`、`early_hints=on`。
 - 单项设置失败记录在结果 CSV 的 `security_status` 中（例如 `ok=4/6;errors=...`），不会中断其它项目。
-- 邮箱转发：仅当 `forward_email` 非空时执行；Email Routing 要求 zone 为 `active` 且目标邮箱已验证。zone 未激活时记 `deferred:requires-active-zone`；目标邮箱未验证时记 `pending_verification`，且不会修改 DNS/MX/路由。已知限制：MX/SPF/DKIM 某条写入失败只在 `verbose` 详情日志体现，不会改变 `email_status` 的 `ok` 状态。
+- 邮箱转发：仅当 `forward_email` 非空时执行；Email Routing 要求 zone 为 `active` 且目标邮箱已验证。开启激活等待时，先等待到 `active` 或超时（默认 300 秒、每 5 秒轮询）再配置邮箱；zone 未激活时记 `deferred:requires-active-zone`；目标邮箱未验证时记 `pending_verification`，且不会修改 DNS/MX/路由。已知限制：MX/SPF/DKIM 某条写入失败只在 `verbose` 详情日志体现，不会改变 `email_status` 的 `ok` 状态。
 - 顶层全局字段只从 JSON 读取；CSV/Excel 配置需用命令行参数显式提供 `--forward-email`、`--ssl-mode`、`--security` 等。
 - 建站流程中的“网站域名邮箱转发”与“Cloudflare 投诉通知邮件发往 CF 账号注册邮箱”的区别见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 

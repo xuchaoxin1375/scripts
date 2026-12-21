@@ -72,7 +72,7 @@ flowchart TB
 | 必须串行 | 存在 zone → `cf-provision` / `activation` | `cf-provision` 与 `activation` 只处理 CF 账号中已有的 zone；`cf-provision` 对缺失 zone 的域名报错并提示先运行 `cf-zone-dns`，`activation` 将缺失 zone 记为 `activation=missing-zone` 并写入错误。 |
 | 必须串行 | OpenProvider DNSSEC 关闭 → 等待 DS 缓存过期 → NS 更新 | 未关闭且未使用 `--allow-dnssec-risk` 时，`ns` 对 `enabled` / `unknown` 记 `ns_action=blocked` 并阻止改 NS；先用 `dnssec --disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再改 NS。完整部署不会自动合并这两步。 |
 | 必须串行 | NS 修改（API 或手动）→ 传播 → CF 激活 | 修改后用公共解析器核对 NS；再运行激活等待或完整流程。`--trigger-check` 只触发 CF 优先检查，不代表立即 `active`。 |
-| 必须串行 | 首次 CF provision → CF 激活 → 邮箱转发补配 | Email Routing 要求 zone 为 `active`；首次 provision 通常记 `deferred:requires-active-zone`，激活后自动补配；目标邮箱未验证会停在 `pending_verification`，需人工验证后重跑。 |
+| 必须串行 | 首次 CF provision → CF 激活 → 邮箱转发补配 | 仅邮箱转发要求 zone 为 `active`；DNS、SSL 模式、基础安全与加速在首次 provision 中直接写入，不等激活。首次 provision 的邮箱通常记 `deferred:requires-active-zone`，激活后自动补配；目标邮箱未验证会停在 `pending_verification`，需人工验证后重跑。 |
 | 必须串行 | 全部阶段 → 结果 CSV 与汇总 | 完整部署与独立阶段都在收口写结果 CSV 与汇总；失败或中断也保留已完成状态。 |
 | 可并行 | 完整部署的 NS / CF provision / 宝塔建站 | CF zone/DNS 完成并写出 NS 表后，三者在同一并行阶段由独立线程池同时执行，互不依赖业务结果。 |
 | 可并行 | 后台 `routes.map` 上传与 CF zone/DNS、NS、provision、宝塔 | CF 凭据校验通过后即后台启动；流程在并行阶段结束并等待 routes 完成后才维护目标机 nginx。 |

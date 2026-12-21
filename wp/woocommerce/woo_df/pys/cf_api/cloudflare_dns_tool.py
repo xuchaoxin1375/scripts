@@ -5907,7 +5907,12 @@ def parse_args() -> argparse.Namespace:
         "--no-ssl", action="store_true", help="--provision 不设置 SSL 模式。"
     )
     parser.add_argument(
-        "--no-activation", action="store_true", help="--provision 不等待 zone 激活。"
+        "--no-activation",
+        action="store_true",
+        help=(
+            "--provision 不等待 zone 激活；DNS/SSL/安全/加速照常写入，"
+            "邮箱未激活时记 deferred。"
+        ),
     )
     parser.add_argument(
         "--create-zone",
@@ -5918,7 +5923,10 @@ def parse_args() -> argparse.Namespace:
         "--activation-timeout",
         type=float,
         default=300.0,
-        help="--provision 等待 zone 激活的最长秒数（默认 300）。",
+        help=(
+            "--provision 等待 zone 激活的最长秒数（默认 300；"
+            "在配置写入之后、邮箱配置之前等待）。"
+        ),
     )
     parser.add_argument(
         "--activation-interval",
@@ -6245,6 +6253,7 @@ class ZoneProvisionOptions:
     forward_email: str = ""
     ssl_mode: str = ""
     do_dns: bool = True
+    # 仅在配置写入之后、邮箱配置之前等待 zone 激活；不影响 DNS/SSL/安全/加速。
     do_activation: bool = True
     do_email: bool = True
     do_ssl: bool = True
@@ -6279,11 +6288,13 @@ def provision_zone(
     domain: str,
     options: ZoneProvisionOptions,
 ) -> dict[str, str]:
-    """对一个已存在的 zone 执行 DNS/激活/邮箱/SSL/安全/加速配置。
+    """对一个已存在的 zone 执行 DNS、SSL、安全/加速、激活等待与邮箱配置。
 
-    返回状态字典(activation/record_status/email_status/ssl_status/security_status/error)。
-    所有步骤均容错，单项失败不影响其它步骤。邮箱步骤要求 zone 为 active，
-    未激活时记 `deferred:requires-active-zone`（待激活后重跑补配），不记 error。
+    步骤顺序为：DNS → SSL 模式 → 基础安全/加速 → 可选激活等待 → 邮箱转发。
+    DNS、SSL 模式、基础安全与加速不依赖 zone 是否为 active；只有邮箱转发要求
+    zone 为 active，未激活时记 `deferred:requires-active-zone`，待激活后重跑补配，
+    不记 error。所有步骤均容错，单项失败不影响其它步骤。返回状态字典
+    (activation/record_status/email_status/ssl_status/security_status/error)。
     """
     result: dict[str, str] = {
         "activation": "skipped",
@@ -6325,6 +6336,31 @@ def provision_zone(
         else:
             result["record_status"] = "no-records"
 
+    if options.do_ssl:
+        if options.ssl_mode:
+            try:
+                updater.update_zone_setting(zone_id, "ssl", options.ssl_mode)
+                result["ssl_status"] = options.ssl_mode
+            except Exception as exc:  # noqa: BLE001
+                result["ssl_status"] = f"error:{exc}"
+        else:
+            result["ssl_status"] = "no-ssl-mode"
+
+    if options.do_security or options.do_optimize:
+        settings: dict[str, Any] = {}
+        if options.do_security:
+            settings.update(PROVISION_BASIC_SECURITY)
+        if options.do_optimize:
+            settings.update(PROVISION_SPEED)
+        setting_results = updater.apply_zone_settings(zone_id, settings)
+        ok = sum(1 for _s, status, _m in setting_results if status == "ok")
+        errs = [f"{s}:{m}" for s, status, m in setting_results if status != "ok"]
+        result["security_status"] = f"ok={ok}/{len(setting_results)}" + (
+            ";errors=" + "|".join(errs) if errs else ""
+        )
+
+    # 激活等待只为邮箱转发准备；DNS、SSL、安全与加速已在上方写入，
+    # 不因 zone 处于 pending 而跳过或等待。
     if options.do_activation:
         try:
             activated, status = updater.wait_zone_active(
@@ -6367,29 +6403,6 @@ def provision_zone(
                     )
         else:
             result["email_status"] = "no-forward-email"
-
-    if options.do_ssl:
-        if options.ssl_mode:
-            try:
-                updater.update_zone_setting(zone_id, "ssl", options.ssl_mode)
-                result["ssl_status"] = options.ssl_mode
-            except Exception as exc:  # noqa: BLE001
-                result["ssl_status"] = f"error:{exc}"
-        else:
-            result["ssl_status"] = "no-ssl-mode"
-
-    if options.do_security or options.do_optimize:
-        settings: dict[str, Any] = {}
-        if options.do_security:
-            settings.update(PROVISION_BASIC_SECURITY)
-        if options.do_optimize:
-            settings.update(PROVISION_SPEED)
-        setting_results = updater.apply_zone_settings(zone_id, settings)
-        ok = sum(1 for _s, status, _m in setting_results if status == "ok")
-        errs = [f"{s}:{m}" for s, status, m in setting_results if status != "ok"]
-        result["security_status"] = f"ok={ok}/{len(setting_results)}" + (
-            ";errors=" + "|".join(errs) if errs else ""
-        )
 
     return result
 

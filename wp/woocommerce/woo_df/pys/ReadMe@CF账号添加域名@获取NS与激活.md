@@ -256,10 +256,11 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 
 ### 激活后
 
-激活只完成“域名归 CF 托管”。要上线网站，还需要：
+激活只完成“域名归 CF 托管”，不阻塞 DNS、SSL、基础安全与加速配置；只有邮箱转发要求 zone 已激活。要上线网站，还需要：
 
 - 配置 DNS 记录：完整部署会在 zone/DNS 阶段写入 `@`、`www`、`*`，目标 IP 来自 `server_config.json` 的 `ip_reverse`（或回退的 `ip`），默认开启橙云代理。
-- 配置 SSL、邮箱转发、基础安全与免费加速：完整部署会自动执行 provision；也可以单独使用 `Add-CFZoneConfig` 或 `cloudflare_dns_tool.py --provision`。使用 CSV 配置时需要传 `--ssl-mode`、`--forward-email`、`--security` 等参数，或改用 JSON 顶层字段；具体见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+- 配置 SSL、基础安全与免费加速：完整部署会自动执行 provision；也可以单独使用 `Add-CFZoneConfig` 或 `cloudflare_dns_tool.py --provision`。这些设置在 zone 未激活时即可写入，不要求先等待激活。
+- 配置邮箱转发：要求 zone 为 `active` 且目标邮箱已验证；未激活时结果记 `deferred:requires-active-zone`，待激活后补配。使用 CSV 配置时需要传 `--ssl-mode`、`--forward-email`、`--security` 等参数，或改用 JSON 顶层字段；具体见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - 在宝塔创建站点、上传网站数据、更新 nginx（完整部署流程；站点数据上传与解压通常不在本流程内）。
 
 ## 模式对照
@@ -292,7 +293,7 @@ python $pys/cf_api/cloudflare_dns_tool.py --provision `
 
 - 先查目标账号已有 zone，缺的才创建；已有 zone 直接复用。
 - 上述开关关闭 DNS、邮箱、SSL、安全、加速与激活等待；除 zone 查询与创建外不修改账号。
-- 本节只建 zone；若要同时等待激活，去掉 `--no-activation`，并确保已先改注册商 NS；否则会在每个域名上等到超时。
+- 本节只建 zone；若要同时等待激活，去掉 `--no-activation`，并确保已先改注册商 NS；否则会在每个域名上等到超时。`--provision` 的默认顺序为 DNS → SSL 模式 → 基础安全/加速 → 激活等待（默认 300 秒）→ 邮箱转发；去掉 `--no-activation` 不会延迟 DNS、SSL、基础安全或加速写入，只会在配置写入后等待激活，再尝试邮箱转发。
 - `--provision` 目前不使用 `--dry-run` 阻止 `--create-zone`；不要把它当预览。
 - `.conf` 或 `.txt` 表格按每行第一个 token 取域名；`.csv` 需要 `domain` 列。
 - 省略 `--select-account` 时使用配置中的全部账号，未找到的 zone 会创建在第一个账号。
