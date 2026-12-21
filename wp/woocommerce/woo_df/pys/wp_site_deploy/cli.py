@@ -361,7 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--one-by-one",
         action="store_true",
-        help="所有阶段串行执行（等价于各并发数=1）。",
+        help="各阶段内部并发数设为 1（NS、provision、宝塔阶段仍并行）。",
     )
     parser.add_argument("--skip-routes", action="store_true", help="跳过 routes.map 远端更新。")
     parser.add_argument("--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。")

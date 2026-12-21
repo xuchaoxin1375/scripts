@@ -68,7 +68,7 @@ flowchart LR
     D --> E["等待并核对 active"]
 ```
 
-流程中的两个关键判定是：目标账号是否已有 zone，决定是否需要创建；注册商 NS 是否已是 CF 分配的两条，决定是否需要修改。只有 NS 改到注册商并被 CF 确认后，zone 才会从 `pending` 变为 `active`。
+流程中的两个关键判定是：目标账号是否已有 zone，决定是否需要创建；注册商 NS 是否已是 CF 分配的两条，决定是否需要修改。只有 NS 改到注册商并被 CF 确认后，zone 才会从 `pending` 变为 `active`。在 `wp_site_deploy` 完整部署中，创建或复用 zone 并写出 NS 表后，NS 更新、CF provision 与宝塔建站并行执行；NS 更新前还可能受 OpenProvider DNSSEC 门禁阻止。完整的并行与串行依赖见 [批量建站总览](Readme@批量建站总览.md) 的“并行与串行依赖”。
 
 ## 操作步骤
 

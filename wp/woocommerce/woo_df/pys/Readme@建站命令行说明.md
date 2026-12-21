@@ -24,7 +24,7 @@
 1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
 2. 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并写回 `domains_nameservers.csv`。DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
 3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual`，无法回读确认的记 `unverified`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
-4. 上传并合并反代服务器的 `routes.map`，上传站点表并维护目标机 nginx。
+4. 等待后台 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
 6. 输出结果 CSV 与控制台汇总。之后由用户通过 SFTP 等方式上传站点数据并部署（本流程不处理）。
 
@@ -32,29 +32,33 @@
 
 ```mermaid
 flowchart TB
-    A["准备配置与域名表<br>生成 routes.map"] --> B["读取 CF 账号<br>创建或复用 zone<br>写入 DNS 记录"]
-    B --> C["写 NS 结果表<br>domains_nameservers.csv"]
-    C --> P
+    A["准备配置与域名表<br>生成 routes.map"] --> B["读取 CF 现有 zone<br>校验凭据"]
+    B --> C["后台上传合并<br>routes.map"]
+    B --> D["创建或复用 zone<br>写 DNS 与 NS 表"]
+    D --> P
     subgraph P["并行阶段"]
         direction LR
         N["更新 NS<br>API 或 manual"]
-        V["CF provision<br>SSL / 邮箱 / 安全"]
+        V["CF provision<br>SSL / 安全 / 加速 / 邮箱"]
         T["宝塔建站<br>预查并写伪静态"]
+        N ~~~ V ~~~ T
     end
-    P --> R["上传合并 routes.map<br>维护目标机 nginx"]
+    C --> R["等待 routes 后<br>维护目标机 nginx"]
+    P --> R
     R --> W["轮询 CF 激活"]
-    W --> E{"是否存在待补配<br>邮箱转发？"}
-    E -->|是| F["自动补配邮箱转发"]
-    E -->|否| G["输出结果 CSV<br>与汇总"]
-    F --> G
+    W --> F["自动补配邮箱转发"]
+    F --> G["输出结果 CSV<br>与汇总"]
 ```
 
-图中的并行阶段由线程池同时执行；邮箱转发要求 zone 为 `active`，因此在首次 provision 中通常先记为延期，再由激活后的补配步骤处理。
+图中的并行阶段由线程池同时执行；`routes.map` 后台上传在 CF 凭据校验通过后即启动，与 CF zone/DNS 及并行阶段重叠，并在目标机 nginx 前汇合。邮箱转发要求 zone 为 `active`，因此在首次 provision 中通常先记为延期 `deferred:requires-active-zone`，再由激活后的补配步骤处理；目标邮箱未验证时记为 `pending_verification`，需要人工点击验证邮件后重跑。
 
-部分步骤不严格分先后：Cloudflare 的 DNS、SSL、基础安全与加速配置可在 zone 为 `pending` 时写入；API 域名商 NS 更新、Cloudflare provision 与宝塔建站在同一阶段并行执行。以下两类操作有明确前置条件：
+部分步骤不严格分先后：Cloudflare 的 DNS、SSL、基础安全与加速配置可在 zone 为 `pending` 时写入；API 域名商 NS 更新、Cloudflare provision 与宝塔建站在同一阶段并行执行。以下环节存在明确的前置条件或等待关系：
 
+- **DNSSEC 与 NS**：OpenProvider 域名在 NS 需要变更时先检查 DNSSEC，状态为 `enabled` / `unknown` 且未显式使用 `--allow-dnssec-risk` 时会记 `ns_action=blocked` 并阻止改 NS；先用 `wp_site_stage.py dnssec --disable` 关闭并等待 DS 缓存过期（常见 24–48 小时）后再改 NS。完整部署不会自动关闭 DNSSEC。
 - **Cloudflare 邮箱转发**要求 zone 已激活（`active`）且目标邮箱已验证；zone 尚未激活时会在首次 provision 中记为 `deferred:requires-active-zone`，由激活后的补配步骤继续；目标邮箱未验证时记为 `pending_verification`，需要人工点击验证邮件后重跑。
 - **Cloudflare 边缘证书**在 SSL 模式设为 `flexible` 后仍需等待 Cloudflare 签发，常见为几分钟到数小时，少数情况更久；等待期间 HTTPS 访问可能失败，工具会等待 zone 激活，但不会等待证书签发完成。
+
+完整的并行与串行依赖分类、独立阶段顺序见 [批量建站总览](Readme@批量建站总览.md)。
 
 ## 快速开始
 

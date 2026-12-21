@@ -7,15 +7,18 @@
 阶段顺序可概括为：
 
 ```mermaid
-flowchart LR
-    A["本地解析与预检"] --> B["读取现有 zone<br>后台上传 routes.map"]
-    B --> C["创建或复用 zone<br>写入 DNS 记录"]
-    C --> D["并行执行<br>NS / provision / 宝塔"]
-    D --> E["目标机 nginx<br>轮询 CF 激活<br>补配邮箱转发"]
-    E --> F["结果 CSV 与汇总"]
+flowchart TB
+    A["本地解析与预检"] --> B["读取现有 zone<br>校验凭据"]
+    B --> C["后台上传更新<br>routes.map"]
+    B --> D["创建或复用 zone<br>写 DNS 与 NS 表"]
+    D --> P["并行执行<br>NS / provision<br>宝塔建站"]
+    C --> E["等待 routes 后<br>维护目标机 nginx"]
+    P --> E
+    E --> W["等待 CF 激活<br>补配邮箱转发"]
+    W --> F["结果 CSV 与汇总"]
 ```
 
-图中并行阶段由独立线程池同时执行；任一阶段失败会记录到结果字段与汇总，但不会阻断其余已开始的阶段。
+图中并行阶段由独立线程池同时执行；任一阶段失败会记录到结果字段与汇总，但不会阻断其余已开始的阶段。`routes.map` 上传在 CF 凭据校验通过后后台启动，与 CF zone/DNS 和三个并行阶段重叠；并行阶段结束并等待 routes 后台上传完成后，才维护目标机 nginx、等待 CF 激活并补配邮箱转发。完整的并行与串行依赖分类见 [批量建站总览](../Readme@批量建站总览.md) 的“并行与串行依赖”。
 
 当前仓库中的 PowerShell 命令 `Deploy-WpSitesOnline` 是调用本包的薄包装，保留原命令名与部分参数；完整能力以 Python CLI 为准。原独立 PowerShell 实现不在当前仓库版本中；是否长期保留包装入口或恢复新旧实现共存，需要在验收 Python 主实现后由用户明确确认。
 
@@ -291,9 +294,9 @@ CSV 校验与解析规则：
 | `--bt-workers` | 跟随 `--workers` | 宝塔建站并发 |
 | `--bt-interval` | `0.5` | 宝塔 API 调用最小间隔（秒）；`0` 表示不额外等待 |
 | `--activation-workers` | 跟随 `--workers` | 激活状态查询并发 |
-| `--one-by-one` | 关闭 | 所有阶段串行，等价于各并发数为 1 |
+| `--one-by-one` | 关闭 | 将各阶段内部并发数设为 1；NS、CF provision、宝塔建站三个并行阶段仍会同时启动 |
 
-Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` 或使用 `--offset`/`--limit` 分批处理。宝塔建站并发过高可能导致建站失败率增加或出现带 `_80` 后缀的站点，建议先小批量、低并发试跑。并发各阶段使用独立线程池，线程名分别为 `cf-zone`、`cf-provision`、`cf-email`、`cf-activation`、`ss-ns`、`bt-site` 与 `stage`，便于结合 `--log-file` 排查。
+Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` 或使用 `--offset`/`--limit` 分批处理。宝塔建站并发过高可能导致建站失败率增加或出现带 `_80` 后缀的站点，建议先小批量、低并发试跑。`--one-by-one` 只将各阶段内部并发数设为 1，不关闭 NS、CF provision、宝塔建站之间的阶段级并行。并发各阶段使用独立线程池，线程名分别为 `cf-zone`、`cf-provision`、`cf-email`、`cf-activation`、`ss-ns`、`bt-site` 与 `stage`，便于结合 `--log-file` 排查。
 
 ### 跳过阶段
 

@@ -147,7 +147,7 @@ CLI 指定方式：
 
 ## DNSSEC 检查与关闭
 
-`wp_site_stage.py dnssec` 读取与 `ns` 相同的 NS 表，默认只读检查；`--disable` 才执行关闭。当前只有 OpenProvider 实现 DNSSEC API；未命中任何适配器或适配器未声明能力的域名记 `manual`。关闭采用幂等语义：先实时读取详情，原本已关闭的域名不发写请求；仅 `enabled` / `unknown` 才调用 `PUT /v1/domains/{id}` 提交 `{is_dnssec_enabled: false, dnssec_keys: []}`，随后 `GET` 回读详情，只有回读明确 `disabled` 才确认成功。关闭后需等待 DS 缓存过期（常见 24–48 小时）再更新 NS，不能用 `dnssec --disable` 后立即改 NS。
+`wp_site_stage.py dnssec` 读取与 `ns` 相同的 NS 表，默认只读检查；`--disable` 才执行关闭。当前只有 OpenProvider 实现 DNSSEC API；未命中任何适配器或适配器未声明能力的域名记 `manual`。关闭采用幂等语义：先实时读取详情，原本已关闭的域名不发写请求；仅 `enabled` / `unknown` 才调用 `PUT /v1/domains/{id}` 提交 `{is_dnssec_enabled: false, dnssec_keys: []}`，随后 `GET` 回读详情，只有回读明确 `disabled` 才确认成功。关闭后需等待 DS 缓存过期（常见 24–48 小时）再更新 NS，不能用 `dnssec --disable` 后立即改 NS。DNSSEC 关闭、NS 门禁与独立阶段的完整先后关系见 [批量建站总览](../../Readme@批量建站总览.md) 的“并行与串行依赖”。
 
 ```mermaid
 flowchart TB

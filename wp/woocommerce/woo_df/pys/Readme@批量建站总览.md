@@ -23,12 +23,25 @@
 线上批量部署把一批域名从“待建站清单”推进到“Cloudflare 已激活、宝塔空站与反代就绪”。主流程由 `wp_site_deploy` 编排，各环节之间通过域名表、`domains_nameservers.csv` 与结果 CSV 衔接。
 
 ```mermaid
-flowchart LR
-    A["域名表与配置<br>本地解析"] --> B["CF zone/DNS<br>输出 NS 表"]
-    B --> C["域名商改 NS<br>API 或手动"]
-    C --> D["CF provision<br>宝塔 / routes / nginx"]
-    D --> E["等待激活<br>结果 CSV"]
+flowchart TB
+    A["本地解析与预检"] --> B["读取现有 CF zone<br>校验凭据"]
+    B --> C["后台更新 routes.map"]
+    B --> D["创建或复用 zone<br>写 DNS 与 NS 表"]
+    D --> P
+    subgraph P["并行阶段"]
+        direction LR
+        N["API 域名商改 NS<br>无 API 记 manual"]
+        V["CF provision<br>SSL / 安全 / 加速"]
+        T["宝塔建站"]
+        N ~~~ V ~~~ T
+    end
+    C --> R["等待 routes 后<br>维护目标机 nginx"]
+    P --> R
+    R --> W["等待 CF 激活<br>补配邮箱转发"]
+    W --> F["输出结果 CSV<br>与汇总"]
 ```
+
+图中 `routes.map` 上传在 CF 凭据校验通过后即后台启动，与 CF zone/DNS 及并行阶段重叠；`NS`、`CF provision` 与 `宝塔建站` 由独立线程池同时执行，任一阶段失败会记录到结果字段与汇总，但不会阻断其余已开始的阶段。流程在并行阶段和 routes 后台任务都结束后才维护目标机 nginx，随后等待 CF 激活并补配邮箱转发。
 
 完整主流程适合“配置齐全、一次跑完整批”的场景；只需重跑某个环节时，使用独立阶段入口 `wp_site_stage.py`（Python，位于 `pys/wp_site_stage.py`）。它与完整部署复用同一套阶段实现与结果模型，但只要求该阶段真正需要的输入。
 
@@ -45,10 +58,41 @@ flowchart LR
 | 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查 | 域名表、CF 配置 | 结果 CSV（`activation`） | `wp_site_stage.py activation` |
 | 邮箱转发补配 | 激活后补配首次因 pending 延期的邮箱转发 | 完整流程内的 CF 上下文与状态 | `provision_email` 字段 | 完整部署自动执行；或对已激活 zone 运行 `cf-provision` |
 
-阶段之间的依赖关系与注意点：
+### 并行与串行依赖
 
-- **CF zone/DNS 必须先于激活等待**：`activation` 阶段只读取现有 zone，不在 CF 中创建 zone；表中不存在的域名会记为 `activation=missing-zone` 并写入错误。
-- **`cf-provision` 不创建 zone**：适合对已存在 zone 补配配置；缺失 zone 的域名会报错并提示先运行 `cf-zone-dns`。
+完整部署入口的调度关系以主流程图为准；各环节的依赖分为必须串行、可并行与建议顺序：
+
+| 类型 | 关系 | 说明 |
+| --- | --- | --- |
+| 必须串行 | 本地解析/预检 → 远端写入 | 解析配置与域名表、生成本地 `routes.map`，预检 SSH、宝塔、API 域名商与 CF 凭据；CF 读取现有 zone 并校验凭据通过后才开始写 zone 和上传 routes。 |
+| 必须串行 | CF zone/DNS → NS 表 → NS/DNSSEC 阶段 | `cf-zone-dns` 创建或复用 zone、写 DNS 并生成含每个 zone NS 的 `domains_nameservers.csv`；`ns` 与 `dnssec` 读取该表，已有完整 NS 表时可直接运行。 |
+| 必须串行 | 存在 zone → `cf-provision` / `activation` | `cf-provision` 与 `activation` 只处理 CF 账号中已有的 zone；`cf-provision` 对缺失 zone 的域名报错并提示先运行 `cf-zone-dns`，`activation` 将缺失 zone 记为 `activation=missing-zone` 并写入错误。 |
+| 必须串行 | OpenProvider DNSSEC 关闭 → 等待 DS 缓存过期 → NS 更新 | 未关闭且未使用 `--allow-dnssec-risk` 时，`ns` 对 `enabled` / `unknown` 记 `ns_action=blocked` 并阻止改 NS；先用 `dnssec --disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再改 NS。完整部署不会自动合并这两步。 |
+| 必须串行 | NS 修改（API 或手动）→ 传播 → CF 激活 | 修改后用公共解析器核对 NS；再运行激活等待或完整流程。`--trigger-check` 只触发 CF 优先检查，不代表立即 `active`。 |
+| 必须串行 | 首次 CF provision → CF 激活 → 邮箱转发补配 | Email Routing 要求 zone 为 `active`；首次 provision 通常记 `deferred:requires-active-zone`，激活后自动补配；目标邮箱未验证会停在 `pending_verification`，需人工验证后重跑。 |
+| 必须串行 | 全部阶段 → 结果 CSV 与汇总 | 完整部署与独立阶段都在收口写结果 CSV 与汇总；失败或中断也保留已完成状态。 |
+| 可并行 | 完整部署的 NS / CF provision / 宝塔建站 | CF zone/DNS 完成并写出 NS 表后，三者在同一并行阶段由独立线程池同时执行，互不依赖业务结果。 |
+| 可并行 | 后台 `routes.map` 上传与 CF zone/DNS、NS、provision、宝塔 | CF 凭据校验通过后即后台启动；流程在并行阶段结束并等待 routes 完成后才维护目标机 nginx。 |
+| 可并行 | 独立阶段的 `bt` / `routes` / `nginx` 与 `ns`、`cf-provision` | 操作对象分别为目标服务器、反代服务器、目标机 nginx、注册商与 Cloudflare，在各自输入就绪后可并行；`routes` 与 `nginx` 位于不同服务器。 |
+| 可并行 | 各阶段内部按域名并发 | CF zone/DNS、NS、DNSSEC、CF provision、邮箱补配、宝塔与激活查询各自使用线程池，由并发参数控制；同一注册商账号的请求仍按账号串行限速，宝塔受调用间隔限制。 |
+| 建议串行 | 只读检查/预览 → 写入；大批量先小批量试跑 | 先跑 `--local-debug`、`ns --dry-run` 与 `dnssec` 只读检查；大批量用 `--offset` / `--limit` 和小并发试跑。 |
+| 建议串行 | 站点与反代准备 → NS 切换/激活 | 如希望切换期间不出现 404/502，先完成宝塔建站、`routes`、`nginx` 与首次 `cf-provision` 再改 NS；完整部署为速度将 NS 与 provision/宝塔并行，可能出现短暂未就绪窗口。 |
+| 建议串行 | 宝塔低并发/分批；CF 429 时降并发 | 宝塔高并发可能导致失败率升高或出现带 `_80` 后缀的站点；Cloudflare API 返回 429 或大批量失败时，降低 `--cf-workers` 或分批处理。 |
+
+独立阶段与手工流程的关键先后关系如下；`dnssec` 只读检查可在拿到 NS 表后先执行，只有 OpenProvider 状态为 `enabled` / `unknown` 且准备关闭时才需要执行 `--disable` 并等待 DS 过期：
+
+```mermaid
+flowchart LR
+    A["cf-zone-dns<br>生成 NS 表"] --> B["dnssec 检查<br>必要时 --disable"]
+    B --> C["若已关闭<br>等待 DS 过期"]
+    C --> D["ns 或人工改 NS<br>核对已生效"]
+    D --> E["activation<br>激活后补配邮箱"]
+```
+
+`cf-provision`（DNS、SSL、安全、加速）、`bt`、`routes` 与 `nginx` 不在这条串行链上，满足各自输入后可在 NS 切换前并行准备。
+
+补充说明：
+
 - **NS 阶段不依赖 CF 或服务器配置**：直接读取 NS 表即可；结果 CSV 可回灌为输入（兼容 `domain,nameserver1,nameserver2` 加额外列）。
 - **DNSSEC 阶段与 NS 阶段分离**：`dnssec` 默认只读检查，`--disable` 才关闭 OpenProvider 状态为 `enabled` / `unknown` 的域名并回读确认，原本已关闭的域名不发出写请求；关闭后等待 DS 缓存过期（常见 24–48 小时）再改 NS。`ns` 阶段遇到 OpenProvider DNSSEC 为 `enabled` / `unknown` 时记为 `ns_action=blocked` 并阻止改 NS，显式 `--allow-dnssec-risk` 才放行；其他域名商保持原行为。
 - **`dnssec` 默认只读，`ns --dry-run` 只读**：`dnssec` 不传 `--disable` 时只输出 `would-disable` / `unchanged` / `manual` / `error`；`ns --dry-run` 只读取当前 NS 与 DNSSEC 风险并写出 `unchanged` / `would-update` / `blocked` / `manual` / `error`，均不提交修改。
@@ -129,7 +173,9 @@ flowchart TD
     A["读取 NS 表<br>筛选目标域名"] --> B{"任一 API 域名商<br>命中归属？"}
     B -->|是| C{"当前 NS 已知且与目标一致？"}
     C -->|是| D["unchanged"]
-    C -->|否| E["写入并回读<br>updated / unverified<br>dry-run 记 would-update"]
+    C -->|否| J{"声明 dnssec.read<br>且状态 enabled/unknown？"}
+    J -->|"是且未放行"| K["blocked<br>阻止更新 NS"]
+    J -->|"否，或已关闭/已放行"| E["写入并回读<br>updated/unverified"]
     B -->|否| F{"查询过程有错误？"}
     F -->|有| G["error 并写入 errors"]
     F -->|无| H["manual 手动待办"]
@@ -137,7 +183,7 @@ flowchart TD
 
 - **配置解析顺序**：显式 `--registrar-config NAME=PATH` 优先；未显式指定时按已注册适配器的 `default_config_candidates()` 查找默认配置，自动发现默认先 Spaceship 再按名称排序；`--spaceship-config`、`--ss-account` 仍兼容，等价于 Spaceship 的注册商配置与账号。
 - **多域名商顺序**：按配置顺序依次尝试 `find_domain`；命中即停止。若某个域名商查询出错但另一个域名商命中该域名，按命中结果处理；全部未命中且存在查询错误时记 `error`，全部未命中且无错误时记 `manual`。
-- **dry-run**：只做归属与当前 NS 查询，差异域名记 `would-update`；不调用 `update_nameservers`。
+- **dry-run**：只做归属、当前 NS 与 DNSSEC 门禁查询；通过门禁的差异域名记 `would-update`，不调用 `update_nameservers`；DNSSEC 为 `enabled` / `unknown` 且未放行时仍记 `blocked` 并写入 `errors`。
 - **只读能力**：命中域名需要修改但适配器未声明 `nameservers.update` 时记 `manual`，保留 `ns_provider` 便于定位。
 - **DNSSEC 门禁**：命中 OpenProvider 且 NS 需要变更时，先读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `blocked` 并阻止更新 NS，`--allow-dnssec-risk` 显式放行后才继续；`disabled` 或无需变更的 `unchanged` 不受影响。未声明 `dnssec.read` 的适配器保持原行为。
 - **当前 NS 未知**：`nameservers_known=False` 时无法比较是否已一致，`dry-run` 记 `would-update`；实际执行按写后回读结果记 `updated` 或 `unverified`。
