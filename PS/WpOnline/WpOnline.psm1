@@ -798,6 +798,9 @@ function Update-WpPluginsDFOnServer
     这里直接上传插件文件夹(你需要手动解压,插件可能是zip或者tar.gz)
     也可以添加逻辑来支持上传压缩文件(todo)
     或者指定目录后,添加一个压缩成zip/7z的命令,然后推送到服务器上,最后调用解压和目录复制逻辑
+.PARAMETER Port
+    SSH 端口；省略或为 0 时不显式传递端口，沿用 OpenSSH 配置。
+    批量命令 Update-WpPluginsDFOnServers 会从 server_config.json 的 ssh.port 读取并传入。
 .NOTES
 注意黑名单或白名单文本的换行符(LF),对于(CRLF)需要小心,可能会有意外的效果,这取决于服务器端的脚本实现(update_wp_plugin.sh)
 .EXAMPLE
@@ -839,11 +842,20 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
         # 移除插件而非安装(更新)插件
         [parameter(ParameterSetName = 'RemoveByName')]
         [switch]$RemovePlugin,
-        [switch]$Dry
+        [switch]$Dry,
+        # SSH 端口；0 表示不显式指定，沿用 OpenSSH 配置
+        [int]$Port = 0
     )
     $OutputEncoding = [System.Text.Encoding]::UTF8
     # 设置控制台输出编码为 UTF-8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $sshPortArgs = @()
+    $scpPortArgs = @()
+    if ($Port -gt 0)
+    {
+        $sshPortArgs = @('-p', "$Port")
+        $scpPortArgs = @('-P', "$Port")
+    }
     # 计算要操作的网站名单(白名单/黑名单)
     function Get-DomainListParam
     {
@@ -860,7 +872,7 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
         Write-Verbose "Using $ListType ...(only update plugins of sites(domain) in $ListType)"
         Write-Verbose "Uploading [$DomainList] file to server[$server]..." -Verbose
         # 上传网站名单文件(为例兼容性,这里使用scp命令而不用包装命令push-byscp)
-        scp -r $DomainList $username@${server}:"$remoteDirectory" 
+        scp -r @scpPortArgs $DomainList $username@${server}:"$remoteDirectory" 
         $domainListName = Split-Path -Leaf $DomainList
         $DomainListPathRemote = "$remoteDirectory/$domainListName"
         if($ListType -eq "BlackList")
@@ -891,7 +903,8 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
     }
     
     # 构造bash脚本命令行(插件安装/更新)
-    $basicCmd = " ssh -Tn $username@$server bash $bashScript --workdir $workingDirectory --list-mode $ListMode "
+    $sshPortOption = if ($Port -gt 0) { " -p $Port" } else { "" }
+    $basicCmd = " ssh -Tn$sshPortOption $username@$server bash $bashScript --workdir $workingDirectory --list-mode $ListMode "
     $dryRunParam = if($Dry) { "--dry-run" }else { "" }
     # 计算插件参数
     if($PSCmdlet.ParameterSetName -eq 'Path')
@@ -918,11 +931,11 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
 
         # 上传插件压缩包到服务器
         Write-Verbose "Uploading file [$zipFile] to server[$server]..." -Verbose
-        scp -r $zipFile $username@${server}:"$remoteDirectory" 
+        scp -r @scpPortArgs $zipFile $username@${server}:"$remoteDirectory" 
         
         Write-Verbose "expanding zip file to [$remotePluginDir]..."
         # 覆盖式解压(-o选项),-d 指定解压目录(extract directory)
-        ssh -Tn $username@$server "unzip -o $remoteZipFile -d $remoteDirectory"
+        ssh -Tn @sshPortArgs $username@$server "unzip -o $remoteZipFile -d $remoteDirectory"
         if($JustUpload)
         {
             return $True
@@ -943,7 +956,7 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
     if(!$JustUpload)
     {
         $cmd | Invoke-Expression
-        ssh -Tn $username@$server "bash /www/sh/update_user_ini.sh "
+        ssh -Tn @sshPortArgs $username@$server "bash /www/sh/update_user_ini.sh "
     }
     Write-Verbose "Done." -Verbose
     
@@ -954,6 +967,8 @@ function Update-WpPluginsDFOnServers
     .SYNOPSIS
     批量更新服务器上的Wordpress插件目录
     读取配置文件中的服务器列表,然后逐个服务器执行相同的处理
+    .NOTES
+    每台服务器的 SSH 端口与用户从 server_config.json 的 ssh.port 与 ssh.user 读取后传入单机命令。
     .EXAMPLE
     安装插件
     Update-WpPluginsDFOnServers -PluginPath "$wp_plugins/mallpay"  -WhiteList "whitelist.conf" 
@@ -1053,12 +1068,20 @@ function Update-WpPluginsDFOnServers
     }
     # $servers.ip | ForEach-Object -Parallel { #不支持ArgumentList
     $jobs = @()
-    foreach ($server in $servers.ip)
-    { 
-    
+    foreach ($server in $servers)
+    {
+        $serverIp = $server.ip
+        $serverPort = 0
+        if ($server.ssh.port)
+        {
+            $serverPort = [int]$server.ssh.port
+        }
+        $serverUser = if ($server.ssh.user) { $server.ssh.user } else { "root" }
         $jobs += Start-ThreadJob {
             param(
                 $server,
+                $serverPort,
+                $serverUser,
                 $currentSet,
                 $WorkingDirectory,
                 $RemoteDirectory,
@@ -1083,14 +1106,14 @@ function Update-WpPluginsDFOnServers
                 #     InstallMode=$InstallMode
                 #     JustUpload=$JustUpload
                 # }
-                Update-WpPluginsDFOnServer -server $server -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginPath $PluginPath -InstallMode $InstallMode -JustUpload:$JustUpload -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
+                Update-WpPluginsDFOnServer -server $server -Port $serverPort -Username $serverUser -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginPath $PluginPath -InstallMode $InstallMode -JustUpload:$JustUpload -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
             }
             elseif($currentSet -eq 'Name' -and $RemovePlugin)
             {
                 Write-Host "remove plugins[$PluginName] in $server"
-                Update-WpPluginsDFOnServer -server $server -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginName $PluginName -RemovePlugin -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
+                Update-WpPluginsDFOnServer -server $server -Port $serverPort -Username $serverUser -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginName $PluginName -RemovePlugin -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
             } 
-        } -ArgumentList $server, $currentSet, $WorkingDirectory, $RemoteDirectory, $PluginPath, $WhiteList, $BlackList, $InstallMode, $ListMode, $RemovePlugin, $PluginName, $JustUpload , $Dry -ThrottleLimit $Threads
+        } -ArgumentList $serverIp, $serverPort, $serverUser, $currentSet, $WorkingDirectory, $RemoteDirectory, $PluginPath, $WhiteList, $BlackList, $InstallMode, $ListMode, $RemovePlugin, $PluginName, $JustUpload , $Dry -ThrottleLimit $Threads
     } 
     # Start-Sleep 1
     $jobs | Receive-Job -Wait
@@ -1100,8 +1123,14 @@ function Update-WpPluginsDFOnServers
         # 计算插件名:
         $PluginName = Split-Path -Leaf $PluginPath # 例如wp-card.zip
         Write-Output "检查更新状态:服务器上的版本(日期)都正确更新:"
-        $servers.ip | ForEach-Object -Parallel { 
-            ssh -Tn  root@$_ "echo -n `"[`$(hostname)]:`" ; stat -c %y $using:RemoteDirectory/$using:PluginName"
+        $servers | ForEach-Object -Parallel { 
+            $sshPortArgs = @()
+            if ($_.ssh.port)
+            {
+                $sshPortArgs = @('-p', "$($_.ssh.port)")
+            }
+            $serverUser = if ($_.ssh.user) { $_.ssh.user } else { 'root' }
+            ssh -Tn @sshPortArgs "$serverUser@$($_.ip)" "echo -n `"[`$(hostname)]:`" ; stat -c %y $using:RemoteDirectory/$using:PluginName"
         } -ThrottleLimit $Threads
     }
     
