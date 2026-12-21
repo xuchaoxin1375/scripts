@@ -3,7 +3,7 @@
 把主流程中的环节拆成可单独运行的子命令；各阶段只要求自身真正需要的输入，
 避免为了只跑一个环节而被迫准备整条流水线的配置与服务器。
 
-阶段列表见 ``build_parser()`` 的文档与 ``pys/Readme@批量建站总览@域名商与阶段独立执行.md``。
+阶段列表见 ``build_parser()`` 的文档与 ``pys/Readme@批量建站总览.md``。
 """
 
 from __future__ import annotations

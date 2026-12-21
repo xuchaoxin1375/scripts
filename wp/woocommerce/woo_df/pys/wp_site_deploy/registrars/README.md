@@ -4,7 +4,7 @@
 
 本目录是批量建站的 API 域名商适配层。目标是把“读取当前 NS、更新域名为指定 NS”从主流程中抽离，使新增支持 API 的域名商时只需新增一个适配器模块，不改动 NS 更新引擎、CLI 与手动兜底逻辑。
 
-当前内置适配器只有 Spaceship（[providers/spaceship.py](providers/spaceship.py)）；新增适配器可从 [providers/_template.py](providers/_template.py) 复制模板开始。没有 API 的域名商不需要适配器，直接走人工改 NS 流程，见 [批量建站总览](../../Readme@批量建站总览@域名商与阶段独立执行.md)。
+当前内置适配器只有 Spaceship（[providers/spaceship.py](providers/spaceship.py)）；新增适配器可从 [providers/_template.py](providers/_template.py) 复制模板开始。没有 API 的域名商不需要适配器，直接走人工改 NS 流程，见 [批量建站总览](../../Readme@批量建站总览.md)。
 
 ## 模块组成
 
@@ -116,4 +116,4 @@ pyright wp_site_deploy
 ```
 
 - 预览与实测：先用 `wp_site_stage.py ns --registrar-config <name>=/path/to/config --dry-run`，再执行真实更新；
-- 更新 [批量建站总览](../../Readme@批量建站总览@域名商与阶段独立执行.md) 的已接入域名商列表与本目录说明。
+- 更新 [批量建站总览](../../Readme@批量建站总览.md) 的已接入域名商列表与本目录说明。

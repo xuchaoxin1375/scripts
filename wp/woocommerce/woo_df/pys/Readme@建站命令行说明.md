@@ -1,5 +1,7 @@
 [toc]
 
+> **文档定位**：本文是批量建站的命令行操作说明与常见问题参考；流程总览、已接入域名商、新 API 域名商接入约定、无 API 人工配合与各环节独立执行见 [批量建站总览](Readme@批量建站总览.md)。首次接触批量建站时先读总览，再按需回到本文查命令。
+
 ## 概述
 
 在当前的批量建站方案下，建站人员需要做的工作已大幅减少，早期需要人工点击的操作基本实现了脚本化和自动化，包括：
@@ -13,7 +15,7 @@
 
 当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
 
-流程总览、已接入域名商、新 API 域名商接入约定、无 API 时的人工配合与各环节独立执行方式见 [批量建站总览](Readme@批量建站总览@域名商与阶段独立执行.md)；只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx`）。
+只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx`）。
 
 本流程不包含：网站数据上传、解压与部署（通常通过 SFTP 传输到服务器合适位置，再由服务器侧脚本定时或手动解压部署），以及 Cloudflare 证书签发状态查询和跨账号迁移自动化。
 
@@ -219,7 +221,7 @@ python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv
 - 修改后用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS。
 - 手动修改完成后，可用 `wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/sites.csv --trigger-check`、`cf_batch_activate.py --skip-ns --wait --trigger-check` 或 `cloudflare_dns_tool.py --list-zones --zone-status all` 检查激活状态。
 
-完整人工配合流程、风险提示与混合批次处理见 [批量建站总览](Readme@批量建站总览@域名商与阶段独立执行.md) 与 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。
+完整人工配合流程、风险提示与混合批次处理见 [批量建站总览](Readme@批量建站总览.md) 与 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。
 
 ## Cloudflare 域名配置与邮件
 
@@ -278,7 +280,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 
 更多细节见：
 
-- [批量建站总览：流程、域名商接入与阶段独立执行](Readme@批量建站总览@域名商与阶段独立执行.md)
+- [批量建站总览：流程、域名商接入与阶段独立执行](Readme@批量建站总览.md)
 - [域名商适配器开发约定](wp_site_deploy/registrars/README.md)
 - [wp_site_deploy 部署说明](wp_site_deploy/README.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md)

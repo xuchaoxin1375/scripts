@@ -8,7 +8,7 @@
     python wp_site_stage.py cf-zone-dns --server server2 --table /path/to/sites.csv
 
 完整阶段说明见 ``wp_site_deploy/README.md`` 与
-``../Readme@批量建站总览@域名商与阶段独立执行.md``。
+``../Readme@批量建站总览.md``。
 """
 
 from __future__ import annotations

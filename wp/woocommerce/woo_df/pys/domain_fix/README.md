@@ -467,4 +467,5 @@ JSON 读取上述旧字段（账号来源仍以 `--cf-config` 为准）。命令
 - [../spaceship_api/README.md](../spaceship_api/README.md)：spaceship 命令行工具总说明。
 - [../cf_api/ReadMe.md](../cf_api/ReadMe.md)：Cloudflare DNS 工具说明（含 `--list-zones` 与邮箱转发/设置等底层能力）。
 - [../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)：SSL、安全加速、网站域名邮箱转发与投诉邮件的完整说明。
-- [../Readme@建站命令行说明.md](../Readme@建站命令行说明.md)：在线批量建站流程总入口。
+- [../Readme@批量建站总览.md](../Readme@批量建站总览.md)：在线批量建站流程总览、域名商接入与阶段独立执行。
+- [../Readme@建站命令行说明.md](../Readme@建站命令行说明.md)：在线批量建站命令行操作说明。

@@ -2,7 +2,7 @@
 
 本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，把域名加入指定 Cloudflare 账号，写 DNS 记录与 NS 结果表，通过 API 域名商适配器更新 nameservers（当前内置 Spaceship），在宝塔创建空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare 激活并输出结果 CSV。
 
-流程总览、已接入域名商、无 API 人工流程与适配器接入约定见 [批量建站总览](../Readme@批量建站总览@域名商与阶段独立执行.md)；只需要重跑单个环节时使用 `wp_site_stage.py`，见下方“独立阶段执行”。
+流程总览、已接入域名商、无 API 人工流程与适配器接入约定见 [批量建站总览](../Readme@批量建站总览.md)；只需要重跑单个环节时使用 `wp_site_stage.py`，见下方“独立阶段执行”。
 
 阶段顺序可概括为：
 
@@ -324,7 +324,7 @@ Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` �
 
 ## 独立阶段执行
 
-`wp_site_stage.py` 把主流程拆成可单独运行的子命令，各阶段只要求自身需要的输入；阶段之间通过 NS 表与结果 CSV 交接。完整说明与依赖关系见 [批量建站总览](../Readme@批量建站总览@域名商与阶段独立执行.md)。
+`wp_site_stage.py` 把主流程拆成可单独运行的子命令，各阶段只要求自身需要的输入；阶段之间通过 NS 表与结果 CSV 交接。完整说明与依赖关系见 [批量建站总览](../Readme@批量建站总览.md)。
 
 | 子命令 | 作用 | 关键输入 | 主要写入 | 备注 |
 | --- | --- | --- | --- | --- |
@@ -384,7 +384,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 
 ## 手动修改 NS（无可用 API 的域名商）
 
-注册商不提供可用 API、尚未接入适配器、或需要在浏览器控制台修改 NS 时，可按以下方式配合完成；完整流程见 [批量建站总览](../Readme@批量建站总览@域名商与阶段独立执行.md)：
+注册商不提供可用 API、尚未接入适配器、或需要在浏览器控制台修改 NS 时，可按以下方式配合完成；完整流程见 [批量建站总览](../Readme@批量建站总览.md)：
 
 1. 先用 `wp_site_stage.py cf-zone-dns` 创建/复用 zone 并生成 NS 表，或在完整部署中加 `--skip-ns --no-wait`，或使用 `cf_batch_activate.py --skip-ns`。直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual` 并在汇总中提示；`--skip-ns` 则跳过全部 API 域名商 NS 更新。
 2. 使用 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行作为手动待办清单；也可以运行 `wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv`（未配置 API 域名商时全部记 `manual`）生成结果 CSV。
@@ -480,7 +480,7 @@ python deploy_wpsitesonline.py --server server2 --cf-account account2 \
 ## 相关文档
 
 - [建站命令行说明](../Readme@建站命令行说明.md)
-- [批量建站总览：流程、域名商接入与阶段独立执行](../Readme@批量建站总览@域名商与阶段独立执行.md)
+- [批量建站总览：流程、域名商接入与阶段独立执行](../Readme@批量建站总览.md)
 - [域名商适配器开发约定](registrars/README.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)
 - [Cloudflare 域名配置、SSL、邮箱转发与投诉邮件](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)

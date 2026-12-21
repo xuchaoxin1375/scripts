@@ -1,6 +1,6 @@
 # 在 Cloudflare 账号中添加域名并激活
 
-本文说明把一批域名加入指定 Cloudflare（以下简称 CF）账号，并完成取回 CF 分配的 nameservers、在注册商侧修改 NS、等待与核对激活的完整流程。本文不包含 DNS 解析记录、宝塔建站、SSL、邮箱转发、安全与加速配置的详细操作；这些内容见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 和 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。流程总览、已接入域名商与各环节独立执行见 [批量建站总览](Readme@批量建站总览@域名商与阶段独立执行.md)。
+本文说明把一批域名加入指定 Cloudflare（以下简称 CF）账号，并完成取回 CF 分配的 nameservers、在注册商侧修改 NS、等待与核对激活的完整流程。本文不包含 DNS 解析记录、宝塔建站、SSL、邮箱转发、安全与加速配置的详细操作；这些内容见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 和 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。流程总览、已接入域名商与各环节独立执行见 [批量建站总览](Readme@批量建站总览.md)。
 
 本文命令中的 `$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。
 
