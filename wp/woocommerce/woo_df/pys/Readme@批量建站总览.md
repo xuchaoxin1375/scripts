@@ -48,16 +48,16 @@ flowchart TB
 
 | 环节 | 作用 | 主要输入 | 主要输出 | 独立入口 |
 | --- | --- | --- | --- | --- |
-| 本地计划 | 解析配置与域名表、生成本地 `routes.map`，不联网 | 域名表、`server_config.json`、人员映射 | 控制台计划、本地 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
-| CF zone/DNS | 创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启） | 域名表、CF 配置、DNS 目标 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV | `wp_site_stage.py cf-zone-dns` |
+| 本地计划 | 解析配置与域名表、生成本地 `routes.map`，不联网 | 域名表（可选 `CF账号` 列）、`server_config.json`、人员映射 | 控制台计划、本地 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
+| CF zone/DNS | 按行目标账号创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启）；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、DNS 目标 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV（含 `cf_account`） | `wp_site_stage.py cf-zone-dns` |
 | CF moved zone 清理 | 删除指定 CF 账号中 `status=moved` 的旧 zone，释放 zone 名额；默认只预览，`--execute` 才删除 | CF 配置、`--cf-account`（必须显式指定单个账号）、可选 `--offset/--limit` | 结果 CSV（`zone_action=would-remove/removed/skipped-not-moved/error`） | `wp_site_stage.py cf-remove-moved` |
 | DNSSEC 检查/关闭 | 检查域名 DNSSEC 状态；显式 `--disable` 时关闭已开启或状态未知的域名并回读确认（当前仅 OpenProvider） | 与 `ns` 相同的 NS 表、域名商配置 | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | `wp_site_stage.py dnssec` |
 | 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一中文主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |
-| CF provision | 对已有 zone 补齐 DNS、SSL 模式、基础安全、加速与邮箱转发 | 域名表、CF 配置、反代 IP | 结果 CSV 的 `provision_*` 字段 | `wp_site_stage.py cf-provision` |
+| CF provision | 对已有 zone 补齐 DNS、SSL 模式、基础安全、加速与邮箱转发；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、反代 IP | 结果 CSV 的 `provision_*` 字段与 `cf_account` | `wp_site_stage.py cf-provision` |
 | 宝塔建站 | 在目标服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
 | 反代路由 | 生成并上传 `routes.map`，合并后 reload 反代 nginx | 域名表、`server_config.json` | 远端 `routes.map`、结果 CSV | `wp_site_stage.py routes` |
 | 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、`server_config.json` | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
-| 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查 | 域名表、CF 配置 | 结果 CSV（`activation`） | `wp_site_stage.py activation` |
+| 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置 | 结果 CSV（`activation`、`cf_account`） | `wp_site_stage.py activation` |
 | CF 只读状态检查 | 按建站表只读核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关；不修改任何远端配置 | 域名表、CF 凭据（配置或环境变量）、可选域名商配置 | 结果 CSV（`result`、`zone_status`、`cf_ns`、`public_ns*`、`registrar_ns*`、DNS/邮箱/功能字段）与汇总 | `wp_site_stage.py cf-status` |
 | 邮箱转发补配 | 激活后补配首次因 pending 延期的邮箱转发 | 完整流程内的 CF 上下文与状态 | `provision_email` 字段 | 完整部署自动执行；或对已激活 zone 运行 `cf-provision` |
 
@@ -147,7 +147,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf
 | NameSilo | API 域名商：查询当前 NS、更新并回读；API 支持 2–13 个 NS | `providers/namesilo.py`；默认发现 `domain_accounts/namesilo.csv`（`account,password,api_key`），也支持 JSON 或显式 `--registrar-config namesilo=/path/to/config` | 单 API Key，统一走 `/apibatch`；默认每 IP 约 1 秒最多 1 次请求；错误信息不拼接带 key 的 URL |
 | OpenProvider | API 域名商：按账号分页缓存域名列表、读取当前 NS、更新并回读；2–6 个 NS；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启） | `providers/openprovider.py`；默认发现 `domain_accounts/openprovider.csv`（`account,password,endpoint`），或改用 API Token；也支持 JSON 或显式 `--registrar-config openprovider=/path/to/config` | 支持用户名/密码登录换 Token（进程内缓存约 47 小时）或直接 Token；`endpoint` 仅允许生产/沙箱主机；使用 `ns_group` 的域名会清空分组，该路径未真实写入验证；DNSSEC 关闭前实时读取、原本已关闭时幂等跳过写请求，写入后回读确认，真实写请求体语义未实测 |
 | Ultahost | API 域名商：查询域名归属、更新 NS（2–5 个）；不返回当前 NS、无法回读 | `providers/ultahost.py`；默认发现 `domain_accounts/ultahost.csv`（`account,password,api_key`），也支持 JSON 或显式 `--registrar-config ultahost=/path/to/config` | 单 API Key（`x-api-key`）；写入请求成功且响应 `domainid`/`ns1..ns5` 回显与目标一致时按成功处理，记 `ns_action=updated`（日志标明无回读）；请求异常、结果不明或回显不一致才记未确认；直连被 Cloudflare 挑战时可配置 `ULTAHOST_PROXY` |
-| Cloudflare | DNS 与代理平台：zone 创建/复用、DNS 记录、SSL 模式、基础安全、免费加速、Email Routing、激活状态与激活检查 | `wp_site_deploy/stages/cloudflare.py`、`cf_api/cloudflare_dns_tool.py`；`--cf-config`、`--cf-account` | 负责把域名接入 CF 并等待 zone 激活；**不提供注册商侧 NS 修改**。Cloudflare Registrar 的注册/转移/NS 修改未接入 |
+| Cloudflare | DNS 与代理平台：zone 创建/复用、DNS 记录、SSL 模式、基础安全、免费加速、Email Routing、激活状态与激活检查；主表可选 `CF账号` 列驱动逐行账号 | `wp_site_deploy/stages/cloudflare.py`、`cf_api/cloudflare_dns_tool.py`；`--cf-config`、`--cf-account`（空白行默认账号） | 负责把域名接入 CF 并等待 zone 激活；**不提供注册商侧 NS 修改**。Cloudflare Registrar 的注册/转移/NS 修改未接入 |
 | 无 API 或未接入适配器的域名商 | 人工改 NS 流程：结果标记 `ns_action=manual` 并记录 `ns_manual_reason`，提供 NS 表、结果 CSV 与自动生成的 `<结果名>-manual-ns.csv` 待办清单 | `wp_site_stage.py ns`（无 API 域名商配置时全部记 `manual`）；`cf_batch_activate.py --skip-ns`；完整部署 `--skip-ns` | 包括西部数码（`西部数码`/`west.cn` → `westcn`）、Wix、Truehost、GoDaddy、Namecheap、阿里云、腾讯云等当前未实现适配器的域名商；这些名称默认可在主表解析并按 manual 待办处理，但不代表已接入 API，用户需按控制台流程修改 NS |
 
 补充说明：

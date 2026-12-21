@@ -39,6 +39,31 @@ def test_parse_domain_table_unified_csv(tmp_path: Path) -> None:
     assert rows[1].remove_mall is True
 
 
+def test_parse_domain_table_optional_cf_account_column(tmp_path: Path) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "域名,注册商,CF账号,数据采集员,模板,网站标题,限制品类等级,服务器\n"
+        "example.com,飞船,account2,张三,7.es,,0,192.0.2.20\n"
+        "example.org,ultahost,,李四,2.us,,0,192.0.2.20\n",
+        encoding="utf-8",
+    )
+    rows, warnings = parse_domain_table(table)
+    assert warnings == []
+    assert rows[0].cf_account == "account2"
+    assert rows[1].cf_account == ""
+    assert rows[0].registrar == "spaceship"
+    assert rows[1].domain == "example.org"
+
+    alias_table = tmp_path / "alias.tsv"
+    alias_table.write_text(
+        "域名\tcf_account\t服务器\n"
+        "example.net\tAccount2\t192.0.2.20\n",
+        encoding="utf-8",
+    )
+    alias_rows, _ = parse_domain_table(alias_table)
+    assert alias_rows[0].cf_account == "Account2"
+
+
 @pytest.mark.parametrize(
     ("filename", "content"),
     [
@@ -212,7 +237,12 @@ def test_read_nameservers_csv_preserves_result_registrar_and_user(
 
 
 def test_write_result_csv(tmp_path: Path) -> None:
-    state = ZoneState(domain="example.com", user="张三", registrar_hint="spaceship")
+    state = ZoneState(
+        domain="example.com",
+        user="张三",
+        registrar_hint="spaceship",
+        cf_account="account2",
+    )
     state.zone_action = "created"
     state.dns_status = "@:added;www:added"
     state.ns_action = "updated"
@@ -223,6 +253,7 @@ def test_write_result_csv(tmp_path: Path) -> None:
         rows = list(csv.DictReader(handle))
     assert rows[0]["domain"] == "example.com"
     assert rows[0]["registrar"] == "spaceship"
+    assert rows[0]["cf_account"] == "account2"
     assert rows[0]["zone_action"] == "created"
     assert rows[0]["ns_action"] == "updated"
     assert rows[0]["ns_provider"] == "spaceship:account1"

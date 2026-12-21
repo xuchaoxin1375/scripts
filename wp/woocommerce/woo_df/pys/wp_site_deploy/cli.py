@@ -96,7 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--account",
         dest="cf_account",
         default="account1",
-        help="Cloudflare 配置中的账号名/邮箱/序号；默认 account1。",
+        help=(
+            "Cloudflare 配置中的账号名/邮箱/序号；默认 account1。"
+            "主表 CF账号 列非空的行按表列账号执行，本参数仅作为表列为空的行的默认账号。"
+        ),
     )
     parser.add_argument(
         "--table",

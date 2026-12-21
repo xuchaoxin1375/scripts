@@ -23,6 +23,7 @@ from .tables import normalize_domain_full
 CANONICAL_COLUMNS = (
     "domain",
     "registrar",
+    "cf_account",
     "user",
     "template",
     "title",
@@ -32,6 +33,7 @@ CANONICAL_COLUMNS = (
 CANONICAL_DISPLAY = {
     "domain": "域名",
     "registrar": "注册商",
+    "cf_account": "CF账号",
     "user": "数据采集员",
     "template": "模板",
     "title": "网站标题",
@@ -78,6 +80,14 @@ def _build_column_aliases() -> dict[str, str]:
     raw_aliases: dict[str, tuple[str, ...]] = {
         "domain": ("域名", "domain", "站点域名", "主域名"),
         "registrar": ("注册商", "registrar", "域名商"),
+        "cf_account": (
+            "CF账号",
+            "cf账号",
+            "Cloudflare账号",
+            "CF账户",
+            "cf_account",
+            "cfaccount",
+        ),
         "user": (
             "数据采集员",
             "数据采集人员",
@@ -491,6 +501,7 @@ def _parse_unified_text(
                     remove_mall=remove_mall,
                     server=server_value,
                     has_server_column="server" in mapped,
+                    cf_account=values.get("cf_account", "").strip(),
                 )
             )
     except csv.Error as exc:
@@ -532,6 +543,7 @@ def export_rows(rows: list[DomainRow]) -> list[dict[str, Any]]:
             {
                 "domain": row.domain,
                 "registrar": row.registrar,
+                "cf_account": row.cf_account,
                 "user": row.user,
                 "template": row.template,
                 "title": row.title or row.domain,

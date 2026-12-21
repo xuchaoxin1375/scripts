@@ -2,6 +2,7 @@
   "columns": {
     "域名": "domain",
     "注册商": "registrar",
+    "CF账号": "cf_account",
     "数据采集员": "user",
     "模板": "template",
     "网站标题": "title",

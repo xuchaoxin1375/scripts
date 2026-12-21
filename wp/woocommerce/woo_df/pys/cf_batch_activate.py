@@ -155,20 +155,26 @@ def row_label(row: Row) -> str:
     return row.domain
 
 
-def load_domains(path: str, limit: int = 0, offset: int = 0) -> list[str]:
+def load_domain_rows(path: str, limit: int = 0, offset: int = 0) -> list[Any]:
     source = Path(path)
     try:
         rows, _ = parse_domain_table(source)
     except DomainTableError as exc:
         raise ValueError(str(exc)) from exc
-    domains = [row.domain for row in rows]
+    selected = list(rows)
     if offset and offset > 0:
-        domains = domains[offset:]
+        selected = selected[offset:]
     if limit and limit > 0:
-        domains = domains[:limit]
-    if not domains:
+        selected = selected[:limit]
+    if not selected:
         raise ValueError(f"域名表为空或没有可用根域名: {path}")
-    return domains
+    return selected
+
+
+def load_domains(path: str, limit: int = 0, offset: int = 0) -> list[str]:
+    return [
+        row.domain for row in load_domain_rows(path, limit=limit, offset=offset)
+    ]
 
 
 def normalize_nameservers(hosts: Iterable[Any]) -> tuple[str, ...]:
@@ -649,7 +655,15 @@ def run_batch(
     updater: Any = None,
     ss_client: Any = None,
 ) -> tuple[list[Row], int]:
-    domains = load_domains(options.domains, limit=options.limit, offset=options.offset)
+    domain_rows = load_domain_rows(
+        options.domains, limit=options.limit, offset=options.offset
+    )
+    if updater is None and any(row.cf_account for row in domain_rows):
+        raise ValueError(
+            "主表包含非空 CF账号 列，cf_batch_activate.py 不支持按行分账号写入；"
+            "请改用 wp_site_stage.py cf-zone-dns 或完整部署入口执行"
+        )
+    domains = [row.domain for row in domain_rows]
     log(f"域名: {len(domains)} 个；模式: {'write' if options.apply else 'preview'}")
     log(
         f"[并发] 批量线程={options.threads}；"

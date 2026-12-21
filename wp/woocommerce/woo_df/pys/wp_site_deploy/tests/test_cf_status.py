@@ -294,7 +294,10 @@ def test_cf_status_reports_full_readonly_state(
     assert "cf-status 阶段汇总" in output
     assert str(result_csv) in output
     assert "域名检查明细（1 个）" in output
-    assert "example.com | result=ok | account=account1 | zone_status=active" in output
+    assert (
+        "example.com | result=ok | cf_account=- | account=account1 | "
+        "zone_status=active"
+    ) in output
     assert "NS: cf=ns1.cloudflare.com;ns2.cloudflare.com" in output
     assert "public=ns1.cloudflare.com;ns2.cloudflare.com (match)" in output
     assert "DNS: count=4 | proxy=@=on,www=on | A example.com 198.51.100.30" in output
@@ -310,6 +313,7 @@ def test_cf_status_reports_full_readonly_state(
     assert row["domain"] == "example.com"
     assert row["user"] == "张三"
     assert row["registrar"] == "spaceship"
+    assert row["cf_account"] == ""
     assert row["account"] == "account1"
     assert row["zone_id"] == "zone-1"
     assert row["zone_status"] == "active"
@@ -344,40 +348,74 @@ def test_cf_status_reports_full_readonly_state(
     assert "trigger_activation_check" not in updater.calls
 
 
-def test_account_selection_env_priority_and_fallbacks(
+def test_account_plan_env_priority_table_column_and_fallbacks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from wp_site_deploy.models import DomainRow
+
     monkeypatch.setenv("CF_API_TOKEN", "env-token")
-    selection = cf_status.resolve_account_selection()
-    assert selection.primary["auth_method"] == "token"
-    assert selection.primary["token"] == "env-token"
-    assert selection.fallbacks == []
-    assert "环境变量" in selection.source
+    rows = [DomainRow(domain="example.com")]
+    plan = cf_status.resolve_status_account_plan(rows)
+    assert plan.default_account is not None
+    assert plan.default_account["auth_method"] == "token"
+    assert plan.default_account["token"] == "env-token"
+    assert plan.accounts_by_domain["example.com"] is plan.default_account
+    assert plan.config_accounts == []
+    assert "环境变量" in plan.source
 
     cf_config = tmp_path / "cf_config.json"
     _write_cf_config(cf_config, ["account1", "account2"])
-    explicit = cf_status.resolve_account_selection(
-        cf_config=str(cf_config), cf_account="account2"
+    explicit = cf_status.resolve_status_account_plan(
+        rows, cf_config=str(cf_config), cf_account="account2"
     )
-    assert explicit.primary["name"] == "account2"
-    assert explicit.primary["token"] == "token-account2"
+    assert explicit.default_account is not None
+    assert explicit.default_account["name"] == "account2"
+    assert explicit.default_account["token"] == "token-account2"
+
+    mixed = cf_status.resolve_status_account_plan(
+        [
+            DomainRow(domain="named.example", cf_account="account2"),
+            DomainRow(domain="blank.example"),
+        ],
+        cf_config=str(cf_config),
+    )
+    assert mixed.accounts_by_domain["named.example"]["name"] == "account2"
+    assert mixed.default_account is not None
+    assert mixed.default_account["name"] == "env"
+    assert mixed.accounts_by_domain["blank.example"]["name"] == "env"
 
     data = json.loads(cf_config.read_text(encoding="utf-8"))
     data["accounts"]["account-env"] = {"cf_api_token": "env-token"}
     cf_config.write_text(json.dumps(data), encoding="utf-8")
-    fallback = cf_status.resolve_account_selection(
-        cf_config=str(cf_config), fallback_other_accounts=True
+    fallback = cf_status.resolve_status_account_plan(
+        rows, cf_config=str(cf_config), fallback_other_accounts=True
     )
-    assert fallback.primary["name"] == "env"
-    assert [item["name"] for item in fallback.fallbacks] == [
+    assert fallback.default_account is not None
+    assert fallback.default_account["name"] == "env"
+    assert [item["name"] for item in fallback.config_accounts] == [
         "account1",
         "account2",
+        "account-env",
     ]
+
+    named_only = cf_status.resolve_status_account_plan(
+        [DomainRow(domain="named.example", cf_account="account2")],
+        cf_config=str(cf_config),
+    )
+    assert named_only.default_account is None
+    assert named_only.accounts_by_domain["named.example"]["name"] == "account2"
+    assert "CF账号" in named_only.source
+
+    with pytest.raises(ConfigError, match="CF账号 校验失败"):
+        cf_status.resolve_status_account_plan(
+            [DomainRow(domain="bad.example", cf_account="missing-account")],
+            cf_config=str(cf_config),
+        )
 
     monkeypatch.delenv("CF_API_TOKEN")
     monkeypatch.setenv("CF_API_EMAIL", "owner@example.com")
     with pytest.raises(ConfigError, match="凭据不完整"):
-        cf_status.resolve_account_selection()
+        cf_status.resolve_status_account_plan(rows)
 
 
 def test_cf_status_uses_environment_credentials_and_skip_flags(
@@ -531,7 +569,8 @@ def test_cf_status_missing_zone_and_pending_zone_are_warnings(
     missing = rows["missing.example"]
     assert missing["result"] == "warn"
     assert missing["zone_status"] == "missing"
-    assert "未在查询的 Cloudflare 账号中找到 zone" in missing["warnings"]
+    assert missing["account"] == "account1"
+    assert "未在 CF 账号 account1 中找到 zone" in missing["warnings"]
     assert missing["errors"] == ""
     pending = rows["pending.example"]
     assert pending["result"] == "warn"
@@ -671,6 +710,166 @@ def test_registrar_lookup_error_marks_row_error(
     assert row["registrar_ns_status"] == "error"
     assert row["result"] == "error"
     assert "registrar-ns: spaceship: auth failed" in row["errors"]
+
+
+def test_cf_status_routes_rows_by_table_cf_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "域名,CF账号,数据采集员\n"
+        "alpha.example,account2,张三\n"
+        "beta.example,,李四\n",
+        encoding="utf-8",
+    )
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1", "account2"])
+    updater1 = FakeUpdater(
+        [_active_zone("beta.example", "zone-beta")],
+        settings={"zone-beta": _settings_entries()},
+        email_settings={"zone-beta": {"enabled": False}},
+        account_id="acct-1",
+    )
+    updater2 = FakeUpdater(
+        [_active_zone("alpha.example", "zone-alpha")],
+        settings={"zone-alpha": _settings_entries()},
+        email_settings={"zone-alpha": {"enabled": False}},
+        account_id="acct-2",
+    )
+    by_name = {"account1": updater1, "account2": updater2}
+    created: list[str] = []
+
+    def fake_make_updater(account: Any, config: Any, stop_event: Any) -> Any:
+        created.append(account["name"])
+        return by_name[account["name"]]
+
+    monkeypatch.setattr(cloudflare, "make_updater", fake_make_updater)
+    result_csv = tmp_path / "routed.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "account1",
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--summary-only",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    assert sorted(created) == ["account1", "account2"]
+    rows = {row["domain"]: row for row in _read_csv(result_csv)}
+    assert rows["alpha.example"]["cf_account"] == "account2"
+    assert rows["alpha.example"]["account"] == "account2"
+    assert rows["alpha.example"]["zone_status"] == "active"
+    assert rows["beta.example"]["cf_account"] == ""
+    assert rows["beta.example"]["account"] == "account1"
+    assert rows["beta.example"]["zone_status"] == "active"
+    assert all(row["zone_status"] == "active" for row in rows.values())
+
+
+def test_cf_status_table_account_mismatch_uses_fallback_with_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "域名,CF账号,数据采集员\n"
+        "example.com,account2,张三\n",
+        encoding="utf-8",
+    )
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1", "account2"])
+    updater1 = FakeUpdater(
+        [_active_zone("example.com", "zone-1")],
+        settings={"zone-1": _settings_entries()},
+        email_settings={"zone-1": {"enabled": False}},
+    )
+    updater2 = FakeUpdater([])
+    by_name = {"account1": updater1, "account2": updater2}
+    created: list[str] = []
+
+    def fake_make_updater(account: Any, config: Any, stop_event: Any) -> Any:
+        created.append(account["name"])
+        return by_name[account["name"]]
+
+    monkeypatch.setattr(cloudflare, "make_updater", fake_make_updater)
+    result_csv = tmp_path / "mismatch.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--table",
+            str(table),
+            "--fallback-other-accounts",
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--summary-only",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    assert created == ["account2", "account1"]
+    row = _read_csv(result_csv)[0]
+    assert row["cf_account"] == "account2"
+    assert row["account"] == "account1"
+    assert row["zone_status"] == "active"
+    assert row["result"] == "warn"
+    assert "表内 CF账号=account2，实际 zone 位于账号 account1" in row["warnings"]
+
+
+def test_cf_status_rejects_unknown_table_cf_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "域名,CF账号,数据采集员\n"
+        "example.com,bad-account,张三\n",
+        encoding="utf-8",
+    )
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1"])
+
+    def fail_make_updater(account: Any, config: Any, stop_event: Any) -> Any:
+        raise AssertionError("账号名校验失败时不应初始化 CF 客户端")
+
+    monkeypatch.setattr(cloudflare, "make_updater", fail_make_updater)
+    result_csv = tmp_path / "invalid.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "CF账号 校验失败" in output
+    assert "bad-account" in output
+    assert "account1" in output
+    assert not result_csv.exists()
 
 
 def test_cf_status_parser_requires_table() -> None:

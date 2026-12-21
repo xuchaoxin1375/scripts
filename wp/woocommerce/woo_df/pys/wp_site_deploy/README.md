@@ -115,7 +115,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | Cloudflare 配置 | 同目录下的 `cf_config.csv`、`cf_config.json`、`cf_config.xlsx`、`cf_config.xls` |
 | API 域名商配置 | 显式 `--registrar-config NAME=PATH` 优先；未指定时按已注册适配器的 `default_config_candidates()` 自动发现，默认先 Spaceship 再按名称排序。内置域名商优先复用 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 JSON 与 `registrars/<name>_config.*`；Spaceship 兼容 `SP_CONFIG_PATH` 与 CSV 优先顺序：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` |
 | 人员映射 | `WP_TEAM_JSON`；否则 `C:/sites/wp_sites/SpiderTeam.json`、`~/sites/wp_sites/SpiderTeam.json` |
-| 域名表 | 必须用 `--table` 显式指定中文主表路径，不设默认文件 |
+| 域名表 | 必须用 `--table` 显式指定中文主表路径，不设默认文件；可选 `CF账号` 列指定逐行 Cloudflare 账号 |
 | 建站表别名配置 | 可选；`--table-config` 优先，否则查找 `deploy_configs/site_table.json` |
 | NS 结果表 | 桌面 `domains_nameservers.csv` |
 | 本地 routes.map | 桌面 `routes.map.conf` |
@@ -196,19 +196,21 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 `--table` 必须显式传入统一中文表头主表；新工作流只接受这一种格式，检测到旧无表头 `table.conf`、旧 `table-old.conf` 或旧英文表头 CSV 时会直接报错并给出提示。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符与表头别名；规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
 
 ```csv
-域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器
-https://www.example.com/path,飞船,张三,7.es,,0,192.0.2.20
-https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
+域名,注册商,CF账号,数据采集员,模板,网站标题,限制品类等级,服务器
+https://www.example.com/path,飞船,account1,张三,7.es,,0,192.0.2.20
+https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20
 ```
 
 列语义与校验规则：
 
 - `域名`：必需；兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀（如 `example.co.uk`）；
 - `注册商`：可空；按别名映射为 API 域名商标识，如 `飞船` 映射为 `spaceship`，`ultahost` 映射为 `ultahost`；未识别别名在预检阶段报错；配置文件见 [deploy_configs_templates/site_table.json](../deploy_configs_templates/site_table.json)；
+- `CF账号`：可选列，也可整列缺省；填 Cloudflare 配置中的账号名，非空时该行查询与写入使用此账号，优先于 `--cf-account`；空白或没有该列的行使用默认账号（部署/阶段为 `--cf-account`，默认 `account1`；`cf-status` 未指定时还可使用环境变量凭据）；只接受配置账号名，不接受邮箱/序号；未知账号名在阶段预检或联网前报错；可用 `wp_site_table.py validate --table ... --cf-config ...` 提前校验；
 - `数据采集员`：人员名，用于人员映射与宝塔站点目录；
 - `模板`、`网站标题`、`限制品类等级`：本地建站字段；线上部署不使用；网站标题空白时本地建站视图以域名替代；限制品类等级仅允许空白、`0`、`1`；
 - `服务器`：批次目标服务器地址或 `server_config.json` 中的服务器名；全表必须指向同一个服务器，解析后的服务器 `ip` 写入 `routes.map` 作为后端目标，Cloudflare DNS 仍使用该服务器的 `ip_reverse`（缺省回退 `ip`）；
 - 缺少 `域名` 列、未知列、空列名、重复列名、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、同表多服务器或字段数多于表头时，均在联网写入前报错并给出行号或域名；
+- `CF账号` 非空值必须存在于 `cf_config` 的 `accounts` 中，由 CF 阶段在联网写入/查询前校验；`wp_site_table.py validate --cf-config` 可在本地预检阶段提前校验；账号列仅支持账号名，空白表示使用默认账号；
 - 线上部署需要的阶段要求主表存在 `服务器` 列且每行非空；显式 `--server` 与主表推导结果不一致时在写入前中止；
 - 目标机站点表上传前由已解析域名重新生成每行一个根域名的兼容文件，不直接上传原始主表。
 
@@ -218,7 +220,8 @@ https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
 python $pys/wp_site_table.py validate --table /path/to/table.csv `
   --server-config /path/to/server_config.json `
   --team-json /path/to/SpiderTeam.json `
-  --templates-dir /path/to/wp_sites_templates
+  --templates-dir /path/to/wp_sites_templates `
+  --cf-config /path/to/cf_config.json
 python $pys/wp_site_table.py export --table /path/to/table.csv `
   --format json --output /path/to/table.normalized.json
 ```
@@ -232,7 +235,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--server` | 由主表服务器列推导 | `server_config.json` 中的服务器名称，例如 `server2`；显式提供时必须与主表推导结果一致 |
-| `--cf-account` | `account1` | Cloudflare 账号名、邮箱或序号 |
+| `--cf-account` | `account1` | 主表 `CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `CF账号` 非空的行按表列账号执行 |
 | `--table` | 必填，无默认 | 统一中文表头主表路径（CSV/TSV）；旧格式表会被拒绝 |
 | `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON；默认查找 `deploy_configs/site_table.json` |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |
@@ -333,16 +336,16 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 | --- | --- | --- | --- | --- |
 | `dnssec` | 读取 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider）；默认只读检查，`--disable` 才关闭 `enabled` / `unknown` 并回读 | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | 原本已关闭的域名不发写请求；未接入 DNSSEC API 的域名记 `manual`；支持 `--offset/--limit` |
 | `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`、`--allow-dnssec-risk`；OpenProvider 启用/未知 DNSSEC 默认记 `blocked`；不需要 CF 或服务器配置 |
-| `activation` | 只轮询 CF 账号中现有 zone 的激活状态 | `--cf-config`、`--cf-account`、`--table` | 结果 CSV | 不创建 zone、不写 DNS；缺失 zone 记 `missing-zone` 错误；可用 `--trigger-check` |
-| `cf-status` | 按建站表只读批量核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关 | `--table`、CF 凭据（配置文件或环境变量，见下文）、可选域名商配置 | 只读检查结果 CSV 与控制台汇总；不修改任何远端配置 | 默认先查指定/环境变量主账号，可用 `--fallback-other-accounts` 回退其他账号；支持跳过公共 DNS 或注册商 NS 查询 |
-| `cf-zone-dns` | 创建/复用 zone 并补齐 `@`/`www` DNS，输出 NS 表 | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF zone/DNS、NS 表、结果 CSV | 与完整部署的 CF 阶段共用实现；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启 |
+| `activation` | 只轮询 CF 账号中现有 zone 的激活状态 | `--cf-config`、`--cf-account`、`--table` | 结果 CSV | 支持主表 `CF账号` 列逐行指定账号；不创建 zone、不写 DNS；缺失 zone 记 `missing-zone` 错误；可用 `--trigger-check` |
+| `cf-status` | 按建站表只读批量核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关 | `--table`、CF 凭据（配置文件或环境变量，见下文）、可选域名商配置 | 只读检查结果 CSV 与控制台汇总；不修改任何远端配置 | 支持主表 `CF账号` 列逐行指定账号；默认先查指定/环境变量/表列主账号，可用 `--fallback-other-accounts` 回退其他账号；支持跳过公共 DNS 或注册商 NS 查询 |
+| `cf-zone-dns` | 创建/复用 zone 并补齐 `@`/`www` DNS，输出 NS 表 | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF zone/DNS、NS 表、结果 CSV | 支持主表 `CF账号` 列逐行指定账号；与完整部署的 CF 阶段共用实现；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启 |
 | `cf-remove-moved` | 预览或删除 CF 账号中 `status=moved` 的 zone，释放 zone 名额 | `--cf-account`（必须显式指定单个账号）、`--cf-config`、可选 `--offset/--limit` | 默认只读预览并写结果 CSV；加 `--execute` 才逐个回读确认 `moved` 后删除 | 不触碰 `active`/`pending` 等其它状态；删除前状态变化记 `skipped-not-moved`；与 `cf-zone-dns` 配合解决 `429 code 1118` 名额不足 |
-| `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF 配置、结果 CSV | 不创建 zone；缺失 zone 记错误；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启 |
+| `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF 配置、结果 CSV | 支持主表 `CF账号` 列逐行指定账号；不创建 zone；缺失 zone 记错误；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启 |
 | `bt` | 只在宝塔创建空站并写 WordPress 伪静态 | `--table`、人员映射、服务器（由主表推导） | 宝塔站点、结果 CSV | 预查现有站点；受 `--bt-interval` 与并发控制 |
 | `routes` | 生成并推送反代 `routes.map`，合并后 reload 反代 nginx | `--table`、`--admin-id`（tenants 模式）、服务器（由主表推导） | 反代配置、结果 CSV | 同完整部署的 routes 阶段 |
 | `nginx` | 上传站点表并维护目标机 nginx vhost | `--table`、服务器（由主表推导） | 远端站点表与 nginx、结果 CSV | 同完整部署的 nginx 阶段 |
 
-所有子命令支持 `--result-csv` / `--no-result-csv`、`--verbose`/`--quiet`/`--log-file`、`--offset`/`--limit` 与 `--progress-interval`（按阶段适用）。默认结果 CSV 位于输入表同目录，命名为 `stage_<阶段>-<输入表名>-<时间戳>.csv`；退出码约定与完整部署一致。
+所有子命令支持 `--result-csv` / `--no-result-csv`、`--verbose`/`--quiet`/`--log-file`、`--offset`/`--limit` 与 `--progress-interval`（按阶段适用）。默认结果 CSV 位于输入表同目录，命名为 `stage_<阶段>-<输入表名>-<时间戳>.csv`；退出码约定与完整部署一致。`cf-zone-dns`、`cf-provision`、`activation`、`cf-status` 与完整部署均支持主表可选 `CF账号` 列：表列非空时按行使用对应配置账号，空白行使用 `--cf-account` 默认账号（`cf-status` 还支持环境变量凭据）；账号名在联网前统一校验，结果 CSV 的 `cf_account` 列记录实际使用的账号。
 
 ```powershell
 # 仅检查 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider 支持），不修改
@@ -395,15 +398,14 @@ flowchart LR
 
 **账号与凭据优先级**：
 
-- 指定 `--cf-account` 时从配置文件（显式 `--cf-config` 或默认发现）选择账号，忽略环境变量凭据；
-- 未指定 `--cf-account` 且存在完整环境变量凭据时使用环境变量账号：`CF_API_TOKEN`，或同时设置 `CF_API_EMAIL` 与 `CF_API_KEY`（兼容 `CLOUDFLARE_*` 前缀）；仅设置其中一个 key/email 时直接报错；
-- 未指定账号且无环境变量凭据时从配置选择默认账号 `account1`；
-- 指定 `--fallback-other-accounts` 后，主账号未命中的域名会按配置顺序在其他 CF 账号中继续查找（按凭据去重，仅回退查询，不切换主账号配置）；启用该选项需要可用的配置文件且存在其他账号；
-- 环境变量凭据模式下，`--cf-config` 或默认配置只用于提供回退账号，不会替换环境变量主账号。
+- 主表 `CF账号` 列非空的行按表列账号名查询（必须存在于配置，未知账号在联网前报错）；表列优先于 `--cf-account`；
+- 表列为空或没有该列的行使用默认账号：显式 `--cf-account` 时从配置文件（显式 `--cf-config` 或默认发现）选择并忽略环境变量凭据；未指定 `--cf-account` 且存在完整环境变量凭据时使用环境变量账号 `CF_API_TOKEN`，或同时设置 `CF_API_EMAIL` 与 `CF_API_KEY`（兼容 `CLOUDFLARE_*` 前缀）；仅设置其中一个 key/email 时直接报错；未指定账号且无环境变量凭据时从配置选择默认账号 `account1`；
+- 表列含账号名时必须有可用的 Cloudflare 配置文件用于解析账号名；环境变量凭据模式下，`--cf-config` 或默认配置同时作为表列账号名与回退账号的来源，不会替换空白行的环境变量默认账号；
+- 指定 `--fallback-other-accounts` 后，主账号（或表列指定账号）未命中的域名会按配置顺序在其他 CF 账号中继续查找（跳过与行主账号凭据相同的账号，仅回退查询）；若实际命中的账号与表内 `CF账号` 不一致，结果 `warnings` 会记录差异；启用该选项需要可用的配置文件且至少存在两个账号。
 
 **查询项与结果字段**：
 
-- `zone_status`、`cf_ns`、`account`、`zone_id`：实际命中的 CF 账号、zone 状态与 CF 分配的 NS；未找到时 `zone_status=missing`；
+- `cf_account`、`account`、`zone_status`、`cf_ns`、`zone_id`：`cf_account` 为主表指定账号（空白留空），`account` 为本次实际查询/命中账号（未找到时为该行主查询账号），并记录 zone 状态与 CF 分配的 NS；未找到时 `zone_status=missing`；
 - `public_ns`、`public_ns_status`：通过 Cloudflare DoH 与 Google DoH（JSON 接口）查询的公共 DNS 实际 NS；状态为 `match` / `mismatch` / `no-public-ns` / `no-cf-ns` / `error` / `skipped:disabled`；`--skip-public-ns` 可跳过；
 - `registrar_ns`、`registrar_ns_provider`、`registrar_ns_status`：通过已配置 API 域名商适配器读取的当前 NS，状态为 `match` / `mismatch` / `unknown` / `not-found` / `no-cf-ns` / `error` / `skipped:no-provider` / `skipped:disabled`；未配置适配器或域名商未接入 API 时不会修改任何内容；`--skip-registrar-ns` 可跳过；可用 `--registrar-config`、`--registrar-account` 或兼容的 `--spaceship-config` / `--ss-account` 指定配置；
 - `dns_record_count`、`dns_proxy`、`dns_records`：DNS 记录数量、`@`/`www` 代理状态摘要与完整记录列表（`类型 名称 内容 proxied=yes/no ttl=...`，多条用 `; ` 分隔）；
@@ -473,9 +475,10 @@ flowchart LR
 
 长任务按 `--progress-interval` 节流输出完成数、失败数、速率与预计剩余时间；激活等待按 `--wait-log-interval` 输出心跳；并发阶段用 `[CF]`、`[NS]`、`[BT]`、`[ACTIVATE]` 等前缀区分来源，并在每个并行阶段结束时输出耗时。NS/DNSSEC 阶段启动日志会显示各域名商账号数与节流间隔，结束汇总会显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；默认控制台只显示第三方库 WARNING 及以上，`--verbose` 才显示库 INFO。`--log-file` 写出的文件固定记录 DEBUG 级别、完整时间戳、级别与阶段线程名（如 `cf-zone`、`ns-update`、`bt-site`）并保留第三方库日志，控制台级别仍由 `--verbose`、默认 `INFO`、`--quiet` 控制。`--quiet` 适合在后台批处理时减少终端输出，同时通过日志文件和结果 CSV 保留完整明细。
 
-结果 CSV 默认写在域名表同目录，字段包括域名、人员、注册商、zone 动作与状态、NS、DNS、NS 动作、手动原因、provision 各子项、宝塔、激活与错误列表：
+结果 CSV 默认写在域名表同目录，字段包括域名、人员、注册商、CF账号、zone 动作与状态、NS、DNS、NS 动作、手动原因、provision 各子项、宝塔、激活与错误列表：
 
 - `registrar`：主表 `注册商` 列规范化后的标识，如 `spaceship`、`ultahost`、`westcn`；未填写为空
+- `cf_account`：该行实际使用的 Cloudflare 账号名（来自主表 `CF账号` 列或默认账号解析结果）
 - `zone_action`：`created` / `reused` / `error`，以及 `cf-remove-moved` 阶段的 `would-remove` / `removed` / `skipped-not-moved` / `error`
 - `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`；`cf-remove-moved` 删除前会更新为回读到的状态
 - `nameserver1`、`nameserver2`：CF 分配的 NS
@@ -554,7 +557,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商别名、字段校验、服务器解析与预检导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、跨账号回退、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
+现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商/CF账号别名、字段校验、服务器解析、CF账号预检与导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
 
 ## 相关文档
 

@@ -113,6 +113,9 @@ def print_summary(
     )
     failed = [state for state in states if state.errors]
 
+    cf_accounts = Counter(
+        state.cf_account for state in states if state.cf_account
+    )
     logger.info("========== %s ==========", title)
     logger.info(
         "域名=%d；zone=%s；NS=%s；宝塔=%s；激活 active=%d pending=%d",
@@ -123,6 +126,8 @@ def print_summary(
         active,
         pending,
     )
+    if cf_accounts:
+        logger.info("CF 账号=%s", dict(sorted(cf_accounts.items())))
     if dnssec_actions:
         logger.info("DNSSEC=%s", dict(dnssec_actions))
     if ns_providers:

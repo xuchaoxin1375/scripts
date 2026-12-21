@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from ..logging_utils import StageLogger, sleep_with_progress
 from ..models import ZoneState
@@ -36,6 +37,7 @@ def wait_for_activation(
     config: ActivationConfig,
     logger: StageLogger,
     stop_event: threading.Event,
+    updaters: Mapping[str, Any] | None = None,
 ) -> bool:
     targets = [state for state in states if state.zone_id]
     if not targets:
@@ -60,6 +62,7 @@ def wait_for_activation(
             states=targets,
             workers=config.workers,
             logger=logger,
+            updaters=updaters,
         )
         logger.info(
             "第 %d/%d 轮：active=%d pending=%d errors=%d",
@@ -80,6 +83,7 @@ def wait_for_activation(
                 states=targets,
                 already_triggered=triggered,
                 logger=logger,
+                updaters=updaters,
             )
             if count:
                 logger.info("已触发 %d 个域名的激活检查", count)

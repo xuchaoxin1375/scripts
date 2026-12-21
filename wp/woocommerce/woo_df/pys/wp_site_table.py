@@ -85,6 +85,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="本地模板目录；指定时检查每行模板非空且目录存在。",
     )
+    validate.add_argument(
+        "--cf-config",
+        default="",
+        help=(
+            "Cloudflare 配置路径；用于校验主表 CF账号 列中的非空账号名是否存在于配置。"
+            "未指定且表中存在 CF账号 时尝试自动发现默认配置，找不到仅警告并跳过校验。"
+        ),
+    )
     validate.set_defaults(handler=_cmd_validate)
 
     export = sub.add_parser(
@@ -158,6 +166,25 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         raw = config.load_json(server_config_path, label="服务器配置文件")
         server = config.resolve_site_server(rows, raw, "")
 
+    cf_account_summary: str | None = None
+    if any(row.cf_account for row in rows) or args.cf_config:
+        try:
+            cf_config_path = config.resolve_cf_config_path(args.cf_config or None)
+        except ConfigError:
+            if args.cf_config:
+                raise
+            warning_messages.append("未找到 cf_config，跳过 CF账号 校验")
+            cf_config_path = None
+        if cf_config_path is not None:
+            from wp_site_deploy.stages import cloudflare as cf_stage
+
+            cf_accounts = cf_stage.load_accounts(cf_config_path)
+            cf_stage.validate_row_cf_accounts(rows, cf_accounts)
+            counts = Counter(row.cf_account or "(空白)" for row in rows)
+            cf_account_summary = "，".join(
+                f"{key}={value}" for key, value in sorted(counts.items())
+            )
+
     team_path = config.resolve_team_json_path(args.team_json or None)
     if team_path is not None:
         mapping = config.load_team_mapping(team_path)
@@ -198,6 +225,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             )
         )
     )
+    if cf_account_summary is not None:
+        print(f"CF账号：{cf_account_summary}")
     if any(not row.user for row in rows):
         print(f"缺少数据采集员的行：{sum(1 for row in rows if not row.user)}")
     print("校验通过")

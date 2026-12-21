@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import ipaddress
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +63,22 @@ class CloudflareContext:
     updater: Any
     account: dict[str, Any]
     states: list[ZoneState]
+    updaters: dict[str, Any] = field(default_factory=dict)
+    accounts: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def updater_for(self, state: ZoneState) -> Any:
+        account = str(getattr(state, "cf_account", "") or "")
+        return self.updaters.get(account, self.updater)
+
+
+@dataclass
+class RowAccountPlan:
+    """按建站表 CF账号 列解析出的逐域名账号分配。"""
+
+    default_account: dict[str, Any] | None
+    accounts_by_domain: dict[str, dict[str, Any]]
+    ordered_accounts: list[dict[str, Any]]
+    used_default: bool = False
 
 
 def load_accounts(config_path: Path) -> list[dict[str, Any]]:
@@ -98,13 +114,162 @@ def pick_account(accounts: Sequence[dict[str, Any]], selector: str) -> dict[str,
     raise ConfigError(f"未找到 Cloudflare 账号 {target!r}；可用账号：{names}")
 
 
+def account_display_name(account: Mapping[str, Any]) -> str:
+    return str(account.get("name") or account.get("email") or "unknown")
+
+
+def available_account_names(accounts: Sequence[Mapping[str, Any]]) -> str:
+    names = [
+        str(account.get("name") or "")
+        for account in accounts
+        if account.get("name")
+    ]
+    return "、".join(names) or "(无)"
+
+
+def find_account_by_name(
+    accounts: Sequence[dict[str, Any]], name: str
+) -> dict[str, Any] | None:
+    """按配置账号名解析 CF账号；仅接受账号名，精确优先再忽略大小写。"""
+    target = str(name or "").strip()
+    if not target:
+        return None
+    exact = [
+        account
+        for account in accounts
+        if str(account.get("name") or "") == target
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise ConfigError(f"Cloudflare 配置中存在重复账号名：{target}")
+    folded = target.casefold()
+    insensitive = [
+        account
+        for account in accounts
+        if str(account.get("name") or "").casefold() == folded
+    ]
+    if len(insensitive) == 1:
+        return insensitive[0]
+    if len(insensitive) > 1:
+        raise ConfigError(f"Cloudflare 配置中存在重复账号名：{target}")
+    return None
+
+
+def row_cf_account_errors(
+    rows: Sequence[Any],
+    accounts: Sequence[dict[str, Any]],
+) -> list[str]:
+    """校验主表 CF账号 列中的非空账号名都能在配置中找到。"""
+    errors: list[str] = []
+    for row in rows:
+        hint = str(getattr(row, "cf_account", "") or "").strip()
+        if not hint:
+            continue
+        try:
+            account = find_account_by_name(accounts, hint)
+        except ConfigError as exc:
+            errors.append(f"域名 {row.domain} 的 CF账号 {hint!r}：{exc}")
+            continue
+        if account is None:
+            errors.append(
+                f"域名 {row.domain} 的 CF账号 {hint!r} 未在配置中找到"
+            )
+    return errors
+
+
+def validate_row_cf_accounts(
+    rows: Sequence[Any],
+    accounts: Sequence[dict[str, Any]],
+) -> None:
+    errors = row_cf_account_errors(rows, accounts)
+    if not errors:
+        return
+    detail = "\n".join(f"- {item}" for item in errors[:20])
+    more = f"\n- 其余 {len(errors) - 20} 项略" if len(errors) > 20 else ""
+    raise ConfigError(
+        f"建站表 CF账号 校验失败：\n{detail}{more}\n"
+        f"可用账号：{available_account_names(accounts)}；"
+        "CF账号 只能填写配置文件中的账号名，空白表示使用默认账号。"
+    )
+
+
+def plan_row_accounts(
+    rows: Sequence[Any],
+    accounts: Sequence[dict[str, Any]],
+    default_selector: str,
+) -> RowAccountPlan:
+    """把每行域名映射到目标 CF 账号。
+
+    规则：表内 CF账号 非空时按账号名解析并优先；空白或没有该列的行使用
+    ``--cf-account``(默认账号)。所有账号名在返回前完成校验，错误在联网写入前抛出。
+    """
+    hints = {
+        str(getattr(row, "domain", "")): str(
+            getattr(row, "cf_account", "") or ""
+        ).strip()
+        for row in rows
+    }
+    need_default = not rows or any(not hint for hint in hints.values())
+    default_account = (
+        pick_account(accounts, default_selector) if need_default else None
+    )
+    validate_row_cf_accounts(rows, accounts)
+
+    accounts_by_domain: dict[str, dict[str, Any]] = {}
+    ordered_accounts: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for row in rows:
+        hint = hints.get(row.domain, "")
+        if hint:
+            account = find_account_by_name(accounts, hint)
+            if account is None:  # validate_row_cf_accounts 已拦截，保留兜底
+                raise ConfigError(
+                    f"域名 {row.domain} 的 CF账号 {hint!r} 未在配置中找到"
+                )
+        else:
+            if default_account is None:
+                raise ConfigError(
+                    f"域名 {row.domain} 的 CF账号 为空，但未解析到默认 Cloudflare 账号。"
+                )
+            account = default_account
+        accounts_by_domain[row.domain] = account
+        if id(account) not in seen_ids:
+            seen_ids.add(id(account))
+            ordered_accounts.append(account)
+    if not ordered_accounts and default_account is not None:
+        ordered_accounts.append(default_account)
+
+    names = [account_display_name(account) for account in ordered_accounts]
+    if len(set(names)) != len(names):
+        raise ConfigError("Cloudflare 配置中使用的账号名存在重复，无法按 CF账号 列区分。")
+    return RowAccountPlan(
+        default_account=default_account,
+        accounts_by_domain=accounts_by_domain,
+        ordered_accounts=ordered_accounts,
+        used_default=need_default,
+    )
+
+
+def _state_updater(
+    state: ZoneState,
+    updater: Any,
+    updaters: Mapping[str, Any] | None,
+) -> Any:
+    if updaters:
+        candidate = updaters.get(str(getattr(state, "cf_account", "") or ""))
+        if candidate is not None:
+            return candidate
+    return updater
+
+
 def make_updater(
     account: dict[str, Any],
     config: CloudflareConfig,
     stop_event: threading.Event,
 ) -> Any:
     cloudflare = deps.cloudflare()
-    account_name = str(account.get("name") or account.get("email") or "unknown")
+    account_name = account_display_name(account)
     limiter = (
         cloudflare.ApiRateLimiter(min_interval=max(0.0, config.rate_interval))
         if config.rate_interval >= 0
@@ -156,35 +321,92 @@ def prepare(
     stop_event: threading.Event,
     logger: StageLogger,
 ) -> CloudflareContext:
-    """读取账号与现有 zone；不创建任何资源。"""
-    accounts = load_accounts(config.config_path)
-    account = pick_account(accounts, config.account_selector)
-    account_name = str(account.get("name") or account.get("email") or "unknown")
-    updater = make_updater(account, config, stop_event)
+    """读取账号与现有 zone；不创建任何资源。
 
+    支持按主表 ``CF账号`` 列逐行分配账号；空白行使用 ``--cf-account`` 指定的
+    默认账号。所有账号名在读取 zone 前完成校验。
+    """
+    accounts = load_accounts(config.config_path)
+    plan = plan_row_accounts(rows, accounts, config.account_selector)
+
+    ordered_accounts = list(plan.ordered_accounts)
+    primary_account = plan.default_account or (
+        ordered_accounts[0] if ordered_accounts else None
+    )
+    if primary_account is None:
+        primary_account = pick_account(accounts, config.account_selector)
+    if not ordered_accounts:
+        ordered_accounts = [primary_account]
+    primary_name = account_display_name(primary_account)
     logger.info(
-        "账号=%s，配置=%s，zone 并发=%d，请求间隔=%.2fs",
-        account_name,
+        "默认账号=%s，配置=%s，zone 并发=%d，请求间隔=%.2fs，账号数=%d",
+        primary_name,
         config.config_path,
         config.workers,
         config.rate_interval,
+        len(ordered_accounts),
     )
-    zones = updater.get_all_zones()
-    by_name = {
-        str(zone.get("name") or "").strip().lower(): zone
-        for zone in zones
-        if zone.get("name")
-    }
+    if any(str(getattr(row, "cf_account", "") or "").strip() for row in rows):
+        assignment_counts: dict[str, int] = {}
+        for row in rows:
+            assigned = plan.accounts_by_domain[row.domain]
+            name = account_display_name(assigned)
+            assignment_counts[name] = assignment_counts.get(name, 0) + 1
+        logger.info(
+            "按主表 CF账号 列分配：%s",
+            "、".join(f"{name}={count}" for name, count in assignment_counts.items()),
+        )
+
+    updaters: dict[str, Any] = {}
+    account_map: dict[str, dict[str, Any]] = {}
+    zones_by_account: dict[str, dict[str, dict[str, Any]]] = {}
+    for account in ordered_accounts:
+        name = account_display_name(account)
+        updater = make_updater(account, config, stop_event)
+        updaters[name] = updater
+        account_map[name] = account
+        logger.info("账号 %s：读取现有 zone ...", name)
+        try:
+            zones = updater.get_all_zones()
+        except Exception as exc:
+            raise StageError(f"读取 Cloudflare 账号 {name} 的 zone 列表失败：{exc}") from exc
+        zones_by_account[name] = {
+            str(zone.get("name") or "").strip().lower(): zone
+            for zone in zones
+            if zone.get("name")
+        }
+        logger.info("账号 %s：现有 zone=%d", name, len(zones_by_account[name]))
+
+    primary_updater = updaters.get(primary_name)
+    if primary_updater is None:
+        primary_updater = make_updater(primary_account, config, stop_event)
+        updaters[primary_name] = primary_updater
+        account_map[primary_name] = primary_account
+        logger.info("账号 %s：读取现有 zone ...", primary_name)
+        try:
+            zones = primary_updater.get_all_zones()
+        except Exception as exc:
+            raise StageError(f"读取 Cloudflare 账号 {primary_name} 的 zone 列表失败：{exc}") from exc
+        zones_by_account[primary_name] = {
+            str(zone.get("name") or "").strip().lower(): zone
+            for zone in zones
+            if zone.get("name")
+        }
+        logger.info("账号 %s：现有 zone=%d", primary_name, len(zones_by_account[primary_name]))
+
     states: list[ZoneState] = []
     reused = 0
     missing = 0
     for row in rows:
+        assigned = plan.accounts_by_domain[row.domain]
+        assigned_name = account_display_name(assigned)
         state = ZoneState(
             domain=row.domain,
             user=row.user,
             registrar_hint=row.registrar,
+            cf_account=assigned_name,
         )
-        zone = by_name.get(row.domain)
+        zone = zones_by_account.get(assigned_name, {}).get(row.domain)
         if zone is not None:
             _state_from_zone(state, zone, "reused")
             reused += 1
@@ -193,7 +415,13 @@ def prepare(
             missing += 1
         states.append(state)
     logger.info("现有 zone=%d，待创建=%d，目标域名=%d", reused, missing, len(rows))
-    return CloudflareContext(updater=updater, account=account, states=states)
+    return CloudflareContext(
+        updater=primary_updater,
+        account=primary_account,
+        states=states,
+        updaters=updaters,
+        accounts=account_map,
+    )
 
 
 def _resolve_record_type(ip: str, requested: str) -> str:
@@ -340,7 +568,7 @@ def apply(
         futures = {
             pool.submit(
                 _apply_one,
-                updater=context.updater,
+                updater=context.updater_for(state),
                 state=state,
                 ip=reverse_ip,
                 config=config,
@@ -625,6 +853,7 @@ def provision_with_updater(
     config: CloudflareConfig,
     reverse_ip: str,
     logger: StageLogger,
+    updaters: Mapping[str, Any] | None = None,
 ) -> None:
     """``provision`` 的实际实现；单独暴露 updater 便于 pipeline 复用连接。"""
     cloudflare = deps.cloudflare()
@@ -672,7 +901,7 @@ def provision_with_updater(
         try:
             _provision_one(
                 cloudflare=cloudflare,
-                updater=updater,
+                updater=_state_updater(state, updater, updaters),
                 state=state,
                 options=options,
             )
@@ -705,6 +934,7 @@ def backfill_deferred_email(
     states: Sequence[ZoneState],
     config: CloudflareConfig,
     logger: StageLogger,
+    updaters: Mapping[str, Any] | None = None,
 ) -> int:
     """在 zone 激活后补配此前因 pending 被延期的邮箱转发。
 
@@ -728,8 +958,9 @@ def backfill_deferred_email(
     logger.info("zone 已激活，补配邮箱转发：%d 个域名", len(targets))
 
     def _run(state: ZoneState) -> None:
+        state_updater = _state_updater(state, updater, updaters)
         try:
-            status, message, records = updater.configure_email_routing(
+            status, message, records = state_updater.configure_email_routing(
                 state.zone_id, state.domain, forward_email
             )
             value = status if status == "ok" else f"{status}:{message}"
@@ -769,6 +1000,7 @@ def refresh_states(
     states: Sequence[ZoneState],
     workers: int,
     logger: StageLogger,
+    updaters: Mapping[str, Any] | None = None,
 ) -> tuple[int, int, int]:
     """只刷新未激活的 zone；返回 (active, pending, errors)。"""
     pending = [
@@ -784,8 +1016,9 @@ def refresh_states(
         )
 
     def _refresh(state: ZoneState) -> None:
+        state_updater = _state_updater(state, updater, updaters)
         try:
-            response = updater.get_zone(state.zone_id)
+            response = state_updater.get_zone(state.zone_id)
             zone = (response or {}).get("result") or {}
             status = str(zone.get("status") or "")
             state.zone_status = status or state.zone_status
@@ -813,6 +1046,7 @@ def trigger_activation_checks(
     states: Sequence[ZoneState],
     already_triggered: set[str],
     logger: StageLogger,
+    updaters: Mapping[str, Any] | None = None,
 ) -> int:
     count = 0
     for state in states:
@@ -822,7 +1056,9 @@ def trigger_activation_checks(
             continue
         already_triggered.add(state.domain)
         try:
-            updater.trigger_activation_check(state.zone_id)
+            _state_updater(state, updater, updaters).trigger_activation_check(
+                state.zone_id
+            )
             count += 1
         except Exception as exc:  # noqa: BLE001 - 触发失败不判域名失败
             logger.warning("%s 触发激活检查失败：%s", state.domain, exc)
@@ -837,6 +1073,7 @@ def provision_states(
     config: CloudflareConfig,
     reverse_ip: str,
     logger: StageLogger,
+    updaters: Mapping[str, Any] | None = None,
 ) -> None:
     provision_with_updater(
         updater=updater,
@@ -844,4 +1081,5 @@ def provision_states(
         config=config,
         reverse_ip=reverse_ip,
         logger=logger,
+        updaters=updaters,
     )

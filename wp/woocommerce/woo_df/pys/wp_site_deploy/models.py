@@ -32,6 +32,7 @@ class DomainRow:
     remove_mall: bool = False
     server: str = ""
     has_server_column: bool = False
+    cf_account: str = ""
 
 
 @dataclass
@@ -76,6 +77,7 @@ class ZoneState:
     provision: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     registrar_hint: str = ""
+    cf_account: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -101,6 +103,7 @@ class ZoneState:
             "domain": self.domain,
             "user": self.user,
             "registrar": self.registrar_hint,
+            "cf_account": self.cf_account,
             "zone_id": self.zone_id,
             "zone_action": self.zone_action,
             "zone_status": self.zone_status,

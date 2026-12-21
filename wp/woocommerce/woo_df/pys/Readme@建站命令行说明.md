@@ -22,7 +22,7 @@
 ## 建站主流程
 
 1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
-2. 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`。DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
+2. 在 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`。主表 `CF账号` 列非空的行使用该账号，空白行使用 `--cf-account` 默认账号；DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
 3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual` 并记录 `ns_manual_reason`，写入结果不明或确认不一致的记 `unverified`；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
 4. 等待后台 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
@@ -113,15 +113,16 @@ setx PsModulePath C:/repos/scripts/PS
 示例：
 
 ```csv
-域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器
-https://www.example.com/path,飞船,张三,7.es,,0,192.0.2.20
-https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
+域名,注册商,CF账号,数据采集员,模板,网站标题,限制品类等级,服务器
+https://www.example.com/path,飞船,account1,张三,7.es,,0,192.0.2.20
+https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20
 ```
 
 | 规范列名 | 是否必需 | 说明 |
 | --- | --- | --- |
 | `域名` | 必需 | 域名或 URL，自动归一化为完整主机名并保留多级后缀 |
 | `注册商` | 可选 | 按别名映射为域名商标识，如 `飞船` 映射为 `spaceship`；空白表示无提示；未知别名报错 |
+| `CF账号` | 可选 | `cf_config` 中的账号名，非空时该行 CF 查询与写入优先使用此账号；空白或没有该列时使用默认账号（`--cf-account`，默认 `account1`；`cf-status` 空白行还支持环境变量凭据）；只接受账号名，不接受邮箱/序号；未知账号名在预检或联网前报错 |
 | `数据采集员` | 线上建站需要 | 人员名，用于人员映射和宝塔站点目录 |
 | `模板` | 本地建站需要 | 模板代号；线上部署不使用 |
 | `网站标题` | 可选 | 本地建站使用；空白时以域名作为标题 |
@@ -133,6 +134,7 @@ https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
 - 表头允许配置别名，例如 `mallpay/xpaid品类限制移除插件2`（含单元格内换行时归一化后）与 `限制品类等级` 都映射到同一逻辑列；别名配置见 [deploy_configs_templates/site_table.json](deploy_configs_templates/site_table.json)，默认查找 `deploy_configs/site_table.json` 或通过 `--table-config` 指定。
 - `域名` 兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀，不截断多级公共后缀。
 - 未知列、空列名、重复列名、缺少 `域名` 列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、服务器列多取值或字段数多于表头时，命令在联网写入前报错并给出行号或域名。
+- `CF账号` 非空值必须是 `cf_config` 的 `accounts` 账号名，未知账号在 `cf-zone-dns`、`cf-provision`、`activation`、完整部署与 `cf-status` 联网前报错；可用 `python $pys/wp_site_table.py validate --table /path/to/table.csv --cf-config /path/to/cf_config.json` 提前校验。
 - 线上部署自动由 `服务器` 列解析 `server_config.json` 的服务器名；显式 `--server` 必须与主表结果一致；表内服务器不一致时要求按服务器拆表，不做隐式分组。
 - 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始主表原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
 - `cf_batch_activate.py --domains` 复用统一解析入口，仅接受统一中文主表；旧 `.conf`/`.txt`、旧英文表头 CSV 与旧 `--provision` CSV 均会直接报错。`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表。
@@ -282,8 +284,8 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 ```
 
 - 终端默认逐域名打印检查明细（NS、DNS 记录、邮箱转发、功能开关与警告/错误）并输出汇总，同时写结果 CSV；只需要汇总时加 `--summary-only`，不需要报告文件时加 `--no-result-csv`，`--quiet` 只保留警告与错误。
-- 每个域名输出一行结果 CSV，包含 `zone_status` 与 `cf_ns`、`public_ns`/`public_ns_status`、`registrar_ns`/`registrar_ns_status`、`dns_records`、`email_routing_*`、`ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`warnings`、`errors` 与 `result` 等字段。
-- 账号优先级：显式 `--cf-account` 从配置选择；未指定账号且存在完整环境变量凭据时使用环境变量账号；否则使用配置中的 `account1`。`--fallback-other-accounts` 仅对主账号未命中的域名回退查询其他账号。
+- 每个域名输出一行结果 CSV，包含 `cf_account` 与 `account`、`zone_status`、`cf_ns`、`public_ns`/`public_ns_status`、`registrar_ns`/`registrar_ns_status`、`dns_records`、`email_routing_*`、`ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`warnings`、`errors` 与 `result` 等字段。
+- 账号优先级：主表 `CF账号` 列非空的行按表列账号名查询并优先于 `--cf-account`；空白行或没有该列时，显式 `--cf-account` 从配置选择，未指定账号且存在完整环境变量凭据时使用环境变量账号，否则使用配置中的 `account1`。`--fallback-other-accounts` 仅对主账号未命中的域名回退查询其他账号，实际账号与表列不一致时记入 `warnings`。
 - 公共 DNS NS 通过 DoH 查询，可用 `--skip-public-ns` 跳过；注册商当前 NS 复用已配置 API 域名商适配器，可用 `--skip-registrar-ns` 跳过；未配置适配器或域名商未接入 API 时对应状态为 `skipped:no-provider` / `not-found`。
 - 退出码 `0` 表示检查完成且无读取/阶段错误，允许 `result=warn` 发现项（缺失 zone、未激活、NS 不一致、功能未开启、邮箱未启用等）；存在读取错误或阶段错误时退出码为 `1`。请同时查看结果 CSV 的 `result`、`warnings` 与 `errors`。
 - 完整字段、权限与边界说明见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 的 **CF 只读批量状态检查**；安全与爬虫配置审计继续使用 `cloudflare_dns_tool.py --audit-security`。

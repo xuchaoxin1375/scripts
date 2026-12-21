@@ -25,6 +25,9 @@ class FakeCloudflareUpdater:
         self.dns_calls: list[tuple[str, str, str, str]] = []
         self.create_calls: list[str] = []
 
+    def get_all_zones(self) -> list[dict[str, Any]]:
+        return [dict(zone) for zone in self.zones.values()]
+
     def get_zone_by_name(self, domain: str) -> dict[str, Any] | None:
         return self.zones.get(domain)
 
@@ -77,6 +80,117 @@ def test_cloudflare_pick_account() -> None:
     assert cloudflare.pick_account(accounts, "2")["name"] == "account2"
     with pytest.raises(ConfigError):
         cloudflare.pick_account(accounts, "missing")
+
+
+def test_plan_row_accounts_uses_table_column_and_default_selector() -> None:
+    from wp_site_deploy.models import DomainRow
+
+    accounts = [
+        {"name": "account1", "email": "one@example.com"},
+        {"name": "account2", "email": "two@example.com"},
+    ]
+    rows = [
+        DomainRow(domain="a.example.com", cf_account="account2"),
+        DomainRow(domain="b.example.com"),
+        DomainRow(domain="c.example.com", cf_account="ACCOUNT2"),
+    ]
+    plan = cloudflare.plan_row_accounts(rows, accounts, "account1")
+    assert plan.accounts_by_domain["a.example.com"]["name"] == "account2"
+    assert plan.accounts_by_domain["b.example.com"]["name"] == "account1"
+    assert plan.accounts_by_domain["c.example.com"]["name"] == "account2"
+    assert plan.default_account is not None
+    assert plan.default_account["name"] == "account1"
+    assert [account["name"] for account in plan.ordered_accounts] == [
+        "account2",
+        "account1",
+    ]
+
+    named_only = cloudflare.plan_row_accounts(
+        [DomainRow(domain="a.example.com", cf_account="account2")],
+        accounts,
+        "missing-default",
+    )
+    assert named_only.default_account is None
+    assert named_only.accounts_by_domain["a.example.com"]["name"] == "account2"
+
+    with pytest.raises(ConfigError, match="CF账号 校验失败"):
+        cloudflare.plan_row_accounts(
+            [DomainRow(domain="bad.example.com", cf_account="missing")],
+            accounts,
+            "account1",
+        )
+
+
+def test_cloudflare_prepare_and_apply_route_rows_by_cf_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wp_site_deploy.models import DomainRow
+
+    accounts = [
+        {
+            "name": "account1",
+            "auth_method": "token",
+            "token": "token-account1",
+            "email": None,
+            "key": None,
+        },
+        {
+            "name": "account2",
+            "auth_method": "token",
+            "token": "token-account2",
+            "email": None,
+            "key": None,
+        },
+    ]
+    updater1 = FakeCloudflareUpdater(
+        {
+            "b.example.com": {
+                "id": "id-b",
+                "name": "b.example.com",
+                "status": "active",
+                "name_servers": ["ns1.example.net", "ns2.example.net"],
+            }
+        }
+    )
+    updater2 = FakeCloudflareUpdater()
+    updaters_by_name = {"account1": updater1, "account2": updater2}
+    monkeypatch.setattr(cloudflare, "load_accounts", lambda path: accounts)
+    monkeypatch.setattr(
+        cloudflare,
+        "make_updater",
+        lambda account, config, stop_event: updaters_by_name[account["name"]],
+    )
+    rows = [
+        DomainRow(domain="a.example.com", cf_account="account2"),
+        DomainRow(domain="b.example.com"),
+        DomainRow(domain="c.example.com", cf_account="account2"),
+    ]
+    context = cloudflare.prepare(
+        rows, _cf_config(), threading.Event(), _logger("CF")
+    )
+    states = {state.domain: state for state in context.states}
+    assert states["a.example.com"].cf_account == "account2"
+    assert states["a.example.com"].zone_action == "would-create"
+    assert states["b.example.com"].cf_account == "account1"
+    assert states["b.example.com"].zone_action == "reused"
+    assert states["b.example.com"].zone_id == "id-b"
+    assert states["c.example.com"].cf_account == "account2"
+    assert set(context.updaters) == {"account1", "account2"}
+    assert set(context.accounts) == {"account1", "account2"}
+
+    cloudflare.apply(
+        context,
+        reverse_ip="198.51.100.30",
+        config=_cf_config(),
+        logger=_logger("CF"),
+    )
+    assert updater1.create_calls == []
+    assert sorted(updater2.create_calls) == ["a.example.com", "c.example.com"]
+    assert {call[0] for call in updater1.dns_calls} == {"b.example.com"}
+    assert {call[0] for call in updater2.dns_calls} == {
+        "a.example.com",
+        "c.example.com",
+    }
 
 
 def test_cloudflare_apply_creates_and_reuses() -> None:
@@ -391,6 +505,92 @@ def test_activation_reports_timeout() -> None:
     assert state.activation.startswith("pending:")
 
 
+def test_provision_with_updater_uses_per_account_updaters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Any, str]] = []
+
+    class FakeCloudflareModule:
+        class ZoneProvisionOptions:
+            def __init__(self, **kwargs: Any) -> None:
+                self.records = kwargs["records"]
+
+        @staticmethod
+        def load_cf_globals(path: str) -> dict[str, Any]:
+            return {}
+
+        @staticmethod
+        def provision_zone(
+            updater: Any,
+            zone_id: str,
+            zone_name: str,
+            domain: str,
+            options: Any,
+        ) -> dict[str, str]:
+            calls.append((updater, zone_id))
+            return {
+                "activation": "skipped",
+                "record_status": "ok",
+                "email_status": "skipped",
+                "ssl_status": "skipped",
+                "security_status": "skipped",
+                "error": "",
+            }
+
+    monkeypatch.setattr(cloudflare.deps, "cloudflare", lambda: FakeCloudflareModule)
+    default_updater = object()
+    updater_a = object()
+    updater_b = object()
+    states = [
+        ZoneState(
+            domain="a.example.com", zone_id="zone-a", cf_account="account1"
+        ),
+        ZoneState(
+            domain="b.example.com", zone_id="zone-b", cf_account="account2"
+        ),
+    ]
+    cloudflare.provision_with_updater(
+        updater=default_updater,
+        updaters={"account1": updater_a, "account2": updater_b},
+        states=states,
+        config=_cf_config(),
+        reverse_ip="198.51.100.30",
+        logger=_logger("PROVISION"),
+    )
+    assert set(calls) == {(updater_a, "zone-a"), (updater_b, "zone-b")}
+
+
+def test_activation_wait_routes_by_account_updaters() -> None:
+    class RecordingUpdater:
+        def __init__(self) -> None:
+            self.zone_ids: list[str] = []
+
+        def get_zone(self, zone_id: str) -> dict[str, Any]:
+            self.zone_ids.append(zone_id)
+            return {"result": {"id": zone_id, "status": "active"}}
+
+    updater_a = RecordingUpdater()
+    updater_b = RecordingUpdater()
+    states = [
+        ZoneState(domain="a.example.com", zone_id="zone-a", cf_account="account1"),
+        ZoneState(domain="b.example.com", zone_id="zone-b", cf_account="account2"),
+    ]
+    ok = activation.wait_for_activation(
+        updater=object(),
+        updaters={"account1": updater_a, "account2": updater_b},
+        states=states,
+        config=activation.ActivationConfig(
+            retry_gap=0, max_retries=1, wait_basic=0, workers=2
+        ),
+        logger=_logger("ACTIVATE"),
+        stop_event=threading.Event(),
+    )
+    assert ok is True
+    assert updater_a.zone_ids == ["zone-a"]
+    assert updater_b.zone_ids == ["zone-b"]
+    assert all(state.activation == "active" for state in states)
+
+
 def test_provision_settings_precedence(tmp_path: Path) -> None:
     json_config = tmp_path / "cf_config.json"
     json_config.write_text(
@@ -483,6 +683,43 @@ def test_backfill_deferred_email_only_active_deferred() -> None:
     assert states[0].provision["email_status"] == "ok"
     assert states[1].provision["email_status"] == "deferred:requires-active-zone"
     assert states[2].provision["email_status"] == "ok"
+
+
+def test_backfill_deferred_email_uses_per_account_updaters() -> None:
+    updater_a = FakeEmailUpdater()
+    updater_b = FakeEmailUpdater()
+    states = [
+        ZoneState(
+            domain="a.example.com",
+            zone_id="id-a",
+            cf_account="account1",
+            activation="active",
+            provision={"email_status": "deferred:requires-active-zone"},
+        ),
+        ZoneState(
+            domain="b.example.com",
+            zone_id="id-b",
+            cf_account="account2",
+            activation="active",
+            provision={"email_status": "deferred:requires-active-zone"},
+        ),
+    ]
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        forward_email="owner@example.com",
+        workers=1,
+    )
+    count = cloudflare.backfill_deferred_email(
+        updater=object(),
+        updaters={"account1": updater_a, "account2": updater_b},
+        states=states,
+        config=config,
+        logger=_logger("PROVISION"),
+    )
+    assert count == 2
+    assert updater_a.calls == [("id-a", "a.example.com", "owner@example.com")]
+    assert updater_b.calls == [("id-b", "b.example.com", "owner@example.com")]
 
 
 def test_cloudflare_create_zone_error_reconciles_existing_zone() -> None:

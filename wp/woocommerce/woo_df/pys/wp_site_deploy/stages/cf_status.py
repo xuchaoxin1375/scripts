@@ -1,6 +1,7 @@
 """Cloudflare 只读批量状态检查。
 
-按统一中文建站主表逐个域名核对：
+支持主表可选的 ``CF账号`` 列：非空时按账号名定位，空白行走默认账号；
+表格没有该列时行为与未指定表列一致。逐个域名核对：
 - Cloudflare zone 状态与 CF 分配的 nameservers；
 - 公共 DNS 实际生效的 NS（DoH 查询，可选）；
 - 注册商 API 中的当前 NS（复用已配置的域名商适配器，可选）；
@@ -40,6 +41,7 @@ CF_STATUS_FIELDS: tuple[str, ...] = (
     "domain",
     "user",
     "registrar",
+    "cf_account",
     "account",
     "zone_id",
     "zone_status",
@@ -101,13 +103,20 @@ class CfAccountContext:
 
 
 @dataclass
-class CfAccountSelection:
-    """主账号与环境/配置文件回退账号的解析结果。"""
+class CfStatusAccountPlan:
+    """cf-status 的逐域名账号计划。
 
-    primary: dict[str, Any]
-    fallbacks: list[dict[str, Any]] = field(default_factory=list)
+    ``accounts_by_domain`` 为每行主查询账号：表内 CF账号 非空按账号名解析，
+    空值使用默认账号（--cf-account、环境变量或配置中的 account1）。
+    ``config_accounts`` 保留配置中的全部账号，供 ``--fallback-other-accounts`` 回退。
+    """
+
+    accounts_by_domain: dict[str, dict[str, Any]]
+    config_accounts: list[dict[str, Any]] = field(default_factory=list)
+    default_account: dict[str, Any] | None = None
     config_path: str = ""
     source: str = ""
+    fallback_other_accounts: bool = False
 
 
 @dataclass
@@ -117,6 +126,7 @@ class CfStatusRow:
     domain: str
     user: str = ""
     registrar: str = ""
+    cf_account: str = ""
     account: str = ""
     zone_id: str = ""
     zone_status: str = ""
@@ -168,6 +178,7 @@ class CfStatusRow:
             "domain": self.domain,
             "user": self.user,
             "registrar": self.registrar,
+            "cf_account": self.cf_account,
             "account": self.account,
             "zone_id": self.zone_id,
             "zone_status": self.zone_status,
@@ -268,79 +279,108 @@ def _default_config_path_if_exists() -> Path | None:
     return paths.first_existing(paths.default_cf_config_candidates())
 
 
-def resolve_account_selection(
+def resolve_status_account_plan(
+    rows: Sequence[DomainRow],
     *,
     cf_config: str = "",
     cf_account: str = "",
     fallback_other_accounts: bool = False,
-) -> CfAccountSelection:
-    """解析主账号与跨账号回退账号。
+) -> CfStatusAccountPlan:
+    """解析建站表逐行 CF 账号。
 
-    优先级：
-    1. 显式 ``--cf-account``：从配置（显式 ``--cf-config`` 或默认配置）选择主账号，
-       忽略环境变量凭据；
-    2. 未指定账号且存在完整环境变量凭据：用环境变量作为主账号；``--cf-config``
-       或默认配置仅用于回退账号；
-    3. 否则从配置选择默认账号 ``account1``。
-
-    ``fallback_other_accounts=True`` 时，回退账号来自配置文件中的其他账号
-    （按凭据去重，避免重复查询与主账号相同的账号）。
+    规则：
+    - 表内 ``CF账号`` 非空：必须是配置中的账号名，列值优先于 --cf-account；
+    - 表内为空或没有该列：使用默认账号。默认账号优先级为显式
+      ``--cf-account``（从配置选择）> 环境变量凭据 > 配置中的 ``account1``；
+    - ``fallback_other_accounts=True`` 时保留配置中的全部账号用于回退查询。
     """
     selector = str(cf_account or "").strip()
     explicit_config = str(cf_config or "").strip()
-    config_path_str = ""
-    config_accounts: list[dict[str, Any]] | None = None
-
+    rows_with_hints = any(str(row.cf_account or "").strip() for row in rows)
+    blank_rows = any(not str(row.cf_account or "").strip() for row in rows)
     env_account = read_env_cf_account() if not selector else None
 
-    if selector:
-        config_path = config_mod.resolve_cf_config_path(explicit_config or None)
+    need_config = bool(
+        explicit_config
+        or selector
+        or rows_with_hints
+        or fallback_other_accounts
+        or (env_account is None and (blank_rows or not rows))
+    )
+    config_accounts: list[dict[str, Any]] = []
+    config_path_str = ""
+    if explicit_config:
+        config_path = config_mod.resolve_cf_config_path(explicit_config)
         config_path_str = str(config_path)
         config_accounts = cloudflare.load_accounts(config_path)
-        primary = cloudflare.pick_account(config_accounts, selector)
-        source = f"配置文件 {config_path}（--cf-account={selector}）"
-    elif env_account is not None:
-        primary = env_account
-        source = "环境变量凭据（CF_API_TOKEN 或 CF_API_EMAIL+CF_API_KEY）"
-        if explicit_config:
-            config_path = config_mod.resolve_cf_config_path(explicit_config)
-            config_path_str = str(config_path)
-        else:
-            found = _default_config_path_if_exists()
-            if found is not None:
-                config_path_str = str(found)
+    elif need_config:
+        config_path = config_mod.resolve_cf_config_path(None)
+        config_path_str = str(config_path)
+        config_accounts = cloudflare.load_accounts(config_path)
     else:
-        config_path = config_mod.resolve_cf_config_path(explicit_config or None)
-        config_path_str = str(config_path)
-        config_accounts = cloudflare.load_accounts(config_path)
-        primary = cloudflare.pick_account(config_accounts, "account1")
-        source = f"配置文件 {config_path}（默认账号 account1）"
+        found = _default_config_path_if_exists()
+        if found is not None:
+            config_path_str = str(found)
 
-    fallbacks: list[dict[str, Any]] = []
-    if fallback_other_accounts:
-        if not config_path_str:
+    if rows_with_hints:
+        if not config_accounts:
             raise ConfigError(
-                "已启用 --fallback-other-accounts，但未找到 Cloudflare 配置文件；"
+                "主表包含 CF账号 列值，但未找到 Cloudflare 配置文件；"
                 "请用 --cf-config 指定配置文件。"
             )
-        if config_accounts is None:
+        cloudflare.validate_row_cf_accounts(rows, config_accounts)
+    if fallback_other_accounts:
+        if not config_accounts:
+            if not config_path_str:
+                raise ConfigError(
+                    "已启用 --fallback-other-accounts，但未找到 Cloudflare 配置文件；"
+                    "请用 --cf-config 指定配置文件。"
+                )
             config_accounts = cloudflare.load_accounts(Path(config_path_str))
-        primary_name = account_name(primary)
-        for candidate in config_accounts:
-            if _same_credentials(candidate, primary):
-                continue
-            if selector and account_name(candidate) == primary_name:
-                continue
-            fallbacks.append(candidate)
-        if not fallbacks:
+        if len(config_accounts) < 2:
             raise ConfigError(
-                "已启用 --fallback-other-accounts，但配置文件中没有除主账号外的其他可用 Cloudflare 账号。"
+                "已启用 --fallback-other-accounts，但配置文件中没有其他可用 Cloudflare 账号。"
             )
-    return CfAccountSelection(
-        primary=primary,
-        fallbacks=fallbacks,
+
+    default_account: dict[str, Any] | None = None
+    source = ""
+    if blank_rows or not rows:
+        if selector:
+            default_account = cloudflare.pick_account(config_accounts, selector)
+            source = f"配置文件 {config_path_str}（--cf-account={selector}）"
+        elif env_account is not None:
+            default_account = env_account
+            source = "环境变量凭据（CF_API_TOKEN 或 CF_API_EMAIL+CF_API_KEY）"
+        else:
+            default_account = cloudflare.pick_account(config_accounts, "account1")
+            source = f"配置文件 {config_path_str}（默认账号 account1）"
+    elif rows_with_hints:
+        source = "主表 CF账号 列"
+
+    accounts_by_domain: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        hint = str(row.cf_account or "").strip()
+        if hint:
+            account = cloudflare.find_account_by_name(config_accounts, hint)
+            if account is None:
+                raise ConfigError(
+                    f"域名 {row.domain} 的 CF账号 {hint!r} 未在配置中找到；"
+                    f"可用账号：{cloudflare.available_account_names(config_accounts)}"
+                )
+        else:
+            if default_account is None:
+                raise ConfigError(
+                    f"域名 {row.domain} 的 CF账号 为空，但未解析到默认 Cloudflare 账号。"
+                )
+            account = default_account
+        accounts_by_domain[row.domain] = account
+    return CfStatusAccountPlan(
+        accounts_by_domain=accounts_by_domain,
+        config_accounts=config_accounts,
+        default_account=default_account,
         config_path=config_path_str,
         source=source,
+        fallback_other_accounts=fallback_other_accounts,
     )
 
 
@@ -796,20 +836,34 @@ def _inspect_domain(
     status_config: CfStatusConfig,
     fallback_query_incomplete: bool,
 ) -> CfStatusRow:
-    status_row = CfStatusRow(domain=row.domain, user=row.user, registrar=row.registrar)
+    status_row = CfStatusRow(
+        domain=row.domain,
+        user=row.user,
+        registrar=row.registrar,
+        cf_account=row.cf_account,
+    )
     cf_nameservers: tuple[str, ...] = ()
     zone_id = ""
     records: Sequence[Mapping[str, Any]] | None = None
 
+    if context is not None:
+        status_row.account = context.name
     if context is None or zone is None:
         status_row.zone_status = "missing"
-        status_row.add_warning("未在查询的 Cloudflare 账号中找到 zone")
+        if context is not None:
+            status_row.add_warning(f"未在 CF 账号 {context.name} 中找到 zone")
+        else:
+            status_row.add_warning("未在查询的 Cloudflare 账号中找到 zone")
         if fallback_query_incomplete:
             status_row.add_error(
                 "跨账号回退查询存在失败账号，未找到的 zone 可能位于未成功读取的账号"
             )
     else:
-        status_row.account = context.name
+        hint = str(row.cf_account or "").strip()
+        if hint and context.name.casefold() != hint.casefold():
+            status_row.add_warning(
+                f"表内 CF账号={hint}，实际 zone 位于账号 {context.name}"
+            )
         zone_id = str(zone.get("id") or "")
         status_row.zone_id = zone_id
         status_row.zone_status = str(zone.get("status") or "").strip().lower()
@@ -857,9 +911,7 @@ def _inspect_domain(
 def run_status_check(
     *,
     rows: Sequence[DomainRow],
-    primary_account: Mapping[str, Any],
-    primary_updater: Any,
-    fallback_accounts: Sequence[dict[str, Any]],
+    plan: CfStatusAccountPlan,
     cf_config: cloudflare.CloudflareConfig,
     providers: Sequence[RegistrarProvider],
     status_config: CfStatusConfig,
@@ -867,69 +919,105 @@ def run_status_check(
     stop_event: threading.Event,
 ) -> CfStatusResult:
     """执行只读批量检查；返回保持主表顺序的结果行与阶段错误。"""
-    primary_name = account_name(primary_account)
-    try:
-        primary_zones = primary_updater.get_all_zones()
-    except Exception as exc:
-        raise StageError(f"读取主账号 {primary_name} 的 zone 列表失败：{exc}") from exc
-    primary_context = CfAccountContext(
-        name=primary_name, account=dict(primary_account), updater=primary_updater
-    )
-    logger.info(
-        "主账号 %s：zone=%d，目标域名=%d",
-        primary_name,
-        len(primary_zones),
-        len(rows),
-    )
-
-    assignments: dict[str, tuple[CfAccountContext, dict[str, Any]]] = {}
-    primary_map = _zone_map(primary_zones)
-    for row in rows:
-        zone = primary_map.get(row.domain)
-        if zone is not None:
-            assignments[row.domain] = (primary_context, zone)
-    unmatched = [row.domain for row in rows if row.domain not in assignments]
+    account_contexts: dict[int, CfAccountContext] = {}
+    zone_maps: dict[int, dict[str, dict[str, Any]]] = {}
     stage_errors: dict[str, str] = {}
 
-    if unmatched and status_config.fallback_other_accounts and fallback_accounts:
+    def _make_context(account: dict[str, Any]) -> CfAccountContext:
+        name = account_name(account)
+        try:
+            updater = cloudflare.make_updater(account, cf_config, stop_event)
+        except Exception as exc:
+            raise StageError(f"初始化 CF 账号 {name} 失败：{exc}") from exc
+        return CfAccountContext(name=name, account=dict(account), updater=updater)
+
+    # 先为建站表每行确定的主账号建立上下文并读取 zone 列表。
+    primary_contexts: list[CfAccountContext] = []
+    for row in rows:
+        account = plan.accounts_by_domain[row.domain]
+        key = id(account)
+        if key in account_contexts:
+            continue
+        context = _make_context(account)
+        account_contexts[key] = context
+        primary_contexts.append(context)
+    for context in primary_contexts:
+        try:
+            zones = context.updater.get_all_zones()
+        except Exception as exc:
+            raise StageError(
+                f"读取 CF 账号 {context.name} 的 zone 列表失败：{exc}"
+            ) from exc
+        zone_maps[id(context)] = _zone_map(zones)
+        logger.info("账号 %s：zone=%d", context.name, len(zones))
+
+    assignments: dict[str, tuple[CfAccountContext | None, dict[str, Any] | None]] = {}
+    unmatched: list[str] = []
+    for row in rows:
+        account = plan.accounts_by_domain[row.domain]
+        context = account_contexts[id(account)]
+        zone = zone_maps[id(context)].get(row.domain)
+        assignments[row.domain] = (context, zone)
+        if zone is None:
+            unmatched.append(row.domain)
+
+    if unmatched and status_config.fallback_other_accounts:
+        fallback_accounts = plan.config_accounts
         for index, account in enumerate(fallback_accounts, start=1):
             if not unmatched:
                 break
             name = account_name(account)
-            logger.info(
-                "主账号未命中 %d 个域名，回退查询账号 %s（%d/%d）",
-                len(unmatched),
-                name,
-                index,
-                len(fallback_accounts),
-            )
-            try:
-                updater = cloudflare.make_updater(account, cf_config, stop_event)
-                zones = updater.get_all_zones()
-            except Exception as exc:  # noqa: BLE001 - 单个回退账号失败不影响其他账号
-                logger.warning("回退账号 %s 读取 zone 失败：%s", name, exc)
-                stage_errors[f"FALLBACK:{name}"] = str(exc)
+            relevant = [
+                domain
+                for domain in unmatched
+                if not _same_credentials(
+                    account, plan.accounts_by_domain[domain]
+                )
+            ]
+            if not relevant:
                 continue
-            context = CfAccountContext(
-                name=name, account=dict(account), updater=updater
-            )
-            zone_map = _zone_map(zones)
+            context = account_contexts.get(id(account))
+            if context is None:
+                logger.info(
+                    "主账号未命中 %d 个域名，回退查询账号 %s（%d/%d）",
+                    len(unmatched),
+                    name,
+                    index,
+                    len(fallback_accounts),
+                )
+                try:
+                    context = _make_context(account)
+                    zones = context.updater.get_all_zones()
+                except Exception as exc:  # noqa: BLE001 - 单个回退账号失败不影响其他账号
+                    logger.warning("回退账号 %s 读取 zone 失败：%s", name, exc)
+                    stage_errors[f"FALLBACK:{name}:{index}"] = str(exc)
+                    continue
+                account_contexts[id(account)] = context
+                zone_maps[id(context)] = _zone_map(zones)
+                logger.info("回退账号 %s：zone=%d", name, len(zones))
+            zone_map = zone_maps.get(id(context), {})
             remaining: list[str] = []
             hits = 0
             for domain in unmatched:
+                row_account = plan.accounts_by_domain[domain]
+                if account_contexts.get(id(row_account)) is context or _same_credentials(
+                    account, row_account
+                ):
+                    remaining.append(domain)
+                    continue
                 zone = zone_map.get(domain)
                 if zone is not None:
                     assignments[domain] = (context, zone)
                     hits += 1
                 else:
                     remaining.append(domain)
-            logger.info(
-                "回退账号 %s：zone=%d，命中=%d，剩余未命中=%d",
-                name,
-                len(zones),
-                hits,
-                len(remaining),
-            )
+            if hits:
+                logger.info(
+                    "回退账号 %s：命中=%d，剩余未命中=%d",
+                    name,
+                    hits,
+                    len(remaining),
+                )
             unmatched = remaining
     elif unmatched and status_config.fallback_other_accounts:
         logger.warning("主账号未命中的域名未能回退查询：没有配置其他 CF 账号")
@@ -973,7 +1061,10 @@ def run_status_check(
                 status_row = future.result()
             except Exception as exc:  # noqa: BLE001 - 单域名异常不阻断整批
                 status_row = CfStatusRow(
-                    domain=row.domain, user=row.user, registrar=row.registrar
+                    domain=row.domain,
+                    user=row.user,
+                    registrar=row.registrar,
+                    cf_account=row.cf_account,
                 )
                 status_row.add_error(f"status: {exc}")
                 status_row.finalize()
@@ -1017,7 +1108,8 @@ def format_domain_details(row: CfStatusRow) -> str:
     """把单个域名的检查结果格式化为终端可读的多行文本。"""
     lines = [
         (
-            f"{row.domain} | result={_text(row.result)} | account={_text(row.account)} | "
+            f"{row.domain} | result={_text(row.result)} | "
+            f"cf_account={_text(row.cf_account)} | account={_text(row.account)} | "
             f"zone_status={_text(row.zone_status)} | zone_id={_text(row.zone_id)}"
         ),
         (
@@ -1075,6 +1167,7 @@ def print_summary(
     status_config: CfStatusConfig,
 ) -> None:
     results = Counter(row.result for row in rows)
+    accounts = Counter(row.account or "(unknown)" for row in rows)
     zone_status = Counter(row.zone_status or "(unknown)" for row in rows)
     public_ns = Counter(row.public_ns_status or "(none)" for row in rows)
     registrar_ns = Counter(row.registrar_ns_status or "(none)" for row in rows)
@@ -1103,6 +1196,7 @@ def print_summary(
         status_config.rate_interval,
         elapsed,
     )
+    logger.info("实际 CF 账号=%s", _sorted_counts(accounts))
     logger.info("zone 状态=%s", _sorted_counts(zone_status))
     logger.info("公共 NS=%s", _sorted_counts(public_ns))
     logger.info("注册商 NS=%s", _sorted_counts(registrar_ns))

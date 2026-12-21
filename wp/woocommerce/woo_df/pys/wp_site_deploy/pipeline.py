@@ -212,10 +212,21 @@ class Deployment:
             except ConfigError as exc:
                 self.main.warning("远端 routes.map 路径未解析：%s", exc)
         self.main.info(
-            "CF 账号=%s，配置=%s",
+            "CF 账号默认=%s，配置=%s",
             self.options.cf_account,
             self.options.cf_config or "(未指定)",
         )
+        cf_account_counts = Counter(
+            row.cf_account or "(默认)" for row in self.rows
+        )
+        if any(row.cf_account for row in self.rows):
+            self.main.info(
+                "主表 CF账号 分配：%s",
+                "、".join(
+                    f"{name}={count}"
+                    for name, count in sorted(cf_account_counts.items())
+                ),
+            )
         registrar_configs = dict(self.options.registrar_configs)
         if self.options.spaceship_config is not None:
             registrar_configs.setdefault(
@@ -392,6 +403,7 @@ class Deployment:
                     domain=row.domain,
                     user=row.user,
                     registrar_hint=row.registrar,
+                    cf_account=row.cf_account,
                 )
                 for row in self.rows
             ]
@@ -419,6 +431,7 @@ class Deployment:
                     domain=row.domain,
                     user=row.user,
                     registrar_hint=row.registrar,
+                    cf_account=row.cf_account,
                 )
                 for row in self.rows
             ]
@@ -536,6 +549,7 @@ class Deployment:
                     config=cf_config,
                     reverse_ip=self._reverse_ip(),
                     logger=StageLogger(self.logger, "PROVISION"),
+                    updaters=self.cf_context.updaters,
                 )
                 task_started["PROVISION"] = time.monotonic()
 
@@ -639,6 +653,7 @@ class Deployment:
                 config=activation_config,
                 logger=StageLogger(self.logger, "ACTIVATE"),
                 stop_event=self.stop_event,
+                updaters=self.cf_context.updaters,
             )
             self.activation_timeout = not ok
         except KeyboardInterrupt:
@@ -661,6 +676,7 @@ class Deployment:
                 states=self.states,
                 config=cf_config,
                 logger=StageLogger(self.logger, "PROVISION"),
+                updaters=self.cf_context.updaters,
             )
         except KeyboardInterrupt:
             self.stop_event.set()

@@ -76,7 +76,10 @@ def _add_cf_identity_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--cf-account",
         default="account1",
-        help="Cloudflare 账号名、邮箱或序号；默认 account1。",
+        help=(
+            "Cloudflare 账号名、邮箱或序号；默认 account1。"
+            "主表 CF账号 列非空的行按表列账号执行，本参数仅作为表列为空的行的默认账号。"
+        ),
     )
 
 
@@ -500,6 +503,7 @@ def _run_activation(args: argparse.Namespace, logger: logging.Logger) -> int:
                 config=ac,
                 logger=stage_log,
                 stop_event=stop_event,
+                updaters=context.updaters,
             )
             activation_timeout = not ok
         except KeyboardInterrupt:
@@ -643,6 +647,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
             config=cf_config,
             reverse_ip=reverse_ip,
             logger=stage_log,
+            updaters=context.updaters,
         )
     except Exception as exc:
         raise StageError(f"Cloudflare provision 阶段失败：{exc}") from exc
@@ -663,32 +668,43 @@ def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--cf-rate-interval 不能为负数。")
     stage_log = _logger_for(logger, "CF-STATUS")
     rows = _load_rows(args, stage_log)
-    selection = cf_status.resolve_account_selection(
+    plan = cf_status.resolve_status_account_plan(
+        rows,
         cf_config=args.cf_config,
         cf_account=args.cf_account,
         fallback_other_accounts=bool(args.fallback_other_accounts),
     )
-    primary_name = cf_status.account_name(selection.primary)
+    default_name = (
+        cf_status.account_name(plan.default_account)
+        if plan.default_account is not None
+        else "(未使用)"
+    )
+    account_counts: dict[str, int] = {}
+    for row in rows:
+        name = cf_status.account_name(plan.accounts_by_domain[row.domain])
+        account_counts[name] = account_counts.get(name, 0) + 1
     fallback_names = (
-        "、".join(cf_status.account_name(item) for item in selection.fallbacks)
-        or "(无)"
+        "、".join(
+            cf_status.account_name(item) for item in plan.config_accounts
+        )
+        if args.fallback_other_accounts
+        else "(未启用)"
     )
     stage_log.info(
-        "主账号=%s，来源=%s；回退账号=%s；配置=%s；zone 并发=%d，请求间隔=%.2fs，"
-        "公共NS=%s，注册商NS=%s",
-        primary_name,
-        selection.source,
+        "默认账号=%s，来源=%s；主查询账号=%s；回退候选=%s；配置=%s；"
+        "zone 并发=%d，请求间隔=%.2fs，公共NS=%s，注册商NS=%s",
+        default_name,
+        plan.source,
+        "、".join(f"{name}={count}" for name, count in account_counts.items()),
         fallback_names,
-        selection.config_path or "(无)",
+        plan.config_path or "(无)",
         args.workers,
         args.cf_rate_interval,
         "跳过" if args.skip_public_ns else "DoH 查询",
         "跳过" if args.skip_registrar_ns else "按已配置适配器查询",
     )
     cf_config = cloudflare.CloudflareConfig(
-        config_path=(
-            Path(selection.config_path) if selection.config_path else Path(".")
-        ),
+        config_path=(Path(plan.config_path) if plan.config_path else Path(".")),
         account_selector="",
         workers=args.workers,
         rate_interval=args.cf_rate_interval,
@@ -696,12 +712,6 @@ def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
         verbose=bool(args.verbose),
     )
     stop_event = threading.Event()
-    try:
-        primary_updater = cloudflare.make_updater(
-            selection.primary, cf_config, stop_event
-        )
-    except Exception as exc:
-        raise StageError(f"Cloudflare 主账号初始化失败：{exc}") from exc
 
     providers: list[RegistrarProvider] = []
     if not args.skip_registrar_ns:
@@ -722,9 +732,7 @@ def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
     try:
         result = cf_status.run_status_check(
             rows=rows,
-            primary_account=selection.primary,
-            primary_updater=primary_updater,
-            fallback_accounts=selection.fallbacks,
+            plan=plan,
             cf_config=cf_config,
             providers=providers,
             status_config=status_config,
@@ -842,7 +850,10 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
     rows = _load_rows(args, stage_log)
     server, _ = _load_server_context(args, rows)
     team_mapping = _load_team_mapping(args)
-    states = [ZoneState(domain=row.domain, user=row.user) for row in rows]
+    states = [
+        ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
+        for row in rows
+    ]
     bt_config = bt.BtConfig(
         server=server,
         sites_home=args.sites_home,
@@ -906,7 +917,10 @@ def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
         config=routes_config,
         logger=stage_log,
     )
-    states = [ZoneState(domain=row.domain, user=row.user) for row in rows]
+    states = [
+        ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
+        for row in rows
+    ]
     return _finish_stage(
         stage="routes",
         states=states,
@@ -937,7 +951,10 @@ def _run_nginx(args: argparse.Namespace, logger: logging.Logger) -> int:
             config=nginx_config,
             logger=stage_log,
         )
-    states = [ZoneState(domain=row.domain, user=row.user) for row in rows]
+    states = [
+        ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
+        for row in rows
+    ]
     return _finish_stage(
         stage="nginx",
         states=states,
@@ -1054,6 +1071,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="只检查/等待 CF zone 激活（不创建 zone、不写 DNS、不建站）",
         description=(
             "读取 CF 账号中的现有 zone 并轮询激活状态；表中不存在 zone 的域名记为错误。"
+            "支持主表 CF账号 列逐行指定账号（空白行使用 --cf-account 默认账号）。"
             "不修改 DNS、SSL、邮箱或宝塔；--trigger-check 会调用 CF activation_check。"
         ),
     )
@@ -1078,6 +1096,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "读取 CF 账号现有 zone，创建缺失 zone，幂等补齐 @、www 的 DNS 记录"
             "（默认不写泛解析 *，可用 --include-wildcard 显式开启）并写 NS 表；"
+            "支持主表 CF账号 列逐行指定账号（空白行使用 --cf-account 默认账号）；"
             "不执行 NS 更新、provision 或激活等待。"
         ),
     )
@@ -1108,7 +1127,8 @@ def build_parser() -> argparse.ArgumentParser:
         "cf-provision",
         help="只对 CF 账号中已存在的 zone 执行 provision（DNS/SSL/邮箱/安全/加速）",
         description=(
-            "不创建 zone；表中在 CF 账号里不存在的域名记为错误。执行 DNS 幂等补齐、"
+            "不创建 zone；表中在 CF 账号里不存在的域名记为错误。支持主表 CF账号 列"
+            "逐行指定账号（空白行使用 --cf-account 默认账号）。执行 DNS 幂等补齐、"
             "SSL 模式、基础安全、免费加速与邮箱转发配置（邮箱转发可能延期到激活后）。"
         ),
     )
@@ -1151,27 +1171,30 @@ def build_parser() -> argparse.ArgumentParser:
             "SSL/基础安全/免费加速等功能开关；终端默认逐域名打印检查明细并输出汇总，"
             "同时写结果 CSV（可用 --summary-only 只显示汇总，或用 --no-result-csv 不写文件）。"
             "不创建 zone、不修改 DNS/设置/邮箱，也不触发激活检查。"
-            "账号优先级：显式 --cf-account 从配置选择；未指定账号且存在完整环境变量凭据"
-            "（CF_API_TOKEN，或 CF_API_EMAIL+CF_API_KEY，兼容 CLOUDFLARE_* 前缀）时使用环境变量账号；"
+            "账号优先级：主表 CF账号 列非空时按账号名解析并优先于 --cf-account；"
+            "表列为空的行走默认账号——显式 --cf-account 从配置选择，未指定且存在完整环境变量凭据"
+            "（CF_API_TOKEN，或 CF_API_EMAIL+CF_API_KEY，兼容 CLOUDFLARE_* 前缀）时使用环境变量账号，"
             "否则使用配置中的 account1。--fallback-other-accounts 在主账号未找到域名时"
-            "回退查询配置中的其他账号。结果 CSV 的 result 为 ok/warn/error；"
-            "仅读取错误与阶段错误使退出码为 1，警告项不改变退出码。"
+            "回退查询配置中的其他账号，并在实际账号与表列不一致时给出警告。"
+            "结果 CSV 的 result 为 ok/warn/error；仅读取错误与阶段错误使退出码为 1，"
+            "警告项不改变退出码。"
         ),
     )
     status.add_argument(
         "--cf-config",
         default="",
         help=(
-            "Cloudflare 配置路径（JSON/CSV/Excel）；指定 --cf-account 时用于选择账号，"
-            "环境变量凭据模式下也用于回退账号。"
+            "Cloudflare 配置路径（JSON/CSV/Excel）；用于解析主表 CF账号 列、"
+            "--cf-account 默认账号、环境变量凭据模式下的回退账号。"
         ),
     )
     status.add_argument(
         "--cf-account",
         default="",
         help=(
-            "Cloudflare 账号名、邮箱或序号；指定后从配置文件选择并优先于环境变量凭据；"
-            "省略且有完整环境变量凭据时使用环境变量账号，否则使用配置中的 account1。"
+            "Cloudflare 账号名、邮箱或序号，仅作为主表 CF账号 列为空的行使用的默认账号；"
+            "指定后从配置文件选择并优先于环境变量凭据；省略且有完整环境变量凭据时使用环境变量账号，"
+            "否则使用配置中的 account1。表内 CF账号 非空的行始终按表列账号执行。"
         ),
     )
     status.add_argument(
