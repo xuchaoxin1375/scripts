@@ -278,13 +278,17 @@ function Update-NginxVhostOnHost
         [parameter(ValueFromPipeline = $true, Mandatory = $true)]
         [alias('Host', 'Server', 'Ip')]
         $HostName ,
-        $User = 'root',
+        $User = '',
         [alias('Table')]$FromTable = "$Desktop/table.conf",
         # 网站域名表在服务器上的路径
         $RemoteSiteTable = '/www/site_table.conf',
-        [switch]$Force
+        [switch]$Force,
+        [int]$Port = 0,
+        $ServerConfig = $server_config
 
     )
+    $conn = Get-WpServerConnectionInfo -Server $HostName -User $User -Port $Port -ServerConfig $ServerConfig
+    $sshPortArgs = $conn.SshPortArgs
     # 更新各个网站vhost的配置(宝塔nginx vhost配置文件路径)
     # 注意linux上的bash脚本片段的换行符风格为LF,windows平台编写的bash命令行片段这里需要额外处理.
     $LF = "`n"
@@ -300,15 +304,17 @@ python3 /www/sh/nginx_conf/maintain_nginx_vhosts.py maintain -d -k first
         # 使用 $using: 修饰符访问父作用域的变量
         param(
             [string]$HostName,
+            [string]$User,
+            [int]$Port,
             [string]$Path,
             [string]$Destination
         )
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
         Write-Host "[START TIME:$(Get-DateTime)]Pushing site table to server..."
-        Push-ByScp -Server $HostName -Path $Path -Destination $Destination -Verbose
+        Push-ByScp -Server $HostName -User $User -Port $Port -Path $Path -Destination $Destination -Verbose
         Write-Host "[END TIME::$(Get-DateTime)]Pushing site table to server done."
     }
-    $PushSiteTableJob = Start-ThreadJob -ScriptBlock $pushSiteTable -ArgumentList $HostName, $FromTable, $RemoteSiteTable -Name "PushSiteTableJob"
+    $PushSiteTableJob = Start-ThreadJob -ScriptBlock $pushSiteTable -ArgumentList $conn.Host, $conn.User, $conn.Port, $FromTable, $RemoteSiteTable -Name "PushSiteTableJob"
     # 这里使用后台作业意义不是很大,但是后续可能变更到其他命令中故而保留此写法(需要等待上传完毕再执行shell调用.)
     Receive-Job -Job $PushSiteTableJob -Wait -Verbose
     # return "debug"
@@ -329,8 +335,8 @@ python3 /www/sh/nginx_conf/maintain_nginx_vhosts.py maintain -d -k first
     # 添加结尾标记,防止pwsh管道符传递命令行片段末尾追加的\r\n(CRLF)造成干扰
     $cmdsLF = $cmdsLF + "#END(all)"
     Write-Host "执行命令行: [$cmdsLF]"
-    $cmdsLF | ssh $User@$HostName "bash"
-    # $cmdsLF | ssh $User@$HostName "cat -A"
+    $cmdsLF | ssh @sshPortArgs $conn.Target "bash"
+    # $cmdsLF | ssh @sshPortArgs $conn.Target "cat -A"
 
 }
 function Get-CFAccountsCodeDF
@@ -401,6 +407,116 @@ function Get-ServerList
     
 }
 
+function Get-WpServerConnectionInfo
+{
+    <#
+    .SYNOPSIS
+    解析单个服务器目标的 SSH 用户、端口与连接参数。
+    .DESCRIPTION
+    目标可以是服务器配置条目对象、IP、主机名、服务器配置键名或 user@host。
+    用户优先级为显式 -User、目标中的用户名、服务器配置的 ssh.user、root；
+    端口优先级为显式 -Port、匹配配置的 ssh.port；未取到端口时返回 0，
+    调用方不传 -p/-P，沿用 OpenSSH 客户端配置。
+    #>
+    [CmdletBinding()]
+    param(
+        $Server,
+        [string]$User = '',
+        [int]$Port = 0,
+        [string]$ServerConfig = ''
+    )
+
+    $hostName = ''
+    $targetUser = ''
+    $entry = $null
+
+    if ($null -ne $Server -and $Server -isnot [string] -and $Server.PSObject.Properties['ip'])
+    {
+        $entry = $Server
+        $hostName = "$($entry.ip)"
+    }
+    else
+    {
+        $text = "$Server".Trim()
+        if ($text -match '^([^@]+)@(.+)$')
+        {
+            $targetUser = $Matches[1]
+            $hostName = $Matches[2]
+        }
+        else
+        {
+            $hostName = $text
+        }
+    }
+
+    if (-not $entry -and $hostName -and $ServerConfig -and (Test-Path -LiteralPath $ServerConfig))
+    {
+        $config = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($ServerConfig, [System.Text.Encoding]::UTF8))
+        if ($config -and $config.servers)
+        {
+            foreach ($property in $config.servers.PSObject.Properties)
+            {
+                $candidate = $property.Value
+                if ($property.Name -eq $hostName)
+                {
+                    $entry = $candidate
+                    $hostName = "$($entry.ip)"
+                    break
+                }
+                if ($candidate.ip -eq $hostName)
+                {
+                    $entry = $candidate
+                    break
+                }
+            }
+        }
+    }
+
+    $sshUser = 'root'
+    if ($User)
+    {
+        $sshUser = $User
+    }
+    elseif ($targetUser)
+    {
+        $sshUser = $targetUser
+    }
+    elseif ($entry -and $entry.ssh -and $entry.ssh.user)
+    {
+        $sshUser = "$($entry.ssh.user)"
+    }
+
+    $sshPort = 0
+    if ($Port -gt 0)
+    {
+        $sshPort = $Port
+    }
+    elseif ($entry -and $entry.ssh -and $entry.ssh.port)
+    {
+        $sshPort = [int]$entry.ssh.port
+    }
+
+    $sshPortArgs = @()
+    $scpPortArgs = @()
+    $sshPortOption = ''
+    if ($sshPort -gt 0)
+    {
+        $sshPortArgs = @('-p', "$sshPort")
+        $scpPortArgs = @('-P', "$sshPort")
+        $sshPortOption = " -p $sshPort"
+    }
+
+    [pscustomobject]@{
+        Host          = $hostName
+        User          = $sshUser
+        Port          = $sshPort
+        Target        = "$sshUser@$hostName"
+        SshPortArgs   = $sshPortArgs
+        ScpPortArgs   = $scpPortArgs
+        SshPortOption = $sshPortOption
+    }
+}
+
 function Update-WpAllPluginPackagesOnServers
 {
     <# 
@@ -423,7 +539,10 @@ function Update-WpFunctionsphpOnServer
     更新指定服务器上的Wordpress函数文件
     .PARAMETER Path
     本地的functions.php文件路径,默认值为"$wp_plugins/functions.php"
-
+    .PARAMETER Port
+    SSH/SCP 端口；省略或为 0 时从 server_config.json 匹配目标读取 ssh.port，未匹配则沿用 OpenSSH 配置。
+    .PARAMETER ServerConfig
+    服务器配置文件路径，用于解析目标的 ssh.user 与 ssh.port。
     #>
     [cmdletbinding()]
     param (
@@ -439,7 +558,8 @@ function Update-WpFunctionsphpOnServer
         [ValidateSet('copy', 'symlink')]
         $InstallMode = 'copy',
         # 仅更新文件不立即部署(可以供定时任务搭配使用)
-        [switch]$NoDeploy
+        [switch]$NoDeploy,
+        [int]$Port = 0
 
     )
     if($RemoteName -eq "")
@@ -450,12 +570,15 @@ function Update-WpFunctionsphpOnServer
     $OutputEncoding = [System.Text.Encoding]::UTF8
     # 设置控制台输出编码为 UTF-8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $conn = Get-WpServerConnectionInfo -Server $Server -Port $Port -ServerConfig $ServerConfig
+    $sshPortArgs = $conn.SshPortArgs
+    $scpPortArgs = $conn.ScpPortArgs
 
-    Write-Host "Updating $RemoteName to $Server ..."
+    Write-Host "Updating $RemoteName to $($conn.Host) ..."
     $RemoteDirectory = $RemoteDirectory
-    Write-Host "Uploading $RemoteName to $Server ..."
+    Write-Host "Uploading $RemoteName to $($conn.Host) ..."
     $remoteFunctionsFile = "$RemoteDirectory/$RemoteName"
-    scp -r $Path root@"$Server":$remoteFunctionsFile
+    scp -r @scpPortArgs $Path "$($conn.Target):$remoteFunctionsFile"
 
     # 调用服务器上的部署执行脚本
     if ($NoDeploy)
@@ -465,7 +588,7 @@ function Update-WpFunctionsphpOnServer
     }
     else
     {
-        ssh -Tn root@$Server "bash $BashScript --src $remoteFunctionsFile --workdir $WorkingDirectory --install-mode $InstallMode"
+        ssh -Tn @sshPortArgs $conn.Target "bash $BashScript --src $remoteFunctionsFile --workdir $WorkingDirectory --install-mode $InstallMode"
     }
         
         
@@ -477,7 +600,7 @@ function Update-WpFunctionsphpOnServer
     # ssh -Tn root@$Server "if [ -f $BashScript ]; then echo '[$(hostname)]:存在'; else echo '[$(hostname)]:不存在'; fi"
   
     Write-Output "检查更新状态:服务器上的版本(日期)是否正确更新(正确部署依赖于部署脚本):"
-    ssh -Tn root@$Server "echo -n `"[`$(hostname)]:`"  ;printf '%s' `"[`$(stat -c %y $remoteFunctionsFile)]`"; if [ -f $BashScript ]; then echo '$BashScript 存在'; else echo '[ERROR]:$BashScript 不存在'; fi"
+    ssh -Tn @sshPortArgs $conn.Target "echo -n `"[`$(hostname)]:`"  ;printf '%s' `"[`$(stat -c %y $remoteFunctionsFile)]`"; if [ -f $BashScript ]; then echo '$BashScript 存在'; else echo '[ERROR]:$BashScript 不存在'; fi"
 
 }
 function Update-WpFunctionsphpOnServers
@@ -490,7 +613,7 @@ function Update-WpFunctionsphpOnServers
     .PARAMETER Target
     上传文件到目标目录,默认值为"/www/"
     .PARAMETER ServerConfig
-    服务器配置文件路径,默认值为"$server_config"
+    服务器配置文件路径,默认值为"$server_config"；用于读取每台服务器的 ssh.user 与 ssh.port
     #>
     param (
         # 要推送上去的脚本文件(functions文件)
@@ -509,6 +632,11 @@ function Update-WpFunctionsphpOnServers
         $Threads = 10
     )
     $servers = Get-ServerList -Path $ServerConfig
+    $connections = @()
+    foreach ($server in $servers)
+    {
+        $connections += Get-WpServerConnectionInfo -Server $server -ServerConfig $ServerConfig
+    }
     if($RemoteName -eq "")
     {
         $RemoteName = Get-Item $Path | Select-Object -ExpandProperty Name
@@ -518,7 +646,10 @@ function Update-WpFunctionsphpOnServers
     # 设置控制台输出编码为 UTF-8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-    $servers.ip | ForEach-Object -Parallel {
+    $connections | ForEach-Object -Parallel {
+        $conn = $_
+        $scpPortArgs = $conn.ScpPortArgs
+        $sshPortArgs = $conn.SshPortArgs
         $RemoteDirectory = $using:RemoteDirectory
         $WorkingDirectory = $using:WorkingDirectory
         $RemoteName = $using:RemoteName
@@ -530,25 +661,27 @@ function Update-WpFunctionsphpOnServers
         
         # Push-ByScp -Server $_ -SourcePath $Path -TargetPath $Target  -Verbose
         
-        Write-Host "Updating $RemoteName to ${_}:$remoteFunctionsFile ..." 
-        scp -r $using:Path root@"$_":$remoteFunctionsFile # -v 详细输出
+        Write-Host "Updating $RemoteName to $($conn.Host):$remoteFunctionsFile ..." 
+        scp -r @scpPortArgs $using:Path "$($conn.Target):$remoteFunctionsFile" # -v 详细输出
 
         if ($NoDeploy)
         {
-            Write-Host "Skipping deploying on $_ ..."
+            Write-Host "Skipping deploying on $($conn.Host) ..."
             return
         }
         else
         {
 
-            ssh -Tn root@$_ "bash $BashScript --src $remoteFunctionsFile --workdir $WorkingDirectory --install-mode $InstallMode"
+            ssh -Tn @sshPortArgs $conn.Target "bash $BashScript --src $remoteFunctionsFile --workdir $WorkingDirectory --install-mode $InstallMode"
         }
         
         
     } -ThrottleLimit $Threads
 
     Write-Output "检查更新状态:服务器上的版本(日期)是否正确更新(正确部署依赖于部署脚本):"
-    $servers.ip | ForEach-Object -Parallel { 
+    $connections | ForEach-Object -Parallel { 
+        $conn = $_
+        $sshPortArgs = $conn.SshPortArgs
         $RemoteDirectory = $using:RemoteDirectory
         $RemoteName = $using:RemoteName
         $NoDeploy = $using:NoDeploy
@@ -556,7 +689,7 @@ function Update-WpFunctionsphpOnServers
         $remoteFunctionsFile = "$RemoteDirectory/$RemoteName"
         
         # ssh -Tn root@$_ "echo -n `"[`$(hostname)]:`" ; stat -c %y $RemoteDirectory/$RemoteName"
-        ssh -Tn root@$_ "echo -n `"[`$(hostname)]:`" ; printf '%s' `"[`$(stat -c %y $remoteFunctionsFile)]`"; if [ -f $BashScript ]; then echo '$BashScript 存在'; else echo '[ERROR]:$BashScript 不存在'; fi"
+        ssh -Tn @sshPortArgs $conn.Target "echo -n `"[`$(hostname)]:`" ; printf '%s' `"[`$(stat -c %y $remoteFunctionsFile)]`"; if [ -f $BashScript ]; then echo '$BashScript 存在'; else echo '[ERROR]:$BashScript 不存在'; fi"
 
     } -ThrottleLimit $Threads
     
@@ -571,7 +704,7 @@ function update-WpSqlOnServers
     .PARAMETER Target
     上传文件到目标目录,默认值为"/www/"
     .PARAMETER ServerConfig
-    服务器配置文件路径,默认值为"$server_config"
+    服务器配置文件路径,默认值为"$server_config"；用于读取每台服务器的 ssh.user 与 ssh.port
     #>
     [cmdletbinding()]
     param (
@@ -585,20 +718,28 @@ function update-WpSqlOnServers
     
     )
     $servers = Get-ServerList -Path $ServerConfig
+    $connections = @()
+    foreach ($server in $servers)
+    {
+        $connections += Get-WpServerConnectionInfo -Server $server -ServerConfig $ServerConfig
+    }
     $filename = Split-Path $Path -Leaf
     # 管道流向外部程序的数据设置为UTF-8
     $OutputEncoding = [System.Text.Encoding]::UTF8
     # 设置控制台输出编码为 UTF-8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-    $servers.ip | ForEach-Object -Parallel {
-        Write-Host "Running sql to $_"
+    $connections | ForEach-Object -Parallel {
+        $conn = $_
+        $scpPortArgs = $conn.ScpPortArgs
+        $sshPortArgs = $conn.SshPortArgs
+        Write-Host "Running sql to $($conn.Host)"
         # Push-ByScp -Server $_ -SourcePath $Path -TargetPath $Target  -Verbose
         $RemoteDirectory = $using:RemoteDirectory
         # scp 推送文件到服务器
-        scp -r $using:Path root@"$_":$RemoteDirectory
+        scp -r @scpPortArgs $using:Path "$($conn.Target):$RemoteDirectory"
         $remoteSqlFile = "$RemoteDirectory/$using:filename"
         # ssh远程调用
-        ssh -Tn root@$_ "bash $using:BashScript -f $remoteSqlFile -j $using:ThreadsOnSqlUpdate  "
+        ssh -Tn @sshPortArgs $conn.Target "bash $using:BashScript -f $remoteSqlFile -j $using:ThreadsOnSqlUpdate  "
     } -ThrottleLimit $Threads
 }
 
@@ -654,24 +795,27 @@ function Get-WpOrdersByEmailOnServers
             $user = $mysql.root_localhost
             $password = $mysql.root_password
             # $port = $mysql.port
+            $conn = Get-WpServerConnectionInfo -Server $server -ServerConfig $ServerConfig
         
             Write-Host "Check orders on $ip with mysql user:$user,mysql password:$password"
             Write-Host "Email file: $fileOnServer on server"
 
             # scp -r $Path root@"$ip":$WorkingDirectory
             $jobs += Start-ThreadJob -ScriptBlock {
-                param($WorkingDirectory, $Path, $ip, $fileOnServer, $scriptPath, $user, $password, $log, $foundResultFileName)
+                param($WorkingDirectory, $Path, $conn, $fileOnServer, $scriptPath, $user, $password, $log, $foundResultFileName)
                 # 强制让当前 PowerShell 线程以 UTF-8 处理输入输出,否则容易出现乱码(尤其是非英文字符)
                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-                Write-Output "START TIME: [$(Get-DateTime)] on $ip"
-                Write-Host "start push file to server $ip..." 
-                scp -r $Path root@"$ip":$WorkingDirectory
-                Write-Host "start query orders on server $ip..." 
+                $scpPortArgs = $conn.ScpPortArgs
+                $sshPortArgs = $conn.SshPortArgs
+                Write-Output "START TIME: [$(Get-DateTime)] on $($conn.Host)"
+                Write-Host "start push file to server $($conn.Host)..." 
+                scp -r @scpPortArgs $Path "$($conn.Target):$WorkingDirectory"
+                Write-Host "start query orders on server $($conn.Host)..." 
                 # 使用ssh 的-n选项让后台作业能够顺利退出(否则可能需要手动输入输入回车回到前台.)
                 # 相关选项:-n关闭 STDIN,-T禁止分配伪终端（TTY）
-                ssh -n -T root@$ip "cat -n $fileOnServer && bash $scriptPath -f $fileOnServer -o /www/$foundResultFileName -u $user -p '$password'" 
-                Write-Host "END TIME: $(Get-DateTime) on $ip"
-            } -ArgumentList $WorkingDirectory, $Path, $ip, $fileOnServer, $scriptPath, $user, $password, $log, $foundResultFileName
+                ssh -n -T @sshPortArgs $conn.Target "cat -n $fileOnServer && bash $scriptPath -f $fileOnServer -o /www/$foundResultFileName -u $user -p '$password'" 
+                Write-Host "END TIME: $(Get-DateTime) on $($conn.Host)"
+            } -ArgumentList $WorkingDirectory, $Path, $conn, $fileOnServer, $scriptPath, $user, $password, $log, $foundResultFileName
 
         }
         Write-Host "Waiting for jobs to complete..."
@@ -692,14 +836,19 @@ function Get-WpOrdersByEmailOnServers
         # $jobs | Remove-Job 
     }
     Write-Host "--------[Getting results...]---------"
-    foreach ($server in $servers.ip)
+    foreach ($server in $servers)
     {
         # if ( $ServerIPNameWhiteList -and $ip -notin $ServerIPNameWhiteList)
         # {
         #     Write-Warning "Skip server:[$ip],which is not in the white list:[$ServerIPNameWhiteList]"
         #     continue
         # }
-        $jobs += Start-ThreadJob -script { ssh root@$using:server "cat $using:WorkingDirectory/$using:foundResultFileName" }
+        $conn = Get-WpServerConnectionInfo -Server $server -ServerConfig $ServerConfig
+        $jobs += Start-ThreadJob -ScriptBlock {
+            param($conn, $WorkingDirectory, $foundResultFileName)
+            $sshPortArgs = $conn.SshPortArgs
+            ssh @sshPortArgs $conn.Target "cat $WorkingDirectory/$foundResultFileName"
+        } -ArgumentList $conn, $WorkingDirectory, $foundResultFileName
     }
     # $localRes = "$desktop/found_orders_all_servers@$(Get-DateTimeNumber).csv"
     $localRes = "$desktop/found_orders_all_servers.csv"
@@ -730,7 +879,7 @@ function Update-Servers
     
     采用线程池的方式对所有服务器执行相同的命令行
     .NOTES
-    使用ssh -n -T root@$server "command line"的方式执行命令行
+    使用ssh -n -T 连接目标并执行命令行；每台服务器的 ssh.user 与 ssh.port 从 server_config.json 读取。
     .PARAMETER ServerConfig
     服务器配置文件路径
     .PARAMETER Cmd
@@ -757,9 +906,14 @@ function Update-Servers
     $OutputEncoding = [System.Text.Encoding]::UTF8
     # 设置控制台输出编码为 UTF-8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-    foreach ($server in $servers.ip)
+    foreach ($server in $servers)
     {
-        $jobs += Start-ThreadJob -script { ssh -nT root@$using:server "cd $using:WorkingDirectory &&  $using:cmd" } -ThrottleLimit $Threads
+        $conn = Get-WpServerConnectionInfo -Server $server -ServerConfig $ServerConfig
+        $jobs += Start-ThreadJob -ScriptBlock {
+            param($Target, $WorkingDirectory, $Command, $SshPortArgs)
+            $sshPortArgs = $SshPortArgs
+            ssh -nT @sshPortArgs $Target "cd $WorkingDirectory &&  $Command"
+        } -ArgumentList $conn.Target, $WorkingDirectory, $Cmd, $conn.SshPortArgs -ThrottleLimit $Threads
     }
     Start-Sleep 1
     # $jobs | Get-Job
@@ -771,6 +925,8 @@ function Push-ServerItem
     <# 
     .SYNOPSIS
     上传同一文件/目录到多个服务器的相同目录下.
+    .DESCRIPTION
+    读取 server_config.json 中每台服务器的 ssh.user 与 ssh.port 作为 scp 的连接参数。
     #>
     [CmdletBinding()]
     param (
@@ -780,11 +936,18 @@ function Push-ServerItem
         $Threads = 5
     )
     $servers = Get-ServerList -Path $ServerConfig
-    $servers | ForEach-Object -Parallel { 
-        $cmd = "scp -r '$using:Path' root@$($_.ip):$using:Destination"
+    $connections = @()
+    foreach ($server in $servers)
+    {
+        $connections += Get-WpServerConnectionInfo -Server $server -ServerConfig $ServerConfig
+    }
+    $connections | ForEach-Object -Parallel { 
+        $conn = $_
+        $scpPortArgs = $conn.ScpPortArgs
+        $cmd = "scp -r $($scpPortArgs -join ' ') $using:Path $($conn.Target):$using:Destination"
         Write-Host "Executing: $cmd" 
-        $cmd | Invoke-Expression
-        Write-Host "Finished: on server $($_.ip)"
+        scp -r @scpPortArgs $using:Path "$($conn.Target):$($using:Destination)"
+        Write-Host "Finished: on server $($conn.Host)"
     } -ThrottleLimit $Threads
     
 }
@@ -799,8 +962,9 @@ function Update-WpPluginsDFOnServer
     也可以添加逻辑来支持上传压缩文件(todo)
     或者指定目录后,添加一个压缩成zip/7z的命令,然后推送到服务器上,最后调用解压和目录复制逻辑
 .PARAMETER Port
-    SSH 端口；省略或为 0 时不显式传递端口，沿用 OpenSSH 配置。
-    批量命令 Update-WpPluginsDFOnServers 会从 server_config.json 的 ssh.port 读取并传入。
+    SSH 端口；省略或为 0 时从 server_config.json 匹配目标读取 ssh.port，未匹配则不显式传递端口，沿用 OpenSSH 配置。
+.PARAMETER ServerConfig
+    服务器配置文件路径，用于解析目标的 ssh.user 与 ssh.port。
 .NOTES
 注意黑名单或白名单文本的换行符(LF),对于(CRLF)需要小心,可能会有意外的效果,这取决于服务器端的脚本实现(update_wp_plugin.sh)
 .EXAMPLE
@@ -811,8 +975,8 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
 
         # 服务器IP地址
         [Alias('hst', 'Ip')]$server ,               
-        # 服务器用户名
-        $Username = "root"        ,      
+        # 服务器用户名；省略时读取 server_config.json 的 ssh.user，未匹配则为 root
+        $Username = ""        ,      
         # 服务器密码（不推荐明文存储,配置ssh密钥登录更安全）
         # $password = ""              
         
@@ -843,19 +1007,19 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
         [parameter(ParameterSetName = 'RemoveByName')]
         [switch]$RemovePlugin,
         [switch]$Dry,
-        # SSH 端口；0 表示不显式指定，沿用 OpenSSH 配置
-        [int]$Port = 0
+        # SSH 端口；0 表示从 server_config.json 匹配目标读取，未匹配则沿用 OpenSSH 配置
+        [int]$Port = 0,
+        $ServerConfig = $server_config
     )
     $OutputEncoding = [System.Text.Encoding]::UTF8
     # 设置控制台输出编码为 UTF-8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-    $sshPortArgs = @()
-    $scpPortArgs = @()
-    if ($Port -gt 0)
-    {
-        $sshPortArgs = @('-p', "$Port")
-        $scpPortArgs = @('-P', "$Port")
-    }
+    $conn = Get-WpServerConnectionInfo -Server $server -User $Username -Port $Port -ServerConfig $ServerConfig
+    $server = $conn.Host
+    $username = $conn.User
+    $sshPortArgs = $conn.SshPortArgs
+    $scpPortArgs = $conn.ScpPortArgs
+    $sshPortOption = $conn.SshPortOption
     # 计算要操作的网站名单(白名单/黑名单)
     function Get-DomainListParam
     {
@@ -903,7 +1067,6 @@ Update-WpPluginsDF -PluginPath C:\share\df\wp_sites\wp_plugins_functions\price_p
     }
     
     # 构造bash脚本命令行(插件安装/更新)
-    $sshPortOption = if ($Port -gt 0) { " -p $Port" } else { "" }
     $basicCmd = " ssh -Tn$sshPortOption $username@$server bash $bashScript --workdir $workingDirectory --list-mode $ListMode "
     $dryRunParam = if($Dry) { "--dry-run" }else { "" }
     # 计算插件参数
@@ -1067,21 +1230,18 @@ function Update-WpPluginsDFOnServers
         }
     }
     # $servers.ip | ForEach-Object -Parallel { #不支持ArgumentList
-    $jobs = @()
+    $connections = @()
     foreach ($server in $servers)
     {
-        $serverIp = $server.ip
-        $serverPort = 0
-        if ($server.ssh.port)
-        {
-            $serverPort = [int]$server.ssh.port
-        }
-        $serverUser = if ($server.ssh.user) { $server.ssh.user } else { "root" }
+        $connections += Get-WpServerConnectionInfo -Server $server -ServerConfig $ServerConfig
+    }
+    $jobs = @()
+    foreach ($conn in $connections)
+    {
         $jobs += Start-ThreadJob {
             param(
-                $server,
-                $serverPort,
-                $serverUser,
+                $conn,
+                $ServerConfig,
                 $currentSet,
                 $WorkingDirectory,
                 $RemoteDirectory,
@@ -1095,6 +1255,9 @@ function Update-WpPluginsDFOnServers
                 $JustUpload,
                 $Dry
             )
+            $server = $conn.Host
+            $serverPort = $conn.Port
+            $serverUser = $conn.User
             if($currentSet -eq 'Path')
             {
             
@@ -1106,14 +1269,14 @@ function Update-WpPluginsDFOnServers
                 #     InstallMode=$InstallMode
                 #     JustUpload=$JustUpload
                 # }
-                Update-WpPluginsDFOnServer -server $server -Port $serverPort -Username $serverUser -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginPath $PluginPath -InstallMode $InstallMode -JustUpload:$JustUpload -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
+                Update-WpPluginsDFOnServer -server $server -Port $serverPort -Username $serverUser -ServerConfig $ServerConfig -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginPath $PluginPath -InstallMode $InstallMode -JustUpload:$JustUpload -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
             }
             elseif($currentSet -eq 'Name' -and $RemovePlugin)
             {
                 Write-Host "remove plugins[$PluginName] in $server"
-                Update-WpPluginsDFOnServer -server $server -Port $serverPort -Username $serverUser -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginName $PluginName -RemovePlugin -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
+                Update-WpPluginsDFOnServer -server $server -Port $serverPort -Username $serverUser -ServerConfig $ServerConfig -WorkingDirectory $workingDirectory -RemoteDirectory $RemoteDirectory -ListMode $ListMode -PluginName $PluginName -RemovePlugin -WhiteList $WhiteList -BlackList $BlackList -Dry:$Dry
             } 
-        } -ArgumentList $serverIp, $serverPort, $serverUser, $currentSet, $WorkingDirectory, $RemoteDirectory, $PluginPath, $WhiteList, $BlackList, $InstallMode, $ListMode, $RemovePlugin, $PluginName, $JustUpload , $Dry -ThrottleLimit $Threads
+        } -ArgumentList $conn, $ServerConfig, $currentSet, $WorkingDirectory, $RemoteDirectory, $PluginPath, $WhiteList, $BlackList, $InstallMode, $ListMode, $RemovePlugin, $PluginName, $JustUpload , $Dry -ThrottleLimit $Threads
     } 
     # Start-Sleep 1
     $jobs | Receive-Job -Wait
@@ -1123,14 +1286,10 @@ function Update-WpPluginsDFOnServers
         # 计算插件名:
         $PluginName = Split-Path -Leaf $PluginPath # 例如wp-card.zip
         Write-Output "检查更新状态:服务器上的版本(日期)都正确更新:"
-        $servers | ForEach-Object -Parallel { 
-            $sshPortArgs = @()
-            if ($_.ssh.port)
-            {
-                $sshPortArgs = @('-p', "$($_.ssh.port)")
-            }
-            $serverUser = if ($_.ssh.user) { $_.ssh.user } else { 'root' }
-            ssh -Tn @sshPortArgs "$serverUser@$($_.ip)" "echo -n `"[`$(hostname)]:`" ; stat -c %y $using:RemoteDirectory/$using:PluginName"
+        $connections | ForEach-Object -Parallel { 
+            $conn = $_
+            $sshPortArgs = $conn.SshPortArgs
+            ssh -Tn @sshPortArgs $conn.Target "echo -n `"[`$(hostname)]:`" ; stat -c %y $using:RemoteDirectory/$using:PluginName"
         } -ThrottleLimit $Threads
     }
     
@@ -1333,6 +1492,8 @@ function Deploy-WpServerDF
     服务器上应该预先执行:
     ln -s /repos/scripts/wp/woocommerce/woo_df/sh/deploy_wp_full.sh /deploy.sh
     这样可以用/deploy.sh来方便指定部署脚本所在位置
+
+    连接目标时从 server_config.json 读取 ssh.user 与 ssh.port；省略 -ServerUser 时使用配置用户。
     #>
     param (
         # [ValidateSet('zsh', 'zw', 'xcx')]
@@ -1340,14 +1501,17 @@ function Deploy-WpServerDF
         $User,
         $Directory = "/srv/uploads/uploader/files",
         $DBUser = "root",
-        $ServerUser = 'root',
-        $DBKey = $env:MySqlKey_LOCAL
-
+        $ServerUser = '',
+        $DBKey = $env:MySqlKey_LOCAL,
+        [int]$Port = 0,
+        $ServerConfig = $server_config
 
     )
-    ssh ${ServerUser}@$Server "screen -dmS $user bash -c ' chmod +x /deploy.sh;/deploy.sh --pack-root $Directory --user-dir $user --db-user $DBUser --db-pass $DBKey  ;screen -XS $user quit ;exec bash'"
+    $conn = Get-WpServerConnectionInfo -Server $Server -User $ServerUser -Port $Port -ServerConfig $ServerConfig
+    $sshPortArgs = $conn.SshPortArgs
+    ssh @sshPortArgs $conn.Target "screen -dmS $user bash -c ' chmod +x /deploy.sh;/deploy.sh --pack-root $Directory --user-dir $user --db-user $DBUser --db-pass $DBKey  ;screen -XS $user quit ;exec bash'"
     # 检查此时的screen任务
-    $tips = "ssh ${ServerUser}@$server 'screen -ls $user'"
+    $tips = "ssh$($conn.SshPortOption) $($conn.Target) 'screen -ls $user'"
     $tips | Invoke-Expression
     Write-Verbose "running command:  $tips to check screen tasks." -Verbose
     
@@ -1514,10 +1678,11 @@ function Push-FileToServers
     目标机上的完整路径，例如 /etc/cron.d/update-cron。
 
     .PARAMETER Server
-    目标机列表，元素可以是 IP、主机名或 user@host；不带用户名的元素按 root 处理。省略时读取 Get-ServerList 的 ip 字段。
+    目标机列表，元素可以是 IP、主机名、服务器配置键名或 user@host。省略时读取 Get-ServerList 的全部服务器条目。
+    与 server_config.json 匹配的目标使用配置中的 ssh.user 与 ssh.port；目标自带用户名时以目标用户名为准。
 
     .PARAMETER ServerConfig
-    服务器配置文件路径，仅在省略 -Server 时使用。
+    服务器配置文件路径，用于读取目标对应的 ssh.user 与 ssh.port；显式 -Server 同样会与配置匹配。
 
     .PARAMETER Skip
     读取服务器清单时跳过的开头条目数，默认 1，与 Update-Servers 的默认行为一致；显式传入 -Server 时本参数无效。
@@ -1614,13 +1779,23 @@ function Push-FileToServers
         throw "目标文件 $leaf 含点号，/etc/cron.d 中这类文件会被 run-parts 跳过；请改用不含点号的名称，例如 $($leaf.Split('.')[0])。"
     }
 
-    if (-not $Server)
+    $serverInputs = @()
+    if ($Server)
     {
-        $Server = @(Get-ServerList -Path $ServerConfig -Skip $Skip | ForEach-Object { $_.ip } | Where-Object { $_ })
+        $serverInputs = @($Server)
     }
-    if (-not $Server -or $Server.Count -eq 0)
+    else
+    {
+        $serverInputs = @(Get-ServerList -Path $ServerConfig -Skip $Skip | Where-Object { $_.ip })
+    }
+    if ($serverInputs.Count -eq 0)
     {
         throw "没有可用的目标机；请用 -Server 指定，或检查 Get-ServerList 的配置。"
+    }
+    $connections = @()
+    foreach ($serverItem in $serverInputs)
+    {
+        $connections += Get-WpServerConnectionInfo -Server $serverItem -ServerConfig $ServerConfig
     }
 
     $tempFile = Join-Path ([System.IO.Path]::GetTempPath()) ("push-file-" + [guid]::NewGuid().ToString('N'))
@@ -1647,7 +1822,7 @@ function Push-FileToServers
             RemotePath   = $RemotePath
             LocalHash    = $localHash
             ExpectedMode = $expectedMode
-            Total        = $Server.Count
+            Total        = $connections.Count
         }
 
         # 远端脚本：比对、备份、原子替换、写后回显，全部在一次 ssh 会话内完成。
@@ -1707,9 +1882,11 @@ echo UPDATED $(sha256sum $target | cut -d' ' -f1) $(stat -c %a $target) $(stat -
             }
 
             # 单台失败只记录状态并跳出，不影响其余目标机
+            $scpPortArgs = @($Item.ScpPortArgs)
+            $sshPortArgs = @($Item.SshPortArgs)
             do
             {
-                $uploadOutput = & scp -q -o BatchMode=yes -o ConnectTimeout=10 $Item.LocalFile "$($Item.Target):$($Item.RemoteTemp)" 2>&1
+                $uploadOutput = & scp -q @scpPortArgs -o BatchMode=yes -o ConnectTimeout=10 $Item.LocalFile "$($Item.Target):$($Item.RemoteTemp)" 2>&1
                 if ($LASTEXITCODE -ne 0)
                 {
                     $result.Status = 'Failed'
@@ -1717,7 +1894,7 @@ echo UPDATED $(sha256sum $target | cut -d' ' -f1) $(stat -c %a $target) $(stat -
                     break
                 }
 
-                $output = & ssh -nT -o BatchMode=yes -o ConnectTimeout=10 $Item.Target $Item.RemoteCmd 2>&1
+                $output = & ssh -nT @sshPortArgs -o BatchMode=yes -o ConnectTimeout=10 $Item.Target $Item.RemoteCmd 2>&1
                 if ($LASTEXITCODE -ne 0)
                 {
                     $result.Status = 'Failed'
@@ -1760,13 +1937,9 @@ echo UPDATED $(sha256sum $target | cut -d' ' -f1) $(stat -c %a $target) $(stat -
         $queue = @()
         $createdJobs = @()
         $index = 0
-        foreach ($item in $Server)
+        foreach ($item in $connections)
         {
-            $target = "$item"
-            if ($target -notmatch '@')
-            {
-                $target = "root@$target"
-            }
+            $target = $item.Target
 
             if (-not $PSCmdlet.ShouldProcess("$target`:$RemotePath", '推送文件'))
             {
@@ -1798,11 +1971,13 @@ echo UPDATED $(sha256sum $target | cut -d' ' -f1) $(stat -c %a $target) $(stat -
 
             Write-Verbose "排队推送 $target`:$RemotePath"
             $queue += [pscustomobject]@{
-                Index      = $index
-                Target     = $target
-                LocalFile  = $tempFile
-                RemoteTemp = $remoteTemp
-                RemoteCmd  = $remoteCmd
+                Index       = $index
+                Target      = $target
+                SshPortArgs = $item.SshPortArgs
+                ScpPortArgs = $item.ScpPortArgs
+                LocalFile   = $tempFile
+                RemoteTemp  = $remoteTemp
+                RemoteCmd   = $remoteCmd
             }
             $index++
         }
@@ -2029,7 +2204,7 @@ function Deploy-CronFile
     依赖文件已在目标机就绪时跳过预检，直接上传安装；内容一致的机器仍显示 Skipped，不写入也不备份。
 
     .NOTES
-    -Server 省略时读取 Get-ServerList 的 ip 字段并跳过开头 1 条。
+    -Server 省略时读取 Get-ServerList 的全部服务器条目并跳过开头 1 条；各目标的 ssh.user 与 ssh.port 从 server_config.json 读取，显式 -Server 匹配配置时同样生效。
     与 deploy.sh 的差别：不解析 hosts.txt，-WhatIf 不读取远端状态；其余预检与写入语义一致。
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
@@ -2140,13 +2315,23 @@ function Deploy-CronFile
         $templateMap['utc'] = $utc
     }
 
-    if (-not $Server)
+    $serverInputs = @()
+    if ($Server)
     {
-        $Server = @(Get-ServerList -Path $ServerConfig -Skip $Skip | ForEach-Object { $_.ip } | Where-Object { $_ })
+        $serverInputs = @($Server)
     }
-    if (-not $Server -or $Server.Count -eq 0)
+    else
+    {
+        $serverInputs = @(Get-ServerList -Path $ServerConfig -Skip $Skip | Where-Object { $_.ip })
+    }
+    if ($serverInputs.Count -eq 0)
     {
         throw '没有可用的目标机；请用 -Server 指定，或检查 Get-ServerList 的配置。'
+    }
+    $connections = @()
+    foreach ($serverItem in $serverInputs)
+    {
+        $connections += Get-WpServerConnectionInfo -Server $serverItem -ServerConfig $ServerConfig
     }
 
     $statMode = $Mode.TrimStart('0')
@@ -2182,11 +2367,12 @@ function Deploy-CronFile
     }
 
     $runRemote = {
-        param($Target, $ScriptText)
+        param($Target, $ScriptText, $SshPortArgs)
         # 5.1 在 Stop 下会把 ssh 的 stderr 变成终止错误，这里固定为 Continue，失败看退出码
         $ErrorActionPreference = 'Continue'
+        $sshPortArgs = @($SshPortArgs)
         $text = ($ScriptText -replace "`r`n", "`n") -replace "`r", ''
-        $output = & ssh -nT -o BatchMode=yes -o ConnectTimeout=10 $Target $text 2>&1
+        $output = & ssh -nT @sshPortArgs -o BatchMode=yes -o ConnectTimeout=10 $Target $text 2>&1
         [pscustomobject]@{
             Code   = $LASTEXITCODE
             Output = @($output | ForEach-Object { "$_" })
@@ -2285,7 +2471,7 @@ fi
     $prepared = @{}
     $pushGroups = @{}
     $temps = @()
-    $total = $Server.Count
+    $total = $connections.Count
     $index = 0
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -2296,11 +2482,12 @@ fi
         $ErrorActionPreference = 'Continue'
         $all = @()
         $code = 0
+        $sshPortArgs = @($Item.SshPortArgs)
         foreach ($s in $Item.Scripts)
         {
             # 远端登录 shell 不把 CR 当空白，脚本必须以 LF 下发
             $text = ($s -replace "`r`n", "`n") -replace "`r", ''
-            $out = & ssh -nT -o BatchMode=yes -o ConnectTimeout=10 $Item.Target $text 2>&1
+            $out = & ssh -nT @sshPortArgs -o BatchMode=yes -o ConnectTimeout=10 $Item.Target $text 2>&1
             $code = $LASTEXITCODE
             $all += @($out | ForEach-Object { "$_" })
             if ($code -ne 0)
@@ -2410,13 +2597,9 @@ fi
     {
         # 第一阶段：本地准备，逐台登记记录并生成该台要执行的远端脚本（此阶段不连接）
         $plan = @()
-        foreach ($item in $Server)
+        foreach ($item in $connections)
         {
-            $target = "$item"
-            if ($target -notmatch '@')
-            {
-                $target = "root@$target"
-            }
+            $target = $item.Target
             $index++
 
             $record = [pscustomobject]@{
@@ -2442,7 +2625,7 @@ fi
             {
                 # 删除是破坏性操作，保持逐台执行
                 $scriptText = $removeScript.Replace('__TARGET__', $RemotePath).Replace('__BACKUP__', $BackupDirectory).Replace('__LEAF__', $leaf)
-                $remote = & $runRemote $target $scriptText
+                $remote = & $runRemote $target $scriptText $item.SshPortArgs
                 if ($remote.Code -ne 0)
                 {
                     $record.Status = 'Failed'
@@ -2484,11 +2667,12 @@ fi
             }
 
             $plan += [pscustomobject]@{
-                Index   = $index
-                Target  = $target
-                Record  = $record
-                Kind    = $kind
-                Scripts = $scripts
+                Index       = $index
+                Target      = $target
+                SshPortArgs = $item.SshPortArgs
+                Record      = $record
+                Kind        = $kind
+                Scripts     = $scripts
             }
         }
 
@@ -2648,7 +2832,7 @@ fi
         {
             $targets = @($pushGroups[$templatePath])
             $tpl = $prepared[$templatePath]
-            $pushed = @(Push-FileToServers -Path $tpl.Temp -RemotePath $RemotePath -Server $targets -Linuxify -Mode $Mode -Owner $Owner -Group $Group -Backup -BackupDirectory $BackupDirectory -ThrottleLimit $ThrottleLimit)
+            $pushed = @(Push-FileToServers -Path $tpl.Temp -RemotePath $RemotePath -Server $targets -ServerConfig $ServerConfig -Linuxify -Mode $Mode -Owner $Owner -Group $Group -Backup -BackupDirectory $BackupDirectory -ThrottleLimit $ThrottleLimit)
             foreach ($pushResult in $pushed)
             {
                 $record = $records | Where-Object { $_.Server -eq $pushResult.Server } | Select-Object -First 1

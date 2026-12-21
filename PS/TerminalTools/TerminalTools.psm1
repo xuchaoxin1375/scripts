@@ -68,8 +68,8 @@ function Push-ByScp
     <# 
 .SYNOPSIS
 使用scp命令上传文件到服务器
-
-
+.PARAMETER Port
+SSH 端口；省略或为 0 时不显式传递端口，沿用 OpenSSH 配置。
 #>
     [CmdletBinding(SupportsShouldProcess)]
     param (
@@ -82,9 +82,13 @@ function Push-ByScp
         $SourcePath,
 
         [alias('TargetPath', 'Target')]
-        $DestinationPath = $env:DF_SERVER1
+        $DestinationPath = $env:DF_SERVER1,
+
+        # SSH 端口；0 表示不显式传递，沿用 OpenSSH 配置
+        [int]$Port = 0
     )
-    $expression = "scp -v -r '$SourcePath' '$User@${Server}:$DestinationPath'"
+    $scpPortOption = if ($Port -gt 0) { " -P $Port" } else { "" }
+    $expression = "scp -v -r$scpPortOption '$SourcePath' '$User@${Server}:$DestinationPath'"
     Write-Host $expression 
     # Pause
     if($PSCmdlet.ShouldProcess($server, $expression))

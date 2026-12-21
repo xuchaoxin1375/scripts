@@ -217,11 +217,13 @@ bash deploy.sh --template ~/wpfc/update-cron.cron
 
 Windows PowerShell 在传递远程命令时对引号、`$` 与反斜杠敏感。本方案把复杂逻辑收敛到服务端脚本，远程命令只剩一条带固定参数的 `bash ...`，可以避开转义问题。
 
-`Push-FileToServers` 的远端命令按同样的原则构造：只用单引号，不含双引号，并且以 LF 下发。远端登录 shell 不把 CR 当作空白字符，命令带 CRLF 会让 `then`、`fi`、`}` 等标记失效；Windows PowerShell 5.1 传参时还会吃掉双引号。命令内容只使用 POSIX 语法，root 登录 shell 是 bash、zsh 或 sh 都能执行。
+`Push-FileToServers` 的远端命令按同样的原则构造：只用单引号，不含双引号，并且以 LF 下发。远端登录 shell 不把 CR 当作空白字符，命令带 CRLF 会让 `then`、`fi`、`}` 等标记失效；Windows PowerShell 5.1 传参时还会吃掉双引号。命令内容只使用 POSIX 语法，目标账号的登录 shell 是 bash、zsh 或 sh 都能执行。
 
 ## Windows 侧下发
 
 如果全部目标机的系统时区一致（例如都是 `Asia/Shanghai`），可以只维护一份 cron 文件，从 Windows 侧下发。这种形态不依赖 WSL 或 Git Bash。
+
+`Deploy-CronFile`、`Push-FileToServers` 与 `Update-Servers` 默认从 `server_config.json` 读取每台服务器的 `ssh.user` 与 `ssh.port`：省略 `-Server` 时使用服务器清单条目，显式指定且与配置匹配的目标同样读取配置，`user@host` 中写出的用户名优先。配置路径可用 `-ServerConfig` 指定。
 
 先批量确认时区，命令在每台目标机本地执行：
 
@@ -281,7 +283,7 @@ Push-FileToServers -Path /path/to/update-cron-file.cron -RemotePath /etc/cron.d/
 - `-RemotePath` 就是最终受管路径，落地时用 `install -m 0644 -o root -g root` 加同目录改名，cron 下一分钟读取，推送即安装。
 - `-Linuxify` 去 BOM、CRLF 转 LF，模板必须带；目标目录不存在时加 `-CreateDirectory`，`-ThrottleLimit` 默认 10。
 - 不查依赖文件与 cron 服务；首次迁移按“已有相同任务时的迁移”人工核对。
-- 目标机默认取服务器清单的 `ip` 字段（跳过开头 1 条），也可以用 `-Server 203.0.113.11,root@203.0.113.12` 直接指定。
+- 目标机默认取服务器清单的服务器条目（跳过开头 1 条），连接用户与端口从 `server_config.json` 的 `ssh.user` 与 `ssh.port` 读取；也可以用 `-Server 203.0.113.11,root@203.0.113.12` 直接指定，匹配配置的地址同样使用配置端口，目标中显式写出的用户名优先。
 
 失败不中断整批，也不抛异常，只体现在返回对象的 `Status` 与警告里，脚本化时要显式检查：
 
@@ -325,7 +327,7 @@ Update-Servers -cmd 'bash /www/sh/update-cron/install-cron.sh -f /www/sh/update-
 
 - 对服务器清单内**全部**机器执行同一条命令：查时区、查文件是否存在、批量执行 `install-cron.sh --check`、批量备份并删除受管文件。
 - 只做执行，不做上传：文件下发用 `Push-FileToServers` 或手工 `scp`。
-- 固定以 `root` 登录，并先切到 `-WorkingDirectory`（默认 `/www`）；目标机没有该目录时命令直接失败。
+- 按配置的 `ssh.user` 登录（配置未提供时为 `root`）、`ssh.port` 连接，并先切到 `-WorkingDirectory`（默认 `/www`）；目标机没有该目录时命令直接失败。
 - 没有 `-Server` 参数，不能只处理一台；单台操作用 `ssh root@<host> '...'`。
 - 输出不区分主机，多台结果混在一起；需要逐台定位时在命令里以 `hostname;` 开头并配 `-Threads 1`，或看 `Push-FileToServers` 的结果对象。
 - 不返回失败汇总与退出码，只回显远端 stdout 与 stderr。
