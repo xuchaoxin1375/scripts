@@ -1,6 +1,6 @@
 # wp_site_deploy — Deploy-WpSitesOnline 的 Python 主实现
 
-本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，把域名加入指定 Cloudflare 账号，写 DNS 记录与 NS 结果表，通过 API 域名商适配器更新 nameservers（当前内置 Spaceship），在宝塔创建空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare 激活并输出结果 CSV。
+本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，把域名加入指定 Cloudflare 账号，写 DNS 记录与 NS 结果表，通过 API 域名商适配器更新 nameservers（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），在宝塔创建空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare 激活并输出结果 CSV。
 
 流程总览、已接入域名商、无 API 人工流程与适配器接入约定见 [批量建站总览](../Readme@批量建站总览.md)；只需要重跑单个环节时使用 `wp_site_stage.py`，见下方“独立阶段执行”。
 
@@ -23,7 +23,7 @@ flowchart LR
 
 本流程覆盖：
 
-- 读取域名表、服务器配置、Cloudflare 配置、API 域名商配置（当前内置 Spaceship）和人员映射；
+- 读取域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）和人员映射；
 - 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并取回 CF 分配的 NS；
 - 通过 API 域名商适配器更新域名 nameservers；未被任何已配置适配器管理的域名记为 `ns_action=manual`，也可通过 `--skip-ns` 跳过自动更新并配合手动修改 NS；
 - 执行 Cloudflare provision：DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的网站域名邮箱转发；
@@ -89,9 +89,9 @@ python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
 ## 前置条件与依赖
 
 - Python 3.11 或更高版本（`spaceship_api` 使用 `datetime.UTC` 与 `typing.Self`）；
-- 必需依赖 `requests`；Cloudflare 配置为 CSV/Excel 时需要 `pandas`，为 Excel 时还需要对应的 pandas 读取引擎（`.xlsx` 常用 `openpyxl`，`.xls` 常用 `xlrd`）；Spaceship 配置为 `.xlsx` 时需要 `openpyxl`；
+- 必需依赖 `requests`；Cloudflare 配置为 CSV/Excel 时需要 `pandas`，为 Excel 时还需要对应的 pandas 读取引擎（`.xlsx` 常用 `openpyxl`，`.xls` 常用 `xlrd`）；Spaceship 或内置域名商配置为 `.xlsx` 时需要 `openpyxl`（CSV/JSON 配置不需要额外依赖）；
 - 本机 `ssh`、`scp` 命令可用，目标服务器与反代服务器已配置 SSH 公钥登录（SSH 使用 `BatchMode=yes`，密钥不可用时立即失败而不是停在密码提示）；
-- `server_config.json`、Cloudflare 配置、API 域名商配置可用（完整部署的 NS 阶段至少提供 Spaceship 默认配置或 `--registrar-config`；`wp_site_stage.py ns` 在没有任何 API 域名商配置时可全部按 `manual` 处理）；人员映射文件可选，缺失时保留域名表中的原始人员名并输出警告；
+- `server_config.json`、Cloudflare 配置、API 域名商配置可用（完整部署的 NS 阶段至少提供一个可发现的 API 域名商配置或 `--registrar-config`；内置适配器会自动发现 `domain_accounts` 下的同名 CSV；`wp_site_stage.py ns` 在没有任何 API 域名商配置时可全部按 `manual` 处理）；人员映射文件可选，缺失时保留域名表中的原始人员名并输出警告；
 - 宝塔面板 API 已开启，输出 IP 在 IP 白名单中，并且服务器配置中的 `bt_panel` 与 `bt_key` 可用；
 - 使用 Cloudflare provision 配置 SSL、邮箱转发或基础安全时，需要 JSON 格式的 `cf_config` 提供顶层默认字段（见下方说明）。
 
@@ -103,7 +103,7 @@ python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
 | --- | --- |
 | 服务器配置 | `DESKTOP/deploy_configs/server_config.json`；`DEPLOY_CONFIGS` 可覆盖目录 |
 | Cloudflare 配置 | 同目录下的 `cf_config.csv`、`cf_config.json`、`cf_config.xlsx`、`cf_config.xls` |
-| API 域名商配置 | 显式 `--registrar-config NAME=PATH` 优先；未指定时按已注册适配器的 `default_config_candidates()` 自动发现。Spaceship 兼容 `SP_CONFIG_PATH` 与 CSV 优先顺序：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` |
+| API 域名商配置 | 显式 `--registrar-config NAME=PATH` 优先；未指定时按已注册适配器的 `default_config_candidates()` 自动发现，默认先 Spaceship 再按名称排序。内置域名商优先复用 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 JSON 与 `registrars/<name>_config.*`；Spaceship 兼容 `SP_CONFIG_PATH` 与 CSV 优先顺序：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` |
 | 人员映射 | `WP_TEAM_JSON`；否则 `C:/sites/wp_sites/SpiderTeam.json`、`~/sites/wp_sites/SpiderTeam.json` |
 | 域名表 | 桌面 `table.conf`；`DESKTOP` 可覆盖桌面目录 |
 | NS 结果表 | 桌面 `domains_nameservers.csv` |
@@ -242,8 +242,8 @@ CSV 校验与解析规则：
 | `--cf-config` | 自动发现 | Cloudflare 配置路径 |
 | `--spaceship-config` | 自动发现 | Spaceship 配置路径（兼容选项，等价于 `--registrar-config spaceship=PATH`） |
 | `--ss-account` | 配置默认账号 | Spaceship 账号名（兼容选项，等价于 `--registrar-account spaceship=ACCOUNT`） |
-| `--registrar-config` | 自动发现 | 额外 API 域名商配置，`NAME=PATH`，可重复；适配器约定见 [域名商适配器开发约定](registrars/README.md) |
-| `--registrar-account` | 配置默认账号 | 指定域名商账号，`NAME=ACCOUNT`，可重复 |
+| `--registrar-config` | 自动发现 | API 域名商配置，`NAME=PATH`，可重复；内置 `spaceship`、`hostinger`、`namesilo`、`openprovider`、`ultahost`；示例 `--registrar-config hostinger=/path/to/hostiginer.csv`；适配器约定见 [域名商适配器开发约定](registrars/README.md) |
+| `--registrar-account` | 尝试配置中全部账号 | 指定域名商单个账号，`NAME=ACCOUNT`，可重复；不指定时多账号配置会依次尝试 |
 | `--team-json` | 自动发现 | 人员到目录名的映射 JSON |
 | `--offset` | `0` | 跳过解析后的前 N 个域名，用于分批执行 |
 | `--limit` | `0` | 最多处理多少个域名；`0` 为不限 |
@@ -378,7 +378,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - **Cloudflare provision 在激活等待之前执行**：新 zone 此时通常为 `pending`，Email Routing 要求 zone 为 `active`，因此邮箱转发在首次运行中通常先记为 `deferred:requires-active-zone`；激活等待结束后，流程会对此前延期且已激活的域名自动补配一次邮箱转发，无需手工重跑整条命令。目标邮箱若未验证，会停在 `pending_verification`，需要人工点击验证邮件后重跑；详见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`default_forward_email`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、邮箱转发为 `no-forward-email`、基础安全不开启；免费加速默认开启。使用 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
 - **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
-- **非 Spaceship 或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（当前内置 Spaceship）；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。适配器查询错误（鉴权/网络等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。NS 表与结果 CSV 可作为手动待办清单；`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
+- **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求成功但无法回读或回读不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对（Ultahost 固定为未确认）；NS 表与结果 CSV 可作为手动或核对清单；`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
 - **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
 - **激活轮询失败**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，可稍后重跑，已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行。
 
@@ -411,7 +411,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`
 - `nameserver1`、`nameserver2`：CF 分配的 NS
 - `dns_status`：CF 阶段 `@`、`www`、`*` 记录结果
-- `ns_action`：`updated` / `unchanged` / `would-update`（仅 `--dry-run`）/ `manual` / `error` / `skipped`
+- `ns_action`：`updated`（已回读确认）/ `unchanged` / `would-update`（仅 `--dry-run`）/ `unverified`（写入已受理但无法回读或回读不一致）/ `manual` / `error` / `skipped`
 - `ns_provider`：命中的 API 域名商与账号（如 `spaceship:account1`），人工兜底为 `manual`，未处理为空
 - `provision_activation`：完整部署中固定为 `skipped`，以 `activation` 列为准
 - `provision_dns`、`provision_email`、`provision_ssl`、`provision_security`、`provision_error`：provision 各子项结果
@@ -457,7 +457,7 @@ Deploy-WpSitesOnline -HostName server2 -CfAccount account2 -LocalDebug
 | `wp_site_deploy/tables.py`、`models.py`、`report.py` | 域名表/NS 表解析、运行时状态模型、结果 CSV 与汇总 |
 | `wp_site_deploy/remote.py`、`logging_utils.py`、`deps.py` | SSH/SCP 封装、日志与进度、复用现有工具库 |
 | `wp_site_deploy/stages/cloudflare.py`、`spaceship.py`、`bt.py`、`nginx.py`、`routes.py`、`activation.py` | 各阶段实现（`spaceship.py` 现为兼容包装） |
-| `wp_site_deploy/registrars/` | API 域名商适配层：契约、引擎、注册表与 `providers/spaceship.py`；约定见 [开发约定](registrars/README.md) |
+| `wp_site_deploy/registrars/` | API 域名商适配层：契约、引擎、注册表与 `providers/` 下各内置适配器；约定见 [开发约定](registrars/README.md) |
 | `wp_site_deploy/tests/` | 离线测试集，不访问真实 API |
 
 各阶段只依赖 `models`、`errors`、`logging_utils` 与对应工具库；需要调整某一阶段时不必改动 CLI 或主流程。
@@ -475,7 +475,7 @@ python deploy_wpsitesonline.py --server server2 --cf-account account2 \
   --table /path/to/table.conf --local-debug
 ```
 
-现有离线测试覆盖旧域名表与结构化 CSV 解析、NS 表读取、CSV 校验与远端站点表生成、配置解析、CLI 默认值、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类与独立阶段入口；测试不访问真实 API。真实 Cloudflare、Spaceship、其他域名商与宝塔接口的完整端到端行为仍需在测试环境验证。
+现有离线测试覆盖旧域名表与结构化 CSV 解析、NS 表读取、CSV 校验与远端站点表生成、配置解析、CLI 默认值、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、回读与未确认语义、请求节流熔断与独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API 与宝塔接口的完整端到端行为仍需在测试环境验证。
 
 ## 相关文档
 

@@ -10,7 +10,7 @@
 - 域名提交购买（这一步通常手动，或由购买人员定期查看在线表格，购买后把状态改为待部署）；
 - 在宝塔面板中添加对应网站（通过 API 批量添加，并一并写入 WordPress 伪静态）；
 - 在 Cloudflare（简称 CF）中添加域名、配置 DNS、SSL、安全与加速选项，必要时配置网站域名邮箱转发；
-- 通过 API（优先，如 Spaceship）或在注册商控制台手动修改域名的 DNS 服务器（nameservers，简称 NS）为 Cloudflare 分配的 NS；
+- 通过 API（优先，内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）或在注册商控制台手动修改域名的 DNS 服务器（nameservers，简称 NS）为 Cloudflare 分配的 NS；
 - 等待 Cloudflare 检查并激活域名后，网站即可通过 HTTPS 访问。
 
 当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
@@ -21,9 +21,9 @@
 
 ## 建站主流程
 
-1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（如需自动改 NS，当前内置 Spaceship）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
+1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
 2. 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并写回 `domains_nameservers.csv`。DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
-3. 并行执行 API 域名商 NS 更新（当前内置 Spaceship；未命中适配器的域名记 `manual`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
+3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual`，无法回读确认的记 `unverified`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
 4. 上传并合并反代服务器的 `routes.map`，上传站点表并维护目标机 nginx。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
 6. 输出结果 CSV 与控制台汇总。之后由用户通过 SFTP 等方式上传站点数据并部署（本流程不处理）。
@@ -37,7 +37,7 @@ flowchart TB
     C --> P
     subgraph P["并行阶段"]
         direction LR
-        N["更新 NS<br>非 Spaceship<br>记 manual"]
+        N["更新 NS<br>API 或 manual"]
         V["CF provision<br>SSL / 邮箱 / 安全"]
         T["宝塔建站<br>预查并写伪静态"]
     end
@@ -51,7 +51,7 @@ flowchart TB
 
 图中的并行阶段由线程池同时执行；邮箱转发要求 zone 为 `active`，因此在首次 provision 中通常先记为延期，再由激活后的补配步骤处理。
 
-部分步骤不严格分先后：Cloudflare 的 DNS、SSL、基础安全与加速配置可在 zone 为 `pending` 时写入；Spaceship NS 更新、Cloudflare provision 与宝塔建站在同一阶段并行执行。以下两类操作有明确前置条件：
+部分步骤不严格分先后：Cloudflare 的 DNS、SSL、基础安全与加速配置可在 zone 为 `pending` 时写入；API 域名商 NS 更新、Cloudflare provision 与宝塔建站在同一阶段并行执行。以下两类操作有明确前置条件：
 
 - **Cloudflare 邮箱转发**要求 zone 已激活（`active`）且目标邮箱已验证；zone 尚未激活时会在首次 provision 中记为 `deferred:requires-active-zone`，由激活后的补配步骤继续；目标邮箱未验证时记为 `pending_verification`，需要人工点击验证邮件后重跑。
 - **Cloudflare 边缘证书**在 SSL 模式设为 `flexible` 后仍需等待 Cloudflare 签发，常见为几分钟到数小时，少数情况更久；等待期间 HTTPS 访问可能失败，工具会等待 zone 激活，但不会等待证书签发完成。
@@ -160,9 +160,11 @@ CSV 行为与校验规则：
 - Cloudflare DNS 记录统一指向 `server_config.json` 中的 `ip_reverse`（缺失时取 `ip`），不会逐行使用域名表中的 IP。
 - 旧 `table.conf` 中站点标题等第四列文本不参与在线部署；由于表格按空白拆列，标题中含空格会被拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时请把 IP 放在最后一列；结构化 CSV 请使用 `notes` 列。
 
-### 服务器配置、CF 与 Spaceship 配置
+### 服务器配置、CF 与域名商配置
 
 为了支持多服务器、多 Cloudflare 账号，需要在配置文件中填写必要信息（账号名、密钥、API Key 等），务必存放在本地且不要提交到仓库。默认查找位置、环境变量覆盖规则和 `server_config.json` 字段示例见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
+
+API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。
 
 需要特别注意 Cloudflare 配置格式的差异：
 
@@ -202,20 +204,20 @@ Cloudflare 配置 JSON 顶层字段示例：
 
 ### 自动改 NS（API 域名商）
 
-当前内置的 API 域名商适配器是 Spaceship，完整部署中的 NS 阶段读取 Spaceship 各账号，比较当前 NS 与目标 NS，不一致才提交更新；也支持通过 `--registrar-config NAME=PATH` 配置已按约定实现的额外域名商适配器。独立执行时优先使用：
+当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属，比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；无法回读或回读不一致记 `unverified`。独立执行时优先使用：
 
 ```powershell
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv
 ```
 
-旧的独立脚本 `update_nameservers.py` 仍可配合 NS 表使用，但只支持 Spaceship 且不跳过已一致的 NS。NS 是按 zone 分配的，不能使用 JSON 配置里的统一默认 NS 套用到不同域名。适配器接入约定见 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)。
+旧的独立脚本 `update_nameservers.py` 仍可配合 NS 表使用，但只支持 Spaceship 且不跳过已一致的 NS。NS 是按 zone 分配的，不能使用 JSON 配置里的统一默认 NS 套用到不同域名。各内置适配器的配置列、NS 限制、写后回读与未确认语义见 [批量建站总览](Readme@批量建站总览.md)，适配器接入约定见 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)。
 
 ### 手动改 NS（无可用 API 的注册商）
 
 对于拿不到可用 API、尚未接入适配器、需要登录注册商账号控制台修改 NS 的域名：
 
-- 直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual`，不会中断批次，其余域名继续处理；汇总会提示这些域名需要手动修改。结果 CSV 的 `ns_provider=manual` 可辅助筛选。
+- 直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual`，不会中断批次，其余域名继续处理；汇总会提示这些域名需要手动修改。结果 CSV 的 `ns_provider=manual` 可辅助筛选；写入请求已被注册商受理但无法回读确认的域名记为 `ns_action=unverified`，需要到控制台核对。
 - 也可以使用 `--skip-ns` 跳过全部自动 NS 更新，或使用 `cf_batch_activate.py --skip-ns` 只创建 zone 并取回 NS。只跑单个环节时，先用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用无 API 配置的 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV，修改完成后用 `wp_site_stage.py activation` 检查或等待激活。
 - 手动操作依据 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行；登录注册商控制台，把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS 后保存。
 - 修改后用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS。
@@ -272,7 +274,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - **SSL/邮箱/基础安全没有生效**：优先检查是否使用 `cf_config.csv` 且没有传命令行参数；改用 JSON 配置或传入 `--ssl-mode`、`--forward-email`、`--security`。
 - **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
 - **域名表的 IP 没有出现在 Cloudflare DNS 中**：完整部署的 CF DNS 目标取 `server_config.json` 的 `ip_reverse`，行内 IP 只用于 `routes.map`。
-- **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用 `wp_site_stage.py activation` 或其它激活检查工具复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。如果本应自动处理的 Spaceship 域名也显示 `manual`，检查账号配置与域名归属；鉴权/网络类查询错误会显示 `error` 而不是 `manual`。
+- **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用 `wp_site_stage.py activation` 或其它激活检查工具复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。如果本应自动处理的域名也显示 `manual`，检查对应域名商配置是否被自动发现以及域名归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入已受理但未获回读确认（含 Ultahost），请到注册商控制台核对，不要当作已确认成功。
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。
 - **多级公共后缀域名**：旧 `table.conf` 会按最后两段把 `example.co.uk` 归一化为 `co.uk`；使用此类后缀时请改用 CSV 清单，CSV 会保留完整域名。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 不暴露 `--skip-*`、`--trigger-check`、`--workers`、`--ssl-mode` 等完整 Python 选项；需要这些能力时直接调用 `python $pys/deploy_wpsitesonline.py`。

@@ -1,4 +1,4 @@
-"""Spaceship 域名商适配器（当前内置的唯一 API 域名商实现）。
+"""Spaceship 域名商适配器（内置 API 域名商适配器之一）。
 
 复用 ``spaceship_api``：
 - 配置支持 JSON/CSV/XLSX，多账号归属查询；
@@ -24,6 +24,7 @@ from ..base import (
     RegistrarDomain,
     RegistrarError,
     RegistrarProvider,
+    RegistrarUpdateResult,
     normalize_nameservers,
 )
 
@@ -114,6 +115,7 @@ class SpaceshipProvider(RegistrarProvider):
 
     name = PROVIDER_NAME
     capabilities = CAPABILITIES
+    nameserver_limits = (2, 6)
 
     def __init__(
         self,
@@ -213,18 +215,54 @@ class SpaceshipProvider(RegistrarProvider):
         nameservers: Sequence[str],
         *,
         account: str = "",
-    ) -> None:
-        target = [str(item).strip() for item in nameservers if str(item).strip()]
+    ) -> RegistrarUpdateResult:
+        target = normalize_nameservers(nameservers)
         if len(target) < 2:
             raise RegistrarError("更新 NS 至少需要两个主机名")
+        if len(target) > self.nameserver_limits[1]:
+            raise RegistrarError(
+                f"Spaceship 最多支持 {self.nameserver_limits[1]} 个名称服务器"
+            )
+        key = domain.strip().lower().rstrip(".")
+        owner = str(account or self.account or "")
         self._client.update_nameservers(
             domain,
             "custom",
-            target,
-            account=account or self.account or None,
+            list(target),
+            account=owner or None,
         )
         with self._cache_lock:
-            self._cache.pop(domain.strip().lower().rstrip("."), None)
+            self._cache.pop(key, None)
+        try:
+            for_account = getattr(self._client, "for_account", None)
+            client: Any = (
+                for_account(owner)
+                if owner and callable(for_account)
+                else self._client
+            )
+            current = client.get_nameservers(key)
+        except Exception as exc:  # noqa: BLE001 - 写入已成功，回读失败标记未确认
+            return RegistrarUpdateResult(
+                verified=False,
+                message=f"Spaceship 写入请求已成功，但回读失败：{exc}",
+            )
+        if current is None:
+            return RegistrarUpdateResult(
+                verified=False,
+                message="Spaceship 写入请求已成功，但回读不到该域名的 NS，无法确认是否生效。",
+            )
+        readback = normalize_nameservers(current)
+        if set(readback) == set(target):
+            with self._cache_lock:
+                self._cache[key] = self._domain_from_response(
+                    key, owner, current
+                )
+            return RegistrarUpdateResult(verified=True, nameservers=readback)
+        return RegistrarUpdateResult(
+            verified=False,
+            nameservers=readback,
+            message=f"Spaceship 回读 NS 与目标不一致：{list(readback)}",
+        )
 
     def close(self) -> None:
         close = getattr(self._client, "close", None)

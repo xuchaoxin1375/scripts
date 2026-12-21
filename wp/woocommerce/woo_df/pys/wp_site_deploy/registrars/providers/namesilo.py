@@ -1,0 +1,300 @@
+"""NameSilo 域名商适配器（NS 读取、更新与回读）。
+
+凭据为单个 API Key，配置文件兼容 ``domain_accounts/namesilo.csv`` 中的
+``account,password,api_key`` 列。自动化请求统一走 ``/apibatch``，按官方建议
+默认每 1 秒最多发出 1 次请求；错误消息不拼接带 key 的 URL。
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ..base import (
+    RegistrarAuthError,
+    RegistrarConfigError,
+    RegistrarConnectionError,
+    RegistrarDomain,
+    RegistrarError,
+    RegistrarProvider,
+    RegistrarRateLimitError,
+    RegistrarUpdateResult,
+    normalize_nameservers,
+    validate_nameservers,
+)
+from ._common import (
+    DomainCache,
+    HttpSender,
+    HttpTransport,
+    RequestGuard,
+    account_config_candidates,
+    account_label,
+    cell,
+    dedupe_accounts,
+    guarded_call,
+    load_config_records,
+    lookup_cached,
+    safe_message,
+    select_accounts,
+)
+
+PROVIDER_NAME = "namesilo"
+CAPABILITIES = frozenset(
+    {"nameservers.read", "nameservers.update", "domains.lookup"}
+)
+DEFAULT_BASE_URL = "https://www.namesilo.com/apibatch"
+DEFAULT_REQUEST_INTERVAL = 1.0
+AUTH_MESSAGE = "NameSilo API Key 无效或已失效。"
+RATE_LIMIT_MESSAGE = "NameSilo API 触发限流，请稍后重试。"
+BATCH_POLICY_NOTE = "自动化请求必须使用 /apibatch。"
+
+
+@dataclass(frozen=True)
+class NamesiloAccount:
+    name: str
+    api_key: str
+
+
+@dataclass
+class _Runtime:
+    name: str
+    account: NamesiloAccount
+    guard: RequestGuard
+
+
+def _parse_accounts(
+    records: Sequence[Mapping[str, str]], config_path: Path
+) -> list[NamesiloAccount]:
+    accounts: list[NamesiloAccount] = []
+    total = len(records)
+    for index, record in enumerate(records, start=1):
+        name = account_label(record, index=index, total=total, label="NameSilo")
+        api_key = cell(
+            record,
+            "api_key",
+            "apikey",
+            "key",
+            "api",
+            "api_token",
+            "apitoken",
+            "token",
+        )
+        if not api_key:
+            raise RegistrarConfigError(
+                f"NameSilo 配置账号 {name!r} 缺少 api_key：{config_path}"
+            )
+        accounts.append(NamesiloAccount(name=name, api_key=api_key))
+    return dedupe_accounts(accounts)
+
+
+def default_config_candidates() -> list[Path]:
+    return account_config_candidates("namesilo")
+
+
+class NamesiloProvider(RegistrarProvider):
+    name = PROVIDER_NAME
+    capabilities = CAPABILITIES
+    nameserver_limits = (2, 13)
+
+    def __init__(
+        self,
+        accounts: Sequence[NamesiloAccount],
+        *,
+        requested_account: str = "",
+        transport: HttpSender | None = None,
+        request_interval: float = DEFAULT_REQUEST_INTERVAL,
+        base_url: str | None = None,
+    ) -> None:
+        if not accounts:
+            raise RegistrarConfigError("NameSilo 配置中没有可用账号")
+        self._accounts = list(dedupe_accounts(accounts))
+        # NameSilo 官方建议按 IP 限制约每秒 1 次请求：多账号共享节流状态，
+        # 但认证/限流熔断仍按账号独立，避免一个账号失败阻断其他账号。
+        shared_throttle = RequestGuard(request_interval)
+        self._runtimes = [
+            _Runtime(
+                account.name,
+                account,
+                RequestGuard(request_interval, throttle=shared_throttle),
+            )
+            for account in self._accounts
+        ]
+        self._active = select_accounts(
+            self._runtimes, requested_account, label="NameSilo"
+        )
+        self._transport: HttpSender = transport or HttpTransport()
+        self._cache = DomainCache()
+        self._base_url = (
+            base_url
+            if base_url is not None
+            else os.environ.get("NAMESILO_API_BASE", DEFAULT_BASE_URL)
+        ).rstrip("/")
+
+    def _runtime(self, account: str = "") -> _Runtime:
+        wanted = str(account or "").strip()
+        if wanted:
+            for runtime in self._runtimes:
+                if runtime.name == wanted:
+                    return runtime
+            raise RegistrarError(f"NameSilo 配置中不存在账号 {wanted!r}")
+        return self._active[0]
+
+    def _call(
+        self,
+        runtime: _Runtime,
+        operation: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        not_found_none: bool = False,
+    ) -> Mapping[str, Any] | None:
+        api_key = runtime.account.api_key
+        query: dict[str, Any] = {
+            "version": "1",
+            "type": "json",
+            "key": api_key,
+        }
+        if params:
+            query.update(params)
+        url = f"{self._base_url}/{operation}"
+
+        def attempt() -> Mapping[str, Any] | None:
+            result = self._transport.request("GET", url, params=query)
+            if result.status == 429:
+                raise RegistrarRateLimitError(RATE_LIMIT_MESSAGE)
+            if result.status in (401, 403):
+                raise RegistrarAuthError(AUTH_MESSAGE)
+            if result.status >= 500:
+                raise RegistrarConnectionError(
+                    f"NameSilo API 服务暂时不可用（HTTP {result.status}）。"
+                )
+            data = result.data
+            reply = data.get("reply") if isinstance(data, Mapping) else None
+            if not isinstance(reply, Mapping):
+                raise RegistrarError("NameSilo API 返回了无法解析的响应。")
+            try:
+                code = int(str(reply.get("code", "")).strip())
+            except (TypeError, ValueError) as exc:
+                raise RegistrarError(
+                    "NameSilo API 响应缺少有效的 reply.code。"
+                ) from exc
+            detail = safe_message(
+                reply, "", secrets=(api_key,), keys=("detail",)
+            )
+            if code == 300:
+                if result.status >= 400:
+                    raise RegistrarError(
+                        f"NameSilo API 返回 {result.status}，但业务码为 300。"
+                    )
+                return reply
+            if code == 110:
+                raise RegistrarAuthError(AUTH_MESSAGE)
+            if code == 200:
+                if not_found_none:
+                    return None
+                raise RegistrarError(
+                    detail or "域名未激活，或不属于该 NameSilo 账号。"
+                )
+            if code == 108:
+                raise RegistrarError(
+                    detail or "NameSilo API 缺少必要参数。"
+                )
+            raise RegistrarError(
+                detail or f"NameSilo API 返回业务码 {code}。{BATCH_POLICY_NOTE}"
+            )
+
+        return guarded_call(runtime, attempt)
+
+    def _lookup_account(
+        self, runtime: _Runtime, domain: str
+    ) -> RegistrarDomain | None:
+        reply = self._call(
+            runtime,
+            "getDomainInfo",
+            {"domain": domain},
+            not_found_none=True,
+        )
+        if reply is None:
+            return None
+        return RegistrarDomain(
+            domain=domain,
+            account=runtime.name,
+            nameservers=normalize_nameservers(reply.get("nameservers")),
+            raw={"status": reply.get("status")},
+        )
+
+    def find_domain(self, domain: str) -> RegistrarDomain | None:
+        return lookup_cached(
+            self._active,
+            domain,
+            self._lookup_account,
+            self._cache,
+        )
+
+    def _readback(
+        self, runtime: _Runtime, domain: str, target: tuple[str, ...]
+    ) -> RegistrarUpdateResult:
+        try:
+            info = self._lookup_account(runtime, domain)
+        except RegistrarError as exc:
+            self._cache.pop(domain)
+            return RegistrarUpdateResult(
+                verified=False,
+                message=f"NameSilo 写入请求已成功，但回读失败：{exc}",
+            )
+        if info is None:
+            self._cache.pop(domain)
+            return RegistrarUpdateResult(
+                verified=False,
+                message="NameSilo 写入请求已成功，但回读不到该域名，无法确认是否生效。",
+            )
+        current = normalize_nameservers(info.nameservers)
+        if set(current) == set(target):
+            self._cache.set(
+                domain,
+                RegistrarDomain(
+                    domain=domain,
+                    account=runtime.name,
+                    nameservers=current,
+                    nameservers_known=True,
+                ),
+            )
+            return RegistrarUpdateResult(verified=True, nameservers=current)
+        self._cache.pop(domain)
+        return RegistrarUpdateResult(
+            verified=False,
+            nameservers=current,
+            message=f"NameSilo 回读 NS 与目标不一致：{list(current)}",
+        )
+
+    def update_nameservers(
+        self,
+        domain: str,
+        nameservers: Sequence[str],
+        *,
+        account: str = "",
+    ) -> RegistrarUpdateResult:
+        target = validate_nameservers(
+            nameservers, provider="NameSilo", limits=self.nameserver_limits
+        )
+        runtime = self._runtime(account)
+        params: dict[str, str] = {"domain": domain}
+        for index, host in enumerate(target, start=1):
+            params[f"ns{index}"] = host
+        self._call(runtime, "changeNameServers", params)
+        return self._readback(runtime, domain, target)
+
+    def close(self) -> None:
+        self._transport.close()
+
+
+def create_provider(
+    config_path: Path | None, account: str
+) -> NamesiloProvider:
+    if config_path is None:
+        raise RegistrarConfigError("NameSilo 适配器缺少配置文件路径")
+    records = load_config_records(config_path, label="NameSilo")
+    accounts = _parse_accounts(records, config_path)
+    return NamesiloProvider(accounts, requested_account=account)

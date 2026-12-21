@@ -2,19 +2,39 @@
 
 ## 目的与边界
 
-本目录是批量建站的 API 域名商适配层。目标是把“读取当前 NS、更新域名为指定 NS”从主流程中抽离，使新增支持 API 的域名商时只需新增一个适配器模块，不改动 NS 更新引擎、CLI 与手动兜底逻辑。
+本目录是批量建站的 API 域名商适配层。目标是把“读取当前 NS、更新域名为指定 NS、回读确认”从主流程中抽离，使新增支持 API 的域名商时只需新增一个适配器模块，不改动 NS 更新引擎、CLI 与手动兜底逻辑。
 
-当前内置适配器只有 Spaceship（[providers/spaceship.py](providers/spaceship.py)）；新增适配器可从 [providers/_template.py](providers/_template.py) 复制模板开始。没有 API 的域名商不需要适配器，直接走人工改 NS 流程，见 [批量建站总览](../../Readme@批量建站总览.md)。
+适配器行为参考本机 `domain-dashboard` 中已实现或已调研的注册商 API 设计，但本目录是独立的 Python 实现，不依赖 `domain-dashboard` 仓库或 Node 运行时。没有 API 的域名商不需要适配器，直接走人工改 NS 流程，见 [批量建站总览](../../Readme@批量建站总览.md)。
+
+## 内置适配器
+
+当前内置适配器如下，新增适配器可从 [providers/_template.py](providers/_template.py) 复制模板开始：
+
+| 域名商 | 模块 | 默认配置文件与列 | NS 能力与限制 | 写后回读 |
+| --- | --- | --- | --- | --- |
+| Spaceship | [providers/spaceship.py](providers/spaceship.py) | 兼容 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；也支持 XLSX；列 `account,api_key,api_secret` | 多账号归属查询、读取与更新；2–6 个 | 支持，写入后查询确认 |
+| Hostinger | [providers/hostinger.py](providers/hostinger.py) | `domain_accounts/hostinger.csv` 或 `hostiginer.csv`；也支持 `deploy_configs/hostiginer.csv`、JSON；列 `account,password,api_token` | 单 Token（Bearer）；读取与更新；最多 4 个；默认 0.8 秒/请求 | 支持，写入后查询详情确认 |
+| NameSilo | [providers/namesilo.py](providers/namesilo.py) | `domain_accounts/namesilo.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key，统一走 `/apibatch`；读取与更新；2–13 个；默认 1.0 秒/请求，同配置账号共享 | 支持，写入后调用 `getDomainInfo` 确认 |
+| OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新；2–6 个；默认 0.5 秒/请求 | 支持，写入后查询详情确认；`ns_group` 清空路径未真实写入验证 |
+| Ultahost | [providers/ultahost.py](providers/ultahost.py) | `domain_accounts/ultahost.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key（`x-api-key`）；域名归属查询与更新；2–5 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS）；响应回显只作受理确认 |
+
+补充说明：
+
+- Wix 已在 `domain-dashboard` 实现受限适配，但其 `registered-domains` 接口在实测中被 Wix 平台以 403 内部权限阻塞，本工作流暂未接入。
+- 凭据字段只读取需要的列：Hostinger、NameSilo、Ultahost 的 `password` 列忽略（OpenProvider 的 `password` 用于登录）；配置中的密钥不会写入日志、错误信息或结果 CSV。
+- 可选的 API 基址覆盖环境变量用于测试或特殊网络：`HOSTINGER_API_BASE`、`NAMESILO_API_BASE`、`OPENPROVIDER_API_BASE`、`ULTAHOST_API_BASE`；Ultahost 专用代理为 `ULTAHOST_PROXY`（未设置时沿用 `requests` 的系统代理环境变量）。
+- OpenProvider 的 `endpoint` 仅允许 `api.openprovider.eu` 与 `api.sandbox.openprovider.nl`，并自动归一为 `https://<host>/v1`；Token 模式与用户名/密码模式二选一。
 
 ## 模块组成
 
 | 路径 | 职责 |
 | --- | --- |
-| [base.py](base.py) | `RegistrarProvider` 契约、`RegistrarDomain` 数据结构、错误类型与 NS 归一化 |
-| [engine.py](engine.py) | 与域名商无关的批量 NS 更新：并发、归属探测、dry-run、`manual`/`error` 判定与汇总 |
-| [registry.py](registry.py) | 自动发现 `providers/` 模块、注册工厂、解析显式配置与默认配置 |
+| [base.py](base.py) | `RegistrarProvider` 契约、`RegistrarDomain`、`RegistrarUpdateResult`、错误类型、NS 归一化与校验 |
+| [engine.py](engine.py) | 与域名商无关的批量 NS 更新：并发、归属探测、dry-run、回读/未确认判定与汇总 |
+| [registry.py](registry.py) | 自动发现 `providers/` 模块、注册工厂、解析显式配置与默认配置；默认先 Spaceship 再按名称排序 |
 | [options.py](options.py) | 解析 `--registrar-config NAME=PATH`、`--registrar-account NAME=ACCOUNT` 并合并为 `RegistrarSpec` |
 | [providers/](providers/) | 各域名商实现；新增 `<name>.py` 会被自动导入注册 |
+| [providers/_common.py](providers/_common.py) | 配置文件读取、账号归并、HTTP 传输、请求节流/熔断与错误消息脱敏，文件名以下划线开头不被注册 |
 
 ## 适配器接口
 
@@ -25,6 +45,7 @@ from collections.abc import Sequence
 from wp_site_deploy.registrars.base import (
     RegistrarDomain,
     RegistrarProvider,
+    RegistrarUpdateResult,
 )
 
 
@@ -33,6 +54,7 @@ class ExampleProvider(RegistrarProvider):
     capabilities = frozenset(
         {"nameservers.read", "nameservers.update", "domains.lookup"}
     )
+    nameserver_limits = (2, 6)
 
     def find_domain(self, domain: str) -> RegistrarDomain | None:
         """确认域名归属并返回当前 NS；不属于本域名商返回 None。"""
@@ -44,8 +66,8 @@ class ExampleProvider(RegistrarProvider):
         nameservers: Sequence[str],
         *,
         account: str = "",
-    ) -> None:
-        """把域名 NS 更新为指定主机列表。"""
+    ) -> RegistrarUpdateResult | None:
+        """把域名 NS 更新为指定主机列表，可返回写后回读结果。"""
         ...
 ```
 
@@ -55,11 +77,24 @@ class ExampleProvider(RegistrarProvider):
 - **`find_domain`**：
   - 确认域名不属于本域名商时返回 `None`，引擎会继续尝试下一个适配器或转为 `manual`；
   - 鉴权失败、限流、网络异常或结果无法判断时**必须抛出异常**，引擎会记 `ns_action=error` 并写入 `errors`，不能吞成 `None`；
-  - 返回 `RegistrarDomain(domain, account, nameservers, raw)`，NS 统一交给 `normalize_nameservers` 处理。
-- **`update_nameservers`**：只在当前 NS 与目标不一致且非 dry-run 时由引擎调用；实现应幂等、线程安全，不修改传入的 `ZoneState`；失败直接抛异常。
-- **`capabilities`**：至少声明读取与写入能力；只读 API 不声明 `nameservers.update`，引擎会把需要修改的域名记为 `manual`。
+  - 返回 `RegistrarDomain(domain, account, nameservers, raw, nameservers_known)`；无法读取当前 NS 时传 `nameservers_known=False`（如 Ultahost），此时 `nameservers` 可为空；
+  - 域名查询可按账号做线程安全缓存；多账号配置会依次尝试，命中即返回，全部未命中且有账号错误时抛出错误。
+- **`update_nameservers`**：只在当前 NS 未知、或当前 NS 与目标不一致且非 dry-run 时由引擎调用；实现应幂等、线程安全，不修改传入的 `ZoneState`；失败直接抛异常。
+  - 写入成功并完成回读确认时返回 `RegistrarUpdateResult(verified=True, nameservers=...)`；
+  - 写入请求已受理但无法回读、或回读不一致时返回 `RegistrarUpdateResult(verified=False, message=...)`，引擎记 `unverified`；
+  - 返回 `None` 时，若适配器声明了 `nameservers.read`，引擎会再次调用 `find_domain` 尝试回读；否则记 `unverified`。
+- **`capabilities`**：声明 `nameservers.read`、`nameservers.update`、`domains.lookup` 等能力；只读 API 不声明 `nameservers.update`，引擎会把需要修改的域名记为 `manual`；不提供 NS 读取能力的适配器（如 Ultahost）不声明 `nameservers.read`。
+- **`nameserver_limits`**：目标 NS 数量范围，默认 `(2, 6)`；引擎在调用更新前校验，超出范围记为 `error`。适配器实现也应在更新入口再次校验数量与重复项（可使用 `validate_nameservers`）。
 - **`close`**：可选，释放 HTTP 会话/子客户端；CLI 阶段结束会调用。
-- **安全**：日志与异常信息不得包含 API Key、Secret、Token 等凭据。
+- **安全**：日志与异常信息不得包含 API Key、Secret、Token 等凭据；请求 URL 中带 key 的协议（如 NameSilo）不得把 URL 拼入错误消息。
+
+### 节流与熔断
+
+[providers/_common.py](providers/_common.py) 提供 `RequestGuard`、`guarded_call`、`DomainCache`、`HttpTransport` 与 `lookup_cached`，供新适配器复用：
+
+- `RequestGuard` 按账号（或按服务商需要共享）串行化请求并控制最小间隔，避免默认并发数触发上游限流；
+- 认证失败（`RegistrarAuthError`）或限流（`RegistrarRateLimitError`）会触发该账号在本次运行内熔断，后续调用立即抛出同类错误，不再请求上游；其他域名商仍会继续尝试；
+- 测试时可通过构造参数 `transport=...` 与 `request_interval=0.0` 注入假传输并禁用等待。
 
 ## 模块导出与配置发现
 
@@ -71,14 +106,19 @@ class ExampleProvider(RegistrarProvider):
 | `PROVIDER_NAME` | 可选 | 缺省取模块文件名 |
 | `default_config_candidates()` | 可选 | 返回默认配置候选路径列表；按顺序取第一个存在文件 |
 
-默认配置推荐放在 `deploy_configs/registrars/<name>_config.*`；配置文件格式由适配器自行定义，但应提供模板文件且不得提交真实凭据。Spaceship 为兼容历史用法保留 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` 的查找顺序。
+默认配置发现复用 `deploy_configs_dir()`（由 `DESKTOP` 或 `DEPLOY_CONFIGS` 决定），按以下顺序查找：
+
+- `domain_accounts/<name>.csv` 与 `domain_accounts/<name>.json`（与 `domain-dashboard` 共用账号目录；Hostinger 额外兼容 `hostiginer.csv`）；
+- `deploy_configs/<name>_config.csv`、`deploy_configs/registrars/<name>_config.csv` 与对应 `.json`；
+- Spaceship 为兼容历史用法保留 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` 的查找顺序；
+- 所有内置适配器也支持在 `deploy_configs/registrars/` 或 `domain_accounts/` 放置 JSON 配置；CSV 表头会归一化（忽略大小写、空格与符号，如 `api_key` 与 `apiKey` 等价）。
 
 CLI 指定方式：
 
 - `--registrar-config NAME=PATH`：显式指定某个适配器的配置文件，可重复；
-- `--registrar-account NAME=ACCOUNT`：指定账号，可重复；
+- `--registrar-account NAME=ACCOUNT`：指定账号，可重复；不指定时多账号配置会依次尝试全部账号；
 - `--spaceship-config PATH` 与 `--ss-account ACCOUNT`：Spaceship 兼容选项，等价于 `NAME=spaceship`；
-- 未显式指定时，注册表按 `default_config_candidates()` 自动发现已存在的配置；没有任何配置时，`ns` 阶段会把全部域名标记为 `manual`，不会报错中断。
+- 未显式指定时，注册表按 `default_config_candidates()` 自动发现已存在的配置；显式配置先于自动发现、且决定该域名商最先尝试；自动发现顺序默认 Spaceship 优先，其余按名称排序；没有任何配置时，`ns` 阶段会把全部域名标记为 `manual`，不会报错中断。
 
 ## 结果语义
 
@@ -86,11 +126,12 @@ CLI 指定方式：
 
 | `ns_action` | 含义 | 是否写入 `errors` |
 | --- | --- | --- |
-| `updated` | 已通过 API 更新成功 | 否 |
-| `unchanged` | 当前 NS 集合与目标一致，未调用更新 | 否 |
-| `would-update` | `dry_run=True` 下预计会更新，未提交修改 | 否 |
+| `updated` | 已通过 API 更新并回读确认 NS 与目标一致 | 否 |
+| `unchanged` | 当前 NS 已明确且与目标一致，未调用更新 | 否 |
+| `would-update` | `dry_run=True` 下预计会更新（当前 NS 未知时也按待更新预览），未提交修改 | 否 |
+| `unverified` | 写入请求已成功，但无法回读或回读不一致（含 Ultahost），需要人工核对 | 是（提示信息，退出码非 0） |
 | `manual` | 未被任何已配置 API 域名商管理，或适配器只读，需人工控制台修改 | 否 |
-| `error` | 域名商查询/更新失败（鉴权、网络、限流等） | 是 |
+| `error` | 域名商查询/更新失败（鉴权、网络、限流、NS 数量限制等） | 是 |
 | `skipped` | 目标 NS 不完整，未处理 | 否 |
 
 多域名商查找顺序与错误判定：
@@ -98,14 +139,16 @@ CLI 指定方式：
 - 按配置顺序遍历适配器，命中第一个归属的适配器即停止；
 - 某适配器抛出查询错误时继续尝试其他适配器；若后续适配器命中该域名，按命中结果记录；
 - 全部未命中且没有查询错误 → `manual`；全部未命中且存在查询错误 → `error`；
-- `ns_provider` 记录命中的适配器与账号（如 `spaceship:account1`），人工兜底固定为 `manual`。
+- `ns_provider` 记录命中的适配器与账号（如 `hostinger:acc1`），人工兜底固定为 `manual`。
 
 ## 新增适配器检查清单
 
-- 阅读官方 API 文档并确认认证方式、账号模型、域名归属查询、NS 读取与 NS 更新端点、限流与错误码；
+- 阅读官方 API 文档并确认认证方式、账号模型、域名归属查询、NS 读取与 NS 更新端点、NS 数量限制、限流与错误码；
 - 实现 `providers/<name>.py`，必要时提供配置模板与 `default_config_candidates()`；
 - 对错误分类做明确区分：确认不存在返回 `None`，鉴权/网络/未知错误抛异常；
-- 编写离线测试（假客户端覆盖命中、未命中、鉴权失败、更新失败与只读能力）；
+- 实现写后回读并正确返回 `RegistrarUpdateResult`；无法回读时不要返回已验证；
+- 接入账号级限速与认证/限流熔断（可复用 `_common.py` 的工具），避免默认并发压垮上游；
+- 编写离线测试（假传输/假客户端覆盖命中、未命中、鉴权失败、更新失败、回读不一致与只读能力）；
 - 运行质量检查：
 
 ```shell

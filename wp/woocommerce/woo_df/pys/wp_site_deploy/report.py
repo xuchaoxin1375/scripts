@@ -49,6 +49,9 @@ def print_summary(
         1 for state in states if state.zone_id and state.activation != "active"
     )
     manual_ns = [state.domain for state in states if state.ns_action == "manual"]
+    unverified_ns = [
+        state.domain for state in states if state.ns_action == "unverified"
+    ]
     failed = [state for state in states if state.errors]
 
     logger.info("========== %s ==========", title)
@@ -68,6 +71,13 @@ def print_summary(
             "、".join(manual_ns[:10]),
             " 等" if len(manual_ns) > 10 else "",
         )
+    if unverified_ns:
+        logger.warning(
+            "%d 个域名 NS 写入已受理但未确认，请到注册商控制台核对：%s%s",
+            len(unverified_ns),
+            "、".join(unverified_ns[:10]),
+            " 等" if len(unverified_ns) > 10 else "",
+        )
     if ns_table is not None:
         logger.info("NS 表：%s", ns_table)
     if result_csv is not None:
@@ -76,7 +86,7 @@ def print_summary(
     if stage_errors:
         logger.error("阶段失败：%s", "；".join(f"{k}={v}" for k, v in stage_errors.items()))
     if failed:
-        logger.error("失败域名：%d 个", len(failed))
+        logger.error("存在错误或未确认的域名：%d 个", len(failed))
         for state in failed[:10]:
             logger.error("  %s：%s", state.domain, state.error_text())
         if len(failed) > 10:

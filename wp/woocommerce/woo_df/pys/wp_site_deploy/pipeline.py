@@ -3,12 +3,12 @@
 阶段顺序（与现有 PowerShell 流程对齐，并修正两处明显问题）：
 
 1. 读取配置/域名表，生成本地 routes.map；
-2. 预检 SSH、宝塔、Spaceship 配置；
+2. 预检 SSH、宝塔、API 域名商配置；
 3. 读取 CF 现有 zone（同时验证凭据）；
 4. 后台上传/合并 routes.map；
 5. 并发创建缺失 zone 并补齐 DNS；
 6. 写 domains_nameservers.csv；
-7. 并发执行 Spaceship NS 更新、CF provision、宝塔建站；
+7. 并发执行 API 域名商 NS 更新、CF provision、宝塔建站；
 8. 上传站点表并维护目标机 nginx vhost；
 9. 轮询 CF 激活状态；
 10. 写结果 CSV 与汇总。
@@ -252,7 +252,7 @@ class Deployment:
     def _validate_full_run(self) -> None:
         if self.options.skip_cf:
             if not self.options.skip_ns:
-                self.main.warning("skip-cf 已生效，自动跳过 Spaceship NS 更新")
+                self.main.warning("skip-cf 已生效，自动跳过 API 域名商 NS 更新")
                 self.options.skip_ns = True
             if not self.options.skip_provision:
                 self.main.warning("skip-cf 已生效，自动跳过 CF provision")
@@ -323,7 +323,7 @@ class Deployment:
                 self.main.info("SSH 预检（反代）：%s", reverse_target.label)
                 check_ssh(reverse_target, StageLogger(self.logger, "PREFLIGHT"))
 
-        # 宝塔和 Spaceship 客户端只做只读连接/配置检查，尽量在写入前暴露配置问题。
+        # 宝塔和 API 域名商客户端只做只读连接/配置检查，尽量在写入前暴露配置问题。
         if not self.options.skip_bt and self.server is not None:
             bt_config = bt.BtConfig(
                 server=self.server,
@@ -349,9 +349,9 @@ class Deployment:
                 raise PreflightError(f"域名商预检失败：{exc}") from exc
             if not self.registrar_providers:
                 raise ConfigError(
-                    "执行 NS 更新需要 --spaceship-config、可解析的默认配置或 "
-                    "--registrar-config；无 API 域名商时可改用 --skip-ns 或 "
-                    "wp_site_stage.py ns 生成 manual 待办清单。"
+                    "执行 NS 更新需要可自动发现的 API 域名商配置（如 "
+                    "domain_accounts 下的 hostiginer.csv/spaceship.csv）或 --registrar-config；"
+                    "无 API 域名商时可改用 --skip-ns 或 wp_site_stage.py ns 生成 manual 待办清单。"
                 )
 
     # --------------------------------------------------------------- CF 阶段

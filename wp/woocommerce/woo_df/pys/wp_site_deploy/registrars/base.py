@@ -7,7 +7,10 @@
 - ``name`` 使用小写稳定标识，与配置文件名、``--registrar-config NAME=PATH`` 对应；
 - ``find_domain`` 确认域名归属并读取当前 NS：确认不属于本域名商时返回 ``None``；
   鉴权、网络或无法判断时抛出异常（不要吞成 ``None``，否则会被误判为需手动改 NS）；
-- ``update_nameservers`` 只在当前 NS 与目标不一致时由引擎调用，应幂等、线程安全；
+- ``find_domain`` 无法读取当前 NS 时，返回 ``RegistrarDomain(..., nameservers_known=False)``；
+- ``nameserver_limits`` 声明支持的 NS 数量范围，默认 ``(2, 6)``；
+- ``update_nameservers`` 只在当前 NS 未知或与目标不一致时由引擎调用，应幂等、线程安全；
+  可返回 ``RegistrarUpdateResult`` 报告写后回读结果，返回 ``None`` 时由引擎尝试回读；
 - 日志与异常信息不得输出 API Key/Secret 等凭据。
 """
 
@@ -35,6 +38,10 @@ class RegistrarConnectionError(RegistrarError):
     """网络错误或上游暂时不可用。"""
 
 
+class RegistrarRateLimitError(RegistrarError):
+    """请求触发上游限流。"""
+
+
 @dataclass(frozen=True)
 class RegistrarDomain:
     """域名在某个 API 域名商中的归属与当前 nameservers。"""
@@ -43,6 +50,20 @@ class RegistrarDomain:
     account: str = ""
     nameservers: tuple[str, ...] = ()
     raw: Mapping[str, Any] = field(default_factory=dict)
+    nameservers_known: bool = True
+
+
+@dataclass(frozen=True)
+class RegistrarUpdateResult:
+    """NS 写入及回读结果。
+
+    ``verified=True`` 表示已确认当前 NS 与目标一致；``verified=False`` 表示写入请求
+    可能已成功，但无法回读确认或回读不一致，引擎会记为 ``unverified``。
+    """
+
+    verified: bool = True
+    nameservers: tuple[str, ...] = ()
+    message: str = ""
 
 
 def normalize_nameservers(value: Any) -> tuple[str, ...]:
@@ -51,6 +72,7 @@ def normalize_nameservers(value: Any) -> tuple[str, ...]:
         value = (
             value.get("hosts")
             or value.get("nameservers")
+            or value.get("nameserver")
             or value.get("name_servers")
             or []
         )
@@ -60,10 +82,40 @@ def normalize_nameservers(value: Any) -> tuple[str, ...]:
         return ()
     result: list[str] = []
     for item in value:
+        if isinstance(item, Mapping):
+            item = (
+                item.get("host")
+                or item.get("nameserver")
+                or item.get("name")
+                or ""
+            )
         text = str(item or "").strip().lower().rstrip(".")
         if text and text not in result:
             result.append(text)
     return tuple(result)
+
+
+def validate_nameservers(
+    nameservers: Sequence[str],
+    *,
+    provider: str,
+    limits: tuple[int, int] = (2, 6),
+) -> tuple[str, ...]:
+    """校验目标 NS 数量与重复项，返回归一化后的主机元组。"""
+    hosts = [
+        str(item).strip().lower().rstrip(".")
+        for item in nameservers
+        if str(item).strip()
+    ]
+    if len(hosts) != len(set(hosts)):
+        raise RegistrarError(f"{provider} 的名称服务器不能重复")
+    target = normalize_nameservers(hosts)
+    low, high = limits
+    if len(target) < low:
+        raise RegistrarError(f"{provider} 至少需要 {low} 个名称服务器")
+    if len(target) > high:
+        raise RegistrarError(f"{provider} 最多支持 {high} 个名称服务器")
+    return target
 
 
 class RegistrarProvider(ABC):
@@ -73,6 +125,7 @@ class RegistrarProvider(ABC):
     capabilities: ClassVar[frozenset[str]] = frozenset(
         {"nameservers.read", "nameservers.update", "domains.lookup"}
     )
+    nameserver_limits: ClassVar[tuple[int, int]] = (2, 6)
 
     @abstractmethod
     def find_domain(self, domain: str) -> RegistrarDomain | None:
@@ -85,7 +138,7 @@ class RegistrarProvider(ABC):
         nameservers: Sequence[str],
         *,
         account: str = "",
-    ) -> None:
+    ) -> RegistrarUpdateResult | None:
         """把域名 NS 更新为给定主机列表（由引擎在需要变更时调用）。"""
 
     def close(self) -> None:

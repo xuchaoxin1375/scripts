@@ -51,7 +51,7 @@
 - `README.md`（本文档，总入口）：`spaceship_api.py` 完整用法，覆盖域名/DNS/联系人管理、状态过滤与 CSV 导出。
 - [README@update_nameservers.md](./README@update_nameservers.md)：批量更新域名服务器（`update_nameservers.py`）专用说明，含表格文件格式约定。
 - [../domain_fix/README.md](../domain_fix/README.md)：spaceship 正常域名与 Cloudflare zone 差集检测/修复（`domain_fix.py`），并在重加域名后补齐 DNS、激活、邮箱转发、SSL 与基础安全/加速。
-- [../Readme@批量建站总览.md](../Readme@批量建站总览.md)：批量建站阶段独立执行、已接入域名商、新 API 域名商适配器约定与无 API 人工流程；批量建站中 Spaceship 作为内置 API 域名商适配器接入。
+- [../Readme@批量建站总览.md](../Readme@批量建站总览.md)：批量建站阶段独立执行、已接入域名商、新 API 域名商适配器约定与无 API 人工流程；Spaceship 是内置 API 域名商适配器之一（另有 Hostinger、NameSilo、OpenProvider、Ultahost）。
 - [spaceship_config_template_readonly.json](./spaceship_config_template_readonly.json) / [spaceship_config_template_readonly.csv](./spaceship_config_template_readonly.csv)：鉴权配置文件模板（JSON / CSV / XLSX 均可，XLSX 使用与 CSV 相同的表头）。
 - [domains_nameservers_template_readonly.csv](./domains_nameservers_template_readonly.csv)：批量改 NS 的域名表格模板。
 - `archived/`：历史版本存档。

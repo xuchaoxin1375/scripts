@@ -155,9 +155,11 @@ python $pys/spaceship_api/update_nameservers.py `
 Update-SSNameServers -Table /path/to/domains_nameservers.csv -Config $spaceship_config
 ```
 
-多 Spaceship 账号时，脚本支持 `-a/--account <账号用户名>`；可先用 `--list-accounts` 查看配置中的账号。`wp_site_stage.py ns` 可用 `--ss-account` 或 `--registrar-account spaceship=<账号>` 指定账号。PS 包装器不暴露 `-a`，需要指定账号时直接调用 Python。新增其他 API 域名商按 [域名商适配器开发约定](wp_site_deploy/registrars/README.md) 实现后，用 `--registrar-config NAME=PATH` 配置。
+多 Spaceship 账号时，脚本支持 `-a/--account <账号用户名>`；可先用 `--list-accounts` 查看配置中的账号。`wp_site_stage.py ns` 可用 `--ss-account` 或 `--registrar-account spaceship=<账号>` 指定账号。PS 包装器不暴露 `-a`，需要指定账号时直接调用 Python。
 
-注意：新加入 CF 的 zone 应使用 `domains_nameservers.csv` 中每个域名实际对应的 NS，不要使用 Spaceship JSON 配置里的固定默认 `nameserver1/nameserver2` 套用到所有域名。
+`wp_site_stage.py ns` 当前内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器，默认自动发现 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 `--registrar-config NAME=PATH` 与 `--registrar-account NAME=ACCOUNT`；各域名商的配置列、NS 限制与回读/未确认语义见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)。
+
+注意：新加入 CF 的 zone 应使用 `domains_nameservers.csv` 中每个域名实际对应的 NS，不要使用任何配置文件里的固定默认 `nameserver1/nameserver2` 套用到所有域名。
 
 #### 其他注册商（浏览器控制台手动）
 
@@ -178,7 +180,7 @@ Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
 
 #### 混合批次与手动待办
 
-- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络类查询错误会记为 `error`，不会误标为 `manual`。
+- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入已被注册商受理但无法回读确认或回读不一致时记为 `unverified`，需要到注册商控制台核对。
 - `cf_batch_activate.py` 遇到同样情况也会在结果 CSV 中记为 `ns_action=manual`。
 - 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表；只跑单个环节时可用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV。
 - 手动修改完成后，可用下面的命令检查并等待激活（不修改注册商 NS）：
@@ -261,9 +263,9 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 | --- | --- | --- | --- | --- |
 | 仅建 zone | `Add-CFZoneDNSRecords -Domains <表>` | 对每个域名执行 `POST /zones` | 域名不在目标账号 | 新建 zone，状态 `pending`；已存在域名报错并继续 |
 | 建 zone 并取 NS | 上一行加 `Get-CFZoneNameServersTable` | 读取 zone 并写本地 CSV | zone 已存在 | 得到两条 NS |
-| 建 zone 并改 NS | 上一行加 `Update-SSNameServers` | 调 Spaceship API 修改 NS | NS CSV 与 Spaceship 配置可用 | 注册商 NS 改为 CF 分配值 |
+| 建 zone 并改 NS | 上一行加 `Update-SSNameServers`（旧入口，仅 Spaceship），或改用 `wp_site_stage.py ns --registrar-config ...` | 调 API 域名商修改 NS；旧入口仅支持 Spaceship | NS CSV 与对应域名商配置可用 | 注册商 NS 改为 CF 分配值 |
 | 建 zone、改 NS 并等待激活 | 上一行加状态查询或轮询 | 只读 CF 状态 | NS 已改 | `active` 或超时 |
-| 手动改 NS 批次 | `deploy_wpsitesonline.py --skip-ns` 或 `cf_batch_activate.py --skip-ns`，手动修改后用 `cf_batch_activate.py --skip-ns --wait` 检查 | 只读/写 CF，不自动调用 Spaceship 改 NS | NS 表已生成，注册商控制台可操作 | 结果 CSV 记录 `manual` 待办，激活后为 `active` |
+| 手动改 NS 批次 | `deploy_wpsitesonline.py --skip-ns` 或 `cf_batch_activate.py --skip-ns`，手动修改后用 `cf_batch_activate.py --skip-ns --wait` 检查 | 只读/写 CF，不自动调用 API 域名商改 NS | NS 表已生成，注册商控制台可操作 | 结果 CSV 记录 `manual` 待办，激活后为 `active` |
 | 完整部署 | `python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf` 或 `Deploy-WpSitesOnline` | 建 zone、DNS、NS、配置、宝塔建站、nginx | 完整配置 | 网站上线 |
 | 幂等建 zone | Python `--provision --create-zone` 并关闭其他步骤 | 查已有 zone，缺的才创建 | CF 配置与域名表 | 已有 zone 复用，新 zone 创建，输出 CSV |
 

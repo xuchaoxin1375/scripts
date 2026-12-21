@@ -10,7 +10,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ...paths import deploy_configs_dir
-from ..base import RegistrarConfigError, RegistrarDomain, RegistrarProvider
+from ..base import (
+    RegistrarConfigError,
+    RegistrarDomain,
+    RegistrarProvider,
+    RegistrarUpdateResult,
+)
 
 PROVIDER_NAME = "example"
 CAPABILITIES = frozenset(
@@ -21,6 +26,7 @@ CAPABILITIES = frozenset(
 class ExampleProvider(RegistrarProvider):
     name = PROVIDER_NAME
     capabilities = CAPABILITIES
+    nameserver_limits = (2, 6)
 
     def __init__(self, config_path: Path, account: str = "") -> None:
         self.config_path = config_path
@@ -31,7 +37,8 @@ class ExampleProvider(RegistrarProvider):
         # TODO: 确认域名归属与当前 NS。
         # - 确认不属于本域名商：返回 None；
         # - 鉴权/网络/结果未知：抛出异常，不要返回 None；
-        # - 返回 RegistrarDomain(domain, account, normalize_nameservers(...))。
+        # - 返回 RegistrarDomain(domain, account, normalize_nameservers(...))；
+        # - 无法读取当前 NS 时传入 nameservers_known=False。
         raise NotImplementedError("按服务商 API 实现域名归属与 NS 查询")
 
     def update_nameservers(
@@ -40,8 +47,10 @@ class ExampleProvider(RegistrarProvider):
         nameservers: Sequence[str],
         *,
         account: str = "",
-    ) -> None:
+    ) -> RegistrarUpdateResult:
         # TODO: 调用服务商 API 把 nameservers 更新为目标主机列表；失败抛出异常。
+        # 写后回读确认返回 RegistrarUpdateResult(verified=True, nameservers=...)；
+        # 已受理但无法回读则返回 verified=False 并给出安全提示。
         raise NotImplementedError("按服务商 API 实现 NS 更新")
 
 

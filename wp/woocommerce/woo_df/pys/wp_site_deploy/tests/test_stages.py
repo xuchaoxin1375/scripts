@@ -150,6 +150,7 @@ class FakeSpaceshipClient:
         account: str | None = None,
     ) -> dict[str, Any]:
         self.updates.append((domain, tuple(hosts), account))
+        self.nameservers[domain] = list(hosts)
         return {"ok": True}
 
 

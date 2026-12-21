@@ -8,7 +8,12 @@ from dataclasses import dataclass
 
 from ..logging_utils import ProgressReporter, StageLogger
 from ..models import ZoneState
-from .base import RegistrarDomain, RegistrarProvider, normalize_nameservers
+from .base import (
+    RegistrarDomain,
+    RegistrarProvider,
+    RegistrarUpdateResult,
+    normalize_nameservers,
+)
 
 
 @dataclass(frozen=True)
@@ -18,6 +23,7 @@ class NsUpdateSummary:
     unchanged: int = 0
     manual: int = 0
     failed: int = 0
+    unverified: int = 0
     dry_run: bool = False
 
 
@@ -44,6 +50,60 @@ def _find_owner(
     return None, None, errors
 
 
+def _provider_limits(provider: RegistrarProvider) -> tuple[int, int]:
+    limits = getattr(provider, "nameserver_limits", (2, 6))
+    try:
+        low, high = int(limits[0]), int(limits[1])
+    except (TypeError, ValueError, IndexError):
+        return (2, 6)
+    if low < 1 or high < low:
+        return (2, 6)
+    return (low, high)
+
+
+def _verify_update_result(
+    provider: RegistrarProvider,
+    result: RegistrarUpdateResult | None,
+    target: tuple[str, ...],
+    domain: str,
+) -> tuple[bool, str]:
+    if isinstance(result, RegistrarUpdateResult):
+        if not result.verified:
+            return (
+                False,
+                result.message
+                or "域名商写入请求已成功，但无法确认名称服务器是否生效。",
+            )
+        if result.nameservers:
+            current = normalize_nameservers(result.nameservers)
+            if set(current) != set(target):
+                return (
+                    False,
+                    result.message
+                    or f"回读 NS 与目标不一致：{list(current)}",
+                )
+        return True, ""
+
+    if "nameservers.read" in provider.capabilities:
+        try:
+            info = provider.find_domain(domain)
+        except Exception as exc:  # noqa: BLE001 - 写入已成功，回读失败按未确认处理
+            message = str(exc).strip() or exc.__class__.__name__
+            return False, f"写入请求已成功，但回读失败：{message}"
+        if info is None:
+            return False, "写入请求已成功，但回读不到该域名，无法确认是否生效。"
+        if not bool(getattr(info, "nameservers_known", True)):
+            return False, "域名商不提供当前 NS 回读，无法确认更新是否生效。"
+        current = normalize_nameservers(info.nameservers)
+        if set(current) != set(target):
+            return False, f"回读 NS 与目标不一致：{list(current)}"
+        return True, ""
+    return (
+        False,
+        "域名商未提供 NS 回读能力，无法确认更新是否生效，请到注册商控制台核对。",
+    )
+
+
 def update_nameservers(
     *,
     providers: Sequence[RegistrarProvider],
@@ -58,7 +118,8 @@ def update_nameservers(
 
     状态语义：
     - ``unchanged``：当前 NS 集合与目标一致；
-    - ``updated``：已通过 API 更新；
+    - ``updated``：已通过 API 更新并回读确认；
+    - ``unverified``：写入请求已成功，但无法回读或回读不一致，需要人工核对；
     - ``would-update``：``dry_run`` 下预计会更新；
     - ``manual``：没有任何已配置 API 域名商管理该域名，或域名商仅提供只读能力；
     - ``error``：域名商查询/更新失败（凭据、网络等），会写入 ``state.errors``；
@@ -111,21 +172,22 @@ def update_nameservers(
         state.ns_provider = (
             f"{provider.name}:{account}" if account else provider.name
         )
+        low, high = _provider_limits(provider)
+        if len(target) < low or len(target) > high:
+            state.ns_action = "error"
+            message = (
+                f"目标 NS 数量 {len(target)} 不符合 {provider.name} "
+                f"限制（{low}–{high} 个）"
+            )
+            state.add_error(f"ns: {message}")
+            logger.warning("%s %s", state.domain, message)
+            return False
+
+        known = bool(getattr(info, "nameservers_known", True))
         current = normalize_nameservers(info.nameservers)
-        if set(current) == set(target):
+        if known and set(current) == set(target):
             state.ns_action = "unchanged"
             logger.debug("%s NS 已一致，跳过", state.domain)
-            return True
-
-        if dry_run:
-            state.ns_action = "would-update"
-            logger.info(
-                "%s [dry-run] NS 将更新：%s -> %s（%s）",
-                state.domain,
-                list(current) or "(unknown)",
-                list(target),
-                state.ns_provider,
-            )
             return True
 
         if "nameservers.update" not in provider.capabilities:
@@ -137,23 +199,51 @@ def update_nameservers(
             )
             return True
 
+        if dry_run:
+            state.ns_action = "would-update"
+            logger.info(
+                "%s [dry-run] NS 将更新：%s -> %s（%s）",
+                state.domain,
+                list(current) if known else "(当前 NS 未知)",
+                list(target),
+                state.ns_provider,
+            )
+            return True
+
         logger.info(
             "%s NS 更新：%s -> %s（%s）",
             state.domain,
-            list(current) or "(unknown)",
+            list(current) if known else "(当前 NS 未知)",
             list(target),
             state.ns_provider,
         )
         try:
-            provider.update_nameservers(state.domain, target, account=account)
+            result = provider.update_nameservers(
+                state.domain, target, account=account
+            )
         except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
             message = str(exc).strip() or exc.__class__.__name__
             state.ns_action = "error"
             state.add_error(f"ns: {message}")
             logger.warning("%s NS 更新失败：%s", state.domain, message)
             return False
-        state.ns_action = "updated"
-        return True
+
+        verified, message = _verify_update_result(
+            provider, result, target, state.domain
+        )
+        if verified:
+            state.ns_action = "updated"
+            logger.info(
+                "%s NS 更新并回读确认：%s（%s）",
+                state.domain,
+                list(target),
+                state.ns_provider,
+            )
+            return True
+        state.ns_action = "unverified"
+        state.add_error(f"ns: {message}")
+        logger.warning("%s NS 写入未确认：%s", state.domain, message)
+        return False
 
     with ThreadPoolExecutor(
         max_workers=max(1, workers),
@@ -174,6 +264,7 @@ def update_nameservers(
     updated = sum(1 for state in targets if state.ns_action == "updated")
     unchanged = sum(1 for state in targets if state.ns_action == "unchanged")
     manual = sum(1 for state in targets if state.ns_action == "manual")
+    unverified = sum(1 for state in targets if state.ns_action == "unverified")
     failed = sum(1 for state in targets if state.ns_action == "error")
     if dry_run:
         planned = sum(1 for state in targets if state.ns_action == "would-update")
@@ -186,10 +277,11 @@ def update_nameservers(
         )
     else:
         logger.info(
-            "NS 汇总：更新=%d，未变=%d，需手动=%d，失败=%d",
+            "NS 汇总：更新=%d，未变=%d，需手动=%d，未确认=%d，失败=%d",
             updated,
             unchanged,
             manual,
+            unverified,
             failed,
         )
     return NsUpdateSummary(
@@ -198,5 +290,6 @@ def update_nameservers(
         unchanged=unchanged,
         manual=manual,
         failed=failed,
+        unverified=unverified,
         dry_run=dry_run,
     )

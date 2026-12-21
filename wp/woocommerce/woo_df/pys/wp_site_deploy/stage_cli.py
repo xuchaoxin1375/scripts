@@ -91,14 +91,14 @@ def _add_registrar_options(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="域名商适配器配置，可重复；如 --registrar-config spaceship=/path/to/config.csv。",
+        help="API 域名商配置，可重复；如 --registrar-config hostinger=/path/to/hostiginer.csv；未指定时自动发现 domain_accounts 下同名配置。",
     )
     parser.add_argument(
         "--registrar-account",
         action="append",
         default=[],
         metavar="NAME=ACCOUNT",
-        help="指定域名商账号，可重复；与 --registrar-config 的 NAME 对应。",
+        help="指定域名商单个账号，可重复；不指定时多账号配置依次尝试全部账号。",
     )
 
 

@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="deploy_wpsitesonline",
         description=(
             "Deploy-WpSitesOnline 的 Python 主实现：把一批域名加入指定 Cloudflare 账号、"
-            "写 NS 表、更新 Spaceship NS、在宝塔建空站、维护反代 routes.map 与 nginx，"
+            "写 NS 表、通过 API 域名商更新 NS、在宝塔建空站、维护反代 routes.map 与 nginx，"
             "并等待 CF 激活。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -140,8 +140,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME=PATH",
         help=(
-            "额外 API 域名商配置，可重复；例如 --registrar-config spaceship=/path/config.csv。"
-            "内置适配器见 wp_site_deploy/registrars/providers。"
+            "API 域名商配置，可重复；例如 --registrar-config hostinger=/path/hostiginer.csv。"
+            "内置 spaceship、hostinger、namesilo、openprovider、ultahost；"
+            "未指定时自动发现 domain_accounts 下同名配置。"
         ),
     )
     parser.add_argument(
@@ -149,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME=ACCOUNT",
-        help="指定域名商使用的账号，可重复；与 --registrar-config 的 NAME 对应。",
+        help="指定域名商使用的单个账号，可重复；不指定时多账号配置依次尝试全部账号。",
     )
     parser.add_argument(
         "--team-json",
@@ -364,7 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--skip-routes", action="store_true", help="跳过 routes.map 远端更新。")
     parser.add_argument("--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。")
-    parser.add_argument("--skip-ns", action="store_true", help="跳过 Spaceship NS 更新。")
+    parser.add_argument("--skip-ns", action="store_true", help="跳过 API 域名商 NS 更新。")
     parser.add_argument("--skip-provision", action="store_true", help="跳过 CF provision（DNS 补齐/SSL/邮箱/安全/加速）。")
     parser.add_argument("--skip-bt", action="store_true", help="跳过宝塔建站。")
     parser.add_argument("--skip-nginx", action="store_true", help="跳过目标机 nginx vhost 维护。")

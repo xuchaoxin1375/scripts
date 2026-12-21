@@ -85,15 +85,23 @@ def register_provider_module(module: object) -> None:
 
 
 def discover_providers() -> None:
-    """导入 ``registrars.providers`` 下的所有适配器模块。"""
+    """导入 ``registrars.providers`` 下的所有适配器模块。
+
+    默认按适配器名称排序，但把 Spaceship 放在首位：它通常是历史主账号，
+    可避免自动发现全部域名商后为每个主流域名先请求其他域名商。
+    """
     global _DISCOVERED
     if _DISCOVERED:
         return
     from . import providers as providers_pkg
 
-    for info in pkgutil.iter_modules(providers_pkg.__path__):
-        if info.name.startswith("_"):
-            continue
+    infos = [
+        info
+        for info in pkgutil.iter_modules(providers_pkg.__path__)
+        if not info.name.startswith("_")
+    ]
+    infos.sort(key=lambda info: (info.name != "spaceship", info.name))
+    for info in infos:
         module = importlib.import_module(f"{__package__}.providers.{info.name}")
         if getattr(module, "PROVIDER_NAME", None) is None and not callable(
             getattr(module, "create_provider", None)
