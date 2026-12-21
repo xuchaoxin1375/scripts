@@ -49,7 +49,7 @@ flowchart TB
 | 环节 | 作用 | 主要输入 | 主要输出 | 独立入口 |
 | --- | --- | --- | --- | --- |
 | 本地计划 | 解析配置与域名表、生成本地 `routes.map`，不联网 | 域名表、`server_config.json`、人员映射 | 控制台计划、本地 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
-| CF zone/DNS | 创建或复用 zone，幂等写入 `@`、`www`、`*` DNS 记录 | 域名表、CF 配置、DNS 目标 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV | `wp_site_stage.py cf-zone-dns` |
+| CF zone/DNS | 创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启） | 域名表、CF 配置、DNS 目标 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV | `wp_site_stage.py cf-zone-dns` |
 | CF moved zone 清理 | 删除指定 CF 账号中 `status=moved` 的旧 zone，释放 zone 名额；默认只预览，`--execute` 才删除 | CF 配置、`--cf-account`（必须显式指定单个账号）、可选 `--offset/--limit` | 结果 CSV（`zone_action=would-remove/removed/skipped-not-moved/error`） | `wp_site_stage.py cf-remove-moved` |
 | DNSSEC 检查/关闭 | 检查域名 DNSSEC 状态；显式 `--disable` 时关闭已开启或状态未知的域名并回读确认（当前仅 OpenProvider） | 与 `ns` 相同的 NS 表、域名商配置 | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | `wp_site_stage.py dnssec` |
 | 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一中文主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |

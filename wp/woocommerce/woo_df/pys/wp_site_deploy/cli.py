@@ -237,6 +237,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="DNS TTL；1 表示 Auto，默认 1。",
     )
     parser.add_argument(
+        "--include-wildcard",
+        action="store_true",
+        default=False,
+        help="同时写入泛解析 *.域名 的 A/AAAA 记录（默认只写 @ 与 www）。",
+    )
+    parser.add_argument(
         "--ssl-mode",
         choices=("flexible", "full", "strict", "off"),
         default="",
@@ -550,6 +556,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         record_type=args.record_type,
         proxied=args.proxied,
         ttl=args.ttl,
+        include_wildcard=args.include_wildcard,
         ssl_mode=ssl_mode,
         forward_email=forward_email,
         security=args.security,

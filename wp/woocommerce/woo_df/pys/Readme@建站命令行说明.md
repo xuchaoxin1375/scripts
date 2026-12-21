@@ -22,7 +22,7 @@
 ## 建站主流程
 
 1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
-2. 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并写回 `domains_nameservers.csv`。DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
+2. 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`。DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
 3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual` 并记录 `ns_manual_reason`，写入结果不明或确认不一致的记 `unverified`；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
 4. 等待后台 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
@@ -254,7 +254,7 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
 
 Cloudflare provision 阶段实际配置以下内容，详细说明、前置条件与状态字段见 [ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)：
 
-- DNS 记录：`@`、`www`、`*` 指向 `ip_reverse`（或回退的 `ip`），默认开启橙云代理，TTL 默认 Auto；
+- DNS 记录：`@`、`www` 指向 `ip_reverse`（或回退的 `ip`），默认开启橙云代理，TTL 默认 Auto；默认不写泛解析 `*`，需要时用 `--include-wildcard` 显式开启；
 - SSL 模式：`ssl_mode`，模板默认 `flexible`；由 Cloudflare 颁发边缘证书，源站不需要自建证书；证书生效需要等待；
 - 基础安全：`always_use_https`、`browser_check`、`security_level=medium`（需要 `security_mode` 或 `--security` 开启）；
 - 免费加速：`speed_brain`、`0rtt`、`early_hints`（默认开启，可用 `--no-optimize` 关闭）；
@@ -277,6 +277,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - 建站前会调用 `get_sites` 预查现有站点；已存在的域名记为 `exists`，跳过创建与伪静态写入，避免重复创建和覆盖已有站点的伪静态配置。
 - `add_site` 与伪静态写入受 `--bt-interval` 控制（默认 0.5 秒）；并发由 `--bt-workers` 控制（默认跟随 `--workers` 为 5）。一次性大批量高并发可能导致宝塔创建失败率升高、卡住或出现带 `_80` 后缀的站点，建议小批量试跑并适当降低并发与加大间隔；可用 `--offset`/`--limit` 对同一份清单分批处理，例如先 `--limit 5`，确认后再 `--offset 5 --limit 5`。
 - 预检会调用宝塔 `check_connection()` 检查面板连通性；面板不可达或 IP 白名单错误会在写入阶段前失败。
+- `cf_batch_activate.py` 只创建 zone、更新 NS 并检查激活，不写 DNS/SSL/安全/邮箱；已有 `active` zone 不代表已完成配置。修复或补配存量域名时，应对完整表运行 `wp_site_stage.py cf-zone-dns` / `cf-provision`（或幂等重跑完整部署），不要只对“缺失 zone”子集运行后即认定全部域名已配置。
 - 缺少人员列或人员未映射的行会跳过宝塔建站并输出警告；缺少人员列不记为失败项，请关注日志与结果 CSV 的 `bt_status=skipped`。
 - 站点数据是否上传并解压/部署不在本流程范围内；本流程只创建空站点、维护路由与 nginx，默认显示宝塔“站点创建成功”提示页不代表站点数据已上传。
 

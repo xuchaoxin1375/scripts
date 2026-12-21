@@ -249,11 +249,12 @@ class Deployment:
         )
         self.main.info(
             "CF provision 显式参数：ssl_mode=%s，forward_email=%s，security=%s，optimize=%s；"
-            "宝塔间隔=%.2fs；批量进度=%.1fs；等待心跳=%.1fs",
+            "DNS 记录名=%s；宝塔间隔=%.2fs；批量进度=%.1fs；等待心跳=%.1fs",
             self.options.ssl_mode or "(取配置)",
             self.options.forward_email or "(取配置)",
             self.options.security,
             self.options.optimize,
+            "@,www,*" if self.options.include_wildcard else "@,www",
             self.options.bt_interval,
             self.options.progress_interval,
             self.options.wait_log_interval,

@@ -537,6 +537,7 @@ def _cf_config_from_args(
         record_type=getattr(args, "record_type", "auto"),
         proxied=bool(getattr(args, "proxied", True)),
         ttl=int(getattr(args, "ttl", 1)),
+        include_wildcard=bool(getattr(args, "include_wildcard", False)),
         ssl_mode=getattr(args, "ssl_mode", ""),
         forward_email=getattr(args, "forward_email", ""),
         security=getattr(args, "security", None),
@@ -954,8 +955,12 @@ def build_parser() -> argparse.ArgumentParser:
     # cf-zone-dns
     zone = sub.add_parser(
         "cf-zone-dns",
-        help="只执行 CF zone 创建/复用与 @/www/* DNS 记录，输出 NS 表",
-        description="读取 CF 账号现有 zone，创建缺失 zone，幂等补齐 @、www、* 的 DNS 记录并写 NS 表；不执行 NS 更新、provision 或激活等待。",
+        help="只执行 CF zone 创建/复用与 @/www DNS 记录，输出 NS 表",
+        description=(
+            "读取 CF 账号现有 zone，创建缺失 zone，幂等补齐 @、www 的 DNS 记录"
+            "（默认不写泛解析 *，可用 --include-wildcard 显式开启）并写 NS 表；"
+            "不执行 NS 更新、provision 或激活等待。"
+        ),
     )
     _add_cf_identity_options(zone)
     _add_table_options(zone)
@@ -966,6 +971,12 @@ def build_parser() -> argparse.ArgumentParser:
     zone.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     zone.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
     zone.add_argument("--ttl", type=int, default=1, help="DNS TTL；1 表示 Auto，默认 1。")
+    zone.add_argument(
+        "--include-wildcard",
+        action="store_true",
+        default=False,
+        help="同时写入泛解析 *.域名 的 A/AAAA 记录（默认只写 @ 与 www）。",
+    )
     zone.add_argument("--workers", type=int, default=5, help="CF zone/DNS 并发（1-20），默认 5。")
     zone.add_argument("--cf-rate-interval", type=float, default=0.5, help="CF API 最小请求间隔（秒），默认 0.5。")
     _add_output_options(zone)
@@ -990,6 +1001,12 @@ def build_parser() -> argparse.ArgumentParser:
     prov.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     prov.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
     prov.add_argument("--ttl", type=int, default=1, help="DNS TTL；1 表示 Auto，默认 1。")
+    prov.add_argument(
+        "--include-wildcard",
+        action="store_true",
+        default=False,
+        help="同时写入泛解析 *.域名 的 A/AAAA 记录（默认只写 @ 与 www）。",
+    )
     prov.add_argument("--ssl-mode", choices=("flexible", "full", "strict", "off"), default="", help="CF SSL 模式；默认读取 cf_config JSON 顶层 ssl_mode。")
     prov.add_argument("--forward-email", default="", help="域名邮箱转发目标；默认读取 cf_config JSON 顶层 default_forward_email。")
     security_group = prov.add_mutually_exclusive_group()

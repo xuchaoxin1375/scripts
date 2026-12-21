@@ -114,13 +114,107 @@ def test_cloudflare_apply_creates_and_reuses() -> None:
     assert [call[1] for call in updater.dns_calls] == [
         "@",
         "www",
-        "*",
         "@",
         "www",
-        "*",
     ]
     assert all(call[2] == "A" for call in updater.dns_calls)
     assert all(call[3] == "198.51.100.30" for call in updater.dns_calls)
+
+
+def test_cloudflare_apply_include_wildcard_is_opt_in() -> None:
+    updater = FakeCloudflareUpdater(
+        {
+            "example.com": {
+                "id": "id-example.com",
+                "name": "example.com",
+                "status": "active",
+                "name_servers": ["ns1.example.net", "ns2.example.net"],
+            }
+        }
+    )
+    state = ZoneState(
+        domain="example.com",
+        zone_id="id-example.com",
+        zone_action="reused",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+    )
+    context = cloudflare.CloudflareContext(
+        updater=updater, account={"name": "account1"}, states=[state]
+    )
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        workers=1,
+        rate_interval=0.0,
+        include_wildcard=True,
+    )
+    cloudflare.apply(
+        context,
+        reverse_ip="198.51.100.30",
+        config=config,
+        logger=_logger("CF"),
+    )
+    assert [call[1] for call in updater.dns_calls] == ["@", "www", "*"]
+    assert cloudflare.dns_record_names(_cf_config()) == ("@", "www")
+    assert cloudflare.dns_record_names(config) == ("@", "www", "*")
+
+
+def test_provision_dns_record_names_follow_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[list[str]] = []
+
+    class FakeCloudflareModule:
+        class ZoneProvisionOptions:
+            def __init__(self, **kwargs: Any) -> None:
+                self.records = kwargs["records"]
+
+        @staticmethod
+        def load_cf_globals(path: str) -> dict[str, Any]:
+            return {}
+
+        @staticmethod
+        def provision_zone(
+            updater: Any,
+            zone_id: str,
+            zone_name: str,
+            domain: str,
+            options: Any,
+        ) -> dict[str, str]:
+            created.append([record["name"] for record in options.records])
+            return {
+                "activation": "skipped",
+                "record_status": "ok",
+                "email_status": "skipped",
+                "ssl_status": "skipped",
+                "security_status": "skipped",
+                "error": "",
+            }
+
+    monkeypatch.setattr(cloudflare.deps, "cloudflare", lambda: FakeCloudflareModule)
+    state = ZoneState(domain="example.com", zone_id="id-example.com")
+    cloudflare.provision_with_updater(
+        updater=object(),
+        states=[state],
+        config=_cf_config(),
+        reverse_ip="198.51.100.30",
+        logger=_logger("PROVISION"),
+    )
+    with_wildcard = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        workers=1,
+        rate_interval=0.0,
+        include_wildcard=True,
+    )
+    cloudflare.provision_with_updater(
+        updater=object(),
+        states=[state],
+        config=with_wildcard,
+        reverse_ip="198.51.100.30",
+        logger=_logger("PROVISION"),
+    )
+    assert created == [["@", "www"], ["@", "www", "*"]]
 
 
 class FakeSpaceshipClient:

@@ -4,6 +4,10 @@
 默认真实写入：创建 zone、修改 NS。传入 --what-if 或 --dry-run 只预览，不修改任何账号；
 --apply 仅保留用于兼容旧命令。
 
+注意：本脚本不写 DNS 记录，也不执行 SSL、基础安全、免费加速或邮箱转发配置；zone 激活后
+仍需运行 ``wp_site_stage.py cf-zone-dns`` 与 ``cf-provision``（或幂等重跑完整部署），
+不要仅凭 zone 状态为 active 判断站点已完成配置。
+
 典型用法：
     python cf_batch_activate.py \
         --cf-config C:/repos/configs/deploy_configs/cf_config.csv \
@@ -805,6 +809,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="批量把域名加入指定 Cloudflare 账号，并按需更新 Spaceship NS、等待激活。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
+            "本脚本只创建 zone、更新 NS 并检查激活，不写 DNS/SSL/安全/邮箱；"
+            "后续请运行 wp_site_stage.py cf-zone-dns 与 cf-provision。\n"
             "默认真实写入；加 --what-if 或 --dry-run 只预览。\n"
             "退出码：0=完成；1=存在失败项；2=激活等待超时。\n\n"
             "示例：\n"
@@ -930,6 +936,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     summarize(rows)
     log(f"结果 CSV: {output}")
+    log(
+        "提示: 本脚本只创建 zone、更新 NS 并检查激活，不写 DNS/SSL/安全/邮箱；"
+        "请继续运行 wp_site_stage.py cf-zone-dns 与 cf-provision（或重跑完整部署）"
+    )
     if exit_code == 0:
         log("结论: 本批计划动作已完成。")
     elif exit_code == 1:

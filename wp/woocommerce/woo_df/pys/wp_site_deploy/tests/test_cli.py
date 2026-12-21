@@ -89,6 +89,24 @@ def test_one_by_one_forces_workers(tmp_path: Path) -> None:
     assert options.ss_workers == 1
     assert options.bt_workers == 1
     assert options.activation_workers == 1
+    assert options.include_wildcard is False
+
+
+def test_include_wildcard_is_opt_in(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--include-wildcard",
+        ]
+    )
+    assert build_options(args).include_wildcard is True
 
 
 def test_local_debug_main(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

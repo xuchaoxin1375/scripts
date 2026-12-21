@@ -30,6 +30,7 @@ class DeployOptions:
     record_type: str = "auto"
     proxied: bool = True
     ttl: int = 1
+    include_wildcard: bool = False
     ssl_mode: str = ""
     forward_email: str = ""
     security: bool | None = None

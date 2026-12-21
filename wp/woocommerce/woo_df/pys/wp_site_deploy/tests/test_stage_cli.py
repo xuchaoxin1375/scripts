@@ -586,6 +586,30 @@ def test_stage_table_parsers_require_table_and_accept_server_from_table(
         ]
     )
     assert stage_cli._resolve_reverse_ip(zone_args, rows) == "198.51.100.30"
+    assert zone_args.include_wildcard is False
+
+    wildcard_args = parser.parse_args(
+        [
+            "cf-zone-dns",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--include-wildcard",
+        ]
+    )
+    assert wildcard_args.include_wildcard is True
+    prov_args = parser.parse_args(
+        [
+            "cf-provision",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--include-wildcard",
+        ]
+    )
+    assert prov_args.include_wildcard is True
 
 
 def test_ns_stage_optional_table_supplies_registrar_hints(tmp_path: Path) -> None:

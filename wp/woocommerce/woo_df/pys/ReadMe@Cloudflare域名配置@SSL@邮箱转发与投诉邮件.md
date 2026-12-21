@@ -22,6 +22,7 @@
 | 免费加速开关 | `--optimize`（默认）/ `--no-optimize` | `--optimize`（默认）/ `--no-optimize` | 开启 | 不修改加速设置 |
 | DNS 记录类型 | `--record-type`，默认 `auto` 按目标 IP 自动选择 `A` 或 `AAAA` | 按域名表格 `ip` 或 `--server-ip` 自动选择 | `auto` | 无可用 IP 时不生成记录 |
 | DNS 代理状态 | 默认开启；`--no-proxied` 关闭 | 默认开启；`--no-proxied` 关闭 | 开启（橙云） | 记录为仅 DNS 解析，不经过 Cloudflare 代理 |
+| 泛解析记录 | 默认不写入 `*`；`--include-wildcard` 开启 | 默认不写入 `*`；`--include-wildcard` 开启 | 不写入 | 已存在的 `*` 记录不会被删除 |
 | DNS TTL | `--ttl`，默认 `1` | `--ttl`，默认 `1` | `1`（Auto） | 使用 Cloudflare 自动 TTL |
 | DNS 目标 IP | `server_config.json` 中目标服务器的 `ip_reverse`；缺失时回退到 `ip` | 域名表格中该域名的 `ip`、`--server-ip` 或账号 `default_server_ip` | `auto` | 无 IP 时不写入 DNS 记录 |
 
@@ -60,7 +61,7 @@ JSON 配置示例（顶层全局字段 + 账号）：
 
 | 项目 | 实际设置与行为 | 结果字段 |
 | --- | --- | --- |
-| DNS 记录 | 完整部署先在 zone/DNS 阶段写入 `@`、`www`、`*` 三条记录，目标为 `ip_reverse`（或回退的 `ip`），默认开启代理（橙云）；provision 阶段再次对 `@`、`www` 做幂等写入。记录写入采用同名同类型幂等 upsert，内容一致时跳过；域名表行内 IP 只用于 `routes.map`，不参与 Cloudflare DNS 目标选择 | `dns_status`、`provision_dns` |
+| DNS 记录 | 完整部署先在 zone/DNS 阶段写入 `@`、`www` 两条记录，目标为 `ip_reverse`（或回退的 `ip`），默认开启代理（橙云）；默认不写泛解析 `*`，显式传入 `--include-wildcard` 时才在 zone/DNS 与 provision 阶段同时写入 `*`。provision 阶段按相同记录名规则再次幂等写入（默认 `@`、`www`；开启时含 `*`）。记录写入采用同名同类型幂等 upsert，内容一致时跳过；域名表行内 IP 只用于 `routes.map`，不参与 Cloudflare DNS 目标选择 | `dns_status`、`provision_dns` |
 | SSL 模式 | 若 `ssl_mode` 非空，调用 zone 设置接口把 `ssl` 设为指定模式。模板默认 `flexible`：浏览器到 Cloudflare 使用 Cloudflare 颁发的证书，Cloudflare 到源站使用 HTTP，不需要在服务器上创建和安装证书 | `provision_ssl` |
 | 基础安全（`security_mode` 开启时） | `always_use_https=on`、`browser_check=on`、`security_level=medium` | `provision_security` |
 | 免费加速（默认开启） | `speed_brain=on`、`0rtt=on`、`early_hints=on` | `provision_security` |
@@ -172,7 +173,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 | 字段 | 含义 |
 | --- | --- |
-| `dns_status` | zone/DNS 阶段写入 `@`、`www`、`*` 的结果，每个记录格式为 `名:状态` |
+| `dns_status` | zone/DNS 阶段写入 `@`、`www`（开启 `--include-wildcard` 时还包含 `*`）的结果，每个记录格式为 `名:状态` |
 | `provision_activation` | provision 返回的激活状态；完整部署中固定为 `skipped`，以 `activation` 列为准 |
 | `provision_dns` | provision 阶段对 `@`、`www` 的 DNS 写入结果 |
 | `provision_email` | 邮箱转发结果，取值见上文状态表 |
@@ -187,7 +188,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 # 查看 zone 状态
 python $pys/cf_api/cloudflare_dns_tool.py --list-zones --zone-status all
 
-# 查看某个域名的 DNS 记录（核对 @、www、*、MX、SPF、DKIM）
+# 查看某个域名的 DNS 记录（核对 @、www、MX、SPF、DKIM；如显式开启泛解析，再核对 *）
 python $pys/cf_api/cloudflare_dns_tool.py --list-dns example.com
 
 # 单独补配配置；--no-activation 只跳过激活等待，DNS/SSL/安全/加速仍会写入

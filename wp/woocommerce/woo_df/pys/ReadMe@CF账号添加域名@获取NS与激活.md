@@ -258,7 +258,8 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 
 激活只完成“域名归 CF 托管”，不阻塞 DNS、SSL、基础安全与加速配置；只有邮箱转发要求 zone 已激活。要上线网站，还需要：
 
-- 配置 DNS 记录：完整部署会在 zone/DNS 阶段写入 `@`、`www`、`*`，目标 IP 来自 `server_config.json` 的 `ip_reverse`（或回退的 `ip`），默认开启橙云代理。
+- 配置 DNS 记录：完整部署会在 zone/DNS 阶段写入 `@`、`www`（默认不写泛解析 `*`，需要时显式加 `--include-wildcard`），目标 IP 来自 `server_config.json` 的 `ip_reverse`（或回退的 `ip`），默认开启橙云代理。
+- `cf_batch_activate.py` 只负责创建 zone、更新 NS 与等待激活，不会写 DNS 记录或执行 provision；激活后仍需运行 `wp_site_stage.py cf-zone-dns` 与 `cf-provision`（或完整部署）才能配置 DNS、代理、SSL、安全与邮箱转发。不要仅凭 zone 已 `active` 判断配置已完成。
 - 配置 SSL、基础安全与免费加速：完整部署会自动执行 provision；也可以单独使用 `Add-CFZoneConfig` 或 `cloudflare_dns_tool.py --provision`。这些设置在 zone 未激活时即可写入，不要求先等待激活。
 - 配置邮箱转发：要求 zone 为 `active` 且目标邮箱已验证；未激活时结果记 `deferred:requires-active-zone`，待激活后补配。使用 CSV 配置时需要传 `--ssl-mode`、`--forward-email`、`--security` 等参数，或改用 JSON 顶层字段；具体见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - 在宝塔创建站点、上传网站数据、更新 nginx（完整部署流程；站点数据上传与解压通常不在本流程内）。

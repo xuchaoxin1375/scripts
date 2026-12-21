@@ -246,7 +246,7 @@ def test_read_nameservers_csv_preserves_result_registrar_and_user(tmp_path: Path
 def test_write_result_csv(tmp_path: Path) -> None:
     state = ZoneState(domain="example.com", user="张三", registrar_hint="spaceship")
     state.zone_action = "created"
-    state.dns_status = "@:added;www:added;*:added"
+    state.dns_status = "@:added;www:added"
     state.ns_action = "updated"
     state.ns_provider = "spaceship:account1"
     state.add_error("bt: boom")

@@ -41,6 +41,7 @@ class CloudflareConfig:
     record_type: str = "auto"
     proxied: bool = True
     ttl: int = 1
+    include_wildcard: bool = False
     ssl_mode: str = ""
     forward_email: str = ""
     security: bool | None = None
@@ -205,6 +206,13 @@ def _resolve_record_type(ip: str, requested: str) -> str:
         return "A"
 
 
+def dns_record_names(config: CloudflareConfig) -> tuple[str, ...]:
+    """返回需要写入的 DNS 记录名；默认只写 @ 与 www，不写泛解析。"""
+    if config.include_wildcard:
+        return ("@", "www", "*")
+    return ("@", "www")
+
+
 def _ensure_dns(
     *,
     updater: Any,
@@ -218,7 +226,7 @@ def _ensure_dns(
     record_type = _resolve_record_type(ip, config.record_type)
     statuses: list[str] = []
     cache: dict[str, Any] = {}
-    for name in ("@", "www", "*"):
+    for name in dns_record_names(config):
         try:
             status, message = updater.ensure_dns_record(
                 state.zone_id,
@@ -580,6 +588,7 @@ def provision_config_from_options(options: Any) -> CloudflareConfig:
         record_type=options.record_type,
         proxied=options.proxied,
         ttl=options.ttl,
+        include_wildcard=bool(getattr(options, "include_wildcard", False)),
         ssl_mode=options.ssl_mode,
         forward_email=options.forward_email,
         security=options.security,
@@ -626,21 +635,14 @@ def provision_with_updater(
     record_type = _resolve_record_type(reverse_ip, config.record_type)
     records = [
         {
-            "name": "@",
+            "name": name,
             "type": record_type,
             "content": reverse_ip,
             "proxied": config.proxied,
             "ttl": config.ttl,
             "priority": None,
-        },
-        {
-            "name": "www",
-            "type": record_type,
-            "content": reverse_ip,
-            "proxied": config.proxied,
-            "ttl": config.ttl,
-            "priority": None,
-        },
+        }
+        for name in dns_record_names(config)
     ]
     options = cloudflare.ZoneProvisionOptions(
         records=records,
