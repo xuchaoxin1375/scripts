@@ -2638,16 +2638,29 @@ class CloudflareDNSUpdater:
     def list_email_routing_addresses(
         self, account_id: Optional[str] = None
     ) -> list[dict]:
-        """列出账号下已配置的邮箱转发目标地址。"""
+        """分页列出账号下已配置的邮箱转发目标地址。"""
         aid = account_id or self.get_account_id()
         if not aid:
             raise Exception("无法获取账号 ID,不能管理邮箱转发地址")
-        data = self._request(
-            "GET",
-            f"/accounts/{aid}/email/routing/addresses",
-            params={"page": 1, "per_page": 50},
-        )
-        return data.get("result", [])
+        addresses: list = []
+        page = 1
+        while True:
+            self._check_stop()
+            data = self._request(
+                "GET",
+                f"/accounts/{aid}/email/routing/addresses",
+                params={"page": page, "per_page": 50},
+            )
+            result = data.get("result", [])
+            if isinstance(result, list):
+                addresses.extend(result)
+            result_info = data.get("result_info", {})
+            total_pages = int(result_info.get("total_pages", 1) or 1)
+            if page >= total_pages:
+                break
+            page += 1
+            interruptible_sleep(0.1, self._stop_event)
+        return addresses
 
     def create_email_routing_address(
         self, email: str, account_id: Optional[str] = None
@@ -2687,16 +2700,33 @@ class CloudflareDNSUpdater:
         self.create_email_routing_address(target, account_id)
         return False, "created_pending_verification"
 
-    def get_email_routing_settings(self, zone_id: str) -> dict:
+    def get_email_routing_settings(
+        self, zone_id: str, *, raise_errors: bool = False
+    ) -> dict:
         """读取 zone 的邮箱路由设置（是否已启用等）。
 
-        对应 `GET /zones/{zone_id}/email/routing`，返回 settings 对象；
-        形状异常时返回空 dict（调用方按“未启用”继续走启用流程）。
+        对应 `GET /zones/{zone_id}/email/routing`，返回 settings 对象。
+        默认形状异常或接口失败时返回空 dict（调用方按“未启用”继续走启用流程）；
+        只读状态检查等需要区分“未启用”和“读取失败”的场景可传 ``raise_errors=True``。
         """
         try:
             data = self._request("GET", f"/zones/{zone_id}/email/routing")
         except Exception:
+            if raise_errors:
+                raise
             return {}
+        result = (data or {}).get("result", {})
+        return result if isinstance(result, dict) else {}
+
+    def get_email_routing_catch_all(self, zone_id: str) -> dict:
+        """读取 zone 的 catch-all 邮箱路由规则（只读）。
+
+        对应 `GET /zones/{zone_id}/email/routing/rules/catch_all`，返回规则对象；
+        形状异常时返回空 dict。
+        """
+        data = self._request(
+            "GET", f"/zones/{zone_id}/email/routing/rules/catch_all"
+        )
         result = (data or {}).get("result", {})
         return result if isinstance(result, dict) else {}
 

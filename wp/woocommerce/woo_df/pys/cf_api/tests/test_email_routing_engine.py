@@ -96,5 +96,51 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class EmailRoutingReadTest(unittest.TestCase):
+    def make_updater(self, handler):
+        updater = object.__new__(CloudflareDNSUpdater)
+        calls = []
+
+        def request(method, endpoint, **kwargs):
+            item = (method, endpoint, kwargs)
+            calls.append(item)
+            return handler(method, endpoint, kwargs)
+
+        updater._request = request  # type: ignore[method-assign]
+        return updater, calls
+
+    def test_settings_can_raise_errors_for_status_checks(self):
+        def handler(method, endpoint, kwargs):
+            raise Exception("HTTP 403 邮箱路由不可读")
+
+        updater, _ = self.make_updater(handler)
+        with self.assertRaisesRegex(Exception, "HTTP 403"):
+            updater.get_email_routing_settings("z1", raise_errors=True)
+        self.assertEqual(updater.get_email_routing_settings("z1"), {})
+
+    def test_catch_all_reads_get_endpoint(self):
+        rule = {
+            "enabled": True,
+            "actions": [{"type": "forward", "value": ["inbox@example.com"]}],
+        }
+
+        def handler(method, endpoint, kwargs):
+            return {"result": rule}
+
+        updater, calls = self.make_updater(handler)
+        result = updater.get_email_routing_catch_all("z1")
+        self.assertEqual(result, rule)
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "GET",
+                    "/zones/z1/email/routing/rules/catch_all",
+                    {},
+                )
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

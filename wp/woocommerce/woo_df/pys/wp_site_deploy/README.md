@@ -107,7 +107,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 ## 配置发现顺序
 
-命令行显式路径优先；未指定时按下列位置解析。没有真实配置时会在开始写入前报错，不会带着空配置进入部署阶段。下列环境变量是 Python CLI 的解析入口；直接调用 Python 时不会读取 PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。`wp_site_deploy` 的 Cloudflare 阶段从配置文件读取账号，不读取 `CF_API_EMAIL`、`CF_API_KEY` 等环境变量。
+命令行显式路径优先；未指定时按下列位置解析。没有真实配置时会在开始写入前报错，不会带着空配置进入部署阶段。下列环境变量是 Python CLI 的解析入口；直接调用 Python 时不会读取 PowerShell 的 `$cf_config`、`$spaceship_config` 等会话变量。完整部署与既有阶段的 Cloudflare 账号从配置文件读取，不读取 `CF_API_EMAIL`、`CF_API_KEY` 等环境变量；只有独立阶段 `cf-status` 支持 `CF_API_TOKEN` / `CF_API_EMAIL`+`CF_API_KEY`（兼容 `CLOUDFLARE_*` 前缀）环境变量凭据，规则见下文 **CF 只读批量状态检查**。
 
 | 配置 | 默认解析 |
 | --- | --- |
@@ -334,6 +334,7 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 | `dnssec` | 读取 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider）；默认只读检查，`--disable` 才关闭 `enabled` / `unknown` 并回读 | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | 原本已关闭的域名不发写请求；未接入 DNSSEC API 的域名记 `manual`；支持 `--offset/--limit` |
 | `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`、`--allow-dnssec-risk`；OpenProvider 启用/未知 DNSSEC 默认记 `blocked`；不需要 CF 或服务器配置 |
 | `activation` | 只轮询 CF 账号中现有 zone 的激活状态 | `--cf-config`、`--cf-account`、`--table` | 结果 CSV | 不创建 zone、不写 DNS；缺失 zone 记 `missing-zone` 错误；可用 `--trigger-check` |
+| `cf-status` | 按建站表只读批量核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关 | `--table`、CF 凭据（配置文件或环境变量，见下文）、可选域名商配置 | 只读检查结果 CSV 与控制台汇总；不修改任何远端配置 | 默认先查指定/环境变量主账号，可用 `--fallback-other-accounts` 回退其他账号；支持跳过公共 DNS 或注册商 NS 查询 |
 | `cf-zone-dns` | 创建/复用 zone 并补齐 `@`/`www` DNS，输出 NS 表 | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF zone/DNS、NS 表、结果 CSV | 与完整部署的 CF 阶段共用实现；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启 |
 | `cf-remove-moved` | 预览或删除 CF 账号中 `status=moved` 的 zone，释放 zone 名额 | `--cf-account`（必须显式指定单个账号）、`--cf-config`、可选 `--offset/--limit` | 默认只读预览并写结果 CSV；加 `--execute` 才逐个回读确认 `moved` 后删除 | 不触碰 `active`/`pending` 等其它状态；删除前状态变化记 `skipped-not-moved`；与 `cf-zone-dns` 配合解决 `429 code 1118` 名额不足 |
 | `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF 配置、结果 CSV | 不创建 zone；缺失 zone 记错误；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启 |
@@ -369,7 +370,53 @@ python $pys/wp_site_stage.py cf-provision --cf-account account2 `
 # 只等待激活（不修改 DNS 或宝塔）
 python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
   --cf-account account2 --table /path/to/table.csv --trigger-check
+
+# 只读批量核对建站表：zone/NS/DNS/邮箱转发/功能开关，不修改任何配置
+python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.json `
+  --cf-account account2 --table /path/to/table.csv
+
+# 使用环境变量账号凭据；主账号未找到域名时回退查询配置中的其他账号
+python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
+  --fallback-other-accounts --cf-config /path/to/cf_config.json
 ```
+
+### CF 只读批量状态检查
+
+`cf-status` 按统一中文建站主表逐域名核对，**不创建 zone、不修改 DNS/SSL/安全/加速/邮箱，也不触发激活检查**。它复用 `cloudflare_dns_tool.py` 的只读接口与已有域名商适配器，适合批量建站后核对实际状态，或排查“zone 已激活但配置未生效”。终端默认逐域名打印检查明细（NS、DNS 记录、邮箱转发、功能开关与警告/错误）并输出汇总，同时写结果 CSV；只需要汇总时加 `--summary-only`，不需要文件时加 `--no-result-csv`，`--quiet` 则只保留警告与错误。
+
+```mermaid
+flowchart LR
+    A["统一中文建站主表"] --> B["解析主账号与<br/>可选回退账号"]
+    B --> C["CF API 只读查询<br/>zone/NS/DNS/设置/邮箱"]
+    B --> D["公共 DNS / 域名商 API<br/>查询实际与注册商 NS"]
+    C --> E["逐域名结果 CSV<br/>与控制台汇总"]
+    D --> E
+```
+
+**账号与凭据优先级**：
+
+- 指定 `--cf-account` 时从配置文件（显式 `--cf-config` 或默认发现）选择账号，忽略环境变量凭据；
+- 未指定 `--cf-account` 且存在完整环境变量凭据时使用环境变量账号：`CF_API_TOKEN`，或同时设置 `CF_API_EMAIL` 与 `CF_API_KEY`（兼容 `CLOUDFLARE_*` 前缀）；仅设置其中一个 key/email 时直接报错；
+- 未指定账号且无环境变量凭据时从配置选择默认账号 `account1`；
+- 指定 `--fallback-other-accounts` 后，主账号未命中的域名会按配置顺序在其他 CF 账号中继续查找（按凭据去重，仅回退查询，不切换主账号配置）；启用该选项需要可用的配置文件且存在其他账号；
+- 环境变量凭据模式下，`--cf-config` 或默认配置只用于提供回退账号，不会替换环境变量主账号。
+
+**查询项与结果字段**：
+
+- `zone_status`、`cf_ns`、`account`、`zone_id`：实际命中的 CF 账号、zone 状态与 CF 分配的 NS；未找到时 `zone_status=missing`；
+- `public_ns`、`public_ns_status`：通过 Cloudflare DoH 与 Google DoH（JSON 接口）查询的公共 DNS 实际 NS；状态为 `match` / `mismatch` / `no-public-ns` / `no-cf-ns` / `error` / `skipped:disabled`；`--skip-public-ns` 可跳过；
+- `registrar_ns`、`registrar_ns_provider`、`registrar_ns_status`：通过已配置 API 域名商适配器读取的当前 NS，状态为 `match` / `mismatch` / `unknown` / `not-found` / `no-cf-ns` / `error` / `skipped:no-provider` / `skipped:disabled`；未配置适配器或域名商未接入 API 时不会修改任何内容；`--skip-registrar-ns` 可跳过；可用 `--registrar-config`、`--registrar-account` 或兼容的 `--spaceship-config` / `--ss-account` 指定配置；
+- `dns_record_count`、`dns_proxy`、`dns_records`：DNS 记录数量、`@`/`www` 代理状态摘要与完整记录列表（`类型 名称 内容 proxied=yes/no ttl=...`，多条用 `; ` 分隔）；
+- `email_routing_enabled`、`email_routing_status`、`email_catch_all_enabled`、`email_catch_all_targets`、`email_target_verified`、`email_required_dns`：邮箱路由启用状态、catch-all 规则与目标、目标邮箱验证状态、所需 MX/SPF/DKIM 记录是否齐全；非 `active` zone 跳过邮箱检查并记 `skipped:zone-not-active`；未启用时不继续读取 catch-all 与所需记录；
+- `ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`development_mode`：zone 功能开关当前值；未返回的项留空并在 `warnings` 提示；
+- `result` 为 `ok` / `warn` / `error`，`warnings` 列出缺失 zone、未激活、NS 不一致、功能开关未开启、邮箱未启用/未验证/所需记录缺失等发现项，`errors` 只记录读取失败或阶段错误。
+
+**退出码与边界**：
+
+- 退出码 `0` 表示检查完成且没有读取/阶段错误，允许存在 `warn` 发现项；退出码 `1` 表示存在读取错误、配置错误或回退账号读取失败；请结合结果 CSV 的 `result`、`warnings` 与 `errors` 列判断，不要只看退出码；
+- 公共 DNS 查询会访问 `cloudflare-dns.com` 与 `dns.google`，网络受限或需要代理时可设置系统/环境变量代理，或使用 `--skip-public-ns`；
+- 读取 WAF/Bot 等非本阶段核心项不在 `cf-status` 范围内，安全与爬虫配置审计继续使用 `cloudflare_dns_tool.py --audit-security`；邮箱目标验证依赖账号级 Email Routing 地址读取权限，缺少权限时对应项记 `errors`；
+- 支持 `--workers`（默认 5，范围 1–20）、`--cf-rate-interval`（默认 0.5 秒）、`--offset/--limit`、`--summary-only`、`--result-csv` / `--no-result-csv` 与 `--log-file`；逐域名读取包含多次 API 调用，大批量建议先用 `--limit` 小批量验证并关注 429 限流，批量很大时可用 `--summary-only` 减少终端滚动，以结果 CSV 查看完整明细。
 
 旧的独立脚本仍保留：`cf_batch_activate.py`、`cloudflare_dns_tool.py --provision`、`spaceship_api/update_nameservers.py` 与 `bt_api/create_sites.py`。它们的参数与行为未在本包里改动；批量建站工作流优先使用 `wp_site_stage.py` 或完整部署入口。
 
@@ -486,7 +533,7 @@ Deploy-WpSitesOnline -FromTable /path/to/table.csv -HostName server2 -CfAccount 
 | `wp_site_deploy/pipeline.py`、`paths.py`、`config.py` | 阶段编排、默认路径发现、配置解析 |
 | `wp_site_deploy/tables.py`、`models.py`、`report.py` | 域名表/NS 表解析、运行时状态模型、结果 CSV 与汇总 |
 | `wp_site_deploy/remote.py`、`logging_utils.py`、`deps.py` | SSH/SCP 封装、日志与进度、复用现有工具库 |
-| `wp_site_deploy/stages/cloudflare.py`、`spaceship.py`、`bt.py`、`nginx.py`、`routes.py`、`activation.py` | 各阶段实现（`spaceship.py` 现为兼容包装） |
+| `wp_site_deploy/stages/cloudflare.py`、`spaceship.py`、`bt.py`、`nginx.py`、`routes.py`、`activation.py`、`cf_status.py` | 各阶段实现（`spaceship.py` 现为兼容包装；`cf_status.py` 为只读批量状态检查） |
 | `wp_site_deploy/registrars/` | API 域名商适配层：契约、引擎、注册表与 `providers/` 下各内置适配器；约定见 [开发约定](registrars/README.md) |
 | `wp_site_deploy/tests/` | 离线测试集，不访问真实 API |
 
@@ -507,7 +554,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商别名、字段校验、服务器解析与预检导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单。
+现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商别名、字段校验、服务器解析与预检导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、跨账号回退、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
 
 ## 相关文档
 

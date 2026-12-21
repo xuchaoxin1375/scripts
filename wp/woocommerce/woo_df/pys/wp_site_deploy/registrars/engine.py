@@ -92,6 +92,20 @@ def _ordered_providers(
     ]
 
 
+def find_domain_owner(
+    providers: Sequence[RegistrarProvider],
+    domain: str,
+    registrar_hint: str = "",
+) -> tuple[RegistrarProvider | None, RegistrarDomain | None, list[str]]:
+    """只读查找域名归属与当前 NS（供 cf-status 等只读检查复用）。
+
+    返回 ``(provider, domain_info, errors)``；规则与 NS 更新引擎一致：
+    注册商提示对应适配器优先，未命中或出错时继续尝试其他适配器；
+    全部未命中且存在查询错误时由调用方判定为 error，否则判定为未找到。
+    """
+    return _find_owner(providers, domain, registrar_hint)
+
+
 def _find_owner(
     providers: Sequence[RegistrarProvider],
     domain: str,

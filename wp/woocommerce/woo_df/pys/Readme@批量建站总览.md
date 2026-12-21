@@ -58,6 +58,7 @@ flowchart TB
 | 反代路由 | 生成并上传 `routes.map`，合并后 reload 反代 nginx | 域名表、`server_config.json` | 远端 `routes.map`、结果 CSV | `wp_site_stage.py routes` |
 | 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、`server_config.json` | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
 | 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查 | 域名表、CF 配置 | 结果 CSV（`activation`） | `wp_site_stage.py activation` |
+| CF 只读状态检查 | 按建站表只读核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关；不修改任何远端配置 | 域名表、CF 凭据（配置或环境变量）、可选域名商配置 | 结果 CSV（`result`、`zone_status`、`cf_ns`、`public_ns*`、`registrar_ns*`、DNS/邮箱/功能字段）与汇总 | `wp_site_stage.py cf-status` |
 | 邮箱转发补配 | 激活后补配首次因 pending 延期的邮箱转发 | 完整流程内的 CF 上下文与状态 | `provision_email` 字段 | 完整部署自动执行；或对已激活 zone 运行 `cf-provision` |
 
 ### 并行与串行依赖
@@ -78,7 +79,7 @@ flowchart TB
 | 可并行 | 后台 `routes.map` 上传与 CF zone/DNS、NS、provision、宝塔 | CF 凭据校验通过后即后台启动；流程在并行阶段结束并等待 routes 完成后才维护目标机 nginx。 |
 | 可并行 | 独立阶段的 `bt` / `routes` / `nginx` 与 `ns`、`cf-provision` | 操作对象分别为目标服务器、反代服务器、目标机 nginx、注册商与 Cloudflare，在各自输入就绪后可并行；`routes` 与 `nginx` 位于不同服务器。 |
 | 可并行 | 各阶段内部按域名并发 | CF zone/DNS、NS、DNSSEC、CF provision、邮箱补配、宝塔与激活查询各自使用线程池，由并发参数控制；同一注册商账号的请求仍按账号串行限速，宝塔受调用间隔限制。 |
-| 建议串行 | 只读检查/预览 → 写入；大批量先小批量试跑 | 先跑 `--local-debug`、`ns --dry-run` 与 `dnssec` 只读检查；大批量用 `--offset` / `--limit` 和小并发试跑。 |
+| 建议串行 | 只读检查/预览 → 写入；大批量先小批量试跑 | 先跑 `--local-debug`、`ns --dry-run` 与 `dnssec` 只读检查；大批量用 `--offset` / `--limit` 和小并发试跑；建站后可用 `cf-status` 只读核对实际 zone/NS/DNS/邮箱/功能状态。 |
 | 建议串行 | 站点与反代准备 → NS 切换/激活 | 如希望切换期间不出现 404/502，先完成宝塔建站、`routes`、`nginx` 与首次 `cf-provision` 再改 NS；完整部署为速度将 NS 与 provision/宝塔并行，可能出现短暂未就绪窗口。 |
 | 建议串行 | 宝塔低并发/分批；CF 429 时降并发 | 宝塔高并发可能导致失败率升高或出现带 `_80` 后缀的站点；Cloudflare API 返回 429 或大批量失败时，降低 `--cf-workers` 或分批处理。 |
 

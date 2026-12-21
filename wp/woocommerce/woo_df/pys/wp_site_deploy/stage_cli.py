@@ -37,7 +37,7 @@ from .registrars.options import (
     specs_from_options,
 )
 from .registrars.registry import build_providers, close_providers
-from .stages import activation, bt, cloudflare, nginx, routes
+from .stages import activation, bt, cf_status, cloudflare, nginx, routes
 
 
 # ---------------------------------------------------------------- 通用参数
@@ -656,6 +656,126 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
     )
 
 
+def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
+    started = time.monotonic()
+    _validate_common_numbers(args)
+    if args.cf_rate_interval < 0:
+        raise ConfigError("--cf-rate-interval 不能为负数。")
+    stage_log = _logger_for(logger, "CF-STATUS")
+    rows = _load_rows(args, stage_log)
+    selection = cf_status.resolve_account_selection(
+        cf_config=args.cf_config,
+        cf_account=args.cf_account,
+        fallback_other_accounts=bool(args.fallback_other_accounts),
+    )
+    primary_name = cf_status.account_name(selection.primary)
+    fallback_names = (
+        "、".join(cf_status.account_name(item) for item in selection.fallbacks)
+        or "(无)"
+    )
+    stage_log.info(
+        "主账号=%s，来源=%s；回退账号=%s；配置=%s；zone 并发=%d，请求间隔=%.2fs，"
+        "公共NS=%s，注册商NS=%s",
+        primary_name,
+        selection.source,
+        fallback_names,
+        selection.config_path or "(无)",
+        args.workers,
+        args.cf_rate_interval,
+        "跳过" if args.skip_public_ns else "DoH 查询",
+        "跳过" if args.skip_registrar_ns else "按已配置适配器查询",
+    )
+    cf_config = cloudflare.CloudflareConfig(
+        config_path=(
+            Path(selection.config_path) if selection.config_path else Path(".")
+        ),
+        account_selector="",
+        workers=args.workers,
+        rate_interval=args.cf_rate_interval,
+        progress_interval=args.progress_interval,
+        verbose=bool(args.verbose),
+    )
+    stop_event = threading.Event()
+    try:
+        primary_updater = cloudflare.make_updater(
+            selection.primary, cf_config, stop_event
+        )
+    except Exception as exc:
+        raise StageError(f"Cloudflare 主账号初始化失败：{exc}") from exc
+
+    providers: list[RegistrarProvider] = []
+    if not args.skip_registrar_ns:
+        providers = _build_stage_registrar_providers(args, stage_log)
+        if not providers:
+            stage_log.warning(
+                "未发现可用的 API 域名商配置，注册商侧 NS 将标记为 "
+                "skipped:no-provider；可用 --registrar-config 或 --spaceship-config 配置"
+            )
+    status_config = cf_status.CfStatusConfig(
+        workers=args.workers,
+        rate_interval=args.cf_rate_interval,
+        progress_interval=args.progress_interval,
+        include_public_ns=not bool(args.skip_public_ns),
+        include_registrar_ns=not bool(args.skip_registrar_ns),
+        fallback_other_accounts=bool(args.fallback_other_accounts),
+    )
+    try:
+        result = cf_status.run_status_check(
+            rows=rows,
+            primary_account=selection.primary,
+            primary_updater=primary_updater,
+            fallback_accounts=selection.fallbacks,
+            cf_config=cf_config,
+            providers=providers,
+            status_config=status_config,
+            logger=stage_log,
+            stop_event=stop_event,
+        )
+    except KeyboardInterrupt:
+        stop_event.set()
+        raise
+    except DeployError:
+        raise
+    except Exception as exc:
+        raise StageError(f"CF 状态检查失败：{exc}") from exc
+    finally:
+        close_providers(providers)
+
+    stage_errors = dict(result.stage_errors)
+    result_csv: Path | None
+    if args.no_result_csv:
+        result_csv = None
+    elif args.result_csv:
+        result_csv = Path(args.result_csv).expanduser()
+    else:
+        table_path = Path(args.table).expanduser()
+        result_csv = table_path.with_name(
+            f"stage_cf-status-{table_path.stem}-{run_stamp()}.csv"
+        )
+    written_csv: Path | None = result_csv
+    if result_csv is not None:
+        try:
+            cf_status.write_status_csv(result_csv, result.rows)
+        except OSError as exc:
+            stage_errors["REPORT"] = str(exc)
+            stage_log.error("写结果 CSV 失败：%s", exc)
+            written_csv = None
+    if not args.summary_only:
+        cf_status.print_domain_details(
+            result.rows, StageLogger(logger, "RESULT")
+        )
+    cf_status.print_summary(
+        rows=result.rows,
+        stage_errors=stage_errors,
+        result_csv=written_csv,
+        logger=StageLogger(logger, "SUMMARY"),
+        elapsed=time.monotonic() - started,
+        status_config=status_config,
+    )
+    has_errors = any(row.errors for row in result.rows) or bool(stage_errors)
+    return EXIT_FAILED if has_errors else 0
+
+
 def _run_cf_remove_moved(args: argparse.Namespace, logger: logging.Logger) -> int:
     started = time.monotonic()
     _validate_common_numbers(args)
@@ -834,8 +954,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="wp_site_stage",
         description=(
             "批量建站独立阶段执行器：按需单独运行 DNSSEC 检查/关闭、NS 更新、"
-            "CF zone/DNS、CF moved zone 清理、CF provision、宝塔建站、routes.map、"
-            "目标机 nginx 与激活等待。"
+            "CF 只读状态检查、CF zone/DNS、CF moved zone 清理、CF provision、"
+            "宝塔建站、routes.map、目标机 nginx 与激活等待。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -850,6 +970,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--table /path/to/table.csv\n\n"
             "  # 只预览 NS 更新，不提交修改\n"
             "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run\n\n"
+            "  # 只读批量核对建站表：zone/NS/DNS/邮箱转发/功能开关，不修改任何配置\n"
+            "  python wp_site_stage.py cf-status --cf-config /path/to/cf_config.json "
+            "--cf-account account2 --table /path/to/table.csv\n\n"
+            "  # 使用环境变量账号凭据，主账号未命中时回退查询配置中的其他账号\n"
+            "  python wp_site_stage.py cf-status --table /path/to/table.csv "
+            "--fallback-other-accounts --cf-config /path/to/cf_config.json\n\n"
             "  # 只创建 CF zone 并写入 DNS，输出 NS 表（服务器由主表推导）\n"
             "  python wp_site_stage.py cf-zone-dns --cf-account account2 "
             "--table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv\n\n"
@@ -1014,6 +1140,68 @@ def build_parser() -> argparse.ArgumentParser:
     _add_logging_options(prov)
     prov.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
     prov.set_defaults(handler=_run_cf_provision)
+
+    # cf-status
+    status = sub.add_parser(
+        "cf-status",
+        help="按建站表只读批量核对 CF zone、NS、DNS、邮箱转发与功能开关",
+        description=(
+            "读取统一中文建站主表，对每个域名只读查询：Cloudflare zone 状态与分配 NS、"
+            "公共 DNS 实际 NS、注册商账号当前 NS、DNS 记录、邮箱转发与目标验证、"
+            "SSL/基础安全/免费加速等功能开关；终端默认逐域名打印检查明细并输出汇总，"
+            "同时写结果 CSV（可用 --summary-only 只显示汇总，或用 --no-result-csv 不写文件）。"
+            "不创建 zone、不修改 DNS/设置/邮箱，也不触发激活检查。"
+            "账号优先级：显式 --cf-account 从配置选择；未指定账号且存在完整环境变量凭据"
+            "（CF_API_TOKEN，或 CF_API_EMAIL+CF_API_KEY，兼容 CLOUDFLARE_* 前缀）时使用环境变量账号；"
+            "否则使用配置中的 account1。--fallback-other-accounts 在主账号未找到域名时"
+            "回退查询配置中的其他账号。结果 CSV 的 result 为 ok/warn/error；"
+            "仅读取错误与阶段错误使退出码为 1，警告项不改变退出码。"
+        ),
+    )
+    status.add_argument(
+        "--cf-config",
+        default="",
+        help=(
+            "Cloudflare 配置路径（JSON/CSV/Excel）；指定 --cf-account 时用于选择账号，"
+            "环境变量凭据模式下也用于回退账号。"
+        ),
+    )
+    status.add_argument(
+        "--cf-account",
+        default="",
+        help=(
+            "Cloudflare 账号名、邮箱或序号；指定后从配置文件选择并优先于环境变量凭据；"
+            "省略且有完整环境变量凭据时使用环境变量账号，否则使用配置中的 account1。"
+        ),
+    )
+    status.add_argument(
+        "--fallback-other-accounts",
+        action="store_true",
+        help="主账号未找到域名时，依次回退查询配置文件中的其他 CF 账号（需要配置文件且存在其他账号）。",
+    )
+    _add_table_options(status)
+    _add_registrar_options(status)
+    status.add_argument(
+        "--skip-public-ns",
+        action="store_true",
+        help="跳过公共 DNS（DoH）NS 查询；public_ns_status 记 skipped:disabled。",
+    )
+    status.add_argument(
+        "--skip-registrar-ns",
+        action="store_true",
+        help="跳过注册商 API 当前 NS 查询；registrar_ns_status 记 skipped:disabled。",
+    )
+    status.add_argument("--workers", type=int, default=5, help="单账号内域名检查并发（1-20），默认 5。")
+    status.add_argument("--cf-rate-interval", type=float, default=0.5, help="CF API 最小请求间隔（秒），默认 0.5。")
+    status.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="终端只输出最终汇总，不逐域名打印检查明细（结果 CSV 不受影响）。",
+    )
+    _add_output_options(status)
+    _add_logging_options(status)
+    status.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
+    status.set_defaults(handler=_run_cf_status)
 
     # cf-remove-moved
     moved = sub.add_parser(

@@ -15,7 +15,7 @@
 
 当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
 
-只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-zone-dns`、`cf-remove-moved`、`cf-provision`、`bt`、`routes`、`nginx`）。
+只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-status`、`cf-zone-dns`、`cf-remove-moved`、`cf-provision`、`bt`、`routes`、`nginx`）。
 
 本流程不包含：网站数据上传、解压与部署（通常通过 SFTP 传输到服务器合适位置，再由服务器侧脚本定时或手动解压部署），以及 Cloudflare 证书签发状态查询和跨账号迁移自动化。
 
@@ -265,6 +265,28 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - 网站域名邮箱转发处理的是发往网站域名地址的邮件，由域名 MX 与 Cloudflare Email Routing 规则转发到目标邮箱。
 - Cloudflare 投诉/滥用通知由 Cloudflare 发送到 Cloudflare 账号本身的注册邮箱，不经过网站域名的 Email Routing；即使关闭网站域名邮箱转发，投诉通知仍会发到该账号邮箱。
 - 投诉邮件处理脚本 [get_cf_complaint_emails_summary.py](get_cf_complaint_emails_summary.py) 只解析从该账号邮箱导出的本地 `.eml` 文件，不自动登录邮箱收取。
+
+### 建站后只读批量状态核对
+
+`wp_site_stage.py cf-status` 按统一中文建站主表逐域名只读核对实际状态，不创建或修改任何 Cloudflare 配置，也不触发激活检查：
+
+```powershell
+# 显式指定 CF 配置与账号，核对主表域名
+python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.json `
+  --cf-account account2 --table /path/to/table.csv
+
+# 使用环境变量中的 CF 账号凭据（如 Set-CFCredentials 设置的 CF_API_TOKEN），
+# 主账号未找到域名时回退查询配置中的其他账号
+python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
+  --fallback-other-accounts --cf-config /path/to/cf_config.json
+```
+
+- 终端默认逐域名打印检查明细（NS、DNS 记录、邮箱转发、功能开关与警告/错误）并输出汇总，同时写结果 CSV；只需要汇总时加 `--summary-only`，不需要报告文件时加 `--no-result-csv`，`--quiet` 只保留警告与错误。
+- 每个域名输出一行结果 CSV，包含 `zone_status` 与 `cf_ns`、`public_ns`/`public_ns_status`、`registrar_ns`/`registrar_ns_status`、`dns_records`、`email_routing_*`、`ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`warnings`、`errors` 与 `result` 等字段。
+- 账号优先级：显式 `--cf-account` 从配置选择；未指定账号且存在完整环境变量凭据时使用环境变量账号；否则使用配置中的 `account1`。`--fallback-other-accounts` 仅对主账号未命中的域名回退查询其他账号。
+- 公共 DNS NS 通过 DoH 查询，可用 `--skip-public-ns` 跳过；注册商当前 NS 复用已配置 API 域名商适配器，可用 `--skip-registrar-ns` 跳过；未配置适配器或域名商未接入 API 时对应状态为 `skipped:no-provider` / `not-found`。
+- 退出码 `0` 表示检查完成且无读取/阶段错误，允许 `result=warn` 发现项（缺失 zone、未激活、NS 不一致、功能未开启、邮箱未启用等）；存在读取错误或阶段错误时退出码为 `1`。请同时查看结果 CSV 的 `result`、`warnings` 与 `errors`。
+- 完整字段、权限与边界说明见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 的 **CF 只读批量状态检查**；安全与爬虫配置审计继续使用 `cloudflare_dns_tool.py --audit-security`。
 
 ### SSL 生效延迟与更换 Cloudflare 账号
 
