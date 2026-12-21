@@ -71,8 +71,9 @@ class RegistrarDomain:
 class RegistrarUpdateResult:
     """NS 写入及回读结果。
 
-    ``verified=True`` 表示已确认当前 NS 与目标一致；``verified=False`` 表示写入请求
-    可能已成功，但无法回读确认或回读不一致，引擎会记为 ``unverified``。
+    ``verified=True`` 表示已确认更新成功（回读确认，或服务商无回读接口但写入请求
+    成功且响应一致，例如 Ultahost）；``verified=False`` 表示写入请求结果不明、
+    无法确认成功或回读/回显不一致，引擎会记为 ``unverified``。
     """
 
     verified: bool = True

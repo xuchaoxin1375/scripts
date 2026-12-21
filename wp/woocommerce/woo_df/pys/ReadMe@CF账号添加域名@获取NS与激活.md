@@ -183,7 +183,7 @@ Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
 
 #### 混合批次与手动待办
 
-- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入已被注册商受理但无法回读确认或回读不一致时记为 `unverified`，需要到注册商控制台核对。OpenProvider 域名 DNSSEC 为 `enabled` / `unknown` 时记 `blocked`，需先运行 `dnssec --disable` 并等待 DS 过期，或显式 `--allow-dnssec-risk` 放行。
+- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入结果不明、无法确认成功或回读/回显不一致时记为 `unverified`，需要到注册商控制台核对；Ultahost 无回读接口但请求成功且响应回显与目标一致时按成功处理并记 `updated`。OpenProvider 域名 DNSSEC 为 `enabled` / `unknown` 时记 `blocked`，需先运行 `dnssec --disable` 并等待 DS 过期，或显式 `--allow-dnssec-risk` 放行。
 - `cf_batch_activate.py` 遇到同样情况也会在结果 CSV 中记为 `ns_action=manual`。
 - 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表；只跑单个环节时可用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV。
 - 手动修改完成后，可用下面的命令检查并等待激活（不修改注册商 NS）：

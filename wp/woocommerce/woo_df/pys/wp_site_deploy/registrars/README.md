@@ -16,7 +16,7 @@
 | Hostinger | [providers/hostinger.py](providers/hostinger.py) | `domain_accounts/hostinger.csv` 或 `hostiginer.csv`；也支持 `deploy_configs/hostiginer.csv`、JSON；列 `account,password,api_token` | 单 Token（Bearer）；列表索引、读取与更新；最多 4 个；默认 0.8 秒/请求 | 支持，写入后查询详情确认；响应异常时先回读对账 |
 | NameSilo | [providers/namesilo.py](providers/namesilo.py) | `domain_accounts/namesilo.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key，统一走 `/apibatch`；列表索引、读取与更新；2–13 个；默认 1.0 秒/请求，同配置账号共享 | 支持，写入后调用 `getDomainInfo` 确认；响应异常时先回读对账 |
 | OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新 NS；2–6 个；默认 0.5 秒/请求；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启；关闭前实时读取，原本已关闭时幂等跳过写请求） | 支持，写入后查询详情确认；写入响应异常时先回读对账；DNSSEC 关闭后回读确认，回读失败或仍开启记未确认；`ns_group` 清空与 DNSSEC 关闭真实写入均未实测 |
-| Ultahost | [providers/ultahost.py](providers/ultahost.py) | `domain_accounts/ultahost.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key（`x-api-key`）；列表索引、域名归属查询与更新；2–5 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS）；写入响应异常时记未确认，不自动重发；响应回显只作受理确认 |
+| Ultahost | [providers/ultahost.py](providers/ultahost.py) | `domain_accounts/ultahost.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key（`x-api-key`）；列表索引、域名归属查询与更新；2–5 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS）；写入请求成功且响应回显与目标一致按成功处理（`updated` 并列明无回读）；请求异常、结果不明或回显不一致记未确认；不自动重发 |
 
 补充说明：
 
@@ -83,6 +83,7 @@ class ExampleProvider(RegistrarProvider):
   - 域名查询可按账号做线程安全缓存；多账号配置会依次尝试，命中即返回，全部未命中且有账号错误时抛出错误。
 - **`update_nameservers`**：只在当前 NS 未知、或当前 NS 与目标不一致且非 dry-run 时由引擎调用；实现应幂等、线程安全，不修改传入的 `ZoneState`；写请求不自动重发，明确拒绝或鉴权/限流错误抛出异常，结果不明时先回读对账。
   - 写入成功并完成回读确认时返回 `RegistrarUpdateResult(verified=True, nameservers=...)`；写请求响应异常（超时/5xx）或返回 422，但回读已确认与目标一致时同样可按 `verified=True` 处理并说明原因；
+  - 无回读接口的适配器（如 Ultahost）在写入请求成功且响应回显与目标一致时，可按约定返回 `RegistrarUpdateResult(verified=True, message=...)` 并标明按成功处理；只有请求异常、结果不明或响应不一致时返回 `verified=False`；
   - 写入请求已受理或结果不明，但无法回读、回读失败或回读不一致时返回 `RegistrarUpdateResult(verified=False, message=...)`，引擎记 `unverified`；
   - 返回 `None` 时，若适配器声明了 `nameservers.read`，引擎会再次调用 `find_domain` 尝试回读；否则记 `unverified`。
 - **`capabilities`**：声明 `nameservers.read`、`nameservers.update`、`domains.lookup` 等能力；只读 API 不声明 `nameservers.update`，引擎会把需要修改的域名记为 `manual`；不提供 NS 读取能力的适配器（如 Ultahost）不声明 `nameservers.read`。支持 DNSSEC 的适配器额外声明 `dnssec.read` / `dnssec.disable`。
@@ -97,7 +98,7 @@ class ExampleProvider(RegistrarProvider):
 
 - **按账号节流**：`RequestGuard` 为每个账号串行化请求并控制最小间隔；Spaceship 默认 1.0 秒、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒。不同账号可并行，但同一账号不会并发发出多个请求。
 - **读请求重试**：`guarded_read` 只用于幂等读请求（列表、详情、状态读取）。连接错误或 429 最多重试 2 次，遵守响应中的 `Retry-After`/`reset`；等待超过 10 秒或重试耗尽时不再自动重试并触发账号熔断。401/403、明确的业务错误和 `retryable=False` 的连接错误不重试。
-- **写请求不自动重发**：`guarded_call` 用于更新、创建与登录等写操作；遇到超时/5xx 结果不明时先回读（若适配器支持），回读一致才确认成功，否则返回 `verified=False` 记为 `unverified`；429/401/403 记 `error` 并按账号熔断，不再继续请求该账号。Spaceship 底层 `APIClient` 的自动重试在适配器内关闭，统一由上述策略控制。
+- **写请求不自动重发**：`guarded_call` 用于更新、创建与登录等写操作；遇到超时/5xx 结果不明时先回读（若适配器支持），回读一致才确认成功，否则返回 `verified=False` 记为 `unverified`；无回读接口的 Ultahost 在请求成功且响应回显一致时按成功处理；429/401/403 记 `error` 并按账号熔断，不再继续请求该账号。Spaceship 底层 `APIClient` 的自动重试在适配器内关闭，统一由上述策略控制。
 - **批量列表索引**：Spaceship 首次查询时按允许账号（默认全部，指定账号时仅该账号）并发 3 个线程拉取一次域名列表并缓存，后续域名在本地匹配；Hostinger、NameSilo、OpenProvider、Ultahost 同样按账号缓存域名集合或列表，命中归属后才请求详情，避免逐个域名对全部账号做详情探测。
 - **熔断状态**：认证失败（`RegistrarAuthError`）或限流（`RegistrarRateLimitError`）会触发该账号在本次运行内熔断，后续调用立即抛出同类错误，不再请求上游；其他账号与域名商仍会继续尝试。
 - **输出摘要**：适配器可通过 `describe()` 返回不含凭据的账号数、节流间隔等摘要，引擎启动日志与结果汇总会显示 `API 域名商=...` 与 `NS 处理来源=...`。
@@ -133,11 +134,11 @@ CLI 指定方式：
 
 | `ns_action` | 含义 | 是否写入 `errors` |
 | --- | --- | --- |
-| `updated` | 已通过 API 更新并回读确认 NS 与目标一致 | 否 |
+| `updated` | 已通过 API 更新成功并确认（回读一致，或适配器确认请求成功且响应一致，如 Ultahost 无回读） | 否 |
 | `unchanged` | 当前 NS 已明确且与目标一致，未调用更新 | 否 |
 | `would-update` | `dry_run=True` 下预计会更新（当前 NS 未知时也按待更新预览），未提交修改 | 否 |
 | `blocked` | 域名商声明支持 DNSSEC 读取且状态为 `enabled` 或 `unknown`，未显式使用 `--allow-dnssec-risk` 时阻止更新 NS；`dnssec_status` 记录观察到的状态 | 是 |
-| `unverified` | 写入请求已成功，但无法回读或回读不一致（含 Ultahost），需要人工核对 | 是（提示信息，退出码非 0） |
+| `unverified` | 写入请求结果不明、无法确认成功，或回读/响应不一致，需要人工核对 | 是（提示信息，退出码非 0） |
 | `manual` | 未被任何已配置 API 域名商管理，或适配器只读，需人工控制台修改 | 否 |
 | `error` | 域名商查询/更新失败（鉴权、网络、限流、NS 数量限制、DNSSEC 状态读取失败等） | 是 |
 | `skipped` | 目标 NS 不完整，未处理 | 否 |

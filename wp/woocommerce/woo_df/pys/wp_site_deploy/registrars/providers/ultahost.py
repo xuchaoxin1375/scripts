@@ -4,9 +4,9 @@
 中的 ``account,password,api_key`` 列。
 
 Ultahost 官方 API 不返回当前名称服务器，写后也无法回读：域名查询只用于确认归属
-与取得域名 ID，返回 ``nameservers_known=False``；写入成功时校验收货响应的
-``domainid`` 与 ``ns1..ns5`` 回显，只作为 API 已受理的确认，结果固定为未确认
-（``verified=False``），仍需到 Ultahost 控制台核对。
+与取得域名 ID，返回 ``nameservers_known=False``；写入请求成功且响应回显的
+``domainid`` 与 ``ns1..ns5`` 与目标一致时按成功处理（``verified=True``，结果记
+``updated``）；只有请求异常、结果不明或响应回显不一致时记未确认。
 """
 
 from __future__ import annotations
@@ -64,8 +64,8 @@ CF_CHALLENGE_MESSAGE = (
     "请配置 ULTAHOST_PROXY 或改用可访问该 API 的网络后重试。"
 )
 ACCEPTED_NAMESERVER_MESSAGE = (
-    "Ultahost API 已接受名称服务器更新请求（响应回显与目标一致），"
-    "但无回读接口；是否生效需到 Ultahost 控制台核对。"
+    "Ultahost API 已接受名称服务器更新请求（响应回显与目标一致；"
+    "无回读接口，按成功处理）。"
 )
 MISMATCHED_NAMESERVER_MESSAGE = (
     "Ultahost API 返回成功，但响应回显与目标不一致，无法确认是否已提交目标名称服务器；"
@@ -438,12 +438,13 @@ class UltahostProvider(RegistrarProvider):
                 ),
             )
         data = response.get("data")
-        message = (
-            ACCEPTED_NAMESERVER_MESSAGE
-            if self._echoed_nameservers_match(data, domain_id, target)
-            else MISMATCHED_NAMESERVER_MESSAGE
+        if self._echoed_nameservers_match(data, domain_id, target):
+            return RegistrarUpdateResult(
+                verified=True, message=ACCEPTED_NAMESERVER_MESSAGE
+            )
+        return RegistrarUpdateResult(
+            verified=False, message=MISMATCHED_NAMESERVER_MESSAGE
         )
-        return RegistrarUpdateResult(verified=False, message=message)
 
     def close(self) -> None:
         self._transport.close()

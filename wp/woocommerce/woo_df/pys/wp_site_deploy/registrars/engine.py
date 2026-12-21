@@ -207,7 +207,7 @@ def _verify_update_result(
                     result.message
                     or f"回读 NS 与目标不一致：{list(current)}",
                 )
-        return True, ""
+        return True, result.message or ""
 
     if "nameservers.read" in provider.capabilities:
         try:
@@ -244,8 +244,8 @@ def update_nameservers(
 
     状态语义：
     - ``unchanged``：当前 NS 集合与目标一致；
-    - ``updated``：已通过 API 更新并回读确认；
-    - ``unverified``：写入请求已成功，但无法回读或回读不一致，需要人工核对；
+    - ``updated``：已通过 API 更新成功并确认（回读确认，或适配器确认 API 已受理且响应一致）；
+    - ``unverified``：写入请求结果不明，或无法回读且适配器无法确认成功、回读/回显不一致，需要人工核对；
     - ``would-update``：``dry_run`` 下预计会更新；
     - ``blocked``：域名商声明支持 DNSSEC 读取且状态为 ``enabled`` / ``unknown``，
       未显式放行时阻止更新 NS，会写入 ``state.errors``；
@@ -382,12 +382,21 @@ def update_nameservers(
         )
         if verified:
             state.ns_action = "updated"
-            logger.info(
-                "%s NS 更新并回读确认：%s（%s）",
-                state.domain,
-                list(target),
-                state.ns_provider,
-            )
+            if message:
+                logger.info(
+                    "%s NS 更新成功：%s（%s；%s）",
+                    state.domain,
+                    list(target),
+                    state.ns_provider,
+                    message,
+                )
+            else:
+                logger.info(
+                    "%s NS 更新并回读确认：%s（%s）",
+                    state.domain,
+                    list(target),
+                    state.ns_provider,
+                )
             return True
         state.ns_action = "unverified"
         state.add_error(f"ns: {message}")

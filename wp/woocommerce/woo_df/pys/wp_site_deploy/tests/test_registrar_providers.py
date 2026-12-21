@@ -813,7 +813,7 @@ def test_ultahost_unknown_nameservers_echo_and_errors(
     result = provider.update_nameservers(
         "example.com", ["ns1.example.net", "ns2.example.net"], account="acc1"
     )
-    assert result.verified is False
+    assert result.verified is True
     assert "已接受名称服务器更新请求" in result.message
     assert "无回读接口" in result.message
 
@@ -920,6 +920,31 @@ class _ResultProvider(RegistrarProvider):
         if self.result_value is not ...:
             return self.result_value  # type: ignore[return-value]
         return self.result
+
+
+def test_engine_accepted_without_readback_is_updated() -> None:
+    state = ZoneState(
+        domain="accepted.com",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+    )
+    provider = _ResultProvider(
+        nameservers=(),
+        nameservers_known=False,
+        update_result=RegistrarUpdateResult(
+            verified=True,
+            message="API 已接受更新请求（无回读接口，按成功处理）。",
+        ),
+    )
+    summary = engine.update_nameservers(
+        providers=[provider],
+        states=[state],
+        progress_interval=0,
+        logger=_logger(),
+    )
+    assert state.ns_action == "updated"
+    assert state.errors == []
+    assert summary.updated == 1
+    assert summary.unverified == 0
 
 
 def test_engine_unverified_unknown_nameservers_limits_and_fallback() -> None:

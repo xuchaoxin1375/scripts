@@ -23,7 +23,7 @@
 
 1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
 2. 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并写回 `domains_nameservers.csv`。DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
-3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual`，无法回读确认的记 `unverified`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
+3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual`，写入结果不明或确认不一致的记 `unverified`；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
 4. 等待后台 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
 6. 输出结果 CSV 与控制台汇总。之后由用户通过 SFTP 等方式上传站点数据并部署（本流程不处理）。
@@ -189,7 +189,7 @@ Cloudflare 配置 JSON 顶层字段示例：
 
 ### 自动改 NS（API 域名商）
 
-当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明时先回读对账，无法确认记 `unverified`。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
+当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；Ultahost 无回读接口，写入请求成功且响应回显与目标一致按成功处理（`updated`）；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明或确认不一致时记 `unverified`。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
 
 ```powershell
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --dry-run
@@ -240,7 +240,7 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
 
 对于拿不到可用 API、尚未接入适配器、需要登录注册商账号控制台修改 NS 的域名：
 
-- 直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual`，不会中断批次，其余域名继续处理；汇总会提示这些域名需要手动修改。结果 CSV 的 `ns_provider=manual` 可辅助筛选；写入请求已被注册商受理但无法回读确认的域名记为 `ns_action=unverified`，需要到控制台核对。
+- 直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual`，不会中断批次，其余域名继续处理；汇总会提示这些域名需要手动修改。结果 CSV 的 `ns_provider=manual` 可辅助筛选；写入请求结果不明或确认不一致的域名记为 `ns_action=unverified`，需要到控制台核对；Ultahost 请求成功且回显一致按成功处理并记 `updated`。
 - 也可以使用 `--skip-ns` 跳过全部自动 NS 更新，或使用 `cf_batch_activate.py --skip-ns` 只创建 zone 并取回 NS。只跑单个环节时，先用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用无 API 配置的 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV，修改完成后用 `wp_site_stage.py activation` 检查或等待激活。
 - 手动操作依据 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行；登录注册商控制台，把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS 后保存。
 - 修改后用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS（OpenProvider 可用 `wp_site_stage.py dnssec --disable` 检查并关闭，等待 DS 缓存过期后再改 NS）。
@@ -297,7 +297,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - **SSL/邮箱/基础安全没有生效**：优先检查是否使用 `cf_config.csv` 且没有传命令行参数；改用 JSON 配置或传入 `--ssl-mode`、`--forward-email`、`--security`。
 - **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
 - **服务器列解析失败或与 `--server` 冲突**：确认 `server_config.json` 中存在该 IP 或服务器名，且整张表的 `服务器` 列一致；显式 `--server` 必须与主表推导结果相同，否则在写入前报错。
-- **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用 `wp_site_stage.py activation` 或其它激活检查工具复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。如果本应自动处理的域名也显示 `manual`，检查对应域名商配置是否被自动发现以及域名归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入已受理但未获回读确认（含 Ultahost），请到注册商控制台核对，不要当作已确认成功。
+- **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用 `wp_site_stage.py activation` 或其它激活检查工具复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。如果本应自动处理的域名也显示 `manual`，检查对应域名商配置是否被自动发现以及域名归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入结果不明或确认不一致，请到注册商控制台核对，不要当作已确认成功；Ultahost 无回读接口，但请求成功且响应回显与目标一致时按成功处理并记 `updated`。
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。
 - **旧格式表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一中文表头主表（参考 [sites_template.csv](deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或旧英文表头 CSV 不再处理。
