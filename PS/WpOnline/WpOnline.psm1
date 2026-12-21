@@ -1101,7 +1101,7 @@ function Update-WpPluginsDFOnServers
         $PluginName = Split-Path -Leaf $PluginPath # 例如wp-card.zip
         Write-Output "检查更新状态:服务器上的版本(日期)都正确更新:"
         $servers.ip | ForEach-Object -Parallel { 
-            ssh -Tn root@$_ "echo -n `"[`$(hostname)]:`" ; stat -c %y $using:RemoteDirectory/$using:PluginName"
+            ssh -Tn  root@$_ "echo -n `"[`$(hostname)]:`" ; stat -c %y $using:RemoteDirectory/$using:PluginName"
         } -ThrottleLimit $Threads
     }
     
