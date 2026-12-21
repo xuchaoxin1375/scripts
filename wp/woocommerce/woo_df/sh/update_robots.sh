@@ -1,5 +1,9 @@
 #!/bin/bash
 
+# 旧脚本：按 /www/wwwroot/robots.txt 整体覆盖各站 robots.txt，不会按站点域名写入 Sitemap。
+# 当前标准模板为同目录 robots.txt，服务端解压部署由 deploy_wp_full.sh 的 update_robots_sitemap 更新 Sitemap；
+# 运行本脚本会丢失各站已有的 Sitemap 行，请勿用它代替解压部署脚本。
+
 # 源robots.txt文件路径
 src_robots="/www/wwwroot/robots.txt"
 

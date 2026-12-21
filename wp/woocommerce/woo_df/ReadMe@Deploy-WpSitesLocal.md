@@ -22,6 +22,11 @@
 
   
 
+### 模板中的 robots.txt 检查
+
+- 模板站根目录的 `robots.txt` 使用 [标准模板](sh/robots.txt)，仅含 ASCII 英文规则，不要预先写入 `Sitemap` 行或中文。
+- 本地建站复制模板后会由 `Update-WpSitesRobots` 按当前域名追加三条 Sitemap；服务端解压部署时会按最终域名重写 Sitemap。模板策略与修改方式见 [robots.txt 模板与 Sitemap 更新](sh/Readme@deploy_wp_full.md)。
+
 ### 配置环境
 
 查看环境变量配置文档 [Readme@Env.md](..\Readme@Env.md) ,将尚未配置的命令行修改成用户自己的实际情况,然后分别执行,这样可以让命令的调用更加简单,少写许多参数

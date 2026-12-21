@@ -18,6 +18,35 @@
 
 ## robots.txt 模板与 Sitemap 更新
 
-- 站点规则模板为同目录的 [robots.txt](robots.txt)，仅使用 ASCII 英文，不包含 `Sitemap` 行；默认拒绝未列出的爬虫，允许传统搜索引擎、AI 搜索索引爬虫(OAI-SearchBot、Claude-SearchBot、PerplexityBot、meta-webindexer、Amzn-SearchBot、MistralAI-Index、DuckAssistBot 等)和用户触发的 AI 抓取器访问商品页，同时屏蔽后台、购物车、结账、账户、搜索页和带查询参数的链接；AI 模型训练/数据采集爬虫(如 GPTBot、ClaudeBot、Google-Extended、Applebot-Extended、CCBot、Bytespider)与 SEO 采集爬虫保持拒绝。
-- 本地建站继续由 `Update-WpSitesRobots` 追加当前域名的三条 `Sitemap`；服务端在 `deploy_wp_full.sh` 解压站点根目录后调用 `update_robots_sitemap`，按最终域名（包括 `-N` 指定的新域名）重写已有 `Sitemap` 行。
-- 若站点根目录缺少 `robots.txt`，`update_robots_sitemap` 会先复制 `$SH/robots.txt` 模板再写入 `Sitemap`；模板缺失时仍会创建仅含 `Sitemap` 行的文件并记录警告。
+### 模板与爬虫策略
+
+- 标准模板位于同目录的 [robots.txt](robots.txt)，仅使用 ASCII 英文，避免编码导致乱码；模板不包含 `Sitemap` 行，由本地或服务端部署脚本按站点域名追加。
+- 模板默认拒绝未列出的爬虫（`User-agent: *` 与 `Disallow: /`），显式允许的爬虫共享同一组路径规则：
+  - 传统搜索引擎：Googlebot、Googlebot-Image、AdsBot-Google、AdsBot-Google-Mobile、Bingbot、YandexBot、DuckDuckBot、DuckDuckGo-Favicons-Bot、Applebot。
+  - AI 搜索索引爬虫：OAI-SearchBot、Claude-SearchBot、PerplexityBot、meta-webindexer、Amzn-SearchBot、MistralAI-Index、DuckAssistBot。
+  - 用户触发的 AI 抓取器：ChatGPT-User、Claude-User、Claude-Agent、Perplexity-User、meta-externalfetcher、MistralAI-User、Amzn-User、Google-Agent、Google-GeminiNotebook。
+- 被允许的爬虫可以访问商品页等公开内容，但会屏蔽 `/wp-admin/`（保留 `/wp-admin/admin-ajax.php`）、`/wp-login.php`、`/wp-register.php`、`/xmlrpc.php`、`/readme.html`、`/license.txt`、`/cart/`、`/checkout/`、`/my-account/`、`/wishlist/`、`/add-to-cart/`、`/account/`、`/search/` 以及所有带查询参数的 URL（`/*?*`）。
+- AI 训练与数据采集爬虫（GPTBot、ClaudeBot、Claude-Web、anthropic-ai、Google-Extended、GoogleOther、GoogleOther-Image、GoogleOther-Video、Google-CloudVertexBot、Applebot-Extended、CCBot、Bytespider、TikTokSpider、Amazonbot、cohere-ai、cohere-training-data-crawler、meta-externalagent、MistralAI-Training、AI2Bot、Ai2Bot-Dolma、Diffbot、ImagesiftBot、Omgilibot、omgili、YouBot、Timpibot、magpie-crawler、PanguBot）和 SEO/采集爬虫（AhrefsBot、SemrushBot、MJ12bot、DotBot、BLEXBot、DataForSeoBot 等）保持拒绝。
+- `Google-Extended` 与 `Applebot-Extended` 是退出训练/非 Search grounding 的控制 token，本身不抓取页面；屏蔽它们不影响 Googlebot 在 Google 搜索及 AI Overviews/AI Mode 中的收录。若需要进入 Gemini 应用的 grounding，可移除 `Google-Extended`，代价是同时放开训练与非 Search 使用。
+- `robots.txt` 只是爬虫协议，不是访问控制；`ChatGPT-User`、`Perplexity-User`、`Google-Agent`、`meta-externalfetcher`、`Amzn-User` 等用户触发抓取器按厂商说明可能不遵守该文件，需要强制拦截时应在 nginx 或 WAF 层处理。
+
+### 本地建站与模板站
+
+- 准备模板站根目录的 `robots.txt` 时直接使用上述模板；不要预先写入 `Sitemap` 行，也不要写入中文。
+- 本地 `Deploy-WpSitesLocal` 复制模板后会调用 `Update-WpSitesRobots`，追加当前域名的三条 Sitemap：`Sitemap: https://www.<域名>/sitemap_index.xml`、`Sitemap: https://www.<域名>/sitemap_more.xml`、`Sitemap: https://www.<域名>/sitemap_new.xml`。
+- 本地步骤只负责追加 Sitemap，不清理旧行；如果模板自带 `Sitemap` 行会产生重复行，因此模板必须保持不含 `Sitemap`。
+
+### 服务端解压部署
+
+- `deploy_wp_full.sh` 在 `process_site_root` 解压站点根目录并修改 `wp-config.php` 后调用 `update_robots_sitemap "$site_root" "$final_domain_name"`。
+- 最终域名取 `UPDATE_DOMAIN_NAME`（`-N` 指定的新域名）或原 `domain_name`；函数移除现有 `Sitemap:` 行（大小写不敏感，兼容前导空白与 CRLF），按 `https://www.<最终域名>` 追加三条 Sitemap，保留其余自定义规则。重复执行结果一致，可用于域名更新部署。
+- 若站点根目录缺少 `robots.txt`，先从 `$SH/robots.txt` 复制模板再写入 Sitemap；模板也不存在时创建仅含 Sitemap 行的文件并记录警告。
+- 更新失败时只记录警告并继续站点部署；写入成功后由同一流程后续的 `chmod` 与 `chown` 统一设置权限和属主。
+- 旧的 `update_robots.sh` 不在新流程内：它按 `/www/wwwroot/robots.txt` 整体覆盖文件且不写 Sitemap，可能清掉各站 Sitemap，不要用它代替模板或解压部署脚本。
+
+### 修改模板时
+
+- 新增允许的爬虫：把 `User-agent:` 加到允许组的 User-agent 列表中，复用组内路径限制。不要为它单独另起一个只写 `Allow: /` 的组，因为命名组不会继承 `*` 组的规则，会丢掉后台、购物车和查询参数等限制。
+- 新增拒绝的爬虫：把 `User-agent:` 加到对应拒绝组，保持组尾的 `Disallow: /`。
+- 模板只写 ASCII 英文，不写 `Sitemap` 行；Sitemap 由部署脚本按域名生成。
+- 修改后使用 `robots-parser` 或在线 robots.txt 测试工具验证解析结果，并抽查允许/拒绝爬虫对商品页、后台、购物车和带查询参数 URL 的判定。

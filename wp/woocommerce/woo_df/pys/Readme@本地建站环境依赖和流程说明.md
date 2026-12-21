@@ -196,6 +196,10 @@ https://www.example.org,ultahost,李四,7.de,Example Site,1,192.0.2.20
 python $pys/wp_site_table.py validate --table /path/to/table.csv --templates-dir /path/to/wp_sites_templates
 ```
 
+#### 模板站 robots.txt
+
+准备本地模板站时，将 [robots.txt](../sh/robots.txt) 复制到模板站根目录作为 `robots.txt`。该模板仅含 ASCII 英文规则且不包含 `Sitemap` 行；`Deploy-WpSitesLocal` 复制模板后会调用 `Update-WpSitesRobots`，按当前域名追加三条 `https://www.<域名>/sitemap_*.xml`。模板中不要预先写入 `Sitemap` 行，否则会产生重复行。服务端解压部署时会按最终域名重写 Sitemap，爬虫策略与修改方式见 [robots.txt 模板与 Sitemap 更新](../sh/Readme@deploy_wp_full.md)。
+
 #### 输出目录my_wp_sites
 
 执行完`deploy-wpsitelocal`命令后,最重要的本地模板站根目录集中存放在`my_wp_sites`目录下(默认位于桌面)
