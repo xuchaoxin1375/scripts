@@ -150,7 +150,7 @@ def test_ns_stage_updates_via_provider_and_supports_dry_run(
             "example.org": ("old1.example.net", "old2.example.net"),
         }
     )
-    monkeypatch.setattr(stage_cli, "build_providers", lambda specs: [provider])
+    monkeypatch.setattr(stage_cli, "build_providers", lambda *a, **k: [provider])
     ns_table = tmp_path / "ns.csv"
     _write_ns_table(ns_table)
 
@@ -208,7 +208,7 @@ def test_dnssec_stage_check_and_disable_modes(
         },
         {"example.com": "disabled", "example.org": "enabled"},
     )
-    monkeypatch.setattr(stage_cli, "build_providers", lambda specs: [provider])
+    monkeypatch.setattr(stage_cli, "build_providers", lambda *a, **k: [provider])
     ns_table = tmp_path / "ns.csv"
     _write_ns_table(ns_table)
 
@@ -269,7 +269,7 @@ def test_ns_stage_blocks_dnssec_risk_unless_allowed(
         {"example.com": "disabled", "example.org": "enabled"},
     )
     monkeypatch.setattr(
-        stage_cli, "build_providers", lambda specs: [blocked_provider]
+        stage_cli, "build_providers", lambda *a, **k: [blocked_provider]
     )
     blocked_result = tmp_path / "blocked.csv"
     code = stage_cli.main(
@@ -299,7 +299,7 @@ def test_ns_stage_blocks_dnssec_risk_unless_allowed(
         {"example.com": "disabled", "example.org": "enabled"},
     )
     monkeypatch.setattr(
-        stage_cli, "build_providers", lambda specs: [allowed_provider]
+        stage_cli, "build_providers", lambda *a, **k: [allowed_provider]
     )
     allowed_result = tmp_path / "allowed.csv"
     code = stage_cli.main(
@@ -465,3 +465,24 @@ def test_stage_table_parsers_require_table_and_accept_server_from_table(
         ]
     )
     assert stage_cli._resolve_reverse_ip(zone_args, rows) == "198.51.100.30"
+
+
+def test_ns_stage_optional_table_supplies_registrar_hints(tmp_path: Path) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "域名\t注册商\t数据采集员\t模板\t网站标题\t限制品类等级\t服务器\n"
+        "example.com\t飞船\t张三\t1.fr\t\t0\t192.0.2.20\n",
+        encoding="utf-8",
+    )
+    args = stage_cli.build_parser().parse_args(
+        ["ns", "--ns-table", str(tmp_path / "ns.csv"), "--table", str(table)]
+    )
+    states = [
+        ZoneState(domain="example.com"),
+        ZoneState(domain="missing.com"),
+    ]
+    logger = logging.getLogger("wp_site_deploy.tests.stage_cli")
+    logger.addHandler(logging.NullHandler())
+    stage_cli._apply_registrar_hints(args, states, StageLogger(logger, "NS"))
+    assert states[0].registrar_hint == "spaceship"
+    assert states[1].registrar_hint == ""

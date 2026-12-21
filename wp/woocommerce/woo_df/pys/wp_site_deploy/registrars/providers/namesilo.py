@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +36,11 @@ from ._common import (
     cell,
     dedupe_accounts,
     guarded_call,
+    guarded_read,
     load_config_records,
     lookup_cached,
+    normalize_domain_key,
+    retry_after_from_headers,
     safe_message,
     select_accounts,
 )
@@ -63,6 +67,8 @@ class _Runtime:
     name: str
     account: NamesiloAccount
     guard: RequestGuard
+    domains_lock: threading.Lock = field(default_factory=threading.Lock)
+    domains: set[str] | None = None
 
 
 def _parse_accounts(
@@ -127,11 +133,18 @@ class NamesiloProvider(RegistrarProvider):
         )
         self._transport: HttpSender = transport or HttpTransport()
         self._cache = DomainCache()
+        self._request_interval = max(0.0, float(request_interval))
         self._base_url = (
             base_url
             if base_url is not None
             else os.environ.get("NAMESILO_API_BASE", DEFAULT_BASE_URL)
         ).rstrip("/")
+
+    def describe(self) -> str:
+        return (
+            f"namesilo[账号={len(self._active)}/{len(self._runtimes)}，"
+            f"间隔={self._request_interval:.2f}s/共享节流]"
+        )
 
     def _runtime(self, account: str = "") -> _Runtime:
         wanted = str(account or "").strip()
@@ -149,6 +162,7 @@ class NamesiloProvider(RegistrarProvider):
         params: Mapping[str, Any] | None = None,
         *,
         not_found_none: bool = False,
+        idempotent_read: bool = True,
     ) -> Mapping[str, Any] | None:
         api_key = runtime.account.api_key
         query: dict[str, Any] = {
@@ -163,7 +177,10 @@ class NamesiloProvider(RegistrarProvider):
         def attempt() -> Mapping[str, Any] | None:
             result = self._transport.request("GET", url, params=query)
             if result.status == 429:
-                raise RegistrarRateLimitError(RATE_LIMIT_MESSAGE)
+                raise RegistrarRateLimitError(
+                    RATE_LIMIT_MESSAGE,
+                    retry_after=retry_after_from_headers(result.headers),
+                )
             if result.status in (401, 403):
                 raise RegistrarAuthError(AUTH_MESSAGE)
             if result.status >= 500:
@@ -205,11 +222,62 @@ class NamesiloProvider(RegistrarProvider):
                 detail or f"NameSilo API 返回业务码 {code}。{BATCH_POLICY_NOTE}"
             )
 
+        if idempotent_read:
+            return guarded_read(runtime, attempt)
         return guarded_call(runtime, attempt)
+
+    def _ensure_domains(self, runtime: _Runtime) -> set[str]:
+        existing = runtime.domains
+        if existing is not None:
+            return existing
+        with runtime.domains_lock:
+            if runtime.domains is not None:
+                return runtime.domains
+            domains: set[str] = set()
+            page = 1
+            collected = 0
+            while True:
+                reply = self._call(
+                    runtime,
+                    "listDomains",
+                    {"pageSize": "1000", "page": str(page)},
+                )
+                if not isinstance(reply, Mapping):
+                    raise RegistrarError("NameSilo 域名列表响应无法解析。")
+                items = reply.get("domains") or []
+                if not isinstance(items, list):
+                    raise RegistrarError("NameSilo 域名列表响应无法解析。")
+                if not items:
+                    break
+                for item in items:
+                    if isinstance(item, Mapping) and item.get("domain"):
+                        domains.add(normalize_domain_key(str(item["domain"])))
+                    elif isinstance(item, str) and item.strip():
+                        domains.add(normalize_domain_key(item))
+                collected += len(items)
+                pager = reply.get("pager")
+                total: int | None = None
+                if isinstance(pager, Mapping):
+                    raw_total = pager.get("total")
+                    if isinstance(raw_total, (int, float, str)):
+                        try:
+                            total = int(str(raw_total).strip())
+                        except ValueError:
+                            total = None
+                if total is not None and collected >= total:
+                    break
+                if len(items) < 1000 and total is None:
+                    break
+                page += 1
+            runtime.domains = domains
+            return domains
 
     def _lookup_account(
         self, runtime: _Runtime, domain: str
     ) -> RegistrarDomain | None:
+        domains = self._ensure_domains(runtime)
+        if normalize_domain_key(domain) not in domains:
+            return None
         reply = self._call(
             runtime,
             "getDomainInfo",
@@ -283,7 +351,30 @@ class NamesiloProvider(RegistrarProvider):
         params: dict[str, str] = {"domain": domain}
         for index, host in enumerate(target, start=1):
             params[f"ns{index}"] = host
-        self._call(runtime, "changeNameServers", params)
+        try:
+            self._call(
+                runtime,
+                "changeNameServers",
+                params,
+                idempotent_read=False,
+            )
+        except RegistrarConnectionError as exc:
+            readback = self._readback(runtime, domain, target)
+            if readback.verified:
+                return RegistrarUpdateResult(
+                    verified=True,
+                    nameservers=readback.nameservers,
+                    message="写入响应异常，但写后回读已确认 NS 与目标一致。",
+                )
+            return RegistrarUpdateResult(
+                verified=False,
+                nameservers=readback.nameservers,
+                message=(
+                    "NameSilo 写入请求结果未知（"
+                    f"{exc}）；写后回读未确认目标 NS"
+                    f"（{readback.message or '回读结果与目标不一致'}），请核对后重试。"
+                ),
+            )
         return self._readback(runtime, domain, target)
 
     def close(self) -> None:

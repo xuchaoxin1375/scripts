@@ -465,3 +465,32 @@ def test_spaceship_provider_finds_other_account_and_preserves_auth_errors() -> N
     provider2 = SpaceshipProvider(client2)
     with pytest.raises(RegistrarError):
         provider2.find_domain("unknown.com")
+
+
+def test_registry_skips_invalid_default_config_with_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path))
+    monkeypatch.delenv("SP_CONFIG_PATH", raising=False)
+    accounts_dir = tmp_path / "domain_accounts"
+    accounts_dir.mkdir(parents=True)
+    (accounts_dir / "ultahost.csv").write_text(
+        "account,password,api_key\nacc1,pwd,\n", encoding="utf-8"
+    )
+    (accounts_dir / "namesilo.csv").write_text(
+        "account,password,api_key\nacc1,pwd,valid-key\n", encoding="utf-8"
+    )
+    warnings: list[str] = []
+    providers = registry.build_providers(
+        [],
+        discover_defaults=True,
+        skip_invalid_defaults=True,
+        warnings=warnings,
+    )
+    try:
+        names = [provider.name for provider in providers]
+        assert "namesilo" in names
+        assert "ultahost" not in names
+        assert any("ultahost" in message and "api_key" in message for message in warnings)
+    finally:
+        registry.close_providers(providers)

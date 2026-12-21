@@ -42,10 +42,12 @@ from ._common import (
     cell,
     dedupe_accounts,
     guarded_call,
+    guarded_read,
     load_config_records,
     lookup_cached,
     normalize_domain_key,
     proxy_from_env,
+    retry_after_from_headers,
     safe_message,
     select_accounts,
 )
@@ -142,11 +144,18 @@ class UltahostProvider(RegistrarProvider):
         )
         self._transport: HttpSender = transport or HttpTransport()
         self._cache = DomainCache()
+        self._request_interval = max(0.0, float(request_interval))
         self._base_url = (
             base_url
             if base_url is not None
             else os.environ.get("ULTAHOST_API_BASE", DEFAULT_BASE_URL)
         ).rstrip("/")
+
+    def describe(self) -> str:
+        return (
+            f"ultahost[账号={len(self._active)}/{len(self._runtimes)}，"
+            f"间隔={self._request_interval:.2f}s，无回读]"
+        )
 
     def _runtime(self, account: str = "") -> _Runtime:
         wanted = str(account or "").strip()
@@ -179,6 +188,8 @@ class UltahostProvider(RegistrarProvider):
         status: int,
         body: Mapping[str, Any],
         fallback: str,
+        *,
+        headers: Mapping[str, str] | None = None,
     ) -> RegistrarError:
         api_key = runtime.account.api_key
         detail = safe_message(
@@ -192,11 +203,17 @@ class UltahostProvider(RegistrarProvider):
         if status == 404:
             return RegistrarError("域名不存在或不属于该 Ultahost 账号。")
         if status == 429:
-            retry_after = body.get("retry_after")
-            if isinstance(retry_after, (int, float)) and retry_after >= 0:
+            raw_retry = body.get("retry_after")
+            retry_after: float | None = None
+            if isinstance(raw_retry, (int, float)) and raw_retry >= 0:
+                retry_after = float(raw_retry)
+            else:
+                retry_after = retry_after_from_headers(headers)
+            if retry_after is not None:
                 return RegistrarRateLimitError(
                     f"Ultahost API 限流（每个 API Key 每分钟 60 次），"
-                    f"请约 {int(retry_after)} 秒后重试。"
+                    f"请约 {int(retry_after)} 秒后重试。",
+                    retry_after=retry_after,
                 )
             return RegistrarRateLimitError(RATE_LIMIT_MESSAGE)
         if status >= 500:
@@ -218,6 +235,7 @@ class UltahostProvider(RegistrarProvider):
         headers = {"x-api-key": api_key}
         if json_body is not None:
             headers["Content-Type"] = "application/json"
+        is_read = method.upper() in {"GET", "HEAD"}
 
         def attempt() -> Mapping[str, Any]:
             proxies = proxy_from_env("ULTAHOST_PROXY")
@@ -230,7 +248,7 @@ class UltahostProvider(RegistrarProvider):
                 proxies=proxies,
             )
             if self._is_cloudflare_challenge(result):
-                raise RegistrarConnectionError(CF_CHALLENGE_MESSAGE)
+                raise RegistrarConnectionError(CF_CHALLENGE_MESSAGE, retryable=False)
             body: Mapping[str, Any] = (
                 result.data if isinstance(result.data, Mapping) else {}
             )
@@ -243,19 +261,28 @@ class UltahostProvider(RegistrarProvider):
             effective_status = result.status if result.status >= 400 else api_status
             if effective_status is not None and effective_status != 200:
                 raise self._status_error(
-                    runtime, effective_status, body, fallback
+                    runtime,
+                    effective_status,
+                    body,
+                    fallback,
+                    headers=result.headers,
                 )
             if result.status >= 400:
-                raise self._status_error(runtime, result.status, body, fallback)
+                raise self._status_error(
+                    runtime, result.status, body, fallback, headers=result.headers
+                )
             if not isinstance(result.data, Mapping):
                 text = result.text.lstrip()
                 if text.startswith("<"):
-                    raise RegistrarError(
-                        "Ultahost API 返回了 HTML 响应，可能需要配置 ULTAHOST_PROXY。"
+                    raise RegistrarConnectionError(
+                        "Ultahost API 返回了 HTML 响应，可能需要配置 ULTAHOST_PROXY。",
+                        retryable=False,
                     )
                 raise RegistrarError("Ultahost API 返回了无法解析的响应。")
             return body
 
+        if is_read:
+            return guarded_read(runtime, attempt)
         return guarded_call(runtime, attempt)
 
     def _ensure_domains(self, runtime: _Runtime) -> dict[str, str]:
@@ -395,12 +422,21 @@ class UltahostProvider(RegistrarProvider):
         }
         for index, host in enumerate(target, start=1):
             body[f"ns{index}"] = host
-        response = self._request(
-            runtime,
-            "POST",
-            json_body=body,
-            fallback="Ultahost 拒绝了名称服务器更新；请检查域名状态与名称服务器。",
-        )
+        try:
+            response = self._request(
+                runtime,
+                "POST",
+                json_body=body,
+                fallback="Ultahost 拒绝了名称服务器更新；请检查域名状态与名称服务器。",
+            )
+        except RegistrarConnectionError as exc:
+            return RegistrarUpdateResult(
+                verified=False,
+                message=(
+                    f"Ultahost NS 更新请求结果未知（{exc}）；"
+                    "API 无回读接口，请到 Ultahost 控制台核对后再重试。"
+                ),
+            )
         data = response.get("data")
         message = (
             ACCEPTED_NAMESERVER_MESSAGE

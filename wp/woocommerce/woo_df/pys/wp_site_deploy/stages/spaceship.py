@@ -51,6 +51,7 @@ def update_nameservers(
         client,
         account=config.account or str(getattr(client, "account", "") or ""),
         config_path=config.config_path,
+        account_filter=config.account,
     )
     _update_nameservers(
         providers=[provider],

@@ -8,13 +8,17 @@ from __future__ import annotations
 import contextlib
 import csv
 import json
+import logging
 import os
+import random
 import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -34,6 +38,11 @@ from ..base import (
 DEFAULT_TIMEOUT = 20.0
 USER_AGENT = "wp_site_deploy"
 ANSI_PATTERN = re.compile(r"[^a-z0-9]")
+READ_MAX_RETRIES = 2
+RETRY_BASE_DELAY = 0.5
+RETRY_MAX_DELAY = 8.0
+RETRY_MAX_AFTER = 10.0
+_RETRY_LOGGER = logging.getLogger("wp_site_deploy.registrars")
 
 
 def normalize_domain_key(domain: str) -> str:
@@ -375,12 +384,115 @@ class HasGuard(Protocol):
 
 
 def guarded_call[T](runtime: HasGuard, operation: Callable[[], T]) -> T:
+    """执行写请求或不可重试操作：不自动重发，认证/限流错误触发账号熔断。"""
     try:
         with runtime.guard.slot():
             return operation()
     except (RegistrarAuthError, RegistrarRateLimitError) as exc:
         runtime.guard.trip(exc)
         raise
+
+
+def parse_retry_after(value: object) -> float | None:
+    """解析 Retry-After 头或 retry_after 字段（秒数或 HTTP 日期）。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return max(0.0, parsed.timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def retry_after_from_headers(
+    headers: Mapping[str, str] | None,
+    *,
+    names: Sequence[str] = ("retry-after", "x-ratelimit-reset"),
+) -> float | None:
+    if not headers:
+        return None
+    lowered = {str(k).lower(): v for k, v in headers.items()}
+    for name in names:
+        if name in lowered:
+            value = parse_retry_after(lowered[name])
+            if value is not None:
+                return value
+    return None
+
+
+def _retry_delay(error: RegistrarError, attempt: int) -> float | None:
+    """计算读请求重试等待；Retry-After 超过自动等待预算时返回 None 交由人工重试。"""
+    retry_after = getattr(error, "retry_after", None)
+    if isinstance(retry_after, (int, float)):
+        wait = max(0.0, float(retry_after))
+        if wait > RETRY_MAX_AFTER:
+            return None
+        return wait
+    raw = min(RETRY_MAX_DELAY, RETRY_BASE_DELAY * (2**attempt))
+    return raw * (0.75 + random.random() * 0.25)
+
+
+def guarded_read[T](
+    runtime: HasGuard,
+    operation: Callable[[], T],
+    *,
+    max_retries: int = READ_MAX_RETRIES,
+) -> T:
+    """执行幂等读请求：仅对临时连接错误/429 做有界重试。
+
+    - 401/403 与其它业务错误立即失败；认证/限流会触发账号熔断；
+    - 写请求应使用 ``guarded_call``，不自动重发，结果不明时由调用方回读确认。
+    """
+    attempt = 0
+    while True:
+        try:
+            with runtime.guard.slot():
+                return operation()
+        except RegistrarAuthError as exc:
+            runtime.guard.trip(exc)
+            raise
+        except RegistrarRateLimitError as exc:
+            if attempt >= max_retries:
+                runtime.guard.trip(exc)
+                raise
+            delay = _retry_delay(exc, attempt)
+            if delay is None:
+                runtime.guard.trip(exc)
+                raise
+            attempt += 1
+            _RETRY_LOGGER.warning(
+                "账号 %s 读请求触发限流，%.1f 秒后重试（%d/%d）：%s",
+                getattr(runtime, "name", ""),
+                delay,
+                attempt,
+                max_retries,
+                exc,
+            )
+            time.sleep(delay)
+        except RegistrarConnectionError as exc:
+            if not getattr(exc, "retryable", True):
+                raise
+            if attempt >= max_retries:
+                raise
+            delay = _retry_delay(exc, attempt)
+            assert delay is not None
+            attempt += 1
+            _RETRY_LOGGER.warning(
+                "账号 %s 读请求临时失败，%.1f 秒后重试（%d/%d）：%s",
+                getattr(runtime, "name", ""),
+                delay,
+                attempt,
+                max_retries,
+                exc,
+            )
+            time.sleep(delay)
 
 
 def lookup_cached[RuntimeT: HasGuard](
@@ -545,6 +657,7 @@ def proxy_from_env(name: str = "ULTAHOST_PROXY") -> Mapping[str, str] | None:
     parsed = urlsplit(raw)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise RegistrarConnectionError(
-            f"{name} 配置无效：需要 http:// 或 https:// 代理 URL。"
+            f"{name} 配置无效：需要 http:// 或 https:// 代理 URL。",
+            retryable=False,
         )
     return {"http": raw, "https": raw}

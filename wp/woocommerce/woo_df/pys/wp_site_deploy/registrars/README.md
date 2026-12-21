@@ -12,18 +12,19 @@
 
 | 域名商 | 模块 | 默认配置文件与列 | NS 能力与限制 | 写后回读 |
 | --- | --- | --- | --- | --- |
-| Spaceship | [providers/spaceship.py](providers/spaceship.py) | 兼容 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；也支持 XLSX；列 `account,api_key,api_secret` | 多账号归属查询、读取与更新；2–6 个 | 支持，写入后查询确认 |
-| Hostinger | [providers/hostinger.py](providers/hostinger.py) | `domain_accounts/hostinger.csv` 或 `hostiginer.csv`；也支持 `deploy_configs/hostiginer.csv`、JSON；列 `account,password,api_token` | 单 Token（Bearer）；读取与更新；最多 4 个；默认 0.8 秒/请求 | 支持，写入后查询详情确认 |
-| NameSilo | [providers/namesilo.py](providers/namesilo.py) | `domain_accounts/namesilo.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key，统一走 `/apibatch`；读取与更新；2–13 个；默认 1.0 秒/请求，同配置账号共享 | 支持，写入后调用 `getDomainInfo` 确认 |
-| OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新 NS；2–6 个；默认 0.5 秒/请求；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启；关闭前实时读取，原本已关闭时幂等跳过写请求） | 支持，写入后查询详情确认；DNSSEC 关闭后回读确认，回读失败或仍开启记未确认；`ns_group` 清空与 DNSSEC 关闭真实写入均未实测 |
-| Ultahost | [providers/ultahost.py](providers/ultahost.py) | `domain_accounts/ultahost.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key（`x-api-key`）；域名归属查询与更新；2–5 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS）；响应回显只作受理确认 |
+| Spaceship | [providers/spaceship.py](providers/spaceship.py) | 兼容 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；也支持 XLSX；列 `account,api_key,api_secret` | 多账号批量列表索引、读取与更新；2–6 个；默认每账号 1.0 秒/请求（可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖），索引并发 3 个账号；指定账号时只使用该账号 | 支持，写入后查询确认；响应异常或 422 时先回读对账 |
+| Hostinger | [providers/hostinger.py](providers/hostinger.py) | `domain_accounts/hostinger.csv` 或 `hostiginer.csv`；也支持 `deploy_configs/hostiginer.csv`、JSON；列 `account,password,api_token` | 单 Token（Bearer）；列表索引、读取与更新；最多 4 个；默认 0.8 秒/请求 | 支持，写入后查询详情确认；响应异常时先回读对账 |
+| NameSilo | [providers/namesilo.py](providers/namesilo.py) | `domain_accounts/namesilo.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key，统一走 `/apibatch`；列表索引、读取与更新；2–13 个；默认 1.0 秒/请求，同配置账号共享 | 支持，写入后调用 `getDomainInfo` 确认；响应异常时先回读对账 |
+| OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新 NS；2–6 个；默认 0.5 秒/请求；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启；关闭前实时读取，原本已关闭时幂等跳过写请求） | 支持，写入后查询详情确认；写入响应异常时先回读对账；DNSSEC 关闭后回读确认，回读失败或仍开启记未确认；`ns_group` 清空与 DNSSEC 关闭真实写入均未实测 |
+| Ultahost | [providers/ultahost.py](providers/ultahost.py) | `domain_accounts/ultahost.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key（`x-api-key`）；列表索引、域名归属查询与更新；2–5 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS）；写入响应异常时记未确认，不自动重发；响应回显只作受理确认 |
 
 补充说明：
 
 - Wix 已在 `domain-dashboard` 实现受限适配，但其 `registered-domains` 接口在实测中被 Wix 平台以 403 内部权限阻塞，本工作流暂未接入。
 - DNSSEC 当前只有 OpenProvider 提供 API 读取与关闭能力；其他内置适配器未声明 `dnssec.read` / `dnssec.disable`，`dnssec` 阶段会将其域名记为 `manual`，`ns` 阶段对它们保持原有行为。
 - 凭据字段只读取需要的列：Hostinger、NameSilo、Ultahost 的 `password` 列忽略（OpenProvider 的 `password` 用于登录）；配置中的密钥不会写入日志、错误信息或结果 CSV。
-- 可选的 API 基址覆盖环境变量用于测试或特殊网络：`HOSTINGER_API_BASE`、`NAMESILO_API_BASE`、`OPENPROVIDER_API_BASE`、`ULTAHOST_API_BASE`；Ultahost 专用代理为 `ULTAHOST_PROXY`（未设置时沿用 `requests` 的系统代理环境变量）。
+- 可选的 API 基址覆盖环境变量用于测试或特殊网络：`HOSTINGER_API_BASE`、`NAMESILO_API_BASE`、`OPENPROVIDER_API_BASE`、`ULTAHOST_API_BASE`；Ultahost 专用代理为 `ULTAHOST_PROXY`（未设置时沿用 `requests` 的系统代理环境变量）；Spaceship 节流间隔可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖。
+- 自动发现到但无法加载的配置（例如缺少 `api_key`/`api_token`）会在预检阶段输出警告并跳过该域名商，其他可用域名商继续工作；显式通过 `--registrar-config` 指定的配置仍然严格报错。未配置任何 API 域名商的域名按 `manual` 处理。
 - OpenProvider 的 `endpoint` 仅允许 `api.openprovider.eu` 与 `api.sandbox.openprovider.nl`，并自动归一为 `https://<host>/v1`；Token 模式与用户名/密码模式二选一。
 
 ## 模块组成
@@ -80,9 +81,9 @@ class ExampleProvider(RegistrarProvider):
   - 鉴权失败、限流、网络异常或结果无法判断时**必须抛出异常**，引擎会记 `ns_action=error` 并写入 `errors`，不能吞成 `None`；
   - 返回 `RegistrarDomain(domain, account, nameservers, raw, nameservers_known)`；无法读取当前 NS 时传 `nameservers_known=False`（如 Ultahost），此时 `nameservers` 可为空；
   - 域名查询可按账号做线程安全缓存；多账号配置会依次尝试，命中即返回，全部未命中且有账号错误时抛出错误。
-- **`update_nameservers`**：只在当前 NS 未知、或当前 NS 与目标不一致且非 dry-run 时由引擎调用；实现应幂等、线程安全，不修改传入的 `ZoneState`；失败直接抛异常。
-  - 写入成功并完成回读确认时返回 `RegistrarUpdateResult(verified=True, nameservers=...)`；
-  - 写入请求已受理但无法回读、或回读不一致时返回 `RegistrarUpdateResult(verified=False, message=...)`，引擎记 `unverified`；
+- **`update_nameservers`**：只在当前 NS 未知、或当前 NS 与目标不一致且非 dry-run 时由引擎调用；实现应幂等、线程安全，不修改传入的 `ZoneState`；写请求不自动重发，明确拒绝或鉴权/限流错误抛出异常，结果不明时先回读对账。
+  - 写入成功并完成回读确认时返回 `RegistrarUpdateResult(verified=True, nameservers=...)`；写请求响应异常（超时/5xx）或返回 422，但回读已确认与目标一致时同样可按 `verified=True` 处理并说明原因；
+  - 写入请求已受理或结果不明，但无法回读、回读失败或回读不一致时返回 `RegistrarUpdateResult(verified=False, message=...)`，引擎记 `unverified`；
   - 返回 `None` 时，若适配器声明了 `nameservers.read`，引擎会再次调用 `find_domain` 尝试回读；否则记 `unverified`。
 - **`capabilities`**：声明 `nameservers.read`、`nameservers.update`、`domains.lookup` 等能力；只读 API 不声明 `nameservers.update`，引擎会把需要修改的域名记为 `manual`；不提供 NS 读取能力的适配器（如 Ultahost）不声明 `nameservers.read`。支持 DNSSEC 的适配器额外声明 `dnssec.read` / `dnssec.disable`。
 - **DNSSEC 可选接口**：实现 `read_dnssec(domain, *, account="") -> RegistrarDnssecSnapshot` 与 `disable_dnssec(domain, *, account="") -> RegistrarDnssecResult`；`status` 取 `enabled` / `disabled` / `unknown`，字段缺失或冲突按保守规则归为 `enabled` 或 `unknown`。`disable_dnssec` 必须先实时读取状态：已关闭时返回 `verified=True, changed=False` 且不发出写请求；仅在 `enabled` / `unknown` 时写入并回读，只有回读明确 `disabled` 才返回 `verified=True, changed=True`；写请求被上游拒绝时抛异常，网络超时等结果不确定或回读失败/不一致时返回 `verified=False` 与安全提示，不自动重试。接口与日志不得输出 DNSKEY 公钥全文或凭据。
@@ -90,12 +91,16 @@ class ExampleProvider(RegistrarProvider):
 - **`close`**：可选，释放 HTTP 会话/子客户端；CLI 阶段结束会调用。
 - **安全**：日志与异常信息不得包含 API Key、Secret、Token 等凭据；请求 URL 中带 key 的协议（如 NameSilo）不得把 URL 拼入错误消息。
 
-### 节流与熔断
+### 节流、重试与熔断
 
-[providers/_common.py](providers/_common.py) 提供 `RequestGuard`、`guarded_call`、`DomainCache`、`HttpTransport` 与 `lookup_cached`，供新适配器复用：
+[providers/_common.py](providers/_common.py) 提供 `RequestGuard`、`guarded_read`、`guarded_call`、`DomainCache`、`HttpTransport` 与 `lookup_cached`，供新适配器复用：
 
-- `RequestGuard` 按账号（或按服务商需要共享）串行化请求并控制最小间隔，避免默认并发数触发上游限流；
-- 认证失败（`RegistrarAuthError`）或限流（`RegistrarRateLimitError`）会触发该账号在本次运行内熔断，后续调用立即抛出同类错误，不再请求上游；其他域名商仍会继续尝试；
+- **按账号节流**：`RequestGuard` 为每个账号串行化请求并控制最小间隔；Spaceship 默认 1.0 秒、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒。不同账号可并行，但同一账号不会并发发出多个请求。
+- **读请求重试**：`guarded_read` 只用于幂等读请求（列表、详情、状态读取）。连接错误或 429 最多重试 2 次，遵守响应中的 `Retry-After`/`reset`；等待超过 10 秒或重试耗尽时不再自动重试并触发账号熔断。401/403、明确的业务错误和 `retryable=False` 的连接错误不重试。
+- **写请求不自动重发**：`guarded_call` 用于更新、创建与登录等写操作；遇到超时/5xx 结果不明时先回读（若适配器支持），回读一致才确认成功，否则返回 `verified=False` 记为 `unverified`；429/401/403 记 `error` 并按账号熔断，不再继续请求该账号。Spaceship 底层 `APIClient` 的自动重试在适配器内关闭，统一由上述策略控制。
+- **批量列表索引**：Spaceship 首次查询时按允许账号（默认全部，指定账号时仅该账号）并发 3 个线程拉取一次域名列表并缓存，后续域名在本地匹配；Hostinger、NameSilo、OpenProvider、Ultahost 同样按账号缓存域名集合或列表，命中归属后才请求详情，避免逐个域名对全部账号做详情探测。
+- **熔断状态**：认证失败（`RegistrarAuthError`）或限流（`RegistrarRateLimitError`）会触发该账号在本次运行内熔断，后续调用立即抛出同类错误，不再请求上游；其他账号与域名商仍会继续尝试。
+- **输出摘要**：适配器可通过 `describe()` 返回不含凭据的账号数、节流间隔等摘要，引擎启动日志与结果汇总会显示 `API 域名商=...` 与 `NS 处理来源=...`。
 - 测试时可通过构造参数 `transport=...` 与 `request_interval=0.0` 注入假传输并禁用等待。
 
 ## 模块导出与配置发现
@@ -182,8 +187,9 @@ flowchart TB
 - 对错误分类做明确区分：确认不存在返回 `None`，鉴权/网络/未知错误抛异常；
 - 实现写后回读并正确返回 `RegistrarUpdateResult`；无法回读时不要返回已验证；
 - 如服务商支持 DNSSEC 读取或关闭，声明 `dnssec.read` / `dnssec.disable` 并实现可选接口：关闭前实时读取、已关闭幂等跳过、写入后回读确认，无法确认时返回 `verified=False`；
-- 接入账号级限速与认证/限流熔断（可复用 `_common.py` 的工具），避免默认并发压垮上游；
-- 编写离线测试（假传输/假客户端覆盖命中、未命中、鉴权失败、更新失败、回读不一致、只读能力与 DNSSEC 幂等/回读）；
+- 接入账号级限速与认证/限流熔断（可复用 `_common.py` 的 `RequestGuard`、`guarded_read`、`guarded_call`），读请求有界重试、写请求不自动重发，避免默认并发压垮上游；
+- 接入账号级域名列表缓存/索引，避免每个域名都对全部账号发详情请求；多账号探测失败时保留错误信息，不把未知归属误判为 `manual`；
+- 编写离线测试（假传输/假客户端覆盖命中、未命中、鉴权失败、更新失败、回读不一致、读请求重试、写请求结果不明回读对账、只读能力与 DNSSEC 幂等/回读）；
 - 运行质量检查：
 
 ```shell

@@ -50,9 +50,11 @@ from ._common import (
     cell,
     dedupe_accounts,
     guarded_call,
+    guarded_read,
     load_config_records,
     lookup_cached,
     normalize_domain_key,
+    retry_after_from_headers,
     safe_message,
     select_accounts,
 )
@@ -221,6 +223,13 @@ class OpenProviderProvider(RegistrarProvider):
         )
         self._transport: HttpSender = transport or HttpTransport()
         self._cache = DomainCache()
+        self._request_interval = max(0.0, float(request_interval))
+
+    def describe(self) -> str:
+        return (
+            f"openprovider[账号={len(self._active)}/{len(self._runtimes)}，"
+            f"间隔={self._request_interval:.2f}s]"
+        )
 
     def _runtime(self, account: str = "") -> _Runtime:
         wanted = str(account or "").strip()
@@ -244,7 +253,10 @@ class OpenProviderProvider(RegistrarProvider):
 
     def _parse_envelope(self, runtime: _Runtime, result: HttpResult) -> Any:
         if result.status == 429:
-            raise RegistrarRateLimitError(RATE_LIMIT_MESSAGE)
+            raise RegistrarRateLimitError(
+                RATE_LIMIT_MESSAGE,
+                retry_after=retry_after_from_headers(result.headers),
+            )
         if result.status in (401, 403):
             raise RegistrarAuthError(AUTH_MESSAGE)
         if result.status == 404:
@@ -273,7 +285,10 @@ class OpenProviderProvider(RegistrarProvider):
             )
         if code != 0:
             if "limit" in desc.lower():
-                raise RegistrarRateLimitError(desc)
+                raise RegistrarRateLimitError(
+                    desc,
+                    retry_after=retry_after_from_headers(result.headers),
+                )
             raise RegistrarError(desc or f"OpenProvider API 返回 code={code}。")
         if result.status >= 400:
             raise RegistrarError(f"OpenProvider API 返回 HTTP {result.status}。")
@@ -294,7 +309,10 @@ class OpenProviderProvider(RegistrarProvider):
                 json_body=payload,
             )
             if result.status == 429:
-                raise RegistrarRateLimitError(RATE_LIMIT_MESSAGE)
+                raise RegistrarRateLimitError(
+                    RATE_LIMIT_MESSAGE,
+                    retry_after=retry_after_from_headers(result.headers),
+                )
             if result.status in (401, 403):
                 raise RegistrarAuthError(LOGIN_AUTH_MESSAGE)
             data = self._parse_envelope(runtime, result)
@@ -350,6 +368,12 @@ class OpenProviderProvider(RegistrarProvider):
         headers = {"Authorization": f"Bearer {token}"}
         if json_body is not None:
             headers["Content-Type"] = "application/json"
+        is_read = method.upper() in {"GET", "HEAD"}
+
+        def run(operation: Any) -> Any:
+            if is_read:
+                return guarded_read(runtime, operation)
+            return guarded_call(runtime, operation)
 
         def attempt() -> Any:
             result = self._transport.request(
@@ -368,7 +392,7 @@ class OpenProviderProvider(RegistrarProvider):
             return self._parse_envelope(runtime, result)
 
         try:
-            return guarded_call(runtime, attempt)
+            return run(attempt)
         except _ReauthRequired:
             self._reset_token(runtime)
             token = self._auth_token(runtime)
@@ -384,7 +408,7 @@ class OpenProviderProvider(RegistrarProvider):
                 )
                 return self._parse_envelope(runtime, result)
 
-            return guarded_call(runtime, retry_attempt)
+            return run(retry_attempt)
 
     def _parse_nameservers(self, item: Mapping[str, Any]) -> tuple[str, ...]:
         raw = item.get("name_servers")
@@ -611,13 +635,6 @@ class OpenProviderProvider(RegistrarProvider):
         }
         if ref.ns_group:
             body["ns_group"] = ""
-        self._request_envelope(
-            runtime,
-            "PUT",
-            f"/domains/{id_path}",
-            json_body=body,
-        )
-        self._cache.pop(key)
 
         def apply_detail(item: Mapping[str, Any]) -> RegistrarUpdateResult:
             detail = self._parse_domain_item(
@@ -660,12 +677,32 @@ class OpenProviderProvider(RegistrarProvider):
                 message=f"OpenProvider 回读 NS 与目标不一致：{list(current)}",
             )
 
+        write_error: RegistrarConnectionError | None = None
+        try:
+            self._request_envelope(
+                runtime,
+                "PUT",
+                f"/domains/{id_path}",
+                json_body=body,
+            )
+        except RegistrarConnectionError as exc:
+            write_error = exc
+        self._cache.pop(key)
+
         try:
             detail_data = self._request_envelope(
                 runtime, "GET", f"/domains/{id_path}"
             )
         except RegistrarError as exc:
             self._cache.pop(key)
+            if write_error is not None:
+                return RegistrarUpdateResult(
+                    verified=False,
+                    message=(
+                        f"OpenProvider 写入请求结果未知（{write_error}）；"
+                        f"写后回读失败（{exc}），请核对后重试。"
+                    ),
+                )
             return RegistrarUpdateResult(
                 verified=False,
                 message=f"OpenProvider 写入请求已成功，但回读失败：{exc}",
@@ -676,7 +713,23 @@ class OpenProviderProvider(RegistrarProvider):
                 verified=False,
                 message="OpenProvider 写入请求已成功，但回读响应无法解析。",
             )
-        return apply_detail(detail_data)
+        result = apply_detail(detail_data)
+        if write_error is not None:
+            if result.verified:
+                return RegistrarUpdateResult(
+                    verified=True,
+                    nameservers=result.nameservers,
+                    message="写入响应异常，但写后回读已确认 NS 与目标一致。",
+                )
+            return RegistrarUpdateResult(
+                verified=False,
+                nameservers=result.nameservers,
+                message=(
+                    f"OpenProvider 写入请求结果未知（{write_error}）；"
+                    f"{result.message}"
+                ),
+            )
+        return result
 
     def close(self) -> None:
         self._transport.close()

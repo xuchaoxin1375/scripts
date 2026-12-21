@@ -58,6 +58,12 @@ def print_summary(
         for state in states
         if state.dnssec_action and state.dnssec_action != "skipped"
     )
+    ns_providers = Counter(
+        state.ns_provider for state in states if state.ns_provider
+    )
+    dnssec_providers = Counter(
+        state.dnssec_provider for state in states if state.dnssec_provider
+    )
     failed = [state for state in states if state.errors]
 
     logger.info("========== %s ==========", title)
@@ -72,6 +78,10 @@ def print_summary(
     )
     if dnssec_actions:
         logger.info("DNSSEC=%s", dict(dnssec_actions))
+    if ns_providers:
+        logger.info("NS 处理来源=%s", dict(ns_providers))
+    if dnssec_providers:
+        logger.info("DNSSEC 处理来源=%s", dict(dnssec_providers))
     if manual_ns:
         logger.warning(
             "%d 个域名需要手动到注册商控制台修改 NS：%s%s",

@@ -109,7 +109,7 @@ python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv
 
 python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv --disable
 
-python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
+python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --dry-run
 
 python $pys/wp_site_stage.py cf-zone-dns --cf-account account2 --table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv
 
@@ -135,7 +135,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf
 
 | 名称 | 接入角色与能力 | 配置与入口 | 边界与说明 |
 | --- | --- | --- | --- |
-| Spaceship | API 域名商：多账号归属查询、读取当前 NS、更新 NS 并回读 | `wp_site_deploy/registrars/providers/spaceship.py`；配置支持 CSV/JSON/XLSX；`--spaceship-config`、`--ss-account` 或 `--registrar-config spaceship=/path/to/config` | 批量建站只使用 NS 相关能力；`spaceship_api.py` 另提供域名列表、状态/停用原因、账号健康、DNS 记录、联系人、转移码等管理能力，但不自动完成域名购买或批量建站主流程 |
+| Spaceship | API 域名商：多账号批次列表索引、读取当前 NS、更新 NS 并回读 | `wp_site_deploy/registrars/providers/spaceship.py`；配置支持 CSV/JSON/XLSX；`--spaceship-config`、`--ss-account` 或 `--registrar-config spaceship=/path/to/config` | 批量建站只使用 NS 相关能力；首次查询按允许账号拉取一次域名列表并缓存（指定账号时只查该账号），默认每账号 1.0 秒节流、索引并发 3，可用 `SPACESHIP_REQUEST_INTERVAL` 调整；`spaceship_api.py` 另提供状态/停用原因、账号健康、DNS 记录、联系人、转移码等管理能力，但不自动完成域名购买或批量建站主流程 |
 | Hostinger | API 域名商：读取当前 NS、更新并回读；最多 4 个 NS | `providers/hostinger.py`；默认发现 `domain_accounts/hostinger.csv` 或 `hostiginer.csv`（`account,password,api_token`），也支持 JSON 或显式 `--registrar-config hostinger=/path/to/config` | 单 API Token（Bearer）；更新接口 `PUT .../nameservers`；默认每 0.8 秒最多 1 次请求，认证/429 后在本次运行内熔断 |
 | NameSilo | API 域名商：查询当前 NS、更新并回读；API 支持 2–13 个 NS | `providers/namesilo.py`；默认发现 `domain_accounts/namesilo.csv`（`account,password,api_key`），也支持 JSON 或显式 `--registrar-config namesilo=/path/to/config` | 单 API Key，统一走 `/apibatch`；默认每 IP 约 1 秒最多 1 次请求；错误信息不拼接带 key 的 URL |
 | OpenProvider | API 域名商：按账号分页缓存域名列表、读取当前 NS、更新并回读；2–6 个 NS；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启） | `providers/openprovider.py`；默认发现 `domain_accounts/openprovider.csv`（`account,password,endpoint`），或改用 API Token；也支持 JSON 或显式 `--registrar-config openprovider=/path/to/config` | 支持用户名/密码登录换 Token（进程内缓存约 47 小时）或直接 Token；`endpoint` 仅允许生产/沙箱主机；使用 `ns_group` 的域名会清空分组，该路径未真实写入验证；DNSSEC 关闭前实时读取、原本已关闭时幂等跳过写请求，写入后回读确认，真实写请求体语义未实测 |
@@ -147,7 +147,9 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf
 
 - **归属与错误**：所有内置适配器都区分“确认不属于本域名商”与“鉴权/网络/限流错误”；前者返回未命中并继续尝试其他适配器或转人工，后者记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。
 - **配置复用**：Hostinger、NameSilo、OpenProvider、Ultahost 的默认发现兼容 `domain_accounts` 下的同名 CSV（Hostinger 兼容 `hostiginer.csv`），可直接复用 `domain-dashboard` 使用的账号目录，无需复制凭据；也支持 JSON 配置与 `--registrar-account NAME=ACCOUNT` 指定单个账号。
-- **自动改 NS 的顺序与节流**：显式 `--registrar-config` 先按指定顺序；自动发现默认先 Spaceship、再按名称排序其余适配器。适配器按账号串行限速（Hostinger 默认 0.8 秒/请求，NameSilo 1.0 秒且同配置账号共享，OpenProvider 0.5 秒，Ultahost 1.0 秒）；认证失败或触发 429 后，该账号在本次运行内快速失败，避免继续请求上游。
+- **自动改 NS 的顺序与节流**：显式 `--registrar-config` 先按指定顺序；自动发现默认先 Spaceship、再按名称排序其余适配器。适配器按账号串行限速（Spaceship 1.0 秒/请求、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒）；主表 `注册商` 提示对应适配器优先。Hostinger、NameSilo、OpenProvider、Ultahost 首次查询会按账号缓存域名列表或集合，Spaceship 首次查询用 3 个线程拉取允许账号的域名列表并建立本地索引，后续域名不再逐个对全部账号请求详情。
+- **读请求重试与写请求对账**：遵循参考项目 `domain-dashboard` 的原则——只对幂等读请求在连接错误/429 时做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或重试耗尽即失败并熔断）；写请求不自动重发，超时/5xx/422 等结果不明时先回读核对，回读与目标一致才确认 `updated`，否则记 `unverified`；Ultahost 无回读接口，写入响应异常或受理回显只能作为未确认结果。401/403/429 会触发账号级熔断，本次运行内不再请求该账号；其他账号与域名商继续执行。
+- **配置缺失与输出细节**：自动发现到但缺少密钥/格式无效的域名商配置会输出警告并跳过，显式指定的配置仍严格报错；未配置对应 API 的域名转 `manual`。NS/DNSSEC 阶段启动日志会列出各域名商账号数、节流间隔与能力（如 `ultahost[账号=1/1，间隔=1.00s，无回读]`），结束汇总显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；`--log-file` 保留第三方库 DEBUG，控制台默认隐藏库的 INFO 日志，`--verbose` 才显示。
 - **回读与未确认**：`updated` 只在写入后回读确认 NS 与目标一致时记录；无法回读、回读失败或回读不一致记为 `unverified` 并写入 `errors`；Ultahost 无回读接口，写入响应回显只作为受理确认，固定记为 `unverified`，需到控制台核对。
 - **DNSSEC 检查与关闭（当前 OpenProvider）**：`wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 默认只读检查并输出结果；支持 `--disable` 时先实时读取 OpenProvider 状态，原本已关闭的域名直接记 `unchanged`（不发 PUT），仅对 `enabled` / `unknown` 提交 `{is_dnssec_enabled:false, dnssec_keys:[]}` 并回读确认，回读失败或仍非关闭记 `unverified` 并写入 `errors`。关闭后等待 DS 缓存过期（常见 24–48 小时）再跑 `ns`；`ns` 阶段对 OpenProvider `enabled` / `unknown` 记 `ns_action=blocked`，需先处理 DNSSEC 或显式使用 `--allow-dnssec-risk` 放行。未接入 DNSSEC API 的域名记为 `manual`；DNSSEC 关闭的真实写入与请求体语义需用测试域名验证。
 - **Cloudflare 配置格式**：CSV/Excel 只提供账号凭证，不包含 `ssl_mode`、`default_forward_email`、`security_mode` 等顶层字段；完整 provision 建议使用 JSON 配置或显式命令行参数。

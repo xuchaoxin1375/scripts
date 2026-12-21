@@ -263,17 +263,18 @@ def _apply_one(
             zone = (response or {}).get("result") or {}
             _state_from_zone(state, zone, "created")
         except Exception as exc:  # noqa: BLE001
-            if is_zone_exists_error(exc):
-                try:
-                    zone = updater.get_zone_by_name(state.domain)
-                except Exception:  # noqa: BLE001 - 已存在错误下再查一次，失败按无 zone 处理
-                    zone = None
-                if zone:
-                    _state_from_zone(state, zone, "reused")
-                else:
-                    state.zone_action = "error"
-                    state.add_error(f"zone: {exc}")
-                    return False
+            # 创建结果不明（超时/5xx/已存在）时先回查一次，存在则按复用继续。
+            try:
+                zone = updater.get_zone_by_name(state.domain)
+            except Exception:  # noqa: BLE001 - 回查失败按原始错误处理
+                zone = None
+            if zone:
+                _state_from_zone(state, zone, "reused")
+                logger.warning(
+                    "%s 创建 zone 返回错误，但回查已存在，按复用继续：%s",
+                    state.domain,
+                    exc,
+                )
             else:
                 state.zone_action = "error"
                 state.add_error(f"zone: {exc}")

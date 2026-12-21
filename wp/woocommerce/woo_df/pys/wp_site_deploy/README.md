@@ -287,7 +287,9 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--activation-workers` | 跟随 `--workers` | 激活状态查询并发 |
 | `--one-by-one` | 关闭 | 将各阶段内部并发数设为 1；NS、CF provision、宝塔建站三个并行阶段仍会同时启动 |
 
-Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` 或使用 `--offset`/`--limit` 分批处理。宝塔建站并发过高可能导致建站失败率增加或出现带 `_80` 后缀的站点，建议先小批量、低并发试跑。`--one-by-one` 只将各阶段内部并发数设为 1，不关闭 NS、CF provision、宝塔建站之间的阶段级并行。并发各阶段使用独立线程池，线程名分别为 `cf-zone`、`cf-provision`、`cf-email`、`cf-activation`、`ss-ns`、`bt-site` 与 `stage`，便于结合 `--log-file` 排查。
+Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` 或使用 `--offset`/`--limit` 分批处理。宝塔建站并发过高可能导致建站失败率增加或出现带 `_80` 后缀的站点，建议先小批量、低并发试跑。`--one-by-one` 只将各阶段内部并发数设为 1，不关闭 NS、CF provision、宝塔建站之间的阶段级并行。并发各阶段使用独立线程池，线程名分别为 `cf-zone`、`cf-provision`、`cf-email`、`cf-activation`、`ns-update`、`ss-index`、`bt-site` 与 `stage`，便于结合 `--log-file` 排查。
+
+API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内部的账号级节流：Spaceship 默认 1.0 秒/账号（可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖，索引并发 3 个账号）、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒；同一账号不会并发发出多个请求。读请求仅对连接错误/429 做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或耗尽即熔断），写请求不自动重发，结果不明时先回读对账；401/403/429 会在本次运行内熔断该账号。自动发现的无效配置（例如缺少密钥）会警告并跳过，显式 `--registrar-config` 仍严格报错。
 
 ### 跳过阶段
 
@@ -326,8 +328,8 @@ Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` �
 
 | 子命令 | 作用 | 关键输入 | 主要写入 | 备注 |
 | --- | --- | --- | --- | --- |
-| `dnssec` | 读取 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider）；默认只读检查，`--disable` 才关闭 `enabled` / `unknown` 并回读 | `--ns-table`（NS 表或结果 CSV）、域名商配置（可选） | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | 原本已关闭的域名不发写请求；未接入 DNSSEC API 的域名记 `manual`；支持 `--offset/--limit` |
-| `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`、`--allow-dnssec-risk`；OpenProvider 启用/未知 DNSSEC 默认记 `blocked`；不需要 CF 或服务器配置 |
+| `dnssec` | 读取 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider）；默认只读检查，`--disable` 才关闭 `enabled` / `unknown` 并回读 | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | 原本已关闭的域名不发写请求；未接入 DNSSEC API 的域名记 `manual`；支持 `--offset/--limit` |
+| `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`、`--allow-dnssec-risk`；OpenProvider 启用/未知 DNSSEC 默认记 `blocked`；不需要 CF 或服务器配置 |
 | `activation` | 只轮询 CF 账号中现有 zone 的激活状态 | `--cf-config`、`--cf-account`、`--table` | 结果 CSV | 不创建 zone、不写 DNS；缺失 zone 记 `missing-zone` 错误；可用 `--trigger-check` |
 | `cf-zone-dns` | 创建/复用 zone 并补齐 `@`/`www`/`*` DNS，输出 NS 表 | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF zone/DNS、NS 表、结果 CSV | 与完整部署的 CF 阶段共用实现 |
 | `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器（由主表推导或 `--server` 校验） | CF 配置、结果 CSV | 不创建 zone；缺失 zone 记错误 |
@@ -344,8 +346,8 @@ python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv
 # 显式关闭 OpenProvider 已开启或未知状态的 DNSSEC 并回读；等待 DS 缓存过期后再改 NS
 python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv --disable
 
-# 仅预览 NS 更新（无 API 域名商配置时全部标 manual）
-python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
+# 仅预览 NS 更新（可选 --table 按主表注册商提示优先路由适配器；无 API 域名商配置时全部标 manual）
+python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --dry-run
 
 # 只建 CF zone/DNS 并写 NS 表
 python $pys/wp_site_stage.py cf-zone-dns --cf-account account2 `
@@ -383,7 +385,8 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - **Cloudflare provision 在激活等待之前执行**：新 zone 此时通常为 `pending`，Email Routing 要求 zone 为 `active`，因此邮箱转发在首次运行中通常先记为 `deferred:requires-active-zone`；激活等待结束后，流程会对此前延期且已激活的域名自动补配一次邮箱转发，无需手工重跑整条命令。目标邮箱若未验证，会停在 `pending_verification`，需要人工点击验证邮件后重跑；详见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`default_forward_email`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、邮箱转发为 `no-forward-email`、基础安全不开启；免费加速默认开启。使用 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
 - **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
-- **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求成功但无法回读或回读不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对（Ultahost 固定为未确认）；NS 表与结果 CSV 可作为手动或核对清单；`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
+- **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），主表 `注册商` 列对应适配器优先；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求成功但无法回读或回读不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对（Ultahost 固定为未确认）；NS 表与结果 CSV 可作为手动或核对清单；`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
+- **API 幂等与恢复**：NS 阶段当前 NS 与目标一致时记 `unchanged` 且不发写请求；写请求响应异常但回读已确认时按 `updated` 处理，回读不一致/不可用记 `unverified` 而不是重复写入；Cloudflare 创建 zone 或写 DNS 记录返回异常时会回查已存在资源，POST 不自动重发；DNSSEC 关闭先读后写，原本已关闭不发写请求；宝塔已有站点保留现有跳过策略，不覆盖伪静态。
 - **DNSSEC 门禁与独立关闭**：完整部署与 `ns` 阶段在需要改 NS 且适配器声明 `dnssec.read`（当前 OpenProvider）时先实时读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `ns_action=blocked` 并写入 `errors`，阻止该域名更新 NS；`disabled` 继续。需先用 `wp_site_stage.py dnssec --ns-table ... --disable` 关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再改 NS，或用 `--allow-dnssec-risk` 显式放行（会在 `dnssec_status` 记录风险状态）。`dnssec` 阶段默认只读，`--disable` 才写；先实时读取状态，原本已关闭的域名幂等跳过写请求，仅 `enabled` / `unknown` 提交关闭并回读，回读失败或回读仍非关闭记 `unverified`。完整部署不会自动把关闭 DNSSEC 与切换 NS 合并执行，也不提供重新开启。
 - **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
 - **激活轮询失败**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，可稍后重跑，已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行。
@@ -409,7 +412,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 [09:15:31] [BT] 宝塔建站 5/12（42%）成功=5 失败=0 速率=1.2/s 预计剩余=6s
 ```
 
-长任务按 `--progress-interval` 节流输出完成数、失败数、速率与预计剩余时间；激活等待按 `--wait-log-interval` 输出心跳；并发阶段用 `[CF]`、`[NS]`、`[BT]`、`[ACTIVATE]` 等前缀区分来源，并在每个并行阶段结束时输出耗时。`--log-file` 写出的文件固定记录 DEBUG 级别、完整时间戳、级别与阶段线程名（如 `cf-zone`、`ss-ns`、`bt-site`），控制台级别仍由 `--verbose`、默认 `INFO`、`--quiet` 控制。`--quiet` 适合在后台批处理时减少终端输出，同时通过日志文件和结果 CSV 保留完整明细。
+长任务按 `--progress-interval` 节流输出完成数、失败数、速率与预计剩余时间；激活等待按 `--wait-log-interval` 输出心跳；并发阶段用 `[CF]`、`[NS]`、`[BT]`、`[ACTIVATE]` 等前缀区分来源，并在每个并行阶段结束时输出耗时。NS/DNSSEC 阶段启动日志会显示各域名商账号数与节流间隔，结束汇总会显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；默认控制台只显示第三方库 WARNING 及以上，`--verbose` 才显示库 INFO。`--log-file` 写出的文件固定记录 DEBUG 级别、完整时间戳、级别与阶段线程名（如 `cf-zone`、`ns-update`、`bt-site`）并保留第三方库日志，控制台级别仍由 `--verbose`、默认 `INFO`、`--quiet` 控制。`--quiet` 适合在后台批处理时减少终端输出，同时通过日志文件和结果 CSV 保留完整明细。
 
 结果 CSV 默认写在域名表同目录，字段包括域名、人员、zone 动作与状态、NS、DNS、NS 动作、provision 各子项、宝塔、激活与错误列表：
 
@@ -488,7 +491,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商别名、字段校验、服务器解析与预检导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、回读与未确认语义、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证。
+现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商别名、字段校验、服务器解析与预检导出）、NS 表读取、远端站点表生成、配置解析、CLI 参数、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证。
 
 ## 相关文档
 

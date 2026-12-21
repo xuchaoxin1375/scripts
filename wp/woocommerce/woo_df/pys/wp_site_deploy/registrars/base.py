@@ -37,11 +37,23 @@ class RegistrarAuthError(RegistrarError):
 
 
 class RegistrarConnectionError(RegistrarError):
-    """网络错误或上游暂时不可用。"""
+    """网络错误或上游暂时不可用。
+
+    ``retryable=False`` 用于明确不应自动重试的连接类错误（如代理配置无效、
+    Cloudflare 挑战页）；普通超时/5xx 默认可重试。
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class RegistrarRateLimitError(RegistrarError):
     """请求触发上游限流。"""
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -193,6 +205,10 @@ class RegistrarProvider(ABC):
         raise RegistrarError(
             f"{self.name or self.__class__.__name__} 未实现 DNSSEC 关闭"
         )
+
+    def describe(self) -> str:
+        """返回不含凭据的适配器摘要，供日志与结果输出使用。"""
+        return self.name or self.__class__.__name__
 
     def close(self) -> None:
         """释放连接/会话；默认无操作。"""

@@ -53,14 +53,19 @@ def test_log_file_captures_debug_while_console_keeps_info(
         setup_logging(log_file=str(log_file))
         logging.getLogger("wp_site_deploy").debug("project-debug")
         logging.getLogger("spaceship_api").debug("library-debug")
+        logging.getLogger("spaceship_api").info("library-info")
+        logging.getLogger("spaceship_api").warning("library-warning")
         logging.getLogger("wp_site_deploy").info("project-info")
         out = capsys.readouterr().out
         assert "project-debug" not in out
         assert "library-debug" not in out
+        assert "library-info" not in out
+        assert "library-warning" in out
         assert "project-info" in out
         text = log_file.read_text(encoding="utf-8")
         assert "project-debug" in text
         assert "library-debug" in text
+        assert "library-info" in text
         assert "threadName" not in text
         assert "\tMainThread\t" in text
     finally:

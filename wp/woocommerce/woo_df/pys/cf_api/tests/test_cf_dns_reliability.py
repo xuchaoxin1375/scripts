@@ -142,6 +142,59 @@ class RequestRetryTest(unittest.TestCase):
             updater._request("GET", "/zones")
         self.assertEqual(session.calls, 1)
 
+    def test_post_is_not_retried(self):
+        updater = make_updater()
+        session = FakeSession(
+            [
+                FakeResponse(520, text="origin error"),
+                FakeResponse(200, payload=ok_payload()),
+            ]
+        )
+        updater._get_session = lambda: session
+        with self.assertRaises(Exception):
+            updater._request("POST", "/zones", json={"name": "example.com"})
+        self.assertEqual(session.calls, 1)
+
+
+class EnsureDnsReconcileTest(unittest.TestCase):
+    def test_add_failure_rechecks_and_confirms_existing_record(self):
+        updater = make_updater()
+        records = []
+
+        def get_dns_records(zone_id, record_type=None):
+            return [
+                dict(item)
+                for item in records
+                if record_type is None or item["type"] == record_type
+            ]
+
+        def add_dns_record(*args, **kwargs):
+            records.append(
+                {
+                    "id": "r1",
+                    "name": "www.example.com",
+                    "type": "A",
+                    "content": "198.51.100.30",
+                    "proxied": True,
+                    "ttl": 1,
+                }
+            )
+            raise FakeApiError("HTTP 520")
+
+        updater.get_dns_records = get_dns_records
+        updater.add_dns_record = add_dns_record
+        status, message = updater.ensure_dns_record(
+            "z1",
+            "example.com",
+            "www",
+            "A",
+            "198.51.100.30",
+            proxied=True,
+            ttl=1,
+        )
+        self.assertEqual(status, "added")
+        self.assertIn("回查确认", message)
+
 
 class RequestAnomalyTest(unittest.TestCase):
     """请求异常历史：重试后成功也要留痕。"""

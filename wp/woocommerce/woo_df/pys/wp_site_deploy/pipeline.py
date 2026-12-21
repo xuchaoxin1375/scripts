@@ -355,7 +355,8 @@ class Deployment:
             if not self.registrar_providers:
                 raise ConfigError(
                     "执行 NS 更新需要可自动发现的 API 域名商配置（如 "
-                    "domain_accounts 下的 hostiginer.csv/spaceship.csv）或 --registrar-config；"
+                    "domain_accounts 下的 hostiginer.csv/spaceship.csv/openprovider.csv/"
+                    "namesilo.csv/ultahost.csv）或 --registrar-config；"
                     "无 API 域名商时可改用 --skip-ns 或 wp_site_stage.py ns 生成 manual 待办清单。"
                 )
 
@@ -653,10 +654,18 @@ class Deployment:
             spaceship_config=self.options.spaceship_config,
             spaceship_account=self.options.metadata.get("ss_account", ""),
         )
+        warnings: list[str] = []
         try:
-            return build_providers(specs)
+            providers = build_providers(
+                specs,
+                skip_invalid_defaults=True,
+                warnings=warnings,
+            )
         except RegistrarConfigError as exc:
             raise ConfigError(str(exc)) from exc
+        for message in warnings:
+            self.main.warning(message)
+        return providers
 
     def _finish_report(self) -> None:
         if self.reported:

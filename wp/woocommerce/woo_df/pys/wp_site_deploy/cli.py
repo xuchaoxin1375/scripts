@@ -99,8 +99,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="table",
         required=True,
         help=(
-            "中文建站主表路径（CSV/TSV，显式必填）；兼容旧无表头 table.conf "
-            "和英文表头 CSV（domain,user,template,backend_ip,notes）。"
+            "统一中文建站主表路径（CSV/TSV，显式必填）；"
+            "旧无表头 table.conf 与旧英文表头 CSV 会被拒绝。"
         ),
     )
     parser.add_argument(

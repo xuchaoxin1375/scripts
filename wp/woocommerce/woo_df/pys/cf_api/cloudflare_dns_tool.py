@@ -1656,6 +1656,10 @@ class CloudflareDNSUpdater:
         last_status = ""
         failed_attempts: list[str] = []
         failed_statuses: list[str] = []
+        # 只自动重试幂等方法；POST（创建 zone/DNS 记录/邮箱地址等）不盲目重发，
+        # 结果不明时由调用方回读或下次运行幂等对账。
+        method_upper = str(method).upper()
+        retry_limit = 0 if method_upper == "POST" else self._api_max_retries
 
         def record_final_failure(
             message: str,
@@ -1675,7 +1679,7 @@ class CloudflareDNSUpdater:
                 raise Exception(message) from cause  # noqa: TRY002 - 保持既有异常契约
             raise Exception(message)  # noqa: TRY002 - 保持既有异常契约
 
-        for attempt in range(self._api_max_retries + 1):
+        for attempt in range(retry_limit + 1):
             self._check_stop()
             if self._rate_limiter:
                 self._rate_limiter.wait()
@@ -1709,7 +1713,7 @@ class CloudflareDNSUpdater:
                     self._rate_limiter.note_rate_limited()
                 last_error = f"网络请求失败: {exc}"
                 last_status = ""
-                if attempt >= self._api_max_retries:
+                if attempt >= retry_limit:
                     record_final_failure(last_error, "", exc)
                 failed_attempts.append(last_error)
                 failed_statuses.append("")
@@ -1720,7 +1724,7 @@ class CloudflareDNSUpdater:
                 )
                 self._safe_print(
                     f"[RETRY] {method} {endpoint} 网络错误，{delay:.1f}s 后重试 "
-                    f"({attempt + 1}/{self._api_max_retries})"
+                    f"({attempt + 1}/{retry_limit})"
                 )
                 interruptible_sleep(delay, self._stop_event)
                 continue
@@ -1731,7 +1735,7 @@ class CloudflareDNSUpdater:
                     self._rate_limiter.note_rate_limited()
                 last_error = f"HTTP {status}: {resp.text[:300]}"
                 last_status = str(status)
-                if attempt >= self._api_max_retries:
+                if attempt >= retry_limit:
                     record_final_failure(last_error, last_status)
                 failed_attempts.append(last_error)
                 failed_statuses.append(last_status)
@@ -1745,7 +1749,7 @@ class CloudflareDNSUpdater:
                 label = "触发 Cloudflare 限流" if status == 429 else "服务端临时错误"
                 self._safe_print(
                     f"[RETRY] {method} {endpoint} {label} {status}，"
-                    f"{delay:.1f}s 后重试 ({attempt + 1}/{self._api_max_retries})"
+                    f"{delay:.1f}s 后重试 ({attempt + 1}/{retry_limit})"
                 )
                 interruptible_sleep(delay, self._stop_event)
                 continue
@@ -1768,7 +1772,7 @@ class CloudflareDNSUpdater:
                         f"HTTP {status}, API 限流载荷: {data.get('errors', [])}"
                     )
                     last_status = str(status) if not resp.ok else ""
-                    if attempt >= self._api_max_retries:
+                    if attempt >= retry_limit:
                         record_final_failure(last_error, last_status)
                     failed_attempts.append(last_error)
                     failed_statuses.append(last_status)
@@ -1780,7 +1784,7 @@ class CloudflareDNSUpdater:
                     )
                     self._safe_print(
                         f"[RETRY] {method} {endpoint} 限流载荷，"
-                        f"{delay:.1f}s 后重试 ({attempt + 1}/{self._api_max_retries})"
+                        f"{delay:.1f}s 后重试 ({attempt + 1}/{retry_limit})"
                     )
                     interruptible_sleep(delay, self._stop_event)
                     continue
@@ -2430,6 +2434,33 @@ class CloudflareDNSUpdater:
                 )
             )
 
+        def _reconcile_add_failure(exc: Exception) -> tuple[str, str]:
+            """POST 结果不明时回查一次，避免重复创建并确认是否已生效。"""
+            try:
+                if cache is not None:
+                    cache.pop(normalized_type, None)
+                    cache.pop("ALL", None)
+                refreshed = _fetch(normalized_type)
+                match = next(
+                    (
+                        record
+                        for record in refreshed
+                        if str(record.get("name", "")).lower() == fqdn
+                        and str(record.get("type", "")).upper() == normalized_type
+                        and _identical(record)
+                    ),
+                    None,
+                )
+                if match is not None:
+                    _cache_append(match)
+                    return (
+                        "added",
+                        f"新增请求返回异常，但回查确认目标记录已存在：{exc}",
+                    )
+            except Exception:  # noqa: BLE001 - 回查失败保留原始错误
+                pass
+            return "error", f"新增记录失败: {exc}"
+
         # 1) 清理冲突记录（CNAME 与其它类型互斥）
         cleaned = 0
         for conflict in conflicts:
@@ -2459,7 +2490,7 @@ class CloudflareDNSUpdater:
                 )
                 _cache_append((created or {}).get("result"))
             except Exception as exc:  # noqa: BLE001
-                return "error", f"新增记录失败: {exc}"
+                return _reconcile_add_failure(exc)
             if cleaned:
                 return "added", f"已新增记录；清理冲突 {cleaned} 条"
             return "added", "已新增记录"
@@ -2512,7 +2543,7 @@ class CloudflareDNSUpdater:
             )
             _cache_append((created or {}).get("result"))
         except Exception as exc:  # noqa: BLE001
-            return "error", f"新增记录失败: {exc}"
+            return _reconcile_add_failure(exc)
         if cleaned:
             return "added", f"已新增记录；清理冲突 {cleaned} 条"
         return "added", "已新增记录"

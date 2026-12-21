@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -37,8 +38,11 @@ from ._common import (
     cell,
     dedupe_accounts,
     guarded_call,
+    guarded_read,
     load_config_records,
     lookup_cached,
+    normalize_domain_key,
+    retry_after_from_headers,
     safe_message,
     select_accounts,
 )
@@ -64,6 +68,8 @@ class _Runtime:
     name: str
     account: HostingerAccount
     guard: RequestGuard
+    domains_lock: threading.Lock = field(default_factory=threading.Lock)
+    domains: set[str] | None = None
 
 
 def _parse_accounts(
@@ -126,11 +132,18 @@ class HostingerProvider(RegistrarProvider):
         )
         self._transport: HttpSender = transport or HttpTransport()
         self._cache = DomainCache()
+        self._request_interval = max(0.0, float(request_interval))
         self._base_url = (
             base_url
             if base_url is not None
             else os.environ.get("HOSTINGER_API_BASE", DEFAULT_BASE_URL)
         ).rstrip("/")
+
+    def describe(self) -> str:
+        return (
+            f"hostinger[账号={len(self._active)}/{len(self._runtimes)}，"
+            f"间隔={self._request_interval:.2f}s]"
+        )
 
     def _runtime(self, account: str = "") -> _Runtime:
         wanted = str(account or "").strip()
@@ -150,6 +163,7 @@ class HostingerProvider(RegistrarProvider):
         json_body: Any = None,
     ) -> Any:
         headers = {"Authorization": f"Bearer {runtime.account.token}"}
+        is_read = method.upper() in {"GET", "HEAD"}
 
         def attempt() -> Any:
             result = self._transport.request(
@@ -159,11 +173,20 @@ class HostingerProvider(RegistrarProvider):
                 json_body=json_body,
             )
             if result.status == 429:
-                raise RegistrarRateLimitError(API_LIMIT_MESSAGE)
+                raise RegistrarRateLimitError(
+                    API_LIMIT_MESSAGE,
+                    retry_after=retry_after_from_headers(result.headers),
+                )
             if result.status in (401, 403):
                 raise RegistrarAuthError(AUTH_MESSAGE)
+            if result.status >= 500:
+                raise RegistrarConnectionError(
+                    f"Hostinger API 服务暂时不可用（HTTP {result.status}）。"
+                )
             return result
 
+        if is_read:
+            return guarded_read(runtime, attempt)
         return guarded_call(runtime, attempt)
 
     def _result_error(
@@ -175,6 +198,33 @@ class HostingerProvider(RegistrarProvider):
         if result.status >= 500:
             return RegistrarConnectionError(message)
         return RegistrarError(message)
+
+    def _ensure_domains(self, runtime: _Runtime) -> set[str]:
+        existing = runtime.domains
+        if existing is not None:
+            return existing
+        with runtime.domains_lock:
+            if runtime.domains is not None:
+                return runtime.domains
+            result = self._call(runtime, "GET", "/api/domains/v1/portfolio")
+            if result.status != 200:
+                raise self._result_error(
+                    runtime,
+                    result,
+                    f"Hostinger 域名列表查询失败（HTTP {result.status}）。",
+                )
+            data = result.data
+            if isinstance(data, Mapping):
+                data = data.get("domains") or data.get("items") or []
+            if not isinstance(data, list):
+                raise RegistrarError("Hostinger API 返回了无法解析的域名列表。")
+            domains = {
+                normalize_domain_key(str(item.get("domain") or ""))
+                for item in data
+                if isinstance(item, Mapping) and item.get("domain")
+            }
+            runtime.domains = domains
+            return domains
 
     def _nameservers_from_detail(self, data: Mapping[str, Any]) -> tuple[str, ...]:
         raw = data.get("name_servers")
@@ -194,6 +244,9 @@ class HostingerProvider(RegistrarProvider):
     def _lookup_account(
         self, runtime: _Runtime, domain: str
     ) -> RegistrarDomain | None:
+        domains = self._ensure_domains(runtime)
+        if normalize_domain_key(domain) not in domains:
+            return None
         result = self._call(
             runtime,
             "GET",
@@ -277,16 +330,38 @@ class HostingerProvider(RegistrarProvider):
             **({"ns3": target[2]} if len(target) > 2 else {}),
             **({"ns4": target[3]} if len(target) > 3 else {}),
         }
-        result = self._call(
-            runtime,
-            "PUT",
-            f"/api/domains/v1/portfolio/{quote(domain, safe='')}/nameservers",
-            json_body=body,
-        )
+        try:
+            result = self._call(
+                runtime,
+                "PUT",
+                f"/api/domains/v1/portfolio/{quote(domain, safe='')}/nameservers",
+                json_body=body,
+            )
+        except RegistrarConnectionError as exc:
+            readback = self._readback(runtime, domain, target)
+            if readback.verified:
+                return RegistrarUpdateResult(
+                    verified=True,
+                    nameservers=readback.nameservers,
+                    message="写入响应异常，但写后回读已确认 NS 与目标一致。",
+                )
+            return RegistrarUpdateResult(
+                verified=False,
+                nameservers=readback.nameservers,
+                message=(
+                    "Hostinger 写入请求结果未知（"
+                    f"{exc}）；写后回读未确认目标 NS"
+                    f"（{readback.message or '回读结果与目标不一致'}），请核对后重试。"
+                ),
+            )
         if result.status == 422:
             readback = self._readback(runtime, domain, target)
             if readback.verified:
-                return readback
+                return RegistrarUpdateResult(
+                    verified=True,
+                    nameservers=readback.nameservers,
+                    message="Hostinger 返回 422，但写后回读确认 NS 已与目标一致。",
+                )
             raise self._result_error(
                 runtime, result, "Hostinger 拒绝了名称服务器更新。"
             )

@@ -58,7 +58,8 @@ def _add_table_options(parser: argparse.ArgumentParser) -> None:
         "--table",
         required=True,
         help=(
-            "中文建站主表路径（CSV/TSV，显式必填）；兼容旧 table.conf 与英文表头 CSV。"
+            "统一中文建站主表路径（CSV/TSV，显式必填）；"
+            "旧 table.conf 与旧英文表头 CSV 会被拒绝。"
         ),
     )
     parser.add_argument(
@@ -301,6 +302,7 @@ def _finish_stage(
 # ---------------------------------------------------------------- 阶段实现
 def _build_stage_registrar_providers(
     args: argparse.Namespace,
+    logger: StageLogger | None = None,
 ) -> list[RegistrarProvider]:
     configs = parse_registrar_config_args(args.registrar_config)
     accounts = parse_registrar_account_args(args.registrar_account)
@@ -315,10 +317,49 @@ def _build_stage_registrar_providers(
         registrar_configs=configs,
         registrar_accounts=accounts,
     )
+    warnings: list[str] = []
     try:
-        return build_providers(specs)
+        providers = build_providers(
+            specs,
+            skip_invalid_defaults=True,
+            warnings=warnings,
+        )
     except RegistrarConfigError as exc:
         raise ConfigError(str(exc)) from exc
+    if logger is not None:
+        for message in warnings:
+            logger.warning(message)
+    return providers
+
+
+def _apply_registrar_hints(
+    args: argparse.Namespace,
+    states: Sequence[ZoneState],
+    logger: StageLogger,
+) -> None:
+    table_path = str(getattr(args, "table", "") or "").strip()
+    if not table_path:
+        return
+    rows, warnings = tables.parse_domain_table(
+        table_path,
+        table_config=str(getattr(args, "table_config", "") or "") or None,
+        require_unified=True,
+    )
+    for message in warnings:
+        logger.warning(message)
+    hints = {row.domain: row.registrar for row in rows if row.registrar}
+    matched = 0
+    for state in states:
+        hint = hints.get(state.domain)
+        if hint:
+            state.registrar_hint = hint
+            matched += 1
+    logger.info(
+        "已从主表补充注册商提示：%s（匹配 %d/%d）",
+        table_path,
+        matched,
+        len(states),
+    )
 
 
 def _run_ns(args: argparse.Namespace, logger: logging.Logger) -> int:
@@ -326,8 +367,9 @@ def _run_ns(args: argparse.Namespace, logger: logging.Logger) -> int:
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "NS")
     states = _load_ns_states(args, stage_log)
+    _apply_registrar_hints(args, states, stage_log)
 
-    providers = _build_stage_registrar_providers(args)
+    providers = _build_stage_registrar_providers(args, stage_log)
     if not providers:
         stage_log.warning(
             "未发现可用的 API 域名商配置，全部域名将标记为 manual；"
@@ -360,8 +402,9 @@ def _run_dnssec(args: argparse.Namespace, logger: logging.Logger) -> int:
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "DNSSEC")
     states = _load_ns_states(args, stage_log)
+    _apply_registrar_hints(args, states, stage_log)
 
-    providers = _build_stage_registrar_providers(args)
+    providers = _build_stage_registrar_providers(args, stage_log)
     if not providers:
         stage_log.warning(
             "未发现可用的 API 域名商配置，全部域名将标记为 manual；"
@@ -766,6 +809,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ns.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
+    ns.add_argument("--table", default="", help="可选统一中文主表，用于按域名补充注册商提示以优先调用对应适配器。")
+    ns.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；仅在传入 --table 时使用。")
     _add_registrar_options(ns)
     ns.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
     ns.add_argument("--dry-run", action="store_true", help="只读取当前 NS 并预览，不提交修改。")
@@ -793,6 +838,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     dnssec.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
+    dnssec.add_argument("--table", default="", help="可选统一中文主表，用于按域名补充注册商提示以优先调用对应适配器。")
+    dnssec.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；仅在传入 --table 时使用。")
     _add_registrar_options(dnssec)
     dnssec.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
     dnssec.add_argument(

@@ -43,6 +43,24 @@ class DnssecSummary:
     disable: bool = False
 
 
+def _describe_providers(providers: Sequence[RegistrarProvider]) -> str:
+    if not providers:
+        return "(无；全部按手动处理)"
+    parts: list[str] = []
+    for provider in providers:
+        describe = getattr(provider, "describe", None)
+        if callable(describe):
+            try:
+                text = str(describe())
+            except Exception:  # noqa: BLE001 - 摘要失败不影响执行
+                text = ""
+            if text:
+                parts.append(text)
+                continue
+        parts.append(str(getattr(provider, "name", "") or provider.__class__.__name__))
+    return "、".join(parts)
+
+
 def _ordered_providers(
     providers: Sequence[RegistrarProvider],
     registrar_hint: str = "",
@@ -249,7 +267,7 @@ def update_nameservers(
 
     logger.info(
         "API 域名商=%s，并发=%d，待检查域名=%d%s",
-        "、".join(provider.name for provider in providers) or "(无；全部按手动处理)",
+        _describe_providers(providers),
         max(1, workers),
         len(targets),
         "，dry-run" if dry_run else "",
@@ -275,7 +293,7 @@ def update_nameservers(
                 return False
             state.ns_action = "manual"
             state.ns_provider = "manual"
-            logger.info(
+            logger.debug(
                 "%s 未被已配置的 API 域名商管理，已标记为手动改 NS；"
                 "请按 NS 表到注册商控制台修改",
                 state.domain,
@@ -461,7 +479,7 @@ def process_dnssec(
 
     logger.info(
         "API 域名商=%s，并发=%d，待检查域名=%d，模式=%s",
-        "、".join(provider.name for provider in providers) or "(无；全部按手动处理)",
+        _describe_providers(providers),
         max(1, workers),
         len(targets),
         "关闭并回读" if disable else "仅检查",
@@ -483,7 +501,7 @@ def process_dnssec(
                 return False
             state.dnssec_action = "manual"
             state.dnssec_provider = "manual"
-            logger.info(
+            logger.debug(
                 "%s 未被已配置的 API 域名商管理，已标记为手动处理 DNSSEC",
                 state.domain,
             )

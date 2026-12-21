@@ -23,6 +23,23 @@ LOG_FORMAT_FILE = "%(asctime)s\t%(levelname)s\t%(threadName)s\t%(message)s"
 LIBRARY_LOGGERS = ("cloudflare_dns_tool", "spaceship_api", "btapi")
 
 
+class _LibraryConsoleFilter(logging.Filter):
+    """未开启 --verbose 时，控制台只显示第三方库的 WARNING+；文件日志保留 DEBUG。"""
+
+    def __init__(self, allow_info: bool) -> None:
+        super().__init__()
+        self.allow_info = allow_info
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self.allow_info:
+            return True
+        if record.name in LIBRARY_LOGGERS or any(
+            record.name.startswith(f"{name}.") for name in LIBRARY_LOGGERS
+        ):
+            return record.levelno >= logging.WARNING
+        return True
+
+
 class _ConsoleFormatter(logging.Formatter):
     """终端日志只保留时间与必要级别，避免每条 INFO 都带 LEVEL 噪声。"""
 
@@ -76,6 +93,7 @@ def setup_logging(
     else:
         console.setLevel(logging.INFO)
     console.setFormatter(_ConsoleFormatter())
+    console.addFilter(_LibraryConsoleFilter(allow_info=verbose))
     logger.addHandler(console)
 
     file_handler: logging.FileHandler | None = None

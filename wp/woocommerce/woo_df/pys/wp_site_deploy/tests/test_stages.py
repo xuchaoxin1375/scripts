@@ -389,3 +389,32 @@ def test_backfill_deferred_email_only_active_deferred() -> None:
     assert states[0].provision["email_status"] == "ok"
     assert states[1].provision["email_status"] == "deferred:requires-active-zone"
     assert states[2].provision["email_status"] == "ok"
+
+
+def test_cloudflare_create_zone_error_reconciles_existing_zone() -> None:
+    class CreateErrorUpdater(FakeCloudflareUpdater):
+        def create_zone(self, domain: str) -> dict[str, Any]:
+            self.create_calls.append(domain)
+            zone = {
+                "id": f"id-{domain}",
+                "name": domain,
+                "status": "pending",
+                "name_servers": ["ns1.example.net", "ns2.example.net"],
+            }
+            self.zones[domain] = zone
+            raise RuntimeError("timeout after create")
+
+    updater = CreateErrorUpdater()
+    states = [ZoneState(domain="new.com", zone_action="would-create")]
+    context = cloudflare.CloudflareContext(
+        updater=updater, account={"name": "account1"}, states=states
+    )
+    cloudflare.apply(
+        context,
+        reverse_ip="198.51.100.30",
+        config=_cf_config(),
+        logger=_logger("CF"),
+    )
+    assert states[0].zone_action == "reused"
+    assert states[0].zone_id == "id-new.com"
+    assert states[0].errors == []

@@ -148,7 +148,7 @@ https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
 
 为了支持多服务器、多 Cloudflare 账号，需要在配置文件中填写必要信息（账号名、密钥、API Key 等），务必存放在本地且不要提交到仓库。默认查找位置、环境变量覆盖规则和 `server_config.json` 字段示例见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
 
-API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。
+API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。自动发现但缺少密钥或格式无效的配置会警告并跳过，显式指定的配置仍直接报错；Ultahost 直连被 Cloudflare 挑战时可只在当前命令环境设置 `ULTAHOST_PROXY=http://127.0.0.1:<port>`，不要在仓库或文档中保存本机代理地址与凭据。
 
 需要特别注意 Cloudflare 配置格式的差异：
 
@@ -188,11 +188,11 @@ Cloudflare 配置 JSON 顶层字段示例：
 
 ### 自动改 NS（API 域名商）
 
-当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属，比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；无法回读或回读不一致记 `unverified`。独立执行时优先使用：
+当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明时先回读对账，无法确认记 `unverified`。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
 
 ```powershell
-python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
-python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv
+python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --dry-run
+python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv
 ```
 
 旧的独立脚本 `update_nameservers.py` 仍可配合 NS 表使用，但只支持 Spaceship 且不跳过已一致的 NS。NS 是按 zone 分配的，不能使用 JSON 配置里的统一默认 NS 套用到不同域名。各内置适配器的配置列、NS 限制、写后回读与未确认语义见 [批量建站总览](Readme@批量建站总览.md)，适配器接入约定见 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)。

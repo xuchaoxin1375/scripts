@@ -159,9 +159,17 @@ def build_providers(
     specs: Sequence[RegistrarSpec] = (),
     *,
     discover_defaults: bool = True,
+    skip_invalid_defaults: bool = False,
+    warnings: list[str] | None = None,
 ) -> list[RegistrarProvider]:
-    """根据显式配置与默认配置发现构建域名商客户端列表。"""
+    """根据显式配置与默认配置发现构建域名商客户端列表。
+
+    ``skip_invalid_defaults=True`` 时，自动发现但配置不可用（例如缺少
+    api key/token）的域名商会记录警告并跳过，不影响其他可用域名商；
+    显式通过 ``--registrar-config`` 指定的配置仍严格报错。
+    """
     discover_providers()
+    explicit_names = {str(spec.name or "").strip().lower() for spec in specs}
     merged: dict[str, RegistrarSpec] = {}
     for spec in specs:
         key = str(spec.name or "").strip().lower()
@@ -195,6 +203,16 @@ def build_providers(
                 )
             try:
                 providers.append(registration.factory(path, spec.account))
+            except RegistrarConfigError as exc:
+                if skip_invalid_defaults and spec.name not in explicit_names:
+                    message = (
+                        f"已跳过自动发现的域名商 {spec.name!r} 配置"
+                        f"（{path.name}）：{exc}"
+                    )
+                    if warnings is not None:
+                        warnings.append(message)
+                    continue
+                raise
             except RegistrarError:
                 raise
             except Exception as exc:

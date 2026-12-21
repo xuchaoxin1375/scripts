@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -238,6 +238,13 @@ def test_hostinger_find_update_readback_mismatch_and_circuit() -> None:
 
     def handler(call: dict[str, Any]) -> Any:
         url = str(call["url"])
+        if call["method"] == "GET" and url.endswith("/portfolio"):
+            return _json_result(
+                [
+                    {"domain": "owned.com", "status": "active"},
+                    {"domain": "mismatch.com", "status": "active"},
+                ]
+            )
         if call["method"] == "GET" and url.endswith("/portfolio/missing.com"):
             return _json_result({"message": "not found"}, status=404)
         for name in ("owned.com", "mismatch.com"):
@@ -324,6 +331,21 @@ def test_namesilo_business_codes_update_readback_and_secret_redaction() -> None:
         url = str(call["url"])
         operation = url.rsplit("/", 1)[-1]
         params = call["params"]
+        if operation == "listDomains":
+            return _json_result(
+                {
+                    "reply": {
+                        "code": 300,
+                        "detail": "success",
+                        "domains": [
+                            {"domain": "owned.com"},
+                            {"domain": "missing.com"},
+                            {"domain": "auth.com"},
+                        ],
+                        "pager": {"total": 3},
+                    }
+                }
+            )
         if operation == "getDomainInfo":
             domain = params.get("domain")
             if domain == "owned.com":
@@ -394,6 +416,17 @@ def test_namesilo_business_codes_update_readback_and_secret_redaction() -> None:
 def test_namesilo_readback_failure_marks_unverified() -> None:
     def handler(call: dict[str, Any]) -> Any:
         operation = str(call["url"]).rsplit("/", 1)[-1]
+        if operation == "listDomains":
+            return _json_result(
+                {
+                    "reply": {
+                        "code": 300,
+                        "detail": "success",
+                        "domains": [{"domain": "owned.com"}],
+                        "pager": {"total": 1},
+                    }
+                }
+            )
         if operation == "changeNameServers":
             return _json_result({"reply": {"code": 300, "detail": "success"}})
         if operation == "getDomainInfo":
@@ -1304,3 +1337,226 @@ def test_registry_discovers_new_providers_from_domain_accounts(
     )
     with pytest.raises(RegistrarConfigError):
         registry.build_providers(specs, discover_defaults=False)
+
+
+def test_guarded_read_retries_transient_errors_but_not_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import dataclass
+
+    from wp_site_deploy.registrars.providers import _common
+
+    @dataclass
+    class Runtime:
+        name: str
+        guard: RequestGuard
+
+    monkeypatch.setattr(_common.time, "sleep", lambda _seconds: None)
+    runtime = Runtime("acc1", RequestGuard(0.0))
+    calls: list[int] = []
+
+    def flaky() -> str:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RegistrarRateLimitError("slow", retry_after=0.0)
+        if len(calls) == 2:
+            raise RegistrarConnectionError("blip")
+        return "ok"
+
+    assert _common.guarded_read(runtime, flaky) == "ok"
+    assert len(calls) == 3
+
+    non_retryable_calls: list[int] = []
+
+    def blocked_egress() -> None:
+        non_retryable_calls.append(1)
+        raise RegistrarConnectionError("challenge", retryable=False)
+
+    with pytest.raises(RegistrarConnectionError, match="challenge"):
+        _common.guarded_read(runtime, blocked_egress)
+    assert len(non_retryable_calls) == 1
+
+
+def test_hostinger_ambiguous_write_reconciles_by_readback() -> None:
+    state = {
+        "owned.com": {
+            "domain": "owned.com",
+            "status": "active",
+            "name_servers": {
+                "ns1": "ns1.example.net",
+                "ns2": "ns2.example.net",
+            },
+        }
+    }
+
+    def handler(call: dict[str, Any]) -> Any:
+        url = str(call["url"])
+        if call["method"] == "GET" and url.endswith("/portfolio"):
+            return _json_result([{"domain": "owned.com"}])
+        if call["method"] == "GET" and url.endswith("/portfolio/owned.com"):
+            return _json_result(state["owned.com"])
+        if call["method"] == "PUT" and url.endswith("/nameservers"):
+            raise RegistrarConnectionError("timeout")
+        raise AssertionError(call)
+
+    transport = FakeTransport(handler)
+    provider = hostinger.HostingerProvider(
+        [hostinger.HostingerAccount("acc1", "token")],
+        transport=transport,
+        request_interval=0.0,
+    )
+    found = provider.find_domain("owned.com")
+    assert found is not None and found.nameservers == (
+        "ns1.example.net",
+        "ns2.example.net",
+    )
+    result = provider.update_nameservers(
+        "owned.com", ["ns1.example.net", "ns2.example.net"], account="acc1"
+    )
+    assert result.verified is True
+    assert "回读" in result.message
+    assert sum(1 for c in transport.calls if c["method"] == "PUT") == 1
+
+
+def test_ultahost_ambiguous_write_marks_unverified_without_retry() -> None:
+    calls: list[str] = []
+
+    def handler(call: dict[str, Any]) -> Any:
+        if call["method"] == "GET":
+            return _json_result(
+                {
+                    "status": 200,
+                    "data": [{"id": 117404, "domain": "example.com"}],
+                    "meta": {"total_records": 1, "has_more": False},
+                }
+            )
+        calls.append(call["method"])
+        return _json_result({"status": 500, "message": "upstream error"}, status=500)
+
+    provider = ultahost.UltahostProvider(
+        [ultahost.UltahostAccount("acc1", "key")],
+        transport=FakeTransport(handler),
+        request_interval=0.0,
+    )
+    provider.find_domain("example.com")
+    result = provider.update_nameservers(
+        "example.com", ["ns1.example.net", "ns2.example.net"], account="acc1"
+    )
+    assert result.verified is False
+    assert "结果未知" in result.message
+    assert calls == ["POST"]
+
+
+def test_namesilo_ambiguous_write_reconciles_by_readback() -> None:
+    state = {"nameservers": ["ns1.example.net", "ns2.example.net"]}
+
+    def handler(call: dict[str, Any]) -> Any:
+        operation = str(call["url"]).rsplit("/", 1)[-1]
+        if operation == "listDomains":
+            return _json_result(
+                {
+                    "reply": {
+                        "code": 300,
+                        "domains": [{"domain": "owned.com"}],
+                        "pager": {"total": 1},
+                    }
+                }
+            )
+        if operation == "getDomainInfo":
+            return _json_result(
+                {
+                    "reply": {
+                        "code": 300,
+                        "nameservers": {"nameserver": list(state["nameservers"])},
+                    }
+                }
+            )
+        if operation == "changeNameServers":
+            raise RegistrarConnectionError("timeout")
+        raise AssertionError(call)
+
+    transport = FakeTransport(handler)
+    provider = namesilo.NamesiloProvider(
+        [namesilo.NamesiloAccount("acc1", "key")],
+        transport=transport,
+        request_interval=0.0,
+    )
+    provider.find_domain("owned.com")
+    result = provider.update_nameservers(
+        "owned.com", ["ns1.example.net", "ns2.example.net"], account="acc1"
+    )
+    assert result.verified is True
+    assert "回读" in result.message
+    assert sum(
+        1 for c in transport.calls if str(c["url"]).endswith("/changeNameServers")
+    ) == 1
+
+
+def test_spaceship_provider_indexes_accounts_and_honors_filter() -> None:
+    from wp_site_deploy.registrars.providers.spaceship import SpaceshipProvider
+
+    class Child:
+        def __init__(self, name: str, outer: Any) -> None:
+            self.name = name
+            self.outer = outer
+
+        def list_domains(self, take: int = 0) -> dict[str, Any]:
+            self.outer.list_calls.append(self.name)
+            items = []
+            if self.name == "acc2":
+                items = [
+                    {
+                        "name": "owned.com",
+                        "nameservers": {
+                            "provider": "custom",
+                            "hosts": ["old1.example.net", "old2.example.net"],
+                        },
+                    }
+                ]
+            return {"items": items, "total": len(items)}
+
+        def get_nameservers(self, domain: str) -> Any:
+            return self.outer.ns_state.get(domain)
+
+    class Client:
+        account = "acc1"
+        accounts: ClassVar[dict[str, dict[str, str]]] = {"acc1": {}, "acc2": {}}
+
+        def __init__(self) -> None:
+            self.list_calls: list[str] = []
+            self.updates: list[tuple[str, tuple[str, ...], str | None]] = []
+            self.ns_state: dict[str, dict[str, Any]] = {}
+
+        def for_account(self, name: str) -> Child:
+            return Child(name, self)
+
+        def update_nameservers(
+            self,
+            domain: str,
+            provider: str,
+            hosts: list[str],
+            account: str | None = None,
+        ) -> dict[str, Any]:
+            self.updates.append((domain, tuple(hosts), account))
+            self.ns_state[domain] = {"provider": provider, "hosts": list(hosts)}
+            return {"ok": True}
+
+    client = Client()
+    provider = SpaceshipProvider(
+        client, request_interval=0.0, account_filter="acc2"
+    )
+    found = provider.find_domain("owned.com")
+    assert found is not None
+    assert found.account == "acc2"
+    assert found.nameservers == ("old1.example.net", "old2.example.net")
+    assert client.list_calls == ["acc2"]
+    assert provider.find_domain("owned.com") is found
+    assert provider.find_domain("missing.com") is None
+    assert client.list_calls == ["acc2"]
+    result = provider.update_nameservers(
+        "owned.com", ["ns1.example.net", "ns2.example.net"], account="acc2"
+    )
+    assert result.verified is True
+    assert client.updates == [
+        ("owned.com", ("ns1.example.net", "ns2.example.net"), "acc2")
+    ]
