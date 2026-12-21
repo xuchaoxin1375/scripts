@@ -97,7 +97,7 @@ def _load_existing_domains(client: Any, logger: StageLogger) -> set[str] | None:
     if not callable(get_sites):
         return None
     try:
-        sites = get_sites(limit=0)
+        sites: Any = get_sites(limit=0)
     except Exception as exc:  # noqa: BLE001 - 预查失败不应阻断建站
         logger.warning("读取宝塔现有站点失败，改用 add_site 响应判断是否已存在：%s", exc)
         return None

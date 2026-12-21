@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from wp_site_deploy.errors import ConfigError
 from wp_site_deploy.logging_utils import StageLogger
 from wp_site_deploy.models import ZoneState

@@ -14,6 +14,7 @@ from wp_site_deploy.tables import (
     normalize_domain_full,
     parse_domain_csv,
     parse_domain_table,
+    read_nameservers_csv,
     write_legacy_site_table,
     write_nameservers_csv,
     write_result_csv,
@@ -170,6 +171,42 @@ def test_build_routes_map_lines() -> None:
     assert https_lines[0] == ".example.com https://192.0.2.10;"
 
 
+def test_read_nameservers_csv_accepts_result_columns_and_warns_incomplete(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "result.csv"
+    source.write_text(
+        "domain,nameserver1,nameserver2,ns_action\n"
+        "Example.COM,NS1.Example.NET.,ns2.example.net,manual\n"
+        "incomplete.com,ns1.example.net,,manual\n",
+        encoding="utf-8-sig",
+    )
+    states, warnings = read_nameservers_csv(source)
+    assert [(state.domain, state.nameservers) for state in states] == [
+        ("example.com", ("ns1.example.net", "ns2.example.net"))
+    ]
+    assert warnings and "NS 不完整" in warnings[0]
+
+
+def test_read_nameservers_csv_rejects_duplicate_and_missing_columns(
+    tmp_path: Path,
+) -> None:
+    duplicate = tmp_path / "dup.csv"
+    duplicate.write_text(
+        "domain,nameserver1,nameserver2\n"
+        "example.com,ns1.example.net,ns2.example.net\n"
+        "example.com,ns1.example.net,ns2.example.net\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="重复"):
+        read_nameservers_csv(duplicate)
+
+    missing = tmp_path / "missing.csv"
+    missing.write_text("domain,nameserver1\nexample.com,ns1.example.net\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="缺少必需列"):
+        read_nameservers_csv(missing)
+
+
 def test_write_nameservers_csv(tmp_path: Path) -> None:
     states = [
         ZoneState(domain="example.com", nameservers=("ns1.example.net", "ns2.example.net")),
@@ -194,10 +231,14 @@ def test_write_result_csv(tmp_path: Path) -> None:
     state = ZoneState(domain="example.com", user="张三")
     state.zone_action = "created"
     state.dns_status = "@:added;www:added;*:added"
+    state.ns_action = "updated"
+    state.ns_provider = "spaceship:account1"
     state.add_error("bt: boom")
     output = write_result_csv(tmp_path / "result.csv", [state])
     with output.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert rows[0]["domain"] == "example.com"
     assert rows[0]["zone_action"] == "created"
+    assert rows[0]["ns_action"] == "updated"
+    assert rows[0]["ns_provider"] == "spaceship:account1"
     assert "bt: boom" in rows[0]["errors"]

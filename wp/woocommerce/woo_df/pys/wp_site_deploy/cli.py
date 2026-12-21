@@ -19,6 +19,10 @@ from .paths import (
     default_table_path,
 )
 from .pipeline import Deployment
+from .registrars.options import (
+    parse_registrar_account_args,
+    parse_registrar_config_args,
+)
 
 
 def _record_type(value: str) -> str:
@@ -129,6 +133,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--ss-account",
         default="",
         help="Spaceship 账号名；默认使用配置中的 account。",
+    )
+    parser.add_argument(
+        "--registrar-config",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help=(
+            "额外 API 域名商配置，可重复；例如 --registrar-config spaceship=/path/config.csv。"
+            "内置适配器见 wp_site_deploy/registrars/providers。"
+        ),
+    )
+    parser.add_argument(
+        "--registrar-account",
+        action="append",
+        default=[],
+        metavar="NAME=ACCOUNT",
+        help="指定域名商使用的账号，可重复；与 --registrar-config 的 NAME 对应。",
     )
     parser.add_argument(
         "--team-json",
@@ -255,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--ss-workers",
         type=int,
         default=None,
-        help="Spaceship NS 并发；默认跟随 --workers。",
+        help="NS 更新并发（Spaceship 等 API 域名商）；默认跟随 --workers。",
     )
     parser.add_argument(
         "--bt-workers",
@@ -443,11 +464,28 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
     elif not args.local_debug and not args.skip_cf:
         cf_config = config.resolve_cf_config_path(None)
 
-    spaceship_config: Path | None = None
+    registrar_configs = parse_registrar_config_args(args.registrar_config)
+    registrar_accounts = parse_registrar_account_args(args.registrar_account)
     if args.spaceship_config:
-        spaceship_config = config.resolve_spaceship_config_path(args.spaceship_config)
+        spaceship_config: Path | None = config.resolve_spaceship_config_path(
+            args.spaceship_config
+        )
     elif not args.local_debug and not args.skip_ns and not args.skip_cf:
-        spaceship_config = config.resolve_spaceship_config_path(None)
+        try:
+            spaceship_config = config.resolve_spaceship_config_path(None)
+        except ConfigError:
+            # 未找到 Spaceship 默认配置时，允许使用其他已注册域名商适配器的默认配置；
+            # 若最终没有任何可用域名商，预检阶段会统一报错。
+            spaceship_config = None
+    else:
+        spaceship_config = None
+    if spaceship_config is not None:
+        registrar_configs.setdefault("spaceship", spaceship_config)
+    if args.ss_account:
+        registrar_accounts.setdefault("spaceship", args.ss_account)
+    for name, path in registrar_configs.items():
+        if not Path(path).exists():
+            raise ConfigError(f"域名商 {name} 配置文件不存在：{path}")
 
     team_json = config.resolve_team_json_path(args.team_json)
 
@@ -471,6 +509,8 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         limit=args.limit,
         cf_config=cf_config,
         spaceship_config=spaceship_config,
+        registrar_configs={key: str(value) for key, value in registrar_configs.items()},
+        registrar_accounts=registrar_accounts,
         team_json=team_json,
         sites_home=args.sites_home,
         remote_site_table=args.remote_site_table,

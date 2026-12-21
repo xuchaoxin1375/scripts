@@ -39,6 +39,7 @@ def print_summary(
     result_csv: Path | None,
     logger: StageLogger,
     elapsed: float,
+    title: str = "部署汇总",
 ) -> None:
     zone_actions = Counter(state.zone_action for state in states)
     ns_actions = Counter(state.ns_action for state in states)
@@ -50,7 +51,7 @@ def print_summary(
     manual_ns = [state.domain for state in states if state.ns_action == "manual"]
     failed = [state for state in states if state.errors]
 
-    logger.info("========== 部署汇总 ==========")
+    logger.info("========== %s ==========", title)
     logger.info(
         "域名=%d；zone=%s；NS=%s；宝塔=%s；激活 active=%d pending=%d",
         len(states),

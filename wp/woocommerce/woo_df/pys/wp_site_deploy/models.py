@@ -63,6 +63,7 @@ class ZoneState:
     nameservers: tuple[str, str] = ("", "")
     dns_status: str = "skipped"
     ns_action: str = "skipped"
+    ns_provider: str = ""
     bt_status: str = "skipped"
     activation: str = "skipped"
     provision: dict[str, str] = field(default_factory=dict)
@@ -98,6 +99,7 @@ class ZoneState:
             "nameserver2": self.nameservers[1],
             "dns_status": self.dns_status,
             "ns_action": self.ns_action,
+            "ns_provider": self.ns_provider,
             "provision_activation": provision.get("activation", ""),
             "provision_dns": provision.get("record_status", ""),
             "provision_email": provision.get("email_status", ""),

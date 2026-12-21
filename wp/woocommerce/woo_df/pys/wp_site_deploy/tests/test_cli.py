@@ -336,6 +336,84 @@ def test_logging_and_progress_options(tmp_path: Path) -> None:
     assert options.wait_log_interval == 0
 
 
+def test_registrar_options_parsing(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    registrar_config = tmp_path / "dummy.json"
+    registrar_config.write_text("{}", encoding="utf-8")
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--registrar-config",
+            f"dummy={registrar_config}",
+            "--registrar-account",
+            "dummy=acct1",
+        ]
+    )
+    options = build_options(args)
+    assert options.registrar_configs == {"dummy": str(registrar_config)}
+    assert options.registrar_accounts == {"dummy": "acct1"}
+
+    with pytest.raises(ConfigError):
+        build_options(
+            build_parser().parse_args(
+                [
+                    "--server",
+                    "server2",
+                    "--table",
+                    str(table),
+                    "--server-config",
+                    str(server_config),
+                    "--local-debug",
+                    "--registrar-config",
+                    "bad",
+                ]
+            )
+        )
+
+
+def test_pipeline_builds_registrar_providers_from_explicit_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path / "no_configs"))
+    monkeypatch.delenv("SP_CONFIG_PATH", raising=False)
+    spaceship_config = tmp_path / "spaceship_config.csv"
+    spaceship_config.write_text(
+        "account,api_key,api_secret\naccount1,key1,secret1\n",
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--spaceship-config",
+            str(spaceship_config),
+        ]
+    )
+    options = build_options(args)
+    logger = logging.getLogger("wp_site_deploy.tests")
+    logger.addHandler(logging.NullHandler())
+    deployment = Deployment(options, logger)
+    providers = deployment._build_registrar_providers()
+    try:
+        assert [provider.name for provider in providers] == ["spaceship"]
+    finally:
+        from wp_site_deploy.registrars.registry import close_providers
+
+        close_providers(providers)
+
+
 def test_provision_and_bt_options(tmp_path: Path) -> None:
     table, server_config = _prepare_inputs(tmp_path)
     args = build_parser().parse_args(

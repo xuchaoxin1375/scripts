@@ -1,6 +1,6 @@
 [toc]
 
-
+> **批量建站推荐入口**：当前批量建站已提供通用 API 域名商适配层，Spaceship 是内置适配器。按 NS 表批量改 NS 时优先使用 `wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --spaceship-config /path/to/config`（支持 `--dry-run`、跳过已一致的 NS、多适配器顺序与 `manual`/`error` 结果状态），流程总览见 [批量建站总览](../Readme@批量建站总览@域名商与阶段独立执行.md)，适配器约定见 [域名商适配器开发约定](../wp_site_deploy/registrars/README.md)。本文档描述的 `update_nameservers.py` 作为旧独立脚本保留，仍仅支持 Spaceship，且不会跳过已一致的 NS、不输出逐域名结果状态。
 
 ## 用法说明
 

@@ -1,0 +1,207 @@
+"""域名商适配器发现、配置解析与实例构建。
+
+约定：新增域名商只需在 ``registrars/providers/`` 下增加 ``<name>.py``，导出
+``create_provider(config_path, account)``；可选导出 ``PROVIDER_NAME``（默认取模块名）
+与 ``default_config_candidates()``（用于自动发现默认配置）。模块会被自动导入并注册。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import pkgutil
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+from .base import RegistrarConfigError, RegistrarError, RegistrarProvider
+
+ProviderFactory = Callable[[Path | None, str], RegistrarProvider]
+DefaultCandidates = Callable[[], Sequence[Path]]
+_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+@dataclass(frozen=True)
+class RegistrarSpec:
+    """一次显式域名商配置：名称、配置文件路径与账号选择。"""
+
+    name: str
+    config_path: Path | None = None
+    account: str = ""
+
+
+@dataclass(frozen=True)
+class _Registration:
+    name: str
+    factory: ProviderFactory
+    default_config_candidates: DefaultCandidates | None = None
+
+
+_REGISTRY: dict[str, _Registration] = {}
+_DISCOVERED = False
+
+
+def register_provider(
+    name: str,
+    factory: ProviderFactory,
+    *,
+    default_config_candidates: DefaultCandidates | None = None,
+    replace: bool = False,
+) -> None:
+    """注册一个域名商适配器工厂（供适配器模块或测试使用）。"""
+    key = str(name or "").strip().lower()
+    if not _NAME_PATTERN.fullmatch(key):
+        raise RegistrarConfigError(f"域名商标识不合法：{name!r}")
+    if not callable(factory):
+        raise RegistrarConfigError(f"域名商 {key!r} 的工厂不可调用")
+    if key in _REGISTRY and not replace:
+        raise RegistrarConfigError(f"域名商适配器重复注册：{key}")
+    _REGISTRY[key] = _Registration(
+        name=key,
+        factory=factory,
+        default_config_candidates=default_config_candidates,
+    )
+
+
+def register_provider_module(module: object) -> None:
+    """按适配器模块约定注册（模块需导出 ``create_provider``）。"""
+    module_name = getattr(module, "__name__", "").rsplit(".", 1)[-1]
+    name = str(getattr(module, "PROVIDER_NAME", "") or module_name).strip().lower()
+    factory = getattr(module, "create_provider", None)
+    if not callable(factory):
+        raise RegistrarConfigError(
+            f"域名商模块 {module_name} 缺少可调用的 create_provider(config_path, account)"
+        )
+    defaults = getattr(module, "default_config_candidates", None)
+    register_provider(
+        name,
+        cast(ProviderFactory, factory),
+        default_config_candidates=(
+            cast(DefaultCandidates, defaults) if callable(defaults) else None
+        ),
+    )
+
+
+def discover_providers() -> None:
+    """导入 ``registrars.providers`` 下的所有适配器模块。"""
+    global _DISCOVERED
+    if _DISCOVERED:
+        return
+    from . import providers as providers_pkg
+
+    for info in pkgutil.iter_modules(providers_pkg.__path__):
+        if info.name.startswith("_"):
+            continue
+        module = importlib.import_module(f"{__package__}.providers.{info.name}")
+        if getattr(module, "PROVIDER_NAME", None) is None and not callable(
+            getattr(module, "create_provider", None)
+        ):
+            continue
+        register_provider_module(module)
+    _DISCOVERED = True
+
+
+def available_providers() -> list[str]:
+    discover_providers()
+    return sorted(_REGISTRY)
+
+
+def resolve_registrar_config_path(
+    name: str,
+    explicit: str | Path | None = None,
+) -> Path | None:
+    """解析指定域名商的配置文件；显式路径必须存在，否则检查默认候选。"""
+    discover_providers()
+    key = str(name or "").strip().lower()
+    if explicit not in (None, ""):
+        path = Path(str(explicit)).expanduser()
+        if not path.exists():
+            raise RegistrarConfigError(f"域名商 {key} 配置文件不存在：{path}")
+        return path
+    registration = _REGISTRY.get(key)
+    if registration is None or registration.default_config_candidates is None:
+        return None
+    for candidate in registration.default_config_candidates():
+        path = Path(candidate).expanduser()
+        if path.exists():
+            return path
+    return None
+
+
+def _ensure_registered(name: str) -> _Registration:
+    discover_providers()
+    key = str(name or "").strip().lower()
+    if not _NAME_PATTERN.fullmatch(key):
+        raise RegistrarConfigError(f"域名商标识不合法：{name!r}")
+    if key not in _REGISTRY:
+        try:
+            module = importlib.import_module(f"{__package__}.providers.{key}")
+        except ModuleNotFoundError as exc:
+            known = "、".join(sorted(_REGISTRY)) or "(无)"
+            raise RegistrarConfigError(
+                f"未接入域名商适配器 {key!r}；已发现适配器：{known}"
+            ) from exc
+        register_provider_module(module)
+    return _REGISTRY[key]
+
+
+def build_providers(
+    specs: Sequence[RegistrarSpec] = (),
+    *,
+    discover_defaults: bool = True,
+) -> list[RegistrarProvider]:
+    """根据显式配置与默认配置发现构建域名商客户端列表。"""
+    discover_providers()
+    merged: dict[str, RegistrarSpec] = {}
+    for spec in specs:
+        key = str(spec.name or "").strip().lower()
+        _ensure_registered(key)
+        if key in merged:
+            raise RegistrarConfigError(f"重复指定域名商配置：{key}")
+        config_path = resolve_registrar_config_path(key, spec.config_path)
+        merged[key] = RegistrarSpec(
+            key, config_path, str(spec.account or "").strip()
+        )
+
+    if discover_defaults:
+        for name in _REGISTRY:
+            if name in merged:
+                continue
+            path = resolve_registrar_config_path(name, None)
+            if path is not None:
+                merged[name] = RegistrarSpec(name, path, "")
+
+    providers: list[RegistrarProvider] = []
+    try:
+        for spec in merged.values():
+            registration = _REGISTRY[spec.name]
+            path = spec.config_path
+            if path is None:
+                path = resolve_registrar_config_path(spec.name, None)
+            if path is None:
+                raise RegistrarConfigError(
+                    f"域名商 {spec.name!r} 未找到配置文件；"
+                    f"请用 --registrar-config {spec.name}=/path/to/config 指定"
+                )
+            try:
+                providers.append(registration.factory(path, spec.account))
+            except RegistrarError:
+                raise
+            except Exception as exc:
+                raise RegistrarConfigError(
+                    f"加载域名商 {spec.name!r} 失败：{exc}"
+                ) from exc
+    except Exception:
+        close_providers(providers)
+        raise
+    return providers
+
+
+def close_providers(providers: Sequence[RegistrarProvider]) -> None:
+    for provider in providers:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                close()

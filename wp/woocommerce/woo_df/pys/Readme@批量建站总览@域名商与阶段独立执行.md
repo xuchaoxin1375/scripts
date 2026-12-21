@@ -1,0 +1,207 @@
+[toc]
+
+## 范围与文档地图
+
+本文是批量建站相关文档的总入口，梳理线上批量部署的流程环节、已接入的域名商、接入新 API 域名商的约定、无 API 时的用户配合流程，以及各环节独立执行与代码灵活性现状。**本地模板站制作、数据上传与解压部署不在线上批量部署主流程内**，分别见对应文档。
+
+| 文档 | 内容 |
+| --- | --- |
+| [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、域名表格式、配置与常见问题 |
+| [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
+| [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
+| [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
+| [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) | DNS、SSL、基础安全、免费加速、邮箱转发与投诉邮件区别 |
+| [Cloudflare DNS 工具说明](cf_api/ReadMe.md) | `cloudflare_dns_tool.py` 全部模式与限制 |
+| [Spaceship API 总说明](spaceship_api/README.md) | Spaceship 域名、DNS、联系人、健康检查与导出工具 |
+| [Spaceship NS 更新说明](spaceship_api/README@update_nameservers.md) | 旧独立脚本 `update_nameservers.py` 的用法与默认 NS 风险 |
+| [域名差集修复工具](domain_fix/README.md) | Spaceship 正常域名与 Cloudflare zone 差集检测、补齐与回源修复 |
+| [本地建站环境与流程说明](Readme@本地建站环境依赖和流程说明.md) | 本地模板站、图片下载、产品导入与打包 |
+| [服务器环境配置流程和迁移指南](../sh/Readme@服务器环境配置流程和迁移指南.md) | 目标服务器与反代服务器环境、nginx 与站点部署脚本 |
+
+## 批量建站环节与独立执行
+
+线上批量部署把一批域名从“待建站清单”推进到“Cloudflare 已激活、宝塔空站与反代就绪”。主流程由 `wp_site_deploy` 编排，各环节之间通过域名表、`domains_nameservers.csv` 与结果 CSV 衔接。
+
+```mermaid
+flowchart LR
+    A["域名表与配置<br>本地解析"] --> B["CF zone/DNS<br>输出 NS 表"]
+    B --> C["域名商改 NS<br>API 或手动"]
+    C --> D["CF provision<br>宝塔 / routes / nginx"]
+    D --> E["等待激活<br>结果 CSV"]
+```
+
+完整主流程适合“配置齐全、一次跑完整批”的场景；只需重跑某个环节时，使用独立阶段入口 `wp_site_stage.py`（Python，位于 `pys/wp_site_stage.py`）。它与完整部署复用同一套阶段实现与结果模型，但只要求该阶段真正需要的输入。
+
+| 环节 | 作用 | 主要输入 | 主要输出 | 独立入口 |
+| --- | --- | --- | --- | --- |
+| 本地计划 | 解析配置与域名表、生成本地 `routes.map`，不联网 | 域名表、`server_config.json`、人员映射 | 控制台计划、本地 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
+| CF zone/DNS | 创建或复用 zone，幂等写入 `@`、`www`、`*` DNS 记录 | 域名表、CF 配置、反代 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV | `wp_site_stage.py cf-zone-dns` |
+| 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、域名商配置（可选） | 结果 CSV（`ns_action`、`ns_provider`） | `wp_site_stage.py ns` |
+| CF provision | 对已有 zone 补齐 DNS、SSL 模式、基础安全、加速与邮箱转发 | 域名表、CF 配置、反代 IP | 结果 CSV 的 `provision_*` 字段 | `wp_site_stage.py cf-provision` |
+| 宝塔建站 | 在目标服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
+| 反代路由 | 生成并上传 `routes.map`，合并后 reload 反代 nginx | 域名表、`server_config.json` | 远端 `routes.map`、结果 CSV | `wp_site_stage.py routes` |
+| 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、`server_config.json` | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
+| 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查 | 域名表、CF 配置 | 结果 CSV（`activation`） | `wp_site_stage.py activation` |
+| 邮箱转发补配 | 激活后补配首次因 pending 延期的邮箱转发 | 完整流程内的 CF 上下文与状态 | `provision_email` 字段 | 完整部署自动执行；或对已激活 zone 运行 `cf-provision` |
+
+阶段之间的依赖关系与注意点：
+
+- **CF zone/DNS 必须先于激活等待**：`activation` 阶段只读取现有 zone，不在 CF 中创建 zone；表中不存在的域名会记为 `activation=missing-zone` 并写入错误。
+- **`cf-provision` 不创建 zone**：适合对已存在 zone 补配配置；缺失 zone 的域名会报错并提示先运行 `cf-zone-dns`。
+- **NS 阶段不依赖 CF 或服务器配置**：直接读取 NS 表即可；结果 CSV 可回灌为输入（兼容 `domain,nameserver1,nameserver2` 加额外列）。
+- **`ns --dry-run` 只读**：只读取当前 NS 并写出 `unchanged` / `would-update` / `manual` / `error`，不提交修改。
+- **失败互不阻断**：单域名或单阶段失败写入结果 CSV 与汇总；退出码 `0` 表示无失败，`1` 表示存在失败或配置/预检错误，`3` 表示激活等待超时，`130` 表示用户中断。
+- **数据部署不在本流程内**：站点数据上传、解压、数据库导入由 SFTP 与服务器侧脚本另行处理；参考 [本地建站环境与流程说明](Readme@本地建站环境依赖和流程说明.md) 与 [服务器环境配置流程和迁移指南](../sh/Readme@服务器环境配置流程和迁移指南.md)。
+
+独立阶段命令示例（假设 `$pys` 指向仓库的 `wp/woocommerce/woo_df/pys` 目录）：
+
+```shell
+python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
+
+python $pys/wp_site_stage.py cf-zone-dns --server server2 --cf-account account2 --table /path/to/sites.csv --ns-table /path/to/domains_nameservers.csv
+
+python $pys/wp_site_stage.py cf-provision --server server2 --cf-account account2 --table /path/to/sites.csv --ssl-mode flexible --forward-email inbox@example.com
+
+python $pys/wp_site_stage.py bt --server server2 --table /path/to/sites.csv
+
+python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/sites.csv --trigger-check
+```
+
+完整参数、默认值与互斥关系以各子命令 `--help` 与 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 为准。旧的独立脚本仍保留，但能力与可靠性弱于新入口：
+
+| 旧入口 | 适用范围 | 与新入口的差异 |
+| --- | --- | --- |
+| `cf_batch_activate.py` | CF zone/NS/激活的一体化批处理 | 包含建 zone、改 Spaceship NS、等待激活；不能只检查现有 zone 而不改其他环节 |
+| `cloudflare_dns_tool.py --provision` | 单账号或表格驱动的 CF provision | 不接入 `wp_site_stage.py` 的并发/日志/结果模型与统一域名表校验 |
+| `spaceship_api/update_nameservers.py` | Spaceship 独立改 NS | 仅 Spaceship、依赖 `pandas`，不跳过已一致的 NS，也不输出 `ns_action` 状态 |
+| `bt_api/create_sites.py` | 宝塔批量建站 | 只解析旧 `table.conf`，无现有站点预查、调用间隔与伪静态跳过保护 |
+
+## 已接入的域名商与平台
+
+当前批量建站只**内置了一个 API 域名商适配器：Spaceship**。Cloudflare 是 DNS/代理与域名配置平台，不等同于这里的注册商 NS 修改 API；其他域名商没有内置适配器，按无 API 流程人工处理，除非先按下一节约定新增适配器。
+
+| 名称 | 接入角色与能力 | 配置与入口 | 边界与说明 |
+| --- | --- | --- | --- |
+| Spaceship | API 域名商：多账号归属查询、读取当前 NS、更新 NS | `wp_site_deploy/registrars/providers/spaceship.py`；配置支持 CSV/JSON/XLSX；`--spaceship-config`、`--ss-account` 或 `--registrar-config spaceship=/path/to/config` | 批量建站只使用 NS 相关能力；`spaceship_api.py` 另提供域名列表、状态/停用原因、账号健康、DNS 记录、联系人、转移码等管理能力，但不自动完成域名购买或批量建站主流程 |
+| Cloudflare | DNS 与代理平台：zone 创建/复用、DNS 记录、SSL 模式、基础安全、免费加速、Email Routing、激活状态与激活检查 | `wp_site_deploy/stages/cloudflare.py`、`cf_api/cloudflare_dns_tool.py`；`--cf-config`、`--cf-account` | 负责把域名接入 CF 并等待 zone 激活；**不提供注册商侧 NS 修改**。Cloudflare Registrar 的注册/转移/NS 修改未接入 |
+| 无 API 或未接入适配器的域名商 | 人工改 NS 流程：结果标记 `ns_action=manual`，提供 NS 表与结果 CSV 作为待办清单 | `wp_site_stage.py ns`（无 API 域名商配置时全部记 `manual`）；`cf_batch_activate.py --skip-ns`；完整部署 `--skip-ns` | 包括 GoDaddy、Namecheap、阿里云、腾讯云等当前未实现适配器的域名商；不要声称已接入，用户需按控制台流程修改 NS |
+
+补充说明：
+
+- **Spaceship 适配器**区分“确认不属于本域名商”与“鉴权/网络错误”：前者返回未命中并继续尝试其他适配器或转人工；后者记为 `ns_action=error` 并写入错误，不会静默当成手动待办。
+- **Cloudflare 配置格式**：CSV/Excel 只提供账号凭证，不包含 `ssl_mode`、`default_forward_email`、`security_mode` 等顶层字段；完整 provision 建议使用 JSON 配置或显式命令行参数。
+- **域名差集修复**：[domain_fix](domain_fix/README.md) 仍是 Spaceship 与 Cloudflare 的专用修复工具，不自动发现其他域名商。
+
+## 新 API 域名商接入约定与设计
+
+目标是让“新增一个支持 API 的域名商”只需新增一个适配器模块，不修改 NS 更新引擎、CLI 主流程或手动兜底逻辑。详细接口与模板见 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)。
+
+### 适配器职责
+
+- **位置约定**：`wp_site_deploy/registrars/providers/<name>.py`；模块导出 `create_provider(config_path, account)`，可选导出 `PROVIDER_NAME` 与 `default_config_candidates()`，注册表会自动导入并注册；模板见 [providers/_template.py](wp_site_deploy/registrars/providers/_template.py)。
+- **最小接口**：实现 `find_domain(domain)` 与 `update_nameservers(domain, nameservers, account=...)`；`find_domain` 返回归属账号与当前 NS，确认不归属本域名商时返回 `None`，无法判断/鉴权失败/网络错误时抛出异常。
+- **能力声明**：`capabilities` 包含 `nameservers.read`、`nameservers.update`、`domains.lookup`；只读或暂不支持写入的适配器不声明 `nameservers.update`，引擎会对其标记为 `manual` 而不是强行调用。
+- **配置约定**：配置格式由适配器自行解析（建议支持 JSON/CSV/XLSX 与多账号）；默认查找位置由 `default_config_candidates()` 声明，推荐 `deploy_configs/registrars/<name>_config.*`；CLI 用 `--registrar-config NAME=PATH` 与 `--registrar-account NAME=ACCOUNT` 显式指定。
+- **安全与并发**：适配器不得在日志或异常中输出密钥；网络客户端需支持多线程并发调用或自行加锁；更新操作应幂等，只由引擎在 NS 不一致时调用。
+
+### 执行流程与结果语义
+
+NS 阶段按下列判定顺序处理每个目标域名：
+
+```mermaid
+flowchart TD
+    A["读取 NS 表<br>筛选目标域名"] --> B{"任一 API 域名商<br>命中归属？"}
+    B -->|是| C{"当前 NS 与目标一致？"}
+    C -->|是| D["unchanged"]
+    C -->|否| E["updated / would-update"]
+    B -->|否| F{"查询过程有错误？"}
+    F -->|有| G["error 并写入 errors"]
+    F -->|无| H["manual 手动待办"]
+```
+
+- **配置解析顺序**：显式 `--registrar-config NAME=PATH` 优先；未显式指定时按已注册适配器的 `default_config_candidates()` 查找默认配置；`--spaceship-config`、`--ss-account` 仍兼容，等价于 Spaceship 的注册商配置与账号。
+- **多域名商顺序**：按配置顺序依次尝试 `find_domain`；命中即停止。若某个域名商查询出错但另一个域名商命中该域名，按命中结果处理；全部未命中且存在查询错误时记 `error`，全部未命中且无错误时记 `manual`。
+- **dry-run**：只做归属与当前 NS 查询，差异域名记 `would-update`；不调用 `update_nameservers`。
+- **只读能力**：命中域名需要修改但适配器未声明 `nameservers.update` 时记 `manual`，保留 `ns_provider` 便于定位。
+- **测试约定**：适配器需要离线测试，使用假客户端覆盖命中/未命中/鉴权失败/更新失败；引擎与注册表已有通用测试，可参考 [test_registrars.py](wp_site_deploy/tests/test_registrars.py)。
+
+新增域名商的操作清单：
+
+- 核对官方 API 文档中的认证方式、账号模型、域名归属查询、NS 读取与 NS 更新接口、限流与错误码；
+- 在 `registrars/providers/<name>.py` 实现适配器与 `default_config_candidates()`，并导出 `create_provider`；
+- 用离线假客户端补齐正常与异常路径测试，确认不会把鉴权/网络错误返回成 `None`；
+- 用 `wp_site_stage.py ns --registrar-config <name>=/path/to/config --dry-run` 预览，再执行真实更新；
+- 更新 [域名商适配器开发约定](wp_site_deploy/registrars/README.md) 与本文的已接入域名商列表。
+
+## 无 API 域名商的人工配合流程
+
+没有可用 API 的域名商不需要编写适配器，按手动待办处理。用户需要在每个批次中配合完成**改 NS 前的确认、控制台修改和激活复核**。
+
+改 NS 前确认：
+
+- 确认每个域名实际归属的注册商账号与登录方式（含二步验证设备）；
+- 确认域名状态正常、可修改 NS，且没有转移锁定期或面板限制阻止修改；
+- 如启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC，再改 NS；
+- 明确 NS 是**按 zone 分配**的：每个域名必须使用自己那一行的两条 NS，不能把某个域名的 NS 或配置里的固定默认 NS 套给全部域名。
+
+人工配合步骤：
+
+1. 创建或复用 CF zone 并取得每个域名的两条 NS：
+
+   ```shell
+   python $pys/wp_site_stage.py cf-zone-dns --server server2 --cf-account account2 --table /path/to/sites.csv --ns-table /path/to/domains_nameservers.csv
+   ```
+
+   也可以先运行完整部署并加 `--skip-ns --no-wait`，或使用 `cf_batch_activate.py --skip-ns`。
+
+2. 生成手动待办结果 CSV：无 API 域名商配置时运行 `ns` 阶段，全部域名会标记 `ns_action=manual`；混合批次中未被任何 API 域名商管理的域名也会标为 `manual`。
+
+   ```shell
+   python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --result-csv /path/to/manual_tasks.csv
+   ```
+
+3. 按 `domains_nameservers.csv` 或结果 CSV 中 `ns_action=manual` 的行，登录各注册商控制台，把每个域名的 nameservers 改为该行对应的 `nameserver1`、`nameserver2`，移除旧 NS 后保存。结果 CSV 的 `ns_provider=manual` 可辅助筛选。
+
+4. 修改后用公共解析器核对，等待 TTL 生效：
+
+   ```powershell
+   Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
+   ```
+
+   ```shell
+   nslookup -type=NS example.com 1.1.1.1
+   ```
+
+   若返回仍是旧 NS，检查是否保存成功、是否存在多组 NS 残留或 DNSSEC 配置阻止。
+
+5. 核对一致后运行激活等待；需要更快检查时可加 `--trigger-check`（只是触发 CF 优先检查队列，不代表立即 `active`）：
+
+   ```shell
+   python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/sites.csv --trigger-check
+   ```
+
+6. 激活后如需补配邮箱转发或复核配置，对已激活 zone 运行 `cf-provision`，或重跑完整部署；完整部署对已存在 zone 与 DNS 采用幂等复用逻辑。
+
+混合批次处理：
+
+- 同一批表中同时存在 Spaceship 与无 API 域名商时，直接运行完整部署或 `wp_site_stage.py ns`：Spaceship 域名会按 API 结果记为 `updated`/`unchanged`，其余域名记为 `manual`，不会中断批次；
+- 也可以拆成两个域名表分别处理，或整批使用 `--skip-ns` 后全部人工修改；
+- 不要把 `manual` 当作失败；它表示需要用户手动完成，结果 CSV 与 NS 表就是待办清单。
+
+## 当前灵活性与实现情况
+
+| 维度 | 原有设计与限制 | 本次梳理与改进 | 仍然存在的边界 |
+| --- | --- | --- | --- |
+| 阶段拆分 | `pipeline.py` 按完整流程编排，用 `--skip-*` 跳过阶段；部分阶段依赖前序上下文（如激活等待需要 CF 上下文） | 新增 `wp_site_stage.py`，提供 `cf-zone-dns`、`ns`、`cf-provision`、`bt`、`routes`、`nginx`、`activation` 独立子命令，只要求本阶段输入 | 完整部署入口仍保留原编排；某些配置校验仍偏保守；旧独立脚本未合并 |
+| 域名商接入 | NS 阶段硬编码 Spaceship，未配置 Spaceship 时需 `--skip-ns`；只读/多域名商场景没有统一入口 | 新增 `registrars` 适配层：`base` 契约、`engine` 通用 NS 更新、`registry` 自动发现、`providers/spaceship.py` 参考实现与测试；无适配器时自动标记 `manual` | 当前只实现了 Spaceship 适配器；GoDaddy、Namecheap、阿里云等其他域名商需按约定新增适配器 |
+| NS 阶段输入输出 | 只能消费 CF 内存状态；手动任务与自动更新混在一起 | `ns` 子命令支持 NS 表与结果 CSV 回灌、`--dry-run`、`--offset/--limit`；结果新增 `ns_provider`；区分 `updated`/`unchanged`/`would-update`/`manual`/`error` | 旧 `spaceship_api/update_nameservers.py` 未修改，仍不跳过一致 NS |
+| 幂等与失败处理 | CF zone/DNS 与宝塔已做复用/预查；单域名失败不阻断批次 | 适配器查询错误不再被当成“未归属”从而误标手动；只读能力与错误分别处理 | 证书签发状态仍需人工等待；跨 CF 账号迁移未自动化 |
+| 日志、并发、结果 | 完整部署支持分阶段线程池、日志文件与结果 CSV | 独立阶段复用同一日志、进度、结果 CSV 与退出码约定；NS 更新可单独 `--dry-run` 预览 | 不同阶段独立运行时不会自动串联结果，需要按文档用 NS 表/结果 CSV 交接 |
+| 文档组织 | 文档分散在多份 README，域名商接入与阶段独立执行缺少统一入口 | 新增本总览与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)，并更新相关 README 的交叉链接 | 旧文档中的示例仍以完整部署为主，后续可按需补充独立阶段示例 |
+
+后续可按收益排序考虑的改进：
+
+- 为实际使用的第二个 API 域名商实现适配器，验证契约在非 Spaceship 账号模型下的适用性；
+- 将旧独立脚本的脚本级功能差异标注弃用条件或在确认后统一到新入口（需用户确认后再决定去留）；
+- 为独立阶段提供从结果 CSV 恢复上下文的便捷参数，减少手工拼接多个阶段输出；
+- 增加证书签发状态查询与长期延迟场景的辅助诊断（当前不在自动化范围内）。

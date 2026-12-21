@@ -18,6 +18,8 @@ class DeployOptions:
     limit: int = 0
     cf_config: Path | None = None
     spaceship_config: Path | None = None
+    registrar_configs: dict[str, str] = field(default_factory=dict)
+    registrar_accounts: dict[str, str] = field(default_factory=dict)
     team_json: Path | None = None
     sites_home: str = "/www/wwwroot"
     remote_site_table: str = "/www/site_table.conf"

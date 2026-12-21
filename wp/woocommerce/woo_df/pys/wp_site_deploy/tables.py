@@ -387,6 +387,101 @@ def write_legacy_site_table(
     return write_text_lf(path, [row.domain for row in rows])
 
 
+def read_nameservers_csv(
+    source: str | Path,
+) -> tuple[list[ZoneState], list[str]]:
+    """读取 ``domain,nameserver1,nameserver2`` 表（兼容结果 CSV 的额外列）。
+
+    返回 ``(states, warnings)``；缺少必需列、重复/非法域名、字段数多于表头时
+    抛出 ``ConfigError``。NS 不完整的行会输出警告并跳过。
+    """
+    path = Path(str(source)).expanduser()
+    if not path.exists() or not path.is_file():
+        raise ConfigError(f"NS 表不存在：{path}")
+
+    required = ("domain", "nameserver1", "nameserver2")
+    states: list[ZoneState] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+    seen: dict[str, int] = {}
+    header: list[str] | None = None
+
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle, strict=True)
+            for raw_row in reader:
+                line_no = reader.line_num
+                if not any(str(cell).strip() for cell in raw_row):
+                    continue
+                if header is None:
+                    header = [str(cell).strip().lower() for cell in raw_row]
+                    if not header or any(not name for name in header):
+                        raise ConfigError(f"{path} 第 {line_no} 行表头存在空列名。")
+                    missing = [name for name in required if name not in header]
+                    if missing:
+                        raise ConfigError(
+                            f"{path} 第 {line_no} 行缺少必需列："
+                            f"{'、'.join(missing)}；需要 {','.join(required)}"
+                        )
+                    continue
+
+                if len(raw_row) > len(header):
+                    errors.append(
+                        f"第 {line_no} 行字段数({len(raw_row)})多于表头列数"
+                        f"({len(header)})，请检查逗号或引号"
+                    )
+                    continue
+                values = {
+                    header[index]: (
+                        str(raw_row[index]).strip()
+                        if index < len(raw_row)
+                        else ""
+                    )
+                    for index in range(len(header))
+                }
+                raw_domain = values.get("domain", "")
+                if not raw_domain:
+                    errors.append(f"第 {line_no} 行 domain 为空")
+                    continue
+                domain = normalize_domain_full(raw_domain)
+                if not domain:
+                    errors.append(
+                        f"第 {line_no} 行 domain 无法解析为有效域名：{raw_domain}"
+                    )
+                    continue
+                if domain in seen:
+                    errors.append(
+                        f"第 {line_no} 行 domain 重复：{domain}"
+                        f"（首次出现在第 {seen[domain]} 行）"
+                    )
+                    continue
+                seen[domain] = line_no
+                ns1 = values.get("nameserver1", "").lower().rstrip(".")
+                ns2 = values.get("nameserver2", "").lower().rstrip(".")
+                if not ns1 or not ns2:
+                    warnings.append(
+                        f"{path} 第 {line_no} 行 NS 不完整，已跳过：{domain}"
+                    )
+                    continue
+                states.append(
+                    ZoneState(domain=domain, nameservers=(ns1, ns2))
+                )
+    except OSError as exc:
+        raise ConfigError(f"读取 NS 表失败：{path}（{exc}）") from exc
+    except csv.Error as exc:
+        raise ConfigError(f"解析 NS 表失败（{path}）：{exc}") from exc
+
+    if header is None:
+        raise ConfigError(f"NS 表为空或缺少表头：{path}")
+    if errors:
+        detail = "\n".join(f"- {item}" for item in errors[:20])
+        more = f"\n- 其余 {len(errors) - 20} 项略" if len(errors) > 20 else ""
+        raise ConfigError(f"NS 表校验失败（{path}）：\n{detail}{more}")
+    if not states:
+        raise ConfigError(f"未从 {path} 读取到任何完整 NS 记录，请检查表格内容。")
+    return states, warnings
+
+
 def write_nameservers_csv(
     path: str | Path,
     states: Sequence[ZoneState],
@@ -425,6 +520,7 @@ RESULT_FIELDS = [
     "nameserver2",
     "dns_status",
     "ns_action",
+    "ns_provider",
     "provision_activation",
     "provision_dns",
     "provision_email",

@@ -1,6 +1,6 @@
 # 在 Cloudflare 账号中添加域名并激活
 
-本文说明把一批域名加入指定 Cloudflare（以下简称 CF）账号，并完成取回 CF 分配的 nameservers、在注册商侧修改 NS、等待与核对激活的完整流程。本文不包含 DNS 解析记录、宝塔建站、SSL、邮箱转发、安全与加速配置的详细操作；这些内容见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 和 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
+本文说明把一批域名加入指定 Cloudflare（以下简称 CF）账号，并完成取回 CF 分配的 nameservers、在注册商侧修改 NS、等待与核对激活的完整流程。本文不包含 DNS 解析记录、宝塔建站、SSL、邮箱转发、安全与加速配置的详细操作；这些内容见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 和 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。流程总览、已接入域名商与各环节独立执行见 [批量建站总览](Readme@批量建站总览@域名商与阶段独立执行.md)。
 
 本文命令中的 `$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。
 
@@ -127,7 +127,22 @@ Get-CFZoneInfoFromTable -Account cf10 -Table /path/to/domains.conf |
 
 #### Spaceship 账号（API）
 
-先预览，再执行：
+批量建站流程推荐使用独立阶段入口，先预览再执行；它按 NS 表处理，跳过当前已一致的域名，并在结果 CSV 中记录 `ns_action` 与 `ns_provider`：
+
+```powershell
+# 预览：只读取当前 NS，不提交修改
+python $pys/wp_site_stage.py ns `
+  --ns-table /path/to/domains_nameservers.csv `
+  --spaceship-config /path/to/spaceship_config.csv `
+  --dry-run
+
+# 执行：通过 Spaceship 适配器更新，并输出结果 CSV
+python $pys/wp_site_stage.py ns `
+  --ns-table /path/to/domains_nameservers.csv `
+  --spaceship-config /path/to/spaceship_config.csv
+```
+
+旧的独立脚本也仍可使用：
 
 ```powershell
 # 预览：只打印将要修改的域名与 NS，不提交 API
@@ -140,7 +155,7 @@ python $pys/spaceship_api/update_nameservers.py `
 Update-SSNameServers -Table /path/to/domains_nameservers.csv -Config $spaceship_config
 ```
 
-多 Spaceship 账号时，脚本支持 `-a/--account <账号用户名>`；可先用 `--list-accounts` 查看配置中的账号。PS 包装器不暴露 `-a`，需要指定账号时直接调用 Python。
+多 Spaceship 账号时，脚本支持 `-a/--account <账号用户名>`；可先用 `--list-accounts` 查看配置中的账号。`wp_site_stage.py ns` 可用 `--ss-account` 或 `--registrar-account spaceship=<账号>` 指定账号。PS 包装器不暴露 `-a`，需要指定账号时直接调用 Python。新增其他 API 域名商按 [域名商适配器开发约定](wp_site_deploy/registrars/README.md) 实现后，用 `--registrar-config NAME=PATH` 配置。
 
 注意：新加入 CF 的 zone 应使用 `domains_nameservers.csv` 中每个域名实际对应的 NS，不要使用 Spaceship JSON 配置里的固定默认 `nameserver1/nameserver2` 套用到所有域名。
 
@@ -163,16 +178,23 @@ Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
 
 #### 混合批次与手动待办
 
-- 完整部署命令遇到不在任何 Spaceship 账号中的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。
+- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络类查询错误会记为 `error`，不会误标为 `manual`。
 - `cf_batch_activate.py` 遇到同样情况也会在结果 CSV 中记为 `ns_action=manual`。
-- 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表。
+- 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表；只跑单个环节时可用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV。
 - 手动修改完成后，可用下面的命令检查并等待激活（不修改注册商 NS）：
 
 ```powershell
 # 仅查询 zone 状态
 python $pys/cf_api/cloudflare_dns_tool.py --list-zones --zone-status all
 
-# 对手动改 NS 的域名轮询激活状态
+# 独立激活阶段：只检查/等待现有 zone，不写 DNS、不建站
+python $pys/wp_site_stage.py activation `
+  --cf-config /path/to/cf_config.csv `
+  --cf-account account1 `
+  --table /path/to/table.conf `
+  --trigger-check
+
+# 或使用旧批处理脚本轮询激活状态（同时会处理 zone）
 python $pys/cf_batch_activate.py `
   --cf-config /path/to/cf_config.csv `
   --cf-account account1 `

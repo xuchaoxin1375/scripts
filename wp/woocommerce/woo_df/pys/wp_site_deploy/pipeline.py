@@ -34,8 +34,12 @@ from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
 from .logging_utils import StageLogger
 from .models import DomainRow, ServerInfo, VpsInfo, ZoneState
 from .options import DeployOptions
+from .registrars import engine as registrar_engine
+from .registrars.base import RegistrarConfigError
+from .registrars.options import specs_from_options
+from .registrars.registry import build_providers, close_providers
 from .remote import SshTarget, check_ssh, require_command
-from .stages import activation, bt, cloudflare, nginx, routes, spaceship
+from .stages import activation, bt, cloudflare, nginx, routes
 
 
 class Deployment:
@@ -55,7 +59,7 @@ class Deployment:
         self.server_config: dict[str, Any] = {}
         self.cf_context: cloudflare.CloudflareContext | None = None
         self.bt_client: Any = None
-        self.ss_client: Any = None
+        self.registrar_providers: list[Any] | None = None
         self.local_map: Path | None = None
         self.ns_count = 0
         self.routes_thread: threading.Thread | None = None
@@ -194,8 +198,20 @@ class Deployment:
             self.options.cf_account,
             self.options.cf_config or "(未指定)",
         )
+        registrar_configs = dict(self.options.registrar_configs)
+        if self.options.spaceship_config is not None:
+            registrar_configs.setdefault(
+                "spaceship", str(self.options.spaceship_config)
+            )
         self.main.info(
-            "并发：全局=%d，CF=%d，Spaceship=%d，宝塔=%d，激活=%d",
+            "API 域名商配置：%s",
+            "；".join(
+                f"{name}={path}" for name, path in registrar_configs.items()
+            )
+            or "(无；NS 将全部按手动处理)",
+        )
+        self.main.info(
+            "并发：全局=%d，CF=%d，NS=%d，宝塔=%d，激活=%d",
             self.options.workers,
             self.options.cf_workers,
             self.options.ss_workers,
@@ -244,8 +260,6 @@ class Deployment:
             if not self.options.skip_activation:
                 self.main.warning("skip-cf 已生效，自动跳过激活等待")
                 self.options.skip_activation = True
-        if not self.options.skip_ns and self.options.spaceship_config is None:
-            raise ConfigError("执行 NS 更新需要 --spaceship-config 或可解析的默认配置。")
         if not self.options.skip_cf and self.options.cf_config is None:
             raise ConfigError("执行 Cloudflare 阶段需要 --cf-config 或默认配置文件。")
         if (
@@ -328,17 +342,17 @@ class Deployment:
                 raise PreflightError(
                     f"宝塔预检失败（{self.server.name}）：{exc}"
                 ) from exc
-        if not self.options.skip_ns and self.options.spaceship_config is not None:
-            ss_config = spaceship.SpaceshipConfig(
-                config_path=self.options.spaceship_config,
-                account=self.options.metadata.get("ss_account", ""),
-                workers=self.options.ss_workers,
-                progress_interval=self.options.progress_interval,
-            )
+        if not self.options.skip_ns:
             try:
-                self.ss_client = spaceship.load_client(ss_config)
+                self.registrar_providers = self._build_registrar_providers()
             except Exception as exc:
-                raise PreflightError(f"Spaceship 预检失败：{exc}") from exc
+                raise PreflightError(f"域名商预检失败：{exc}") from exc
+            if not self.registrar_providers:
+                raise ConfigError(
+                    "执行 NS 更新需要 --spaceship-config、可解析的默认配置或 "
+                    "--registrar-config；无 API 域名商时可改用 --skip-ns 或 "
+                    "wp_site_stage.py ns 生成 manual 待办清单。"
+                )
 
     # --------------------------------------------------------------- CF 阶段
     def _run_cloudflare(self) -> None:
@@ -448,24 +462,21 @@ class Deployment:
             thread_name_prefix="stage",
         ) as pool:
             if not self.options.skip_ns and self.cf_context is not None:
-                assert self.options.spaceship_config is not None
-                ss_config = spaceship.SpaceshipConfig(
-                    config_path=self.options.spaceship_config,
-                    account=self.options.metadata.get("ss_account", ""),
-                    workers=self.options.ss_workers,
-                    progress_interval=self.options.progress_interval,
-                )
-                if self.ss_client is None:
+                providers = self.registrar_providers
+                if providers is None:
                     try:
-                        self.ss_client = spaceship.load_client(ss_config)
+                        providers = self._build_registrar_providers()
+                        self.registrar_providers = providers
                     except Exception as exc:  # noqa: BLE001
                         self._record_stage_error("NS", exc)
-                if self.ss_client is not None:
+                        providers = None
+                if providers is not None:
                     tasks["NS"] = pool.submit(
-                        spaceship.update_nameservers,
-                        client=self.ss_client,
+                        registrar_engine.update_nameservers,
+                        providers=providers,
                         states=self.states,
-                        config=ss_config,
+                        workers=self.options.ss_workers,
+                        progress_interval=self.options.progress_interval,
                         logger=StageLogger(self.logger, "NS"),
                     )
                     task_started["NS"] = time.monotonic()
@@ -619,6 +630,18 @@ class Deployment:
             self.logger.error("[PROVISION] 邮箱补配失败：%s", exc)
 
     # ------------------------------------------------------------------ 汇总
+    def _build_registrar_providers(self) -> list[Any]:
+        specs = specs_from_options(
+            registrar_configs=self.options.registrar_configs,
+            registrar_accounts=self.options.registrar_accounts,
+            spaceship_config=self.options.spaceship_config,
+            spaceship_account=self.options.metadata.get("ss_account", ""),
+        )
+        try:
+            return build_providers(specs)
+        except RegistrarConfigError as exc:
+            raise ConfigError(str(exc)) from exc
+
     def _finish_report(self) -> None:
         if self.reported:
             return
@@ -645,6 +668,9 @@ class Deployment:
             logger=StageLogger(self.logger, "SUMMARY"),
             elapsed=time.monotonic() - self.started,
         )
+        if self.registrar_providers:
+            close_providers(self.registrar_providers)
+            self.registrar_providers = None
 
     def _exit_code(self) -> int:
         has_errors = any(state.errors for state in self.states) or bool(

@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import csv
+import logging
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from wp_site_deploy import stage_cli
+from wp_site_deploy.errors import ConfigError
+from wp_site_deploy.logging_utils import StageLogger
+from wp_site_deploy.models import DomainRow, ZoneState
+from wp_site_deploy.registrars.base import RegistrarDomain, RegistrarProvider
+from wp_site_deploy.stages import cloudflare
+
+
+def _write_ns_table(path: Path) -> None:
+    path.write_text(
+        "domain,nameserver1,nameserver2\n"
+        "example.com,ns1.example.net,ns2.example.net\n"
+        "example.org,ns1.example.net,ns2.example.net\n",
+        encoding="utf-8",
+    )
+
+
+class FakeProvider(RegistrarProvider):
+    name = "fake"
+    capabilities = frozenset(
+        {"nameservers.read", "nameservers.update", "domains.lookup"}
+    )
+
+    def __init__(self, domains: dict[str, tuple[str, ...]]) -> None:
+        self.domains = domains
+        self.updates: list[tuple[str, tuple[str, ...], str]] = []
+
+    def find_domain(self, domain: str) -> RegistrarDomain | None:
+        hosts = self.domains.get(domain)
+        if hosts is None:
+            return None
+        return RegistrarDomain(domain=domain, account="acct", nameservers=hosts)
+
+    def update_nameservers(
+        self,
+        domain: str,
+        nameservers: Sequence[str],
+        *,
+        account: str = "",
+    ) -> None:
+        self.updates.append((domain, tuple(nameservers), account))
+        self.domains[domain] = tuple(nameservers)
+
+
+def _read_csv(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_ns_stage_manual_only_without_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path / "empty_configs"))
+    monkeypatch.delenv("SP_CONFIG_PATH", raising=False)
+    ns_table = tmp_path / "ns.csv"
+    _write_ns_table(ns_table)
+    result = tmp_path / "ns_result.csv"
+
+    code = stage_cli.main(
+        [
+            "ns",
+            "--ns-table",
+            str(ns_table),
+            "--result-csv",
+            str(result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "manual" in out
+    rows = _read_csv(result)
+    assert [row["domain"] for row in rows] == ["example.com", "example.org"]
+    assert all(row["ns_action"] == "manual" for row in rows)
+    assert all(row["ns_provider"] == "manual" for row in rows)
+
+
+def test_ns_stage_updates_via_provider_and_supports_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = FakeProvider(
+        {
+            "example.com": ("ns1.example.net", "ns2.example.net"),
+            "example.org": ("old1.example.net", "old2.example.net"),
+        }
+    )
+    monkeypatch.setattr(stage_cli, "build_providers", lambda specs: [provider])
+    ns_table = tmp_path / "ns.csv"
+    _write_ns_table(ns_table)
+
+    dry_result = tmp_path / "dry.csv"
+    code = stage_cli.main(
+        [
+            "ns",
+            "--ns-table",
+            str(ns_table),
+            "--dry-run",
+            "--result-csv",
+            str(dry_result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    dry_rows = {row["domain"]: row for row in _read_csv(dry_result)}
+    assert dry_rows["example.com"]["ns_action"] == "unchanged"
+    assert dry_rows["example.org"]["ns_action"] == "would-update"
+    assert provider.updates == []
+
+    applied_result = tmp_path / "applied.csv"
+    code = stage_cli.main(
+        [
+            "ns",
+            "--ns-table",
+            str(ns_table),
+            "--result-csv",
+            str(applied_result),
+            "--offset",
+            "1",
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    rows = _read_csv(applied_result)
+    assert [row["domain"] for row in rows] == ["example.org"]
+    assert rows[0]["ns_action"] == "updated"
+    assert rows[0]["ns_provider"] == "fake:acct"
+    assert provider.updates == [
+        ("example.org", ("ns1.example.net", "ns2.example.net"), "acct")
+    ]
+
+
+def test_ns_stage_rejects_missing_ns_table(tmp_path: Path) -> None:
+    code = stage_cli.main(
+        ["ns", "--ns-table", str(tmp_path / "missing.csv"), "--no-result-csv"]
+    )
+    assert code == 1
+
+
+def test_activation_stage_uses_existing_zones_without_server_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,user\n"
+        "example.com,张三\n"
+        "missing.com,李四\n",
+        encoding="utf-8",
+    )
+    cf_config = tmp_path / "cf_config.json"
+    cf_config.write_text("{}", encoding="utf-8")
+
+    states = [
+        ZoneState(
+            domain="example.com",
+            zone_id="zone-1",
+            zone_action="reused",
+            zone_status="pending",
+        ),
+        ZoneState(
+            domain="missing.com",
+            zone_action="would-create",
+        ),
+    ]
+
+    class FakeUpdater:
+        pass
+
+    captured: dict[str, Any] = {}
+
+    def fake_prepare(rows: list[DomainRow], config: Any, stop_event: Any, logger: Any) -> Any:
+        captured["rows"] = [row.domain for row in rows]
+        return cloudflare.CloudflareContext(
+            updater=FakeUpdater(), account={"name": "account1"}, states=states
+        )
+
+    def fake_wait_for_activation(
+        *,
+        updater: Any,
+        states: list[ZoneState],
+        config: Any,
+        logger: Any,
+        stop_event: Any,
+    ) -> bool:
+        states[0].activation = "active"
+        captured["wait_called"] = True
+        return True
+
+    monkeypatch.setattr(cloudflare, "prepare", fake_prepare)
+    monkeypatch.setattr(
+        "wp_site_deploy.stages.activation.wait_for_activation",
+        fake_wait_for_activation,
+    )
+    result = tmp_path / "activation.csv"
+    code = stage_cli.main(
+        [
+            "activation",
+            "--cf-config",
+            str(cf_config),
+            "--table",
+            str(table),
+            "--result-csv",
+            str(result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 1
+    assert captured["rows"] == ["example.com", "missing.com"]
+    assert captured["wait_called"] is True
+    rows = {row["domain"]: row for row in _read_csv(result)}
+    assert rows["example.com"]["activation"] == "active"
+    assert rows["missing.com"]["activation"] == "missing-zone"
+    assert "zone not found" in rows["missing.com"]["errors"]
+
+
+def test_stage_helpers_validate_workers_and_slice() -> None:
+    parser = stage_cli.build_parser()
+    args = parser.parse_args(["ns", "--workers", "0"])
+    with pytest.raises(ConfigError):
+        stage_cli._validate_common_numbers(args)
+
+    logger = logging.getLogger("wp_site_deploy.tests.stage_cli")
+    logger.addHandler(logging.NullHandler())
+    stage_logger = StageLogger(logger, "TEST")
+    with pytest.raises(ConfigError):
+        stage_cli._apply_slice(
+            ["a"], 5, 1, label="记录", logger=stage_logger
+        )

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from wp_site_deploy.config import (
     find_vps_for_ip,
     load_team_mapping,
