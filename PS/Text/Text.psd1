@@ -19,7 +19,8 @@
         'Format-IndexObject',
         'Format-EnvItemNumber',
         'Format-DoubleColumn',
-        'Convert-MarkdownToHtml'
+        'Convert-MarkdownToHtml',
+        'Show-Whitespace'
     )
     CmdletsToExport = @()
     VariablesToExport = @()

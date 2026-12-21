@@ -912,3 +912,594 @@ function Convert-MarkdownToHtml
         }
     }
 }
+
+function Show-Whitespace
+{
+    <#
+    .SYNOPSIS
+    以可见形式显示文本或文本文件中的空白字符与不可见字符，并可按需统计分隔符结构。
+
+    .DESCRIPTION
+    逐行输出文本内容，把空白字符与不可见字符转换为可读标记，便于分辨制表符、空格、行尾以及零宽字符等。函数只读取文件，不修改任何文件。
+
+    -Mode 提供三种显示模式：
+    - Default（默认）：制表符显示为 \t，半角空格显示为 ·，行尾显示为字面量 \r\n、\n 或 \r，其余不可见字符（控制字符、不换行空格、全角空格、零宽字符、BOM 等）显示为 <U+XXXX>。
+    - TabOnly：只把制表符显示为 \t、行尾显示为字面量，空格、不换行空格、零宽字符等保持原样，适合快速核对分隔符；控制字符（NUL、BEL、ESC、DEL 等）仍转义为 <U+XXXX>，避免 ANSI 转义序列影响终端。
+    - Ascii：半角空格显示为 <SP>，制表符显示为 \t，行尾显示为字面量，其余不可见字符显示为 <U+XXXX>，输出只含 ASCII 字符。
+
+    三种模式都会转义控制字符。指定 -Highlight 时，转义标记会附加 ANSI 颜色：空格标记为青色、制表符为黄色、行尾为洋红色、控制与不可见字符为红色；默认关闭，输出不含 ANSI 控制码。
+
+    指定 -Summary 时，函数会在逐行视图之后追加以 # 开头的统计块，列出文件大小、编码、BOM、行尾分布，以及制表符、逗号、分号、竖线四种候选分隔符的出现次数和按引号规则解析得到的记录列数，并给出最可能的分隔符判定。统计针对完整输入计算，不受 -First 与 -Last 限制。
+
+    .PARAMETER Path
+    要检查的文本文件路径，支持管道传入带 FullName 属性的文件对象。文件按 -Encoding 解码并整份读入内存，适合常规文本与表格文件检查，不建议用于超大文件。
+
+    .PARAMETER InputObject
+    直接传入字符串或从管道传入字符串。每个字符串按行处理；字符串自身不含换行符时不会显示行尾标记，含换行符时会拆分为多行并保留行尾标记。
+
+    .PARAMETER Encoding
+    文件解码方式，默认 Auto：检测到 BOM 时按 BOM 对应的 UTF-8、UTF-16LE、UTF-16BE、UTF-32LE 或 UTF-32BE 解码，否则按 UTF-8 严格解码。可选 UTF8、GB18030、GBK、UTF16LE、UTF16BE、UTF32、ASCII、Latin1。解码失败时函数报错并终止，不静默替换字符。BOM 本身保留在文本开头，在 Default 与 Ascii 模式下显示为 <U+FEFF>。仅 Path 参数集可用。
+
+    .PARAMETER Mode
+    空白字符显示模式：Default、TabOnly 或 Ascii，默认 Default。各模式的具体显示规则见 DESCRIPTION。
+
+    .PARAMETER First
+    只输出前 N 行逐行视图。与 -Last 互斥，不可同时指定；统计块仍基于完整输入计算。
+
+    .PARAMETER Last
+    只输出后 N 行逐行视图。与 -First 互斥，不可同时指定；统计块仍基于完整输入计算。
+
+    .PARAMETER NoLineNumber
+    不输出行号前缀，只输出转义后的行内容。
+
+    .PARAMETER Summary
+    在逐行视图之后追加文件概况与分隔符统计块，统计行以 # 开头。
+
+    .PARAMETER Highlight
+    用 ANSI 颜色高亮转义标记，默认关闭。开启后输出会包含 ANSI 控制码；需要把输出保存到文件或交给其他程序处理时不要指定本参数。
+
+    .EXAMPLE
+    Show-Whitespace -Path ./table.csv -Summary
+    以默认模式查看文件的空白字符，并追加分隔符统计。
+
+    .EXAMPLE
+    Show-Whitespace -Path ./data.csv -Mode TabOnly -First 10
+    只看前 10 行，仅标记制表符与行尾，控制字符仍会转义显示。
+
+    .EXAMPLE
+    Show-Whitespace -Path ./data.csv -Highlight
+    以彩色高亮显示空白与不可见字符标记。
+
+    .EXAMPLE
+    Show-Whitespace -Path ./data.csv -Mode Ascii -Last 5 -NoLineNumber
+    输出最后 5 行的全 ASCII 转义视图，不带行号。
+
+    .EXAMPLE
+    'a`tb c' | Show-Whitespace -Mode Ascii
+    直接查看字符串中的制表符与空格。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(ParameterSetName = 'Path', Position = 0, Mandatory = $true, ValueFromPipelineByPropertyName = $true)]
+        [Alias('FullName')]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path,
+
+        [Parameter(ParameterSetName = 'Text', Mandatory = $true, ValueFromPipeline = $true)]
+        [AllowEmptyString()]
+        [string[]]$InputObject,
+
+        [Parameter(ParameterSetName = 'Path')]
+        [ValidateSet('Auto', 'UTF8', 'GB18030', 'GBK', 'UTF16LE', 'UTF16BE', 'UTF32', 'ASCII', 'Latin1')]
+        [string]$Encoding = 'Auto',
+
+        [ValidateSet('Default', 'TabOnly', 'Ascii')]
+        [string]$Mode = 'Default',
+
+        [ValidateRange(1, [int]::MaxValue)]
+        [int]$First,
+
+        [ValidateRange(1, [int]::MaxValue)]
+        [int]$Last,
+
+        [switch]$NoLineNumber,
+
+        [switch]$Summary,
+
+        [switch]$Highlight
+    )
+
+    begin
+    {
+        if ($PSBoundParameters.ContainsKey('First') -and $PSBoundParameters.ContainsKey('Last'))
+        {
+            throw '-First 与 -Last 不能同时指定，请只使用其中一个。'
+        }
+        $hasFirst = $PSBoundParameters.ContainsKey('First')
+        $hasLast = $PSBoundParameters.ContainsKey('Last')
+        $allLines = New-Object System.Collections.Generic.List[object]
+
+        # 按 CRLF/LF/CR 拆分文本，并保留每一行原始的行尾标记
+        $splitLines = {
+            param([string]$Text)
+            $cr = [char]13
+            $lf = [char]10
+            $result = New-Object System.Collections.Generic.List[object]
+            $i = 0
+            $n = $Text.Length
+            $start = 0
+            while ($i -lt $n)
+            {
+                $ch = $Text[$i]
+                if ($ch -eq $cr)
+                {
+                    if (($i + 1 -lt $n) -and ($Text[$i + 1] -eq $lf))
+                    {
+                        $result.Add([pscustomobject]@{ Text = $Text.Substring($start, $i - $start); Eol = "`r`n" })
+                        $i += 2
+                    }
+                    else
+                    {
+                        $result.Add([pscustomobject]@{ Text = $Text.Substring($start, $i - $start); Eol = "`r" })
+                        $i += 1
+                    }
+                    $start = $i
+                }
+                elseif ($ch -eq $lf)
+                {
+                    $result.Add([pscustomobject]@{ Text = $Text.Substring($start, $i - $start); Eol = "`n" })
+                    $i += 1
+                    $start = $i
+                }
+                else
+                {
+                    $i += 1
+                }
+            }
+            if ($start -lt $n)
+            {
+                $result.Add([pscustomobject]@{ Text = $Text.Substring($start); Eol = '' })
+            }
+            return ,$result
+        }
+
+        # 渲染逐行转义视图，并在需要时追加统计块
+        $render = {
+            param($Lines, [string]$ScanText, $Meta)
+
+            $total = $Lines.Count
+            $width = 4
+            if (([string]$total).Length -gt $width)
+            {
+                $width = ([string]$total).Length
+            }
+
+            $startIndex = 0
+            $endIndex = $total - 1
+            if ($hasFirst)
+            {
+                $endIndex = [Math]::Min($total - 1, $First - 1)
+            }
+            elseif ($hasLast)
+            {
+                $startIndex = [Math]::Max(0, $total - $Last)
+            }
+
+            $spaceToken = '·'
+            if ($Mode -eq 'Ascii')
+            {
+                $spaceToken = '<SP>'
+            }
+            elseif ($Mode -eq 'TabOnly')
+            {
+                $spaceToken = ' '
+            }
+            $escapeAllInvisible = ($Mode -ne 'TabOnly')
+            $invisibleCategories = @('Control', 'Format', 'SpaceSeparator', 'LineSeparator', 'ParagraphSeparator')
+            $esc = [char]27
+            $cReset = ''
+            $cSpace = ''
+            $cTab = ''
+            $cEol = ''
+            $cCtrl = ''
+            if ($Highlight)
+            {
+                $cReset = "$esc[0m"
+                $cSpace = "$esc[36m"
+                $cTab = "$esc[33m"
+                $cEol = "$esc[35m"
+                $cCtrl = "$esc[31m"
+            }
+            $spaceHighlight = ($Highlight -and ($Mode -ne 'TabOnly'))
+            $sb = New-Object System.Text.StringBuilder
+
+            for ($idx = $startIndex; $idx -le $endIndex; $idx++)
+            {
+                $line = $Lines[$idx]
+                [void]$sb.Clear()
+                $lineText = [string]$line.Text
+                for ($k = 0; $k -lt $lineText.Length; $k++)
+                {
+                    $ch = $lineText[$k]
+                    $code = [int]$ch
+                    if ($code -eq 9)
+                    {
+                        [void]$sb.Append($cTab + '\t' + $cReset)
+                    }
+                    elseif ($code -eq 32)
+                    {
+                        if ($spaceHighlight)
+                        {
+                            [void]$sb.Append($cSpace + $spaceToken + $cReset)
+                        }
+                        else
+                        {
+                            [void]$sb.Append($spaceToken)
+                        }
+                    }
+                    else
+                    {
+                        $category = [string][Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch)
+                        if (($category -eq 'Control') -or ($escapeAllInvisible -and ($invisibleCategories -contains $category)))
+                        {
+                            [void]$sb.Append($cCtrl + ('<U+{0:X4}>' -f $code) + $cReset)
+                        }
+                        else
+                        {
+                            [void]$sb.Append($ch)
+                        }
+                    }
+                }
+
+                $eol = [string]$line.Eol
+                if ($eol -eq "`r`n")
+                {
+                    [void]$sb.Append($cEol + '\r\n' + $cReset)
+                }
+                elseif ($eol -eq "`n")
+                {
+                    [void]$sb.Append($cEol + '\n' + $cReset)
+                }
+                elseif ($eol -eq "`r")
+                {
+                    [void]$sb.Append($cEol + '\r' + $cReset)
+                }
+
+                $escaped = $sb.ToString()
+                if ($NoLineNumber)
+                {
+                    $escaped
+                }
+                else
+                {
+                    ('{0,' + $width + '}: {1}') -f ($idx + 1), $escaped
+                }
+            }
+
+            if (-not $Summary)
+            {
+                return
+            }
+
+            if ($Meta.Source -eq 'File')
+            {
+                "# 文件: {0} ({1} 字节, 编码 {2}, {3})" -f $Meta.Path, $Meta.Bytes, $Meta.Encoding, $Meta.Bom
+                $crlfCount = 0
+                $lfCount = 0
+                $crCount = 0
+                $maxLength = 0
+                foreach ($ln in $Lines)
+                {
+                    if ($ln.Eol -eq "`r`n") { $crlfCount += 1 }
+                    elseif ($ln.Eol -eq "`n") { $lfCount += 1 }
+                    elseif ($ln.Eol -eq "`r") { $crCount += 1 }
+                    if ($ln.Text.Length -gt $maxLength) { $maxLength = $ln.Text.Length }
+                }
+                "# 物理行: {0}; 行尾: CRLF×{1}, LF×{2}, CR×{3}; 最长行 {4} 字符" -f $total, $crlfCount, $lfCount, $crCount, $maxLength
+            }
+            else
+            {
+                "# 输入: {0} 行（字符串/管道，无文件编码与行尾信息）" -f $total
+            }
+
+            $candidates = @(
+                [pscustomobject]@{ Name = '制表符'; Escape = '\t'; Char = [char]9; Label = 'TSV' },
+                [pscustomobject]@{ Name = '逗号'; Escape = ','; Char = [char]44; Label = 'CSV' },
+                [pscustomobject]@{ Name = '分号'; Escape = ';'; Char = [char]59; Label = '分号分隔' },
+                [pscustomobject]@{ Name = '竖线'; Escape = '|'; Char = [char]124; Label = '竖线分隔' }
+            )
+            $stats = New-Object System.Collections.Generic.List[object]
+            $quote = [char]34
+            $cr = [char]13
+            $lf = [char]10
+
+            foreach ($cand in $candidates)
+            {
+                $delim = $cand.Char
+                $totalCount = $ScanText.Split($delim).Length - 1
+                $records = New-Object System.Collections.Generic.List[int]
+                $fieldCount = 1
+                $inQuotes = $false
+                $fieldStart = $true
+                $quotedNewlines = 0
+                $i = 0
+                $n = $ScanText.Length
+                while ($i -lt $n)
+                {
+                    $c = $ScanText[$i]
+                    if ($inQuotes)
+                    {
+                        if ($c -eq $quote)
+                        {
+                            if (($i + 1 -lt $n) -and ($ScanText[$i + 1] -eq $quote))
+                            {
+                                $i += 2
+                                continue
+                            }
+                            $inQuotes = $false
+                        }
+                        elseif (($c -eq $cr) -or ($c -eq $lf))
+                        {
+                            if (($c -eq $cr) -and ($i + 1 -lt $n) -and ($ScanText[$i + 1] -eq $lf))
+                            {
+                                $i += 1
+                            }
+                            $quotedNewlines += 1
+                        }
+                        $i += 1
+                        continue
+                    }
+
+                    if ($c -eq $delim)
+                    {
+                        $fieldCount += 1
+                        $fieldStart = $true
+                    }
+                    elseif (($c -eq $quote) -and $fieldStart)
+                    {
+                        $inQuotes = $true
+                        $fieldStart = $false
+                    }
+                    elseif (($c -eq $cr) -or ($c -eq $lf))
+                    {
+                        if (($c -eq $cr) -and ($i + 1 -lt $n) -and ($ScanText[$i + 1] -eq $lf))
+                        {
+                            $i += 1
+                        }
+                        $records.Add($fieldCount)
+                        $fieldCount = 1
+                        $fieldStart = $true
+                    }
+                    else
+                    {
+                        $fieldStart = $false
+                    }
+                    $i += 1
+                }
+                if (($n -gt 0) -and (($fieldCount -gt 1) -or (-not $fieldStart) -or $inQuotes))
+                {
+                    $records.Add($fieldCount)
+                }
+
+                $distinct = @($records | Select-Object -Unique)
+                $consistent = $false
+                $singleColumn = $false
+                if ($distinct.Count -eq 1)
+                {
+                    if ($distinct[0] -ge 2) { $consistent = $true }
+                    elseif ($distinct[0] -eq 1) { $singleColumn = $true }
+                }
+                $groups = @($records | Group-Object | Sort-Object { [int]$_.Name })
+                $distText = (@($groups | ForEach-Object { '{0}×{1}' -f $_.Name, $_.Count }) -join ', ')
+                $stats.Add([pscustomobject]@{
+                        Name = $cand.Name
+                        Escape = $cand.Escape
+                        Label = $cand.Label
+                        Total = $totalCount
+                        RecordCount = $records.Count
+                        Distinct = $distinct
+                        DistText = $distText
+                        Consistent = $consistent
+                        SingleColumn = $singleColumn
+                        QuotedNewlines = $quotedNewlines
+                    })
+            }
+
+            '# 分隔符统计（按引号规则解析记录）:'
+            foreach ($s in $stats)
+            {
+                if ($s.Total -eq 0)
+                {
+                    '#   {0}({1}): 出现 0 次' -f $s.Name, $s.Escape
+                }
+                else
+                {
+                    $state = '不一致'
+                    if ($s.Consistent) { $state = '一致' }
+                    elseif ($s.SingleColumn) { $state = '单列' }
+                    $extra = ''
+                    if (($s.QuotedNewlines -gt 0) -and ($s.RecordCount -ne $total))
+                    {
+                        $extra = '; 引号内换行 {0} 处' -f $s.QuotedNewlines
+                    }
+                    '#   {0}({1}): 出现 {2} 次; {3} 条记录, 列数 {4} ({5}){6}' -f $s.Name, $s.Escape, $s.Total, $s.RecordCount, $s.DistText, $state, $extra
+                }
+            }
+
+            $best = $null
+            foreach ($s in $stats)
+            {
+                if ($s.Consistent)
+                {
+                    if (($null -eq $best) -or ($s.Distinct[0] -gt $best.Distinct[0]) -or (($s.Distinct[0] -eq $best.Distinct[0]) -and ($s.Total -gt $best.Total)))
+                    {
+                        $best = $s
+                    }
+                }
+            }
+            if ($null -ne $best)
+            {
+                $note = ''
+                if ($best.RecordCount -ne $total)
+                {
+                    $note = '（物理行 {0}，记录 {1}，引号内换行 {2} 处）' -f $total, $best.RecordCount, $best.QuotedNewlines
+                }
+                '# 判定: 最可能的分隔符为 {0}({1})，{2} 条记录列数一致（{3} 列）→ 符合 {4} 结构{5}' -f $best.Name, $best.Escape, $best.RecordCount, $best.Distinct[0], $best.Label, $note
+            }
+            else
+            {
+                $max = $null
+                foreach ($s in $stats)
+                {
+                    if (($s.Total -gt 0) -and (($null -eq $max) -or ($s.Total -gt $max.Total)))
+                    {
+                        $max = $s
+                    }
+                }
+                if ($null -ne $max)
+                {
+                    '# 判定: {0}({1}) 出现 {2} 次，但按引号规则解析的列数不一致（{3}），请结合逐行视图核对' -f $max.Name, $max.Escape, $max.Total, $max.DistText
+                }
+                else
+                {
+                    '# 判定: 未发现制表符、逗号、分号或竖线；可能为单列文本或使用其他分隔符'
+                }
+            }
+        }
+    }
+
+    process
+    {
+        if ($PSCmdlet.ParameterSetName -eq 'Text')
+        {
+            foreach ($item in $InputObject)
+            {
+                $value = $item
+                if ($null -eq $value) { $value = '' }
+                $parts = & $splitLines $value
+                foreach ($part in $parts)
+                {
+                    $allLines.Add($part)
+                }
+            }
+            return
+        }
+
+        try
+        {
+            $resolved = Resolve-Path -LiteralPath $Path -ErrorAction Stop
+        }
+        catch
+        {
+            throw "文件不存在或路径无法解析: $Path"
+        }
+        if ($resolved.Provider.Name -ne 'FileSystem')
+        {
+            throw "只支持文件系统路径: $Path"
+        }
+        $fullPath = $resolved.ProviderPath
+        if (-not [IO.File]::Exists($fullPath))
+        {
+            throw "路径不是文件: $fullPath"
+        }
+
+        $bytes = [IO.File]::ReadAllBytes($fullPath)
+        $bomName = ''
+        $bomEncoding = ''
+        if (($bytes.Length -ge 4) -and ($bytes[0] -eq 0xFF) -and ($bytes[1] -eq 0xFE) -and ($bytes[2] -eq 0x00) -and ($bytes[3] -eq 0x00))
+        {
+            $bomName = 'UTF-32LE'; $bomEncoding = 'UTF32LE'
+        }
+        elseif (($bytes.Length -ge 4) -and ($bytes[0] -eq 0x00) -and ($bytes[1] -eq 0x00) -and ($bytes[2] -eq 0xFE) -and ($bytes[3] -eq 0xFF))
+        {
+            $bomName = 'UTF-32BE'; $bomEncoding = 'UTF32BE'
+        }
+        elseif (($bytes.Length -ge 3) -and ($bytes[0] -eq 0xEF) -and ($bytes[1] -eq 0xBB) -and ($bytes[2] -eq 0xBF))
+        {
+            $bomName = 'UTF-8'; $bomEncoding = 'UTF8'
+        }
+        elseif (($bytes.Length -ge 2) -and ($bytes[0] -eq 0xFF) -and ($bytes[1] -eq 0xFE))
+        {
+            $bomName = 'UTF-16LE'; $bomEncoding = 'UTF16LE'
+        }
+        elseif (($bytes.Length -ge 2) -and ($bytes[0] -eq 0xFE) -and ($bytes[1] -eq 0xFF))
+        {
+            $bomName = 'UTF-16BE'; $bomEncoding = 'UTF16BE'
+        }
+        if ($bomName -ne '')
+        {
+            $bomInfo = $bomName + ' BOM'
+        }
+        else
+        {
+            $bomInfo = '无 BOM'
+        }
+
+        $chosen = $Encoding
+        if ($chosen -eq 'Auto')
+        {
+            if ($bomEncoding -ne '') { $chosen = $bomEncoding }
+            else { $chosen = 'UTF8' }
+        }
+
+        $decoder = $null
+        switch ($chosen)
+        {
+            'UTF8' { $decoder = New-Object System.Text.UTF8Encoding($false, $true) }
+            'GB18030' { $decoder = [Text.Encoding]::GetEncoding(54936, [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback) }
+            'GBK' { $decoder = [Text.Encoding]::GetEncoding(936, [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback) }
+            'UTF16LE' { $decoder = New-Object System.Text.UnicodeEncoding($false, $false, $true) }
+            'UTF16BE' { $decoder = New-Object System.Text.UnicodeEncoding($true, $false, $true) }
+            'UTF32' { $decoder = New-Object System.Text.UTF32Encoding($false, $false, $true) }
+            'UTF32LE' { $decoder = New-Object System.Text.UTF32Encoding($false, $false, $true) }
+            'UTF32BE' { $decoder = New-Object System.Text.UTF32Encoding($true, $false, $true) }
+            'ASCII' { $decoder = New-Object System.Text.ASCIIEncoding($true) }
+            'Latin1' { $decoder = [Text.Encoding]::GetEncoding(28591, [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback) }
+            default { throw "不支持的编码: $chosen" }
+        }
+
+        try
+        {
+            $text = $decoder.GetString($bytes)
+        }
+        catch [System.Text.DecoderFallbackException]
+        {
+            if (($bomName -ne '') -and ($chosen -ne $bomEncoding))
+            {
+                throw "无法按 $chosen 解码文件: $fullPath。文件开头检测到 $bomName BOM，请改用 -Encoding $bomEncoding 或 -Encoding Auto。"
+            }
+            if ($chosen -eq 'UTF8')
+            {
+                throw "无法按 UTF-8 解码文件: $fullPath。文件可能是 GBK/GB18030 等编码，请用 -Encoding GB18030 重试。"
+            }
+            throw "无法按 $chosen 解码文件: $fullPath。请用 -Encoding 指定与文件实际相符的编码后重试。"
+        }
+
+        $lines = & $splitLines $text
+        $meta = [pscustomobject]@{ Source = 'File'; Path = $fullPath; Bytes = $bytes.Length; Encoding = $chosen; Bom = $bomInfo }
+        & $render $lines $text $meta
+    }
+
+    end
+    {
+        if ($PSCmdlet.ParameterSetName -eq 'Text')
+        {
+            $scan = New-Object System.Text.StringBuilder
+            for ($j = 0; $j -lt $allLines.Count; $j++)
+            {
+                $ln = $allLines[$j]
+                [void]$scan.Append([string]$ln.Text)
+                if ([string]$ln.Eol -ne '')
+                {
+                    [void]$scan.Append([string]$ln.Eol)
+                }
+                elseif ($j -lt ($allLines.Count - 1))
+                {
+                    [void]$scan.Append("`n")
+                }
+            }
+            $meta = [pscustomobject]@{ Source = 'Text'; Path = ''; Bytes = 0; Encoding = ''; Bom = '' }
+            & $render $allLines $scan.ToString() $meta
+        }
+    }
+}
