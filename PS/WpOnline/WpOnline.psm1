@@ -1303,22 +1303,120 @@ function Update-WpPluginsDFOnServers
 }
 function Update-WpSitesRobots
 {
-    <# 
+    <#
     .SYNOPSIS
-    更新Wordpress网站robots.txt文件
-    主要是修改(追加)sitemap地址到robots.txt文件中,适配对应的域名
+    更新 WordPress 站点 robots.txt 中的 Sitemap 指令。
+    .DESCRIPTION
+    按最终域名重写 robots.txt 的三条 Sitemap 指令：移除已有的 Sitemap 行（大小写不敏感），再追加 sitemap_index.xml、sitemap_more.xml、sitemap_new.xml 三条记录，其余规则原样保留。写入采用 UTF-8 无 BOM 与 LF 换行，重复执行结果一致；文件不存在时优先从模板初始化。
+    .PARAMETER Path
+    robots.txt 文件路径，所在目录必须存在。
+    .PARAMETER Domain
+    站点域名，可带 http(s)://、路径或 www. 前缀，函数会规范化为裸域名。
+    .PARAMETER TemplatePath
+    robots.txt 不存在时使用的模板路径；缺省尝试使用仓库中的 wp/woocommerce/woo_df/sh/robots.txt，模板不存在时生成仅含 Sitemap 行的文件。
+    .EXAMPLE
+    Update-WpSitesRobots -Path /path/to/site/robots.txt -Domain example.com
     #>
     [CmdletBinding()]
     param(
-        $Path,
-        $Domain
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$Domain,
+        [string]$TemplatePath = ''
     )
-    
-    "`n" >> $Path
-    "Sitemap: https://www.$Domain/sitemap_index.xml" >> $Path
-    "Sitemap: https://www.$Domain/sitemap_more.xml" >> $Path
-    "Sitemap: https://www.$Domain/sitemap_new.xml" >> $Path
 
+    if ([string]::IsNullOrWhiteSpace($Path))
+    {
+        throw 'robots.txt 路径不能为空。'
+    }
+    if ([string]::IsNullOrWhiteSpace($Domain))
+    {
+        throw '域名不能为空。'
+    }
+
+    $normalizedDomain = $Domain.Trim().ToLowerInvariant()
+    $normalizedDomain = $normalizedDomain -replace '^https?://', ''
+    $normalizedDomain = ($normalizedDomain -split '[/?#]', 2)[0]
+    $normalizedDomain = $normalizedDomain -replace '^www\.', ''
+    $normalizedDomain = $normalizedDomain.TrimEnd('.')
+    if ([string]::IsNullOrWhiteSpace($normalizedDomain) -or $normalizedDomain -notmatch '^[a-z0-9.-]+$' -or $normalizedDomain -notmatch '\.' -or $normalizedDomain -match '\.\.')
+    {
+        throw "无效域名: [$Domain]。请提供形如 example.com 的域名。"
+    }
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $parentDir = [System.IO.Path]::GetDirectoryName($fullPath)
+    if ([string]::IsNullOrWhiteSpace($parentDir) -or -not (Test-Path -LiteralPath $parentDir -PathType Container))
+    {
+        throw "robots.txt 所在目录不存在: [$parentDir]。"
+    }
+
+    $templateFile = $TemplatePath
+    if ([string]::IsNullOrWhiteSpace($templateFile))
+    {
+        $templateFile = Join-Path $PSScriptRoot '../../wp/woocommerce/woo_df/sh/robots.txt'
+    }
+
+    $content = ''
+    if (Test-Path -LiteralPath $fullPath -PathType Leaf)
+    {
+        $content = [System.IO.File]::ReadAllText($fullPath, [System.Text.Encoding]::UTF8)
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($templateFile) -and (Test-Path -LiteralPath $templateFile -PathType Leaf))
+    {
+        $tmplFullPath = [System.IO.Path]::GetFullPath($templateFile)
+        $content = [System.IO.File]::ReadAllText($tmplFullPath, [System.Text.Encoding]::UTF8)
+    }
+
+    $rawLines = $content -replace "`r`n", "`n" -replace "`r", "`n"
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrEmpty($rawLines))
+    {
+        foreach ($line in ($rawLines -split "`n"))
+        {
+            if ($line -match '^\s*Sitemap\s*:')
+            {
+                continue
+            }
+            $lines.Add($line)
+        }
+    }
+    while ($lines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$lines.Count - 1]))
+    {
+        $lines.RemoveAt($lines.Count - 1)
+    }
+
+    $siteUrl = "https://www.$normalizedDomain"
+    $outputLines = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $lines)
+    {
+        $outputLines.Add($line)
+    }
+    if ($outputLines.Count -gt 0)
+    {
+        $outputLines.Add('')
+    }
+    $outputLines.Add("Sitemap: $siteUrl/sitemap_index.xml")
+    $outputLines.Add("Sitemap: $siteUrl/sitemap_more.xml")
+    $outputLines.Add("Sitemap: $siteUrl/sitemap_new.xml")
+    $newContent = ($outputLines -join "`n") + "`n"
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $tmpFile = Join-Path $parentDir ('.robots.txt.tmp.' + [Guid]::NewGuid().ToString('N'))
+    try
+    {
+        [System.IO.File]::WriteAllText($tmpFile, $newContent, $utf8NoBom)
+        Move-Item -LiteralPath $tmpFile -Destination $fullPath -Force -ErrorAction Stop
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $tmpFile)
+        {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Verbose "已更新 robots.txt: $fullPath -> $siteUrl"
 }
 function Update-WpTitle
 {

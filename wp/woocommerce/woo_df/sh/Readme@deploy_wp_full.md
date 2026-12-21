@@ -33,8 +33,8 @@
 ### 本地建站与模板站
 
 - 准备模板站根目录的 `robots.txt` 时直接使用上述模板；不要预先写入 `Sitemap` 行，也不要写入中文。
-- 本地 `Deploy-WpSitesLocal` 复制模板后会调用 `Update-WpSitesRobots`，追加当前域名的三条 Sitemap：`Sitemap: https://www.<域名>/sitemap_index.xml`、`Sitemap: https://www.<域名>/sitemap_more.xml`、`Sitemap: https://www.<域名>/sitemap_new.xml`。
-- 本地步骤只负责追加 Sitemap，不清理旧行；如果模板自带 `Sitemap` 行会产生重复行，因此模板必须保持不含 `Sitemap`。
+- 本地 `Deploy-WpSitesLocal` 复制模板后会调用 `Update-WpSitesRobots`。该函数会移除已有的 `Sitemap:` 行，按当前域名重写三条 Sitemap：`Sitemap: https://www.<域名>/sitemap_index.xml`、`Sitemap: https://www.<域名>/sitemap_more.xml`、`Sitemap: https://www.<域名>/sitemap_new.xml`，保留其余规则，并以 UTF-8 无 BOM 与 LF 换行写入；重复执行结果一致。
+- `Update-WpSitesRobots` 会把 `https://www.<域名>/...` 形式的域名规范化为裸域名，可处理协议、路径、`www.` 前缀与大小写；`robots.txt` 不存在时优先从仓库模板初始化，模板也不存在时生成仅含 Sitemap 行的文件。模板仍保持不含 `Sitemap`，作为唯一的标准规则来源。
 
 ### 服务端解压部署
 
@@ -42,7 +42,9 @@
 - 最终域名取 `UPDATE_DOMAIN_NAME`（`-N` 指定的新域名）或原 `domain_name`；函数移除现有 `Sitemap:` 行（大小写不敏感，兼容前导空白与 CRLF），按 `https://www.<最终域名>` 追加三条 Sitemap，保留其余自定义规则。重复执行结果一致，可用于域名更新部署。
 - 若站点根目录缺少 `robots.txt`，先从 `$SH/robots.txt` 复制模板再写入 Sitemap；模板也不存在时创建仅含 Sitemap 行的文件并记录警告。
 - 更新失败时只记录警告并继续站点部署；写入成功后由同一流程后续的 `chmod` 与 `chown` 统一设置权限和属主。
-- 旧的 `update_robots.sh` 不在新流程内：它按 `/www/wwwroot/robots.txt` 整体覆盖文件且不写 Sitemap，可能清掉各站 Sitemap，不要用它代替模板或解压部署脚本。
+- `update_robots.sh` 是现有站点的批量同步工具，不会自动在解压部署中执行。它默认只预览，需要显式传入 `--apply` 才会写入；写入前备份原文件，按 `<root>/*/*/wordpress/robots.txt` 布局扫描站点，用同目录 `robots.txt` 模板替换规则并按站点目录名重写三条 Sitemap。模板必须是纯 ASCII 英文且不包含 `Sitemap` 行。
+- 批量同步常用参数：`--root` 指定站点项目根目录（默认 `/www/wwwroot`）；`--template` 指定其他模板；`--backup-dir` 指定备份根目录（默认系统临时目录下 `robots_backup_<时间>`）；`--domain-map` 用每行 `<site-root> <domain>` 覆盖无法直接从路径推导的域名。站点路径不符合上述布局时不要使用该脚本。
+- 修改模板或部署脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v`，验证模板纯 ASCII、不含 Sitemap，批量同步的 dry-run、备份、幂等与域名映射，以及服务端 `update_robots_sitemap` 的旧 Sitemap 替换与缺文件兜底。
 
 ### 修改模板时
 

@@ -1,6 +1,6 @@
 @{
     RootModule = 'WpOnline.psm1'
-    ModuleVersion = '1.0.4'
+    ModuleVersion = '1.0.5'
     GUID = '38c8829a-67ff-45e5-8237-8eeadf8dc112'
     Author = 'cxxu'
     Description = 'WordPress online ops: deploy/plugins/orders/remote update'

@@ -198,7 +198,7 @@ python $pys/wp_site_table.py validate --table /path/to/table.csv --templates-dir
 
 #### 模板站 robots.txt
 
-准备本地模板站时，将 [robots.txt](../sh/robots.txt) 复制到模板站根目录作为 `robots.txt`。该模板仅含 ASCII 英文规则且不包含 `Sitemap` 行；`Deploy-WpSitesLocal` 复制模板后会调用 `Update-WpSitesRobots`，按当前域名追加三条 `https://www.<域名>/sitemap_*.xml`。模板中不要预先写入 `Sitemap` 行，否则会产生重复行。服务端解压部署时会按最终域名重写 Sitemap，爬虫策略与修改方式见 [robots.txt 模板与 Sitemap 更新](../sh/Readme@deploy_wp_full.md)。
+准备本地模板站时，将 [robots.txt](../sh/robots.txt) 复制到模板站根目录作为 `robots.txt`。该模板仅含 ASCII 英文规则且不包含 `Sitemap` 行；`Deploy-WpSitesLocal` 复制模板后会调用 `Update-WpSitesRobots`，移除已有的 `Sitemap:` 行并按当前域名重写三条 `https://www.<域名>/sitemap_*.xml`，重复执行结果一致。模板仍保持不含 `Sitemap`，作为标准规则来源。服务端解压部署时会按最终域名执行同样的 Sitemap 重写，爬虫策略与修改方式见 [robots.txt 模板与 Sitemap 更新](../sh/Readme@deploy_wp_full.md)。
 
 #### 输出目录my_wp_sites
 
