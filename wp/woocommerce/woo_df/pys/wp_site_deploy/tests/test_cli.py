@@ -377,6 +377,24 @@ def test_registrar_options_parsing(tmp_path: Path) -> None:
         )
 
 
+def test_allow_dnssec_risk_option(tmp_path: Path) -> None:
+    table, server_config = _prepare_inputs(tmp_path)
+    args = build_parser().parse_args(
+        [
+            "--server",
+            "server2",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--allow-dnssec-risk",
+        ]
+    )
+    options = build_options(args)
+    assert options.allow_dnssec_risk is True
+
+
 def test_pipeline_builds_registrar_providers_from_explicit_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

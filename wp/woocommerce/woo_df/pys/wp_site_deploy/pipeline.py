@@ -477,6 +477,7 @@ class Deployment:
                         states=self.states,
                         workers=self.options.ss_workers,
                         progress_interval=self.options.progress_interval,
+                        allow_dnssec_risk=self.options.allow_dnssec_risk,
                         logger=StageLogger(self.logger, "NS"),
                     )
                     task_started["NS"] = time.monotonic()

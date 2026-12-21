@@ -14,6 +14,8 @@ from wp_site_deploy.registrars.base import (
     RegistrarAuthError,
     RegistrarConfigError,
     RegistrarConnectionError,
+    RegistrarDnssecResult,
+    RegistrarDnssecSnapshot,
     RegistrarDomain,
     RegistrarError,
     RegistrarProvider,
@@ -534,6 +536,195 @@ def test_openprovider_token_cache_update_ns_group_and_relogin() -> None:
     assert relogin_provider.find_domain("none.com") is None
 
 
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ({"is_dnssec_enabled": True, "dnssec": "signedDelegation"}, "enabled"),
+        ({"is_dnssec_enabled": True, "dnssec": "unsigned"}, "enabled"),
+        ({"is_dnssec_enabled": False, "dnssec": "signedDelegation"}, "enabled"),
+        ({"is_dnssec_enabled": False, "dnssec": "unsigned"}, "disabled"),
+        ({"is_dnssec_enabled": False, "dnssec": None}, "disabled"),
+        ({"is_dnssec_enabled": None, "dnssec": "unsigned"}, "disabled"),
+        ({}, "unknown"),
+        ({"is_dnssec_enabled": None, "dnssec": None}, "unknown"),
+        ({"is_dnssec_enabled": "yes", "dnssec": "other"}, "unknown"),
+    ],
+)
+def test_openprovider_dnssec_status_resolution(
+    item: dict[str, Any], expected: str
+) -> None:
+    assert openprovider._dnssec_snapshot(item).status == expected
+
+
+def _openprovider_test_account() -> openprovider.OpenProviderAccount:
+    return openprovider.OpenProviderAccount(
+        name="acc1",
+        username="",
+        password="",
+        token="test-token",
+        endpoint="https://api.openprovider.eu/v1",
+    )
+
+
+def test_openprovider_dnssec_read_disable_idempotent() -> None:
+    item: dict[str, Any] = {
+        "domain": {"name": "example", "extension": "com"},
+        "id": 123,
+        "name_servers": [
+            {"seq_nr": 1, "name": "old1.example.net"},
+            {"seq_nr": 2, "name": "old2.example.net"},
+        ],
+        "is_dnssec_enabled": True,
+        "dnssec": "signedDelegation",
+        "dnssec_keys": [{"flags": 257, "protocol": 3, "alg": 13, "pub_key": "abc"}],
+    }
+    puts: list[Any] = []
+
+    def handler(call: dict[str, Any]) -> Any:
+        url = str(call["url"])
+        if call["method"] == "GET" and url.endswith("/domains"):
+            return _json_result(
+                {
+                    "code": 0,
+                    "desc": "ok",
+                    "data": {"results": [dict(item)], "total": 1},
+                }
+            )
+        if call["method"] == "GET" and url.endswith("/domains/123"):
+            return _json_result({"code": 0, "desc": "ok", "data": dict(item)})
+        if call["method"] == "PUT" and url.endswith("/domains/123"):
+            puts.append(call["json_body"])
+            item["is_dnssec_enabled"] = False
+            item["dnssec"] = "unsigned"
+            item["dnssec_keys"] = []
+            return _json_result({"code": 0, "desc": "ok", "data": {"id": 123}})
+        raise AssertionError(call)
+
+    provider = openprovider.OpenProviderProvider(
+        [_openprovider_test_account()],
+        transport=FakeTransport(handler),
+        request_interval=0.0,
+    )
+    assert provider.find_domain("example.com") is not None
+
+    snapshot = provider.read_dnssec("example.com", account="acc1")
+    assert snapshot.status == "enabled"
+    assert snapshot.is_dnssec_enabled is True
+    assert snapshot.dnssec == "signedDelegation"
+    assert puts == []
+
+    first = provider.disable_dnssec("example.com", account="acc1")
+    assert first == RegistrarDnssecResult(
+        verified=True,
+        changed=True,
+        before="enabled",
+        readback="disabled",
+    )
+    assert puts == [{"is_dnssec_enabled": False, "dnssec_keys": []}]
+
+    second = provider.disable_dnssec("example.com", account="acc1")
+    assert second == RegistrarDnssecResult(
+        verified=True,
+        changed=False,
+        before="disabled",
+        readback="disabled",
+    )
+    assert len(puts) == 1
+
+
+def test_openprovider_dnssec_disable_failure_modes() -> None:
+    def build(mode: str) -> tuple[openprovider.OpenProviderProvider, list[Any]]:
+        item: dict[str, Any] = {
+            "domain": {"name": "example", "extension": "com"},
+            "id": 123,
+            "name_servers": [
+                {"seq_nr": 1, "name": "old1.example.net"},
+                {"seq_nr": 2, "name": "old2.example.net"},
+            ],
+            "is_dnssec_enabled": True,
+            "dnssec": "signedDelegation",
+        }
+        puts: list[Any] = []
+
+        def handler(call: dict[str, Any]) -> Any:
+            url = str(call["url"])
+            if call["method"] == "GET" and url.endswith("/domains"):
+                return _json_result(
+                    {
+                        "code": 0,
+                        "desc": "ok",
+                        "data": {"results": [dict(item)], "total": 1},
+                    }
+                )
+            if call["method"] == "GET" and url.endswith("/domains/123"):
+                if mode == "read_fail" or (mode == "readback_fail" and puts):
+                    return _json_result(
+                        {"code": 500, "desc": "unavailable", "data": None},
+                        status=500,
+                    )
+                return _json_result({"code": 0, "desc": "ok", "data": dict(item)})
+            if call["method"] == "PUT" and url.endswith("/domains/123"):
+                puts.append(call["json_body"])
+                if mode == "reject":
+                    return _json_result(
+                        {"code": 0, "desc": "rejected", "data": None}, status=422
+                    )
+                if mode == "timeout":
+                    raise RegistrarConnectionError(
+                        "请求域名商 API 超时，请检查网络或代理配置。"
+                    )
+                if mode != "ignore_put":
+                    item["is_dnssec_enabled"] = False
+                    item["dnssec"] = "unsigned"
+                return _json_result(
+                    {"code": 0, "desc": "ok", "data": {"id": 123}}
+                )
+            raise AssertionError(call)
+
+        provider = openprovider.OpenProviderProvider(
+            [_openprovider_test_account()],
+            transport=FakeTransport(handler),
+            request_interval=0.0,
+        )
+        assert provider.find_domain("example.com") is not None
+        return provider, puts
+
+    provider, puts = build("reject")
+    with pytest.raises(RegistrarError, match="HTTP 422"):
+        provider.disable_dnssec("example.com", account="acc1")
+    assert len(puts) == 1
+
+    provider, puts = build("timeout")
+    timeout_result = provider.disable_dnssec("example.com", account="acc1")
+    assert timeout_result.verified is False
+    assert timeout_result.changed is False
+    assert timeout_result.before == "enabled"
+    assert timeout_result.readback == ""
+    assert "未收到响应" in timeout_result.message
+
+    provider, puts = build("readback_fail")
+    failed_readback = provider.disable_dnssec("example.com", account="acc1")
+    assert failed_readback.verified is False
+    assert failed_readback.before == "enabled"
+    assert failed_readback.readback == ""
+    assert "回读失败" in failed_readback.message
+
+    provider, puts = build("ignore_put")
+    mismatch = provider.disable_dnssec("example.com", account="acc1")
+    assert mismatch.verified is False
+    assert mismatch.changed is False
+    assert mismatch.before == "enabled"
+    assert mismatch.readback == "enabled"
+    assert "未确认" in mismatch.message
+
+    provider, puts = build("read_fail")
+    with pytest.raises(RegistrarConnectionError):
+        provider.read_dnssec("example.com", account="acc1")
+    with pytest.raises(RegistrarConnectionError):
+        provider.disable_dnssec("example.com", account="acc1")
+    assert puts == []
+
+
 def test_ultahost_unknown_nameservers_echo_and_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -799,6 +990,269 @@ def test_engine_unverified_unknown_nameservers_limits_and_fallback() -> None:
     )
     assert fallback_state.ns_action == "unverified"
     assert "未提供 NS 回读能力" in fallback_state.errors[0]
+
+
+class _DnssecProvider(RegistrarProvider):
+    name = "op"
+    capabilities = frozenset(
+        {
+            "nameservers.read",
+            "nameservers.update",
+            "domains.lookup",
+            "dnssec.read",
+            "dnssec.disable",
+        }
+    )
+    nameserver_limits = (2, 6)
+
+    def __init__(
+        self,
+        statuses: dict[str, str],
+        *,
+        disable_results: dict[str, RegistrarDnssecResult | Exception] | None = None,
+        fail_read: set[str] | None = None,
+    ) -> None:
+        self.statuses = dict(statuses)
+        self.disable_results = dict(disable_results or {})
+        self.fail_read = set(fail_read or ())
+        self.updates = 0
+        self.disable_calls: list[str] = []
+
+    def find_domain(self, domain: str) -> RegistrarDomain | None:
+        if domain not in self.statuses:
+            return None
+        return RegistrarDomain(
+            domain=domain,
+            account="acc1",
+            nameservers=("old1.example.net", "old2.example.net"),
+        )
+
+    def update_nameservers(
+        self, domain: str, nameservers: Any, *, account: str = ""
+    ) -> RegistrarUpdateResult:
+        self.updates += 1
+        return RegistrarUpdateResult(
+            verified=True,
+            nameservers=tuple(str(item) for item in nameservers),
+        )
+
+    def read_dnssec(
+        self, domain: str, *, account: str = ""
+    ) -> RegistrarDnssecSnapshot:
+        if domain in self.fail_read:
+            raise RegistrarError("dnssec read boom")
+        return RegistrarDnssecSnapshot(status=self.statuses[domain])
+
+    def disable_dnssec(
+        self, domain: str, *, account: str = ""
+    ) -> RegistrarDnssecResult:
+        self.disable_calls.append(domain)
+        outcome = self.disable_results.get(domain)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, RegistrarDnssecResult):
+            return outcome
+        return RegistrarDnssecResult(
+            verified=True,
+            changed=True,
+            before="enabled",
+            readback="disabled",
+        )
+
+
+class _NoDnssecProvider(_DnssecProvider):
+    name = "plain"
+    capabilities = frozenset(
+        {"nameservers.read", "nameservers.update", "domains.lookup"}
+    )
+
+
+def _ns_state(domain: str) -> ZoneState:
+    return ZoneState(
+        domain=domain,
+        nameservers=("ns1.example.net", "ns2.example.net"),
+    )
+
+
+def test_engine_ns_gate_blocks_dnssec_risk_and_allows_override() -> None:
+    blocked_provider = _DnssecProvider(
+        {
+            "enabled.com": "enabled",
+            "unknown.com": "unknown",
+            "disabled.com": "disabled",
+            "broken.com": "enabled",
+        },
+        fail_read={"broken.com"},
+    )
+    states = {
+        "enabled.com": _ns_state("enabled.com"),
+        "unknown.com": _ns_state("unknown.com"),
+        "disabled.com": _ns_state("disabled.com"),
+        "broken.com": _ns_state("broken.com"),
+    }
+    summary = engine.update_nameservers(
+        providers=[blocked_provider],
+        states=list(states.values()),
+        workers=1,
+        progress_interval=0,
+        logger=_logger(),
+    )
+    assert states["enabled.com"].ns_action == "blocked"
+    assert states["enabled.com"].dnssec_status == "enabled"
+    assert states["enabled.com"].ns_provider == "op:acc1"
+    assert "已阻止更新 NS" in states["enabled.com"].errors[0]
+    assert states["unknown.com"].ns_action == "blocked"
+    assert states["unknown.com"].dnssec_status == "unknown"
+    assert states["disabled.com"].ns_action == "updated"
+    assert states["disabled.com"].dnssec_status == "disabled"
+    assert states["disabled.com"].errors == []
+    assert states["broken.com"].ns_action == "error"
+    assert "读取 DNSSEC 状态失败" in states["broken.com"].errors[0]
+    assert blocked_provider.updates == 1
+    assert summary.blocked == 2
+    assert summary.updated == 1
+    assert summary.failed == 1
+
+    override_provider = _DnssecProvider(
+        {"enabled.com": "enabled", "unknown.com": "unknown"}
+    )
+    override_states = [
+        _ns_state("enabled.com"),
+        _ns_state("unknown.com"),
+    ]
+    override_summary = engine.update_nameservers(
+        providers=[override_provider],
+        states=override_states,
+        workers=1,
+        progress_interval=0,
+        allow_dnssec_risk=True,
+        logger=_logger(),
+    )
+    assert [state.ns_action for state in override_states] == ["updated", "updated"]
+    assert [state.dnssec_status for state in override_states] == [
+        "enabled",
+        "unknown",
+    ]
+    assert all(state.errors == [] for state in override_states)
+    assert override_provider.updates == 2
+    assert override_summary.updated == 2
+    assert override_summary.blocked == 0
+
+
+def test_engine_process_dnssec_check_mode_and_manual_error() -> None:
+    provider = _DnssecProvider(
+        {
+            "disabled.com": "disabled",
+            "enabled.com": "enabled",
+            "unknown.com": "unknown",
+            "broken.com": "enabled",
+        },
+        fail_read={"broken.com"},
+    )
+    plain_provider = _NoDnssecProvider({"plain.com": "enabled"})
+    states = [
+        _ns_state("disabled.com"),
+        _ns_state("enabled.com"),
+        _ns_state("unknown.com"),
+        _ns_state("broken.com"),
+        _ns_state("plain.com"),
+        _ns_state("missing.com"),
+    ]
+    summary = engine.process_dnssec(
+        providers=[provider, plain_provider],
+        states=states,
+        workers=1,
+        progress_interval=0,
+        logger=_logger(),
+    )
+    by_domain = {state.domain: state for state in states}
+    assert by_domain["disabled.com"].dnssec_action == "unchanged"
+    assert by_domain["disabled.com"].dnssec_status == "disabled"
+    assert by_domain["enabled.com"].dnssec_action == "would-disable"
+    assert by_domain["enabled.com"].dnssec_status == "enabled"
+    assert by_domain["unknown.com"].dnssec_action == "would-disable"
+    assert by_domain["unknown.com"].dnssec_status == "unknown"
+    assert by_domain["broken.com"].dnssec_action == "error"
+    assert "dnssec read boom" in by_domain["broken.com"].errors[0]
+    assert by_domain["plain.com"].dnssec_action == "manual"
+    assert by_domain["plain.com"].dnssec_provider == "plain:acc1"
+    assert by_domain["missing.com"].dnssec_action == "manual"
+    assert by_domain["missing.com"].dnssec_provider == "manual"
+    assert provider.disable_calls == []
+    assert summary.total == 6
+    assert summary.unchanged == 1
+    assert summary.would_disable == 2
+    assert summary.manual == 2
+    assert summary.failed == 1
+    assert summary.disable is False
+
+
+def test_engine_process_dnssec_disable_mode_results() -> None:
+    provider = _DnssecProvider(
+        {
+            "off.com": "disabled",
+            "on.com": "enabled",
+            "mismatch.com": "enabled",
+            "broken.com": "enabled",
+        },
+        disable_results={
+            "off.com": RegistrarDnssecResult(
+                verified=True,
+                changed=False,
+                before="disabled",
+                readback="disabled",
+            ),
+            "on.com": RegistrarDnssecResult(
+                verified=True,
+                changed=True,
+                before="enabled",
+                readback="disabled",
+            ),
+            "mismatch.com": RegistrarDnssecResult(
+                verified=False,
+                changed=False,
+                before="enabled",
+                readback="enabled",
+                message="回读仍为 enabled",
+            ),
+            "broken.com": RegistrarError("write rejected"),
+        },
+    )
+    states = [
+        _ns_state("off.com"),
+        _ns_state("on.com"),
+        _ns_state("mismatch.com"),
+        _ns_state("broken.com"),
+    ]
+    summary = engine.process_dnssec(
+        providers=[provider],
+        states=states,
+        workers=1,
+        progress_interval=0,
+        disable=True,
+        logger=_logger(),
+    )
+    by_domain = {state.domain: state for state in states}
+    assert by_domain["off.com"].dnssec_action == "unchanged"
+    assert by_domain["off.com"].dnssec_status == "disabled"
+    assert by_domain["on.com"].dnssec_action == "disabled"
+    assert by_domain["on.com"].dnssec_status == "disabled"
+    assert by_domain["mismatch.com"].dnssec_action == "unverified"
+    assert by_domain["mismatch.com"].dnssec_status == "enabled"
+    assert "回读仍为 enabled" in by_domain["mismatch.com"].errors[0]
+    assert by_domain["broken.com"].dnssec_action == "error"
+    assert "write rejected" in by_domain["broken.com"].errors[0]
+    assert set(provider.disable_calls) == {
+        "off.com",
+        "on.com",
+        "mismatch.com",
+        "broken.com",
+    }
+    assert summary.disabled == 1
+    assert summary.unchanged == 1
+    assert summary.unverified == 1
+    assert summary.failed == 1
+    assert summary.disable is True
 
 
 def test_registry_discovers_new_providers_from_domain_accounts(

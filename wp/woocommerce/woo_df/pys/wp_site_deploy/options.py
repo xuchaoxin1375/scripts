@@ -55,6 +55,7 @@ class DeployOptions:
     skip_routes: bool = False
     skip_cf: bool = False
     skip_ns: bool = False
+    allow_dnssec_risk: bool = False
     skip_provision: bool = False
     skip_bt: bool = False
     skip_nginx: bool = False

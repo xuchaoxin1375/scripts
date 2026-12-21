@@ -26,6 +26,7 @@ flowchart LR
 - 读取域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）和人员映射；
 - 在指定 Cloudflare 账号中创建或复用 zone，写入 `@`、`www`、`*` 的 DNS 记录，并取回 CF 分配的 NS；
 - 通过 API 域名商适配器更新域名 nameservers；未被任何已配置适配器管理的域名记为 `ns_action=manual`，也可通过 `--skip-ns` 跳过自动更新并配合手动修改 NS；
+- 通过 API 域名商适配器检查 DNSSEC 状态（当前 OpenProvider）并在显式 `--disable` 时幂等关闭；NS 阶段对 OpenProvider 启用或未知 DNSSEC 默认阻止改 NS，`--allow-dnssec-risk` 可显式放行；
 - 执行 Cloudflare provision：DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的网站域名邮箱转发；
 - 通过宝塔 API 创建空站点并写入 WordPress 伪静态；
 - 合并反代服务器 `routes.map`、上传站点表并维护目标机 nginx；
@@ -36,6 +37,7 @@ flowchart LR
 - 网站数据上传、解压、部署（通常由 SFTP 和服务器侧脚本另行处理）；
 - Cloudflare 证书签发状态查询与等待，以及更换 Cloudflare 账号的自动化迁移；
 - 未接入 API 适配器的域名商控制台中的 NS 修改（由用户手动操作）；
+- DNSSEC 重新开启、DNSKEY 编辑、Cloudflare 侧 DNSSEC 配置，以及等待 DS 缓存过期的自动轮询；
 - Cloudflare 投诉通知邮件的接收与归档（见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 中的区别说明）。
 
 实现边界：
@@ -62,6 +64,7 @@ python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
 
 ```powershell
 python $pys/wp_site_stage.py --help
+python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
 ```
 
@@ -244,6 +247,7 @@ CSV 校验与解析规则：
 | `--ss-account` | 配置默认账号 | Spaceship 账号名（兼容选项，等价于 `--registrar-account spaceship=ACCOUNT`） |
 | `--registrar-config` | 自动发现 | API 域名商配置，`NAME=PATH`，可重复；内置 `spaceship`、`hostinger`、`namesilo`、`openprovider`、`ultahost`；示例 `--registrar-config hostinger=/path/to/hostiginer.csv`；适配器约定见 [域名商适配器开发约定](registrars/README.md) |
 | `--registrar-account` | 尝试配置中全部账号 | 指定域名商单个账号，`NAME=ACCOUNT`，可重复；不指定时多账号配置会依次尝试 |
+| `--allow-dnssec-risk` | 关闭 | 显式放行 DNSSEC 状态为 `enabled` / `unknown` 的域名继续更新 NS（当前仅 OpenProvider 门禁；不推荐，可能导致解析中断） |
 | `--team-json` | 自动发现 | 人员到目录名的映射 JSON |
 | `--offset` | `0` | 跳过解析后的前 N 个域名，用于分批执行 |
 | `--limit` | `0` | 最多处理多少个域名；`0` 为不限 |
@@ -328,7 +332,8 @@ Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` �
 
 | 子命令 | 作用 | 关键输入 | 主要写入 | 备注 |
 | --- | --- | --- | --- | --- |
-| `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`；不需要 CF 或服务器配置 |
+| `dnssec` | 读取 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider）；默认只读检查，`--disable` 才关闭 `enabled` / `unknown` 并回读 | `--ns-table`（NS 表或结果 CSV）、域名商配置（可选） | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | 原本已关闭的域名不发写请求；未接入 DNSSEC API 的域名记 `manual`；支持 `--offset/--limit` |
+| `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`、`--allow-dnssec-risk`；OpenProvider 启用/未知 DNSSEC 默认记 `blocked`；不需要 CF 或服务器配置 |
 | `activation` | 只轮询 CF 账号中现有 zone 的激活状态 | `--cf-config`、`--cf-account`、`--table` | 结果 CSV | 不创建 zone、不写 DNS；缺失 zone 记 `missing-zone` 错误；可用 `--trigger-check` |
 | `cf-zone-dns` | 创建/复用 zone 并补齐 `@`/`www`/`*` DNS，输出 NS 表 | 域名表、CF 配置、`--server` 或 `--reverse-ip` | CF zone/DNS、NS 表、结果 CSV | 与完整部署的 CF 阶段共用实现 |
 | `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | 域名表、CF 配置、`--server` 或 `--reverse-ip` | CF 配置、结果 CSV | 不创建 zone；缺失 zone 记错误 |
@@ -339,6 +344,12 @@ Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` �
 所有子命令支持 `--result-csv` / `--no-result-csv`、`--verbose`/`--quiet`/`--log-file`、`--offset`/`--limit` 与 `--progress-interval`（按阶段适用）。默认结果 CSV 位于输入表同目录，命名为 `stage_<阶段>-<输入表名>-<时间戳>.csv`；退出码约定与完整部署一致。
 
 ```powershell
+# 仅检查 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider 支持），不修改
+python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv
+
+# 显式关闭 OpenProvider 已开启或未知状态的 DNSSEC 并回读；等待 DS 缓存过期后再改 NS
+python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv --disable
+
 # 仅预览 NS 更新（无 API 域名商配置时全部标 manual）
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
 
@@ -379,6 +390,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`default_forward_email`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、邮箱转发为 `no-forward-email`、基础安全不开启；免费加速默认开启。使用 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
 - **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
 - **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在汇总中提示需要手动到注册商控制台修改。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求成功但无法回读或回读不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对（Ultahost 固定为未确认）；NS 表与结果 CSV 可作为手动或核对清单；`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
+- **DNSSEC 门禁与独立关闭**：完整部署与 `ns` 阶段在需要改 NS 且适配器声明 `dnssec.read`（当前 OpenProvider）时先实时读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `ns_action=blocked` 并写入 `errors`，阻止该域名更新 NS；`disabled` 继续。需先用 `wp_site_stage.py dnssec --ns-table ... --disable` 关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再改 NS，或用 `--allow-dnssec-risk` 显式放行（会在 `dnssec_status` 记录风险状态）。`dnssec` 阶段默认只读，`--disable` 才写；先实时读取状态，原本已关闭的域名幂等跳过写请求，仅 `enabled` / `unknown` 提交关闭并回读，回读失败或回读仍非关闭记 `unverified`。完整部署不会自动把关闭 DNSSEC 与切换 NS 合并执行，也不提供重新开启。
 - **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
 - **激活轮询失败**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，可稍后重跑，已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行。
 
@@ -389,7 +401,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 1. 先用 `wp_site_stage.py cf-zone-dns` 创建/复用 zone 并生成 NS 表，或在完整部署中加 `--skip-ns --no-wait`，或使用 `cf_batch_activate.py --skip-ns`。直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual` 并在汇总中提示；`--skip-ns` 则跳过全部 API 域名商 NS 更新。
 2. 使用 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行作为手动待办清单；也可以运行 `wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv`（未配置 API 域名商时全部记 `manual`）生成结果 CSV。
 3. 到注册商控制台把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS；NS 是按 zone 分配的，不能使用统一默认 NS。结果 CSV 的 `ns_provider=manual` 可辅助筛选待办。
-4. 用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对解析结果；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS。
+4. 用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对解析结果；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS（OpenProvider 可用 `wp_site_stage.py dnssec` 检查并 `--disable` 关闭，关闭后等待 DS 缓存过期）。
 5. 激活检查可使用 `wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/sites.csv --trigger-check`，或 `cf_batch_activate.py --skip-ns --wait --trigger-check`，或 `cloudflare_dns_tool.py --list-zones --zone-status all`。
 6. 同一批表中同时包含已接入 API 域名商与其他域名商域名时，未被任何适配器管理的域名自动记为 `manual`，其余流程继续执行；也可以拆分为两个域名表分别处理，或整批使用 `--skip-ns` 后手动处理全部域名。详细控制台操作与混合批次说明见 [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)。
 
@@ -411,8 +423,11 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json `
 - `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`
 - `nameserver1`、`nameserver2`：CF 分配的 NS
 - `dns_status`：CF 阶段 `@`、`www`、`*` 记录结果
-- `ns_action`：`updated`（已回读确认）/ `unchanged` / `would-update`（仅 `--dry-run`）/ `unverified`（写入已受理但无法回读或回读不一致）/ `manual` / `error` / `skipped`
+- `ns_action`：`updated`（已回读确认）/ `unchanged` / `would-update`（仅 `--dry-run`）/ `blocked`（DNSSEC 为 `enabled` 或 `unknown` 且未放行）/ `unverified`（写入已受理但无法回读或回读不一致）/ `manual` / `error` / `skipped`
 - `ns_provider`：命中的 API 域名商与账号（如 `spaceship:account1`），人工兜底为 `manual`，未处理为空
+- `dnssec_action`：`disabled`（本次关闭并回读确认）/ `unchanged`（原本已关闭或幂等跳过）/ `would-disable`（只读检查发现 `enabled` 或 `unknown`）/ `unverified`（关闭已提交但回读未确认）/ `manual` / `error` / `skipped`
+- `dnssec_provider`：DNSSEC 阶段或 NS 门禁命中的 API 域名商与账号，人工兜底为 `manual`，未处理为空
+- `dnssec_status`：观察到的 DNSSEC 状态：`enabled` / `disabled` / `unknown`
 - `provision_activation`：完整部署中固定为 `skipped`，以 `activation` 列为准
 - `provision_dns`、`provision_email`、`provision_ssl`、`provision_security`、`provision_error`：provision 各子项结果
 - `bt_status`：`created` / `exists` / `error` / `skipped`
@@ -475,7 +490,7 @@ python deploy_wpsitesonline.py --server server2 --cf-account account2 \
   --table /path/to/table.conf --local-debug
 ```
 
-现有离线测试覆盖旧域名表与结构化 CSV 解析、NS 表读取、CSV 校验与远端站点表生成、配置解析、CLI 默认值、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、回读与未确认语义、请求节流熔断与独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API 与宝塔接口的完整端到端行为仍需在测试环境验证。
+现有离线测试覆盖旧域名表与结构化 CSV 解析、NS 表读取、CSV 校验与远端站点表生成、配置解析、CLI 默认值、`routes.map`、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、回读与未确认语义、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证。
 
 ## 相关文档
 

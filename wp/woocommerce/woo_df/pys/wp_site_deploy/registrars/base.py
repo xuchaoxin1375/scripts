@@ -11,6 +11,8 @@
 - ``nameserver_limits`` 声明支持的 NS 数量范围，默认 ``(2, 6)``；
 - ``update_nameservers`` 只在当前 NS 未知或与目标不一致时由引擎调用，应幂等、线程安全；
   可返回 ``RegistrarUpdateResult`` 报告写后回读结果，返回 ``None`` 时由引擎尝试回读；
+- 支持 DNSSEC 的适配器声明 ``dnssec.read`` / ``dnssec.disable`` 能力并实现
+  ``read_dnssec`` / ``disable_dnssec``；只读或未实现时保持默认异常即可，由引擎跳过或按不支持处理；
 - 日志与异常信息不得输出 API Key/Secret 等凭据。
 """
 
@@ -63,6 +65,35 @@ class RegistrarUpdateResult:
 
     verified: bool = True
     nameservers: tuple[str, ...] = ()
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class RegistrarDnssecSnapshot:
+    """域名在注册商侧的 DNSSEC 状态快照。
+
+    ``status`` 取值为 ``enabled``、``disabled`` 或 ``unknown``；字段缺失或互相冲突时
+    保守归为 ``unknown``（任一启用信号命中则归为 ``enabled``）。
+    """
+
+    status: str = "unknown"
+    is_dnssec_enabled: bool | None = None
+    dnssec: str | None = None
+
+
+@dataclass(frozen=True)
+class RegistrarDnssecResult:
+    """DNSSEC 关闭及回读结果。
+
+    ``verified=True`` 且 ``changed=False`` 表示读取时已经是关闭状态、未提交写请求；
+    ``verified=True`` 且 ``changed=True`` 表示写入后回读确认已关闭；``verified=False``
+    表示写入可能已提交但无法回读确认或回读不一致，引擎会记为 ``unverified``。
+    """
+
+    verified: bool = True
+    changed: bool = False
+    before: str = "unknown"
+    readback: str = ""
     message: str = ""
 
 
@@ -140,6 +171,28 @@ class RegistrarProvider(ABC):
         account: str = "",
     ) -> RegistrarUpdateResult | None:
         """把域名 NS 更新为给定主机列表（由引擎在需要变更时调用）。"""
+
+    def read_dnssec(
+        self,
+        domain: str,
+        *,
+        account: str = "",
+    ) -> RegistrarDnssecSnapshot:
+        """实时读取域名 DNSSEC 状态；未实现 DNSSEC 能力的适配器应抛出异常。"""
+        raise RegistrarError(
+            f"{self.name or self.__class__.__name__} 未实现 DNSSEC 状态读取"
+        )
+
+    def disable_dnssec(
+        self,
+        domain: str,
+        *,
+        account: str = "",
+    ) -> RegistrarDnssecResult:
+        """关闭域名 DNSSEC 并回读确认；实现必须幂等并按状态避免重复写入。"""
+        raise RegistrarError(
+            f"{self.name or self.__class__.__name__} 未实现 DNSSEC 关闭"
+        )
 
     def close(self) -> None:
         """释放连接/会话；默认无操作。"""

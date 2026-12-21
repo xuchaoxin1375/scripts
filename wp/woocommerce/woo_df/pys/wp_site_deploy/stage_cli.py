@@ -31,7 +31,7 @@ from .paths import (
     run_stamp,
 )
 from .registrars import engine as registrar_engine
-from .registrars.base import RegistrarConfigError
+from .registrars.base import RegistrarConfigError, RegistrarProvider
 from .registrars.options import (
     parse_registrar_account_args,
     parse_registrar_config_args,
@@ -284,12 +284,9 @@ def _finish_stage(
 
 
 # ---------------------------------------------------------------- 阶段实现
-def _run_ns(args: argparse.Namespace, logger: logging.Logger) -> int:
-    started = time.monotonic()
-    _validate_common_numbers(args)
-    stage_log = _logger_for(logger, "NS")
-    states = _load_ns_states(args, stage_log)
-
+def _build_stage_registrar_providers(
+    args: argparse.Namespace,
+) -> list[RegistrarProvider]:
     configs = parse_registrar_config_args(args.registrar_config)
     accounts = parse_registrar_account_args(args.registrar_account)
     if args.spaceship_config:
@@ -304,9 +301,18 @@ def _run_ns(args: argparse.Namespace, logger: logging.Logger) -> int:
         registrar_accounts=accounts,
     )
     try:
-        providers = build_providers(specs)
+        return build_providers(specs)
     except RegistrarConfigError as exc:
         raise ConfigError(str(exc)) from exc
+
+
+def _run_ns(args: argparse.Namespace, logger: logging.Logger) -> int:
+    started = time.monotonic()
+    _validate_common_numbers(args)
+    stage_log = _logger_for(logger, "NS")
+    states = _load_ns_states(args, stage_log)
+
+    providers = _build_stage_registrar_providers(args)
     if not providers:
         stage_log.warning(
             "未发现可用的 API 域名商配置，全部域名将标记为 manual；"
@@ -319,12 +325,46 @@ def _run_ns(args: argparse.Namespace, logger: logging.Logger) -> int:
             workers=args.workers,
             progress_interval=args.progress_interval,
             dry_run=bool(args.dry_run),
+            allow_dnssec_risk=bool(args.allow_dnssec_risk),
             logger=stage_log,
         )
     finally:
         close_providers(providers)
     return _finish_stage(
         stage="ns",
+        states=states,
+        args=args,
+        source=Path(args.ns_table),
+        logger=logger,
+        started=started,
+    )
+
+
+def _run_dnssec(args: argparse.Namespace, logger: logging.Logger) -> int:
+    started = time.monotonic()
+    _validate_common_numbers(args)
+    stage_log = _logger_for(logger, "DNSSEC")
+    states = _load_ns_states(args, stage_log)
+
+    providers = _build_stage_registrar_providers(args)
+    if not providers:
+        stage_log.warning(
+            "未发现可用的 API 域名商配置，全部域名将标记为 manual；"
+            "请到注册商控制台人工核对 DNSSEC"
+        )
+    try:
+        registrar_engine.process_dnssec(
+            providers=providers,
+            states=states,
+            workers=args.workers,
+            progress_interval=args.progress_interval,
+            disable=bool(args.disable),
+            logger=stage_log,
+        )
+    finally:
+        close_providers(providers)
+    return _finish_stage(
+        stage="dnssec",
         states=states,
         args=args,
         source=Path(args.ns_table),
@@ -673,13 +713,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wp_site_stage",
         description=(
-            "批量建站独立阶段执行器：按需单独运行 NS 更新、CF zone/DNS、CF provision、"
-            "宝塔建站、routes.map、目标机 nginx 与激活等待。"
+            "批量建站独立阶段执行器：按需单独运行 DNSSEC 检查/关闭、NS 更新、"
+            "CF zone/DNS、CF provision、宝塔建站、routes.map、目标机 nginx 与激活等待。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "退出码：0=阶段完成且无失败；1=存在失败/配置或预检错误；3=激活等待超时；130=用户中断。\n\n"
             "示例：\n"
+            "  # 仅检查 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider 支持），不修改\n"
+            "  python wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv\n\n"
+            "  # 显式关闭 OpenProvider 已开启或状态未知的 DNSSEC 并回读确认\n"
+            "  python wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv --disable\n\n"
             "  # 仅按 NS 表更新域名商 NS（无 API 域名商时全部标记 manual 并写结果 CSV）\n"
             "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv\n\n"
             "  # 只预览 NS 更新，不提交修改\n"
@@ -710,12 +754,43 @@ def build_parser() -> argparse.ArgumentParser:
     _add_registrar_options(ns)
     ns.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
     ns.add_argument("--dry-run", action="store_true", help="只读取当前 NS 并预览，不提交修改。")
+    ns.add_argument(
+        "--allow-dnssec-risk",
+        action="store_true",
+        help="显式放行 DNSSEC 状态为 enabled/unknown 的域名继续更新 NS（不推荐，可能导致解析中断）。",
+    )
     ns.add_argument("--offset", type=int, default=0, help="跳过 NS 表前 N 条记录；默认 0。")
     ns.add_argument("--limit", type=int, default=0, help="最多处理 N 条 NS 记录；0 为不限。")
     _add_output_options(ns)
     _add_logging_options(ns)
     ns.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
     ns.set_defaults(handler=_run_ns)
+
+    # dnssec
+    dnssec = sub.add_parser(
+        "dnssec",
+        help="检查或关闭 API 域名商 DNSSEC（当前仅 OpenProvider）；默认只读",
+        description=(
+            "读取 NS 表，通过 API 域名商实时读取 DNSSEC 状态。默认只读检查并输出结果 CSV；"
+            "传入 --disable 才对状态为 enabled/unknown 的 OpenProvider 域名提交关闭并回读确认，"
+            "原本已关闭的域名不发出写请求。关闭后请等待 DS 缓存过期"
+            "（常见 24–48 小时）再更新 NS。未接入 DNSSEC API 的域名记为 manual。"
+        ),
+    )
+    dnssec.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
+    _add_registrar_options(dnssec)
+    dnssec.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
+    dnssec.add_argument(
+        "--disable",
+        action="store_true",
+        help="显式关闭 DNSSEC：仅对状态 enabled/unknown 的域名写入并回读；默认只检查不修改。",
+    )
+    dnssec.add_argument("--offset", type=int, default=0, help="跳过 NS 表前 N 条记录；默认 0。")
+    dnssec.add_argument("--limit", type=int, default=0, help="最多处理 N 条 NS 记录；0 为不限。")
+    _add_output_options(dnssec)
+    _add_logging_options(dnssec)
+    dnssec.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
+    dnssec.set_defaults(handler=_run_dnssec)
 
     # activation
     act = sub.add_parser(

@@ -64,6 +64,9 @@ class ZoneState:
     dns_status: str = "skipped"
     ns_action: str = "skipped"
     ns_provider: str = ""
+    dnssec_action: str = "skipped"
+    dnssec_provider: str = ""
+    dnssec_status: str = ""
     bt_status: str = "skipped"
     activation: str = "skipped"
     provision: dict[str, str] = field(default_factory=dict)
@@ -100,6 +103,9 @@ class ZoneState:
             "dns_status": self.dns_status,
             "ns_action": self.ns_action,
             "ns_provider": self.ns_provider,
+            "dnssec_action": self.dnssec_action,
+            "dnssec_provider": self.dnssec_provider,
+            "dnssec_status": self.dnssec_status,
             "provision_activation": provision.get("activation", ""),
             "provision_dns": provision.get("record_status", ""),
             "provision_email": provision.get("email_status", ""),

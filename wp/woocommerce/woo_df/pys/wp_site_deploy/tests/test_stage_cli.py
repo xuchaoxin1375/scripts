@@ -12,7 +12,12 @@ from wp_site_deploy import stage_cli
 from wp_site_deploy.errors import ConfigError
 from wp_site_deploy.logging_utils import StageLogger
 from wp_site_deploy.models import DomainRow, ZoneState
-from wp_site_deploy.registrars.base import RegistrarDomain, RegistrarProvider
+from wp_site_deploy.registrars.base import (
+    RegistrarDnssecResult,
+    RegistrarDnssecSnapshot,
+    RegistrarDomain,
+    RegistrarProvider,
+)
 from wp_site_deploy.stages import cloudflare
 
 
@@ -50,6 +55,53 @@ class FakeProvider(RegistrarProvider):
     ) -> None:
         self.updates.append((domain, tuple(nameservers), account))
         self.domains[domain] = tuple(nameservers)
+
+
+class DnssecFakeProvider(FakeProvider):
+    name = "dnssec-fake"
+    capabilities = frozenset(
+        {
+            "nameservers.read",
+            "nameservers.update",
+            "domains.lookup",
+            "dnssec.read",
+            "dnssec.disable",
+        }
+    )
+
+    def __init__(
+        self,
+        domains: dict[str, tuple[str, ...]],
+        statuses: dict[str, str],
+    ) -> None:
+        super().__init__(domains)
+        self.statuses = dict(statuses)
+        self.disable_calls: list[str] = []
+
+    def read_dnssec(
+        self, domain: str, *, account: str = ""
+    ) -> RegistrarDnssecSnapshot:
+        return RegistrarDnssecSnapshot(status=self.statuses[domain])
+
+    def disable_dnssec(
+        self, domain: str, *, account: str = ""
+    ) -> RegistrarDnssecResult:
+        self.disable_calls.append(domain)
+        status = self.statuses[domain]
+        if status == "disabled":
+            return RegistrarDnssecResult(
+                verified=True,
+                changed=False,
+                before="disabled",
+                readback="disabled",
+            )
+        self.statuses[domain] = "disabled"
+        return RegistrarDnssecResult(
+            verified=True,
+            changed=True,
+            before=status,
+            readback="disabled",
+        )
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
@@ -141,6 +193,132 @@ def test_ns_stage_updates_via_provider_and_supports_dry_run(
     assert rows[0]["ns_action"] == "updated"
     assert rows[0]["ns_provider"] == "fake:acct"
     assert provider.updates == [
+        ("example.org", ("ns1.example.net", "ns2.example.net"), "acct")
+    ]
+
+
+def test_dnssec_stage_check_and_disable_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = DnssecFakeProvider(
+        {
+            "example.com": ("ns1.example.net", "ns2.example.net"),
+            "example.org": ("ns1.example.net", "ns2.example.net"),
+        },
+        {"example.com": "disabled", "example.org": "enabled"},
+    )
+    monkeypatch.setattr(stage_cli, "build_providers", lambda specs: [provider])
+    ns_table = tmp_path / "ns.csv"
+    _write_ns_table(ns_table)
+
+    check_result = tmp_path / "dnssec_check.csv"
+    code = stage_cli.main(
+        [
+            "dnssec",
+            "--ns-table",
+            str(ns_table),
+            "--result-csv",
+            str(check_result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    check_rows = {row["domain"]: row for row in _read_csv(check_result)}
+    assert check_rows["example.com"]["dnssec_action"] == "unchanged"
+    assert check_rows["example.com"]["dnssec_status"] == "disabled"
+    assert check_rows["example.com"]["dnssec_provider"] == "dnssec-fake:acct"
+    assert check_rows["example.org"]["dnssec_action"] == "would-disable"
+    assert check_rows["example.org"]["dnssec_status"] == "enabled"
+    assert provider.disable_calls == []
+
+    disable_result = tmp_path / "dnssec_disable.csv"
+    code = stage_cli.main(
+        [
+            "dnssec",
+            "--ns-table",
+            str(ns_table),
+            "--disable",
+            "--result-csv",
+            str(disable_result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    disable_rows = {row["domain"]: row for row in _read_csv(disable_result)}
+    assert disable_rows["example.com"]["dnssec_action"] == "unchanged"
+    assert disable_rows["example.org"]["dnssec_action"] == "disabled"
+    assert disable_rows["example.org"]["dnssec_status"] == "disabled"
+    assert provider.disable_calls == ["example.com", "example.org"]
+
+
+def test_ns_stage_blocks_dnssec_risk_unless_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ns_table = tmp_path / "ns.csv"
+    _write_ns_table(ns_table)
+
+    blocked_provider = DnssecFakeProvider(
+        {
+            "example.com": ("ns1.example.net", "ns2.example.net"),
+            "example.org": ("old1.example.net", "old2.example.net"),
+        },
+        {"example.com": "disabled", "example.org": "enabled"},
+    )
+    monkeypatch.setattr(
+        stage_cli, "build_providers", lambda specs: [blocked_provider]
+    )
+    blocked_result = tmp_path / "blocked.csv"
+    code = stage_cli.main(
+        [
+            "ns",
+            "--ns-table",
+            str(ns_table),
+            "--result-csv",
+            str(blocked_result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 1
+    blocked_rows = {row["domain"]: row for row in _read_csv(blocked_result)}
+    assert blocked_rows["example.com"]["ns_action"] == "unchanged"
+    assert blocked_rows["example.org"]["ns_action"] == "blocked"
+    assert blocked_rows["example.org"]["dnssec_status"] == "enabled"
+    assert "已阻止更新 NS" in blocked_rows["example.org"]["errors"]
+    assert blocked_provider.updates == []
+
+    allowed_provider = DnssecFakeProvider(
+        {
+            "example.com": ("ns1.example.net", "ns2.example.net"),
+            "example.org": ("old1.example.net", "old2.example.net"),
+        },
+        {"example.com": "disabled", "example.org": "enabled"},
+    )
+    monkeypatch.setattr(
+        stage_cli, "build_providers", lambda specs: [allowed_provider]
+    )
+    allowed_result = tmp_path / "allowed.csv"
+    code = stage_cli.main(
+        [
+            "ns",
+            "--ns-table",
+            str(ns_table),
+            "--allow-dnssec-risk",
+            "--result-csv",
+            str(allowed_result),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    allowed_rows = {row["domain"]: row for row in _read_csv(allowed_result)}
+    assert allowed_rows["example.org"]["ns_action"] == "updated"
+    assert allowed_rows["example.org"]["dnssec_status"] == "enabled"
+    assert allowed_provider.updates == [
         ("example.org", ("ns1.example.net", "ns2.example.net"), "acct")
     ]
 

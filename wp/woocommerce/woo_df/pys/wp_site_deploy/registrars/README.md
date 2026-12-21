@@ -2,7 +2,7 @@
 
 ## 目的与边界
 
-本目录是批量建站的 API 域名商适配层。目标是把“读取当前 NS、更新域名为指定 NS、回读确认”从主流程中抽离，使新增支持 API 的域名商时只需新增一个适配器模块，不改动 NS 更新引擎、CLI 与手动兜底逻辑。
+本目录是批量建站的 API 域名商适配层。目标是把“读取当前 NS、更新域名为指定 NS、回读确认、读取或关闭 DNSSEC”从主流程中抽离，使新增支持 API 的域名商时只需新增一个适配器模块，不改动 NS 更新引擎、CLI 与手动兜底逻辑。
 
 适配器行为参考本机 `domain-dashboard` 中已实现或已调研的注册商 API 设计，但本目录是独立的 Python 实现，不依赖 `domain-dashboard` 仓库或 Node 运行时。没有 API 的域名商不需要适配器，直接走人工改 NS 流程，见 [批量建站总览](../../Readme@批量建站总览.md)。
 
@@ -15,12 +15,13 @@
 | Spaceship | [providers/spaceship.py](providers/spaceship.py) | 兼容 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；也支持 XLSX；列 `account,api_key,api_secret` | 多账号归属查询、读取与更新；2–6 个 | 支持，写入后查询确认 |
 | Hostinger | [providers/hostinger.py](providers/hostinger.py) | `domain_accounts/hostinger.csv` 或 `hostiginer.csv`；也支持 `deploy_configs/hostiginer.csv`、JSON；列 `account,password,api_token` | 单 Token（Bearer）；读取与更新；最多 4 个；默认 0.8 秒/请求 | 支持，写入后查询详情确认 |
 | NameSilo | [providers/namesilo.py](providers/namesilo.py) | `domain_accounts/namesilo.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key，统一走 `/apibatch`；读取与更新；2–13 个；默认 1.0 秒/请求，同配置账号共享 | 支持，写入后调用 `getDomainInfo` 确认 |
-| OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新；2–6 个；默认 0.5 秒/请求 | 支持，写入后查询详情确认；`ns_group` 清空路径未真实写入验证 |
+| OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新 NS；2–6 个；默认 0.5 秒/请求；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启；关闭前实时读取，原本已关闭时幂等跳过写请求） | 支持，写入后查询详情确认；DNSSEC 关闭后回读确认，回读失败或仍开启记未确认；`ns_group` 清空与 DNSSEC 关闭真实写入均未实测 |
 | Ultahost | [providers/ultahost.py](providers/ultahost.py) | `domain_accounts/ultahost.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key（`x-api-key`）；域名归属查询与更新；2–5 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS）；响应回显只作受理确认 |
 
 补充说明：
 
 - Wix 已在 `domain-dashboard` 实现受限适配，但其 `registered-domains` 接口在实测中被 Wix 平台以 403 内部权限阻塞，本工作流暂未接入。
+- DNSSEC 当前只有 OpenProvider 提供 API 读取与关闭能力；其他内置适配器未声明 `dnssec.read` / `dnssec.disable`，`dnssec` 阶段会将其域名记为 `manual`，`ns` 阶段对它们保持原有行为。
 - 凭据字段只读取需要的列：Hostinger、NameSilo、Ultahost 的 `password` 列忽略（OpenProvider 的 `password` 用于登录）；配置中的密钥不会写入日志、错误信息或结果 CSV。
 - 可选的 API 基址覆盖环境变量用于测试或特殊网络：`HOSTINGER_API_BASE`、`NAMESILO_API_BASE`、`OPENPROVIDER_API_BASE`、`ULTAHOST_API_BASE`；Ultahost 专用代理为 `ULTAHOST_PROXY`（未设置时沿用 `requests` 的系统代理环境变量）。
 - OpenProvider 的 `endpoint` 仅允许 `api.openprovider.eu` 与 `api.sandbox.openprovider.nl`，并自动归一为 `https://<host>/v1`；Token 模式与用户名/密码模式二选一。
@@ -29,8 +30,8 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| [base.py](base.py) | `RegistrarProvider` 契约、`RegistrarDomain`、`RegistrarUpdateResult`、错误类型、NS 归一化与校验 |
-| [engine.py](engine.py) | 与域名商无关的批量 NS 更新：并发、归属探测、dry-run、回读/未确认判定与汇总 |
+| [base.py](base.py) | `RegistrarProvider` 契约、`RegistrarDomain`、`RegistrarUpdateResult`、`RegistrarDnssecSnapshot`、`RegistrarDnssecResult`、错误类型、NS 归一化与校验 |
+| [engine.py](engine.py) | 与域名商无关的批量 NS 更新与 DNSSEC 检查/关闭：并发、归属探测、dry-run、NS 门禁、回读/未确认判定与汇总 |
 | [registry.py](registry.py) | 自动发现 `providers/` 模块、注册工厂、解析显式配置与默认配置；默认先 Spaceship 再按名称排序 |
 | [options.py](options.py) | 解析 `--registrar-config NAME=PATH`、`--registrar-account NAME=ACCOUNT` 并合并为 `RegistrarSpec` |
 | [providers/](providers/) | 各域名商实现；新增 `<name>.py` 会被自动导入注册 |
@@ -83,7 +84,8 @@ class ExampleProvider(RegistrarProvider):
   - 写入成功并完成回读确认时返回 `RegistrarUpdateResult(verified=True, nameservers=...)`；
   - 写入请求已受理但无法回读、或回读不一致时返回 `RegistrarUpdateResult(verified=False, message=...)`，引擎记 `unverified`；
   - 返回 `None` 时，若适配器声明了 `nameservers.read`，引擎会再次调用 `find_domain` 尝试回读；否则记 `unverified`。
-- **`capabilities`**：声明 `nameservers.read`、`nameservers.update`、`domains.lookup` 等能力；只读 API 不声明 `nameservers.update`，引擎会把需要修改的域名记为 `manual`；不提供 NS 读取能力的适配器（如 Ultahost）不声明 `nameservers.read`。
+- **`capabilities`**：声明 `nameservers.read`、`nameservers.update`、`domains.lookup` 等能力；只读 API 不声明 `nameservers.update`，引擎会把需要修改的域名记为 `manual`；不提供 NS 读取能力的适配器（如 Ultahost）不声明 `nameservers.read`。支持 DNSSEC 的适配器额外声明 `dnssec.read` / `dnssec.disable`。
+- **DNSSEC 可选接口**：实现 `read_dnssec(domain, *, account="") -> RegistrarDnssecSnapshot` 与 `disable_dnssec(domain, *, account="") -> RegistrarDnssecResult`；`status` 取 `enabled` / `disabled` / `unknown`，字段缺失或冲突按保守规则归为 `enabled` 或 `unknown`。`disable_dnssec` 必须先实时读取状态：已关闭时返回 `verified=True, changed=False` 且不发出写请求；仅在 `enabled` / `unknown` 时写入并回读，只有回读明确 `disabled` 才返回 `verified=True, changed=True`；写请求被上游拒绝时抛异常，网络超时等结果不确定或回读失败/不一致时返回 `verified=False` 与安全提示，不自动重试。接口与日志不得输出 DNSKEY 公钥全文或凭据。
 - **`nameserver_limits`**：目标 NS 数量范围，默认 `(2, 6)`；引擎在调用更新前校验，超出范围记为 `error`。适配器实现也应在更新入口再次校验数量与重复项（可使用 `validate_nameservers`）。
 - **`close`**：可选，释放 HTTP 会话/子客户端；CLI 阶段结束会调用。
 - **安全**：日志与异常信息不得包含 API Key、Secret、Token 等凭据；请求 URL 中带 key 的协议（如 NameSilo）不得把 URL 拼入错误消息。
@@ -129,9 +131,10 @@ CLI 指定方式：
 | `updated` | 已通过 API 更新并回读确认 NS 与目标一致 | 否 |
 | `unchanged` | 当前 NS 已明确且与目标一致，未调用更新 | 否 |
 | `would-update` | `dry_run=True` 下预计会更新（当前 NS 未知时也按待更新预览），未提交修改 | 否 |
+| `blocked` | 域名商声明支持 DNSSEC 读取且状态为 `enabled` 或 `unknown`，未显式使用 `--allow-dnssec-risk` 时阻止更新 NS；`dnssec_status` 记录观察到的状态 | 是 |
 | `unverified` | 写入请求已成功，但无法回读或回读不一致（含 Ultahost），需要人工核对 | 是（提示信息，退出码非 0） |
 | `manual` | 未被任何已配置 API 域名商管理，或适配器只读，需人工控制台修改 | 否 |
-| `error` | 域名商查询/更新失败（鉴权、网络、限流、NS 数量限制等） | 是 |
+| `error` | 域名商查询/更新失败（鉴权、网络、限流、NS 数量限制、DNSSEC 状态读取失败等） | 是 |
 | `skipped` | 目标 NS 不完整，未处理 | 否 |
 
 多域名商查找顺序与错误判定：
@@ -139,7 +142,38 @@ CLI 指定方式：
 - 按配置顺序遍历适配器，命中第一个归属的适配器即停止；
 - 某适配器抛出查询错误时继续尝试其他适配器；若后续适配器命中该域名，按命中结果记录；
 - 全部未命中且没有查询错误 → `manual`；全部未命中且存在查询错误 → `error`；
-- `ns_provider` 记录命中的适配器与账号（如 `hostinger:acc1`），人工兜底固定为 `manual`。
+- `ns_provider` 记录命中的适配器与账号（如 `hostinger:acc1`），人工兜底固定为 `manual`；
+- 命中声明 `dnssec.read` 的适配器且 NS 需要变更时，先读取 DNSSEC 状态：`disabled` 才继续，`enabled` / `unknown` 默认记 `blocked`；仅 `--allow-dnssec-risk` 显式放行后才继续更新 NS，并在 `dnssec_status` 记录风险状态。NS 已一致（`unchanged`）时不触发 DNSSEC 检查。
+
+## DNSSEC 检查与关闭
+
+`wp_site_stage.py dnssec` 读取与 `ns` 相同的 NS 表，默认只读检查；`--disable` 才执行关闭。当前只有 OpenProvider 实现 DNSSEC API；未命中任何适配器或适配器未声明能力的域名记 `manual`。关闭采用幂等语义：先实时读取详情，原本已关闭的域名不发写请求；仅 `enabled` / `unknown` 才调用 `PUT /v1/domains/{id}` 提交 `{is_dnssec_enabled: false, dnssec_keys: []}`，随后 `GET` 回读详情，只有回读明确 `disabled` 才确认成功。关闭后需等待 DS 缓存过期（常见 24–48 小时）再更新 NS，不能用 `dnssec --disable` 后立即改 NS。
+
+```mermaid
+flowchart TB
+    A["实时读取 DNSSEC 状态"] --> B{"状态"}
+    B -->|disabled| C["unchanged<br>不发写请求"]
+    B -->|enabled 或 unknown| D{"显式 --disable？"}
+    D -->|否| E["would-disable<br>仅报告"]
+    D -->|是| F["PUT 关闭并 GET 回读"]
+    F -->|回读 disabled| G["disabled"]
+    F -->|拒绝或读取失败| H["error"]
+    F -->|回读失败或不一致| U["unverified"]
+```
+
+`registrars.engine.process_dnssec` 维护 `dnssec_action`、`dnssec_provider` 与 `dnssec_status`：
+
+| `dnssec_action` | 含义 | 是否写入 `errors` |
+| --- | --- | --- |
+| `disabled` | `--disable` 模式下本次关闭并回读确认 | 否 |
+| `unchanged` | 原本已关闭（只读检查或 `--disable` 下均不发写请求） | 否 |
+| `would-disable` | 只读检查模式下状态为 `enabled` 或 `unknown`，预计需要关闭，未修改 | 否 |
+| `unverified` | 关闭请求已提交，但无法回读或回读仍非 `disabled`，需要人工核对 | 是 |
+| `manual` | 未被已配置 API 域名商管理，或适配器未提供 DNSSEC 能力 | 否 |
+| `error` | 域名商查询、DNSSEC 状态读取或关闭被拒绝/失败 | 是 |
+| `skipped` | 目标 NS 不完整，未处理 | 否 |
+
+`dnssec_status` 记录该阶段观察到的当前状态（`enabled` / `disabled` / `unknown`），`dnssec_provider` 记录命中的适配器与账号（人工兜底为 `manual`）。
 
 ## 新增适配器检查清单
 
@@ -147,8 +181,9 @@ CLI 指定方式：
 - 实现 `providers/<name>.py`，必要时提供配置模板与 `default_config_candidates()`；
 - 对错误分类做明确区分：确认不存在返回 `None`，鉴权/网络/未知错误抛异常；
 - 实现写后回读并正确返回 `RegistrarUpdateResult`；无法回读时不要返回已验证；
+- 如服务商支持 DNSSEC 读取或关闭，声明 `dnssec.read` / `dnssec.disable` 并实现可选接口：关闭前实时读取、已关闭幂等跳过、写入后回读确认，无法确认时返回 `verified=False`；
 - 接入账号级限速与认证/限流熔断（可复用 `_common.py` 的工具），避免默认并发压垮上游；
-- 编写离线测试（假传输/假客户端覆盖命中、未命中、鉴权失败、更新失败、回读不一致与只读能力）；
+- 编写离线测试（假传输/假客户端覆盖命中、未命中、鉴权失败、更新失败、回读不一致、只读能力与 DNSSEC 幂等/回读）；
 - 运行质量检查：
 
 ```shell
@@ -158,5 +193,5 @@ ruff check wp_site_deploy
 pyright wp_site_deploy
 ```
 
-- 预览与实测：先用 `wp_site_stage.py ns --registrar-config <name>=/path/to/config --dry-run`，再执行真实更新；
+- 预览与实测：先用 `wp_site_stage.py ns --registrar-config <name>=/path/to/config --dry-run`，再执行真实更新；支持 DNSSEC 的适配器先用 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 只读检查，再考虑 `--disable`；
 - 更新 [批量建站总览](../../Readme@批量建站总览.md) 的已接入域名商列表与本目录说明。

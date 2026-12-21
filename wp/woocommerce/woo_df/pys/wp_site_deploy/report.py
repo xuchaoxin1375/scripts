@@ -52,6 +52,12 @@ def print_summary(
     unverified_ns = [
         state.domain for state in states if state.ns_action == "unverified"
     ]
+    blocked_ns = [state.domain for state in states if state.ns_action == "blocked"]
+    dnssec_actions = Counter(
+        state.dnssec_action
+        for state in states
+        if state.dnssec_action and state.dnssec_action != "skipped"
+    )
     failed = [state for state in states if state.errors]
 
     logger.info("========== %s ==========", title)
@@ -64,6 +70,8 @@ def print_summary(
         active,
         pending,
     )
+    if dnssec_actions:
+        logger.info("DNSSEC=%s", dict(dnssec_actions))
     if manual_ns:
         logger.warning(
             "%d 个域名需要手动到注册商控制台修改 NS：%s%s",
@@ -77,6 +85,15 @@ def print_summary(
             len(unverified_ns),
             "、".join(unverified_ns[:10]),
             " 等" if len(unverified_ns) > 10 else "",
+        )
+    if blocked_ns:
+        logger.warning(
+            "%d 个域名因 DNSSEC 风险被阻止更新 NS：%s%s；"
+            "请先运行 dnssec 阶段关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再重试，"
+            "或显式使用 --allow-dnssec-risk 放行",
+            len(blocked_ns),
+            "、".join(blocked_ns[:10]),
+            " 等" if len(blocked_ns) > 10 else "",
         )
     if ns_table is not None:
         logger.info("NS 表：%s", ns_table)

@@ -1,7 +1,9 @@
 """新增 API 域名商适配器模板。
 
 复制为 ``providers/<name>.py`` 后按官方 API 实现；文件名以下划线开头时注册表
-自动发现会跳过，本文件不会被加载或注册。
+自动发现会跳过，本文件不会被加载或注册。如服务商支持 DNSSEC，可在能力集合中
+增加 ``dnssec.read`` / ``dnssec.disable`` 并实现 ``read_dnssec`` 与
+``disable_dnssec``，语义见 ``base.py`` 与本目录 README。
 """
 
 from __future__ import annotations

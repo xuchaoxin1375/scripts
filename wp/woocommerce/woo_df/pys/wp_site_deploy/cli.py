@@ -366,6 +366,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-routes", action="store_true", help="跳过 routes.map 远端更新。")
     parser.add_argument("--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。")
     parser.add_argument("--skip-ns", action="store_true", help="跳过 API 域名商 NS 更新。")
+    parser.add_argument(
+        "--allow-dnssec-risk",
+        action="store_true",
+        help="显式放行 DNSSEC 状态为 enabled/unknown 的域名继续更新 NS（不推荐，可能导致解析中断）。",
+    )
     parser.add_argument("--skip-provision", action="store_true", help="跳过 CF provision（DNS 补齐/SSL/邮箱/安全/加速）。")
     parser.add_argument("--skip-bt", action="store_true", help="跳过宝塔建站。")
     parser.add_argument("--skip-nginx", action="store_true", help="跳过目标机 nginx vhost 维护。")
@@ -547,6 +552,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         skip_routes=args.skip_routes,
         skip_cf=args.skip_cf,
         skip_ns=args.skip_ns,
+        allow_dnssec_risk=args.allow_dnssec_risk,
         skip_provision=args.skip_provision,
         skip_bt=args.skip_bt,
         skip_nginx=args.skip_nginx,

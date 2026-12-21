@@ -159,6 +159,8 @@ Update-SSNameServers -Table /path/to/domains_nameservers.csv -Config $spaceship_
 
 `wp_site_stage.py ns` 当前内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器，默认自动发现 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 `--registrar-config NAME=PATH` 与 `--registrar-account NAME=ACCOUNT`；各域名商的配置列、NS 限制与回读/未确认语义见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)。
 
+OpenProvider 域名改 NS 前还会检查 DNSSEC：启用或未知状态默认记 `ns_action=blocked` 并阻止改 NS；先用 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认需要关闭后加 `--disable` 幂等关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；只有明确承担风险时才用 `--allow-dnssec-risk` 放行。
+
 注意：新加入 CF 的 zone 应使用 `domains_nameservers.csv` 中每个域名实际对应的 NS，不要使用任何配置文件里的固定默认 `nameserver1/nameserver2` 套用到所有域名。
 
 #### 其他注册商（浏览器控制台手动）
@@ -169,7 +171,7 @@ Update-SSNameServers -Table /path/to/domains_nameservers.csv -Config $spaceship_
 2. 选择使用自定义 nameservers（名称服务器）。
 3. 把两条 nameservers 分别替换为该域名在 `domains_nameservers.csv` 或结果 CSV 中对应的 `nameserver1`、`nameserver2`；两份值都必须是 CF 为该 zone 实际返回的完整主机名。
 4. 如页面中原有额外 nameserver 条目，移除旧条目，只保留上述两条，然后保存。
-5. 如注册商启用了 DNSSEC，先按注册商流程关闭 DNSSEC 或移除旧 DS 记录，再修改 NS；否则可能出现解析验证失败。激活后如需要，再在 CF 启用 DNSSEC 并把新的 DS 记录写回注册商。
+5. 如注册商启用了 DNSSEC，先按注册商流程关闭 DNSSEC 或移除旧 DS 记录，再修改 NS；否则可能出现解析验证失败。OpenProvider 可用 `wp_site_stage.py dnssec --disable` 检查并关闭；关闭后等待 DS 缓存过期（常见 24–48 小时）再改 NS。激活后如需要，再在 CF 启用 DNSSEC 并把新的 DS 记录写回注册商。
 6. 等待 NS 传播后，用公共解析器核对：
 
 ```powershell
@@ -180,7 +182,7 @@ Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
 
 #### 混合批次与手动待办
 
-- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入已被注册商受理但无法回读确认或回读不一致时记为 `unverified`，需要到注册商控制台核对。
+- 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾汇总提示；这些域名需要在注册商控制台手动修改 NS。NS 表或结果 CSV 中 `ns_action=manual` 的行即为待办清单；鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入已被注册商受理但无法回读确认或回读不一致时记为 `unverified`，需要到注册商控制台核对。OpenProvider 域名 DNSSEC 为 `enabled` / `unknown` 时记 `blocked`，需先运行 `dnssec --disable` 并等待 DS 过期，或显式 `--allow-dnssec-risk` 放行。
 - `cf_batch_activate.py` 遇到同样情况也会在结果 CSV 中记为 `ns_action=manual`。
 - 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表；只跑单个环节时可用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV。
 - 手动修改完成后，可用下面的命令检查并等待激活（不修改注册商 NS）：

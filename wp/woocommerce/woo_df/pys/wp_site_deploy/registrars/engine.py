@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from ..logging_utils import ProgressReporter, StageLogger
 from ..models import ZoneState
 from .base import (
+    RegistrarDnssecResult,
+    RegistrarDnssecSnapshot,
     RegistrarDomain,
+    RegistrarError,
     RegistrarProvider,
     RegistrarUpdateResult,
     normalize_nameservers,
@@ -24,7 +27,20 @@ class NsUpdateSummary:
     manual: int = 0
     failed: int = 0
     unverified: int = 0
+    blocked: int = 0
     dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class DnssecSummary:
+    total: int = 0
+    disabled: int = 0
+    unchanged: int = 0
+    would_disable: int = 0
+    manual: int = 0
+    failed: int = 0
+    unverified: int = 0
+    disable: bool = False
 
 
 def _find_owner(
@@ -48,6 +64,73 @@ def _find_owner(
         if info is not None:
             return provider, info, errors
     return None, None, errors
+
+
+def _provider_has(provider: RegistrarProvider, capability: str, method: str) -> bool:
+    capabilities = getattr(provider, "capabilities", frozenset())
+    if capability not in capabilities:
+        return False
+    return callable(getattr(provider, method, None))
+
+
+def _normalize_dnssec_status(value: object) -> str:
+    text = str(value or "").strip().lower()
+    if text in ("enabled", "disabled", "unknown"):
+        return text
+    return "unknown"
+
+
+def _read_dnssec_snapshot(
+    provider: RegistrarProvider,
+    domain: str,
+    account: str,
+) -> RegistrarDnssecSnapshot:
+    if not _provider_has(provider, "dnssec.read", "read_dnssec"):
+        raise RegistrarError(f"{provider.name} 未提供 DNSSEC 状态读取能力")
+    return provider.read_dnssec(domain, account=account)
+
+
+def _check_ns_dnssec(
+    provider: RegistrarProvider,
+    domain: str,
+    account: str,
+    state: ZoneState,
+    *,
+    allow_risk: bool,
+    logger: StageLogger,
+) -> bool:
+    """NS 更新前检查 DNSSEC；返回 False 表示已记录阻止或错误，不应继续写 NS。"""
+    try:
+        snapshot = _read_dnssec_snapshot(provider, domain, account)
+    except Exception as exc:  # noqa: BLE001 - 读取失败时不冒险写 NS
+        message = str(exc).strip() or exc.__class__.__name__
+        state.ns_action = "error"
+        state.add_error(f"ns: 读取 DNSSEC 状态失败：{message}")
+        logger.warning("%s 读取 DNSSEC 状态失败：%s", domain, message)
+        return False
+    status = _normalize_dnssec_status(getattr(snapshot, "status", ""))
+    state.dnssec_provider = state.ns_provider
+    state.dnssec_status = status
+    if status == "disabled":
+        return True
+    if allow_risk:
+        logger.warning(
+            "%s 已显式放行 DNSSEC 风险（状态=%s），继续更新 NS（%s）",
+            domain,
+            status,
+            state.ns_provider,
+        )
+        return True
+    state.ns_action = "blocked"
+    message = (
+        f"DNSSEC 状态为 {status}（{state.ns_provider}），已阻止更新 NS；"
+        "请先运行 wp_site_stage.py dnssec --ns-table ... --disable 关闭 DNSSEC "
+        "并等待 DS 缓存过期（常见 24–48 小时）后再重试，"
+        "或显式使用 --allow-dnssec-risk 放行"
+    )
+    state.add_error(f"ns: {message}")
+    logger.warning("%s %s", domain, message)
+    return False
 
 
 def _provider_limits(provider: RegistrarProvider) -> tuple[int, int]:
@@ -111,6 +194,7 @@ def update_nameservers(
     workers: int = 5,
     progress_interval: float = 2.0,
     dry_run: bool = False,
+    allow_dnssec_risk: bool = False,
     logger: StageLogger,
     label: str = "NS 更新",
 ) -> NsUpdateSummary:
@@ -121,8 +205,11 @@ def update_nameservers(
     - ``updated``：已通过 API 更新并回读确认；
     - ``unverified``：写入请求已成功，但无法回读或回读不一致，需要人工核对；
     - ``would-update``：``dry_run`` 下预计会更新；
+    - ``blocked``：域名商声明支持 DNSSEC 读取且状态为 ``enabled`` / ``unknown``，
+      未显式放行时阻止更新 NS，会写入 ``state.errors``；
     - ``manual``：没有任何已配置 API 域名商管理该域名，或域名商仅提供只读能力；
-    - ``error``：域名商查询/更新失败（凭据、网络等），会写入 ``state.errors``；
+    - ``error``：域名商查询/更新或 DNSSEC 状态读取失败（凭据、网络等），
+      会写入 ``state.errors``；
     - ``skipped``：目标 NS 不完整，未处理。
     """
     targets = [state for state in states if state.nameservers_ready]
@@ -199,6 +286,16 @@ def update_nameservers(
             )
             return True
 
+        if "dnssec.read" in getattr(provider, "capabilities", frozenset()) and not _check_ns_dnssec(
+            provider,
+            state.domain,
+            account,
+            state,
+            allow_risk=allow_dnssec_risk,
+            logger=logger,
+        ):
+            return False
+
         if dry_run:
             state.ns_action = "would-update"
             logger.info(
@@ -265,23 +362,26 @@ def update_nameservers(
     unchanged = sum(1 for state in targets if state.ns_action == "unchanged")
     manual = sum(1 for state in targets if state.ns_action == "manual")
     unverified = sum(1 for state in targets if state.ns_action == "unverified")
+    blocked = sum(1 for state in targets if state.ns_action == "blocked")
     failed = sum(1 for state in targets if state.ns_action == "error")
     if dry_run:
         planned = sum(1 for state in targets if state.ns_action == "would-update")
         logger.info(
-            "NS 汇总（dry-run）：预计更新=%d，未变=%d，需手动=%d，失败=%d",
+            "NS 汇总（dry-run）：预计更新=%d，未变=%d，需手动=%d，阻止=%d，失败=%d",
             planned,
             unchanged,
             manual,
+            blocked,
             failed,
         )
     else:
         logger.info(
-            "NS 汇总：更新=%d，未变=%d，需手动=%d，未确认=%d，失败=%d",
+            "NS 汇总：更新=%d，未变=%d，需手动=%d，未确认=%d，阻止=%d，失败=%d",
             updated,
             unchanged,
             manual,
             unverified,
+            blocked,
             failed,
         )
     return NsUpdateSummary(
@@ -291,5 +391,240 @@ def update_nameservers(
         manual=manual,
         failed=failed,
         unverified=unverified,
+        blocked=blocked,
         dry_run=dry_run,
+    )
+
+
+def process_dnssec(
+    *,
+    providers: Sequence[RegistrarProvider],
+    states: Sequence[ZoneState],
+    workers: int = 5,
+    progress_interval: float = 2.0,
+    disable: bool = False,
+    logger: StageLogger,
+    label: str = "DNSSEC 处理",
+) -> DnssecSummary:
+    """批量检查或关闭 ``states`` 中已有目标 NS 的域名 DNSSEC。
+
+    默认只读检查：``disabled`` 记 ``unchanged``，``enabled`` / ``unknown`` 记
+    ``would-disable``。显式 ``disable=True`` 时由适配器先实时读取再决定：
+    原本已关闭的域名幂等跳过并记 ``unchanged``，回读确认关闭记 ``disabled``，
+    无法回读或回读不一致记 ``unverified``，写请求被拒绝或读取失败记 ``error``。
+    未命中或适配器未声明 DNSSEC 能力的域名记 ``manual``。
+    """
+    targets = [state for state in states if state.nameservers_ready]
+    reporter = ProgressReporter(
+        logger,
+        len(targets),
+        label=label,
+        min_interval=progress_interval,
+    )
+    if not targets:
+        reporter.finish()
+        return DnssecSummary(disable=disable)
+
+    logger.info(
+        "API 域名商=%s，并发=%d，待检查域名=%d，模式=%s",
+        "、".join(provider.name for provider in providers) or "(无；全部按手动处理)",
+        max(1, workers),
+        len(targets),
+        "关闭并回读" if disable else "仅检查",
+    )
+
+    def _run(state: ZoneState) -> bool:
+        provider, info, lookup_errors = _find_owner(providers, state.domain)
+        if provider is None or info is None:
+            if lookup_errors:
+                state.dnssec_action = "error"
+                state.dnssec_provider = ""
+                state.add_error(f"dnssec: {'; '.join(lookup_errors)}")
+                logger.warning(
+                    "%s 域名商查询失败：%s", state.domain, "; ".join(lookup_errors)
+                )
+                return False
+            state.dnssec_action = "manual"
+            state.dnssec_provider = "manual"
+            logger.info(
+                "%s 未被已配置的 API 域名商管理，已标记为手动处理 DNSSEC",
+                state.domain,
+            )
+            return True
+
+        account = info.account or ""
+        state.dnssec_provider = (
+            f"{provider.name}:{account}" if account else provider.name
+        )
+        can_read = _provider_has(provider, "dnssec.read", "read_dnssec")
+        can_disable = _provider_has(provider, "dnssec.disable", "disable_dnssec")
+
+        if not disable:
+            if not can_read:
+                state.dnssec_action = "manual"
+                logger.info(
+                    "%s 的域名商 %s 未提供 DNSSEC 状态读取能力，已标记为手动检查",
+                    state.domain,
+                    provider.name,
+                )
+                return True
+            try:
+                snapshot = _read_dnssec_snapshot(provider, state.domain, account)
+            except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
+                message = str(exc).strip() or exc.__class__.__name__
+                state.dnssec_action = "error"
+                state.add_error(f"dnssec: {message}")
+                logger.warning("%s DNSSEC 状态读取失败：%s", state.domain, message)
+                return False
+            status = _normalize_dnssec_status(getattr(snapshot, "status", ""))
+            state.dnssec_status = status
+            if status == "disabled":
+                state.dnssec_action = "unchanged"
+                logger.info(
+                    "%s DNSSEC 已关闭（%s），无需处理", state.domain, state.dnssec_provider
+                )
+                return True
+            state.dnssec_action = "would-disable"
+            logger.info(
+                "%s DNSSEC 状态=%s（%s）；仅检查模式未修改，"
+                "使用 --disable 执行关闭",
+                state.domain,
+                status,
+                state.dnssec_provider,
+            )
+            return True
+
+        if can_disable:
+            try:
+                result = provider.disable_dnssec(state.domain, account=account)
+            except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
+                message = str(exc).strip() or exc.__class__.__name__
+                state.dnssec_action = "error"
+                state.dnssec_status = "unknown"
+                state.add_error(f"dnssec: {message}")
+                logger.warning("%s DNSSEC 关闭失败：%s", state.domain, message)
+                return False
+            if not isinstance(result, RegistrarDnssecResult):
+                state.dnssec_action = "unverified"
+                state.dnssec_status = "unknown"
+                message = "域名商返回了无法解析的 DNSSEC 关闭结果。"
+                state.add_error(f"dnssec: {message}")
+                logger.warning("%s %s", state.domain, message)
+                return False
+            before = _normalize_dnssec_status(result.before)
+            readback = (
+                _normalize_dnssec_status(result.readback)
+                if str(result.readback or "").strip()
+                else ""
+            )
+            if result.verified and not result.changed:
+                state.dnssec_action = "unchanged"
+                state.dnssec_status = readback or "disabled"
+                logger.info(
+                    "%s DNSSEC 已是关闭状态（幂等跳过写请求，%s）",
+                    state.domain,
+                    state.dnssec_provider,
+                )
+                return True
+            if result.verified and result.changed:
+                state.dnssec_action = "disabled"
+                state.dnssec_status = readback or "disabled"
+                logger.info(
+                    "%s DNSSEC 已关闭并回读确认（此前 %s，%s）；"
+                    "等待 DS 缓存过期（常见 24–48 小时）后再更新 NS",
+                    state.domain,
+                    before,
+                    state.dnssec_provider,
+                )
+                return True
+            state.dnssec_action = "unverified"
+            state.dnssec_status = readback or before or "unknown"
+            message = str(result.message or "").strip() or (
+                "DNSSEC 关闭请求已提交，但无法通过回读确认。"
+            )
+            state.add_error(f"dnssec: {message}")
+            logger.warning("%s DNSSEC 关闭未确认：%s", state.domain, message)
+            return False
+
+        if can_read:
+            try:
+                snapshot = _read_dnssec_snapshot(provider, state.domain, account)
+            except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断批次
+                message = str(exc).strip() or exc.__class__.__name__
+                state.dnssec_action = "error"
+                state.add_error(f"dnssec: {message}")
+                logger.warning("%s DNSSEC 状态读取失败：%s", state.domain, message)
+                return False
+            status = _normalize_dnssec_status(getattr(snapshot, "status", ""))
+            state.dnssec_status = status
+            if status == "disabled":
+                state.dnssec_action = "unchanged"
+                return True
+            state.dnssec_action = "manual"
+            logger.info(
+                "%s DNSSEC 状态=%s，但域名商 %s 未提供关闭能力，已标记为手动处理",
+                state.domain,
+                status,
+                provider.name,
+            )
+            return True
+
+        state.dnssec_action = "manual"
+        logger.info(
+            "%s 的域名商 %s 未提供 DNSSEC API 能力，已标记为手动检查",
+            state.domain,
+            provider.name,
+        )
+        return True
+
+    with ThreadPoolExecutor(
+        max_workers=max(1, workers),
+        thread_name_prefix="dnssec",
+    ) as pool:
+        futures = {pool.submit(_run, state): state for state in targets}
+        for future in as_completed(futures):
+            state = futures[future]
+            try:
+                ok = bool(future.result())
+            except Exception as exc:  # noqa: BLE001 - 兜底，避免线程异常中断批次
+                state.dnssec_action = "error"
+                state.add_error(f"dnssec: {exc}")
+                ok = False
+            reporter.advance(ok=ok)
+    reporter.finish()
+
+    disabled = sum(1 for state in targets if state.dnssec_action == "disabled")
+    unchanged = sum(1 for state in targets if state.dnssec_action == "unchanged")
+    would_disable = sum(
+        1 for state in targets if state.dnssec_action == "would-disable"
+    )
+    manual = sum(1 for state in targets if state.dnssec_action == "manual")
+    unverified = sum(1 for state in targets if state.dnssec_action == "unverified")
+    failed = sum(1 for state in targets if state.dnssec_action == "error")
+    if disable:
+        logger.info(
+            "DNSSEC 汇总：已关闭=%d，原本已关闭=%d，需手动=%d，未确认=%d，失败=%d",
+            disabled,
+            unchanged,
+            manual,
+            unverified,
+            failed,
+        )
+    else:
+        logger.info(
+            "DNSSEC 检查汇总：待关闭=%d，已关闭=%d，需手动=%d，失败=%d",
+            would_disable,
+            unchanged,
+            manual,
+            failed,
+        )
+    return DnssecSummary(
+        total=len(targets),
+        disabled=disabled,
+        unchanged=unchanged,
+        would_disable=would_disable,
+        manual=manual,
+        failed=failed,
+        unverified=unverified,
+        disable=disable,
     )

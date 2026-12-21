@@ -7,6 +7,10 @@
 域名查询会按账号分页拉取一次列表并缓存域名 ID 与当前 NS；更新通过
 ``PUT /v1/domains/{id}`` 提交 ``name_servers``，若域名使用 ``ns_group`` 则同时发送
 ``ns_group: ""`` 清空分组，然后回读详情确认。
+
+DNSSEC 当前仅支持读取实时状态与关闭（不支持重新开启）：先读取详情判断
+``is_dnssec_enabled`` / ``dnssec``，已关闭时不发写请求；需要关闭时提交
+``{is_dnssec_enabled: false, dnssec_keys: []}`` 并再次读取详情确认。
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ from ..base import (
     RegistrarAuthError,
     RegistrarConfigError,
     RegistrarConnectionError,
+    RegistrarDnssecResult,
+    RegistrarDnssecSnapshot,
     RegistrarDomain,
     RegistrarError,
     RegistrarProvider,
@@ -53,7 +59,13 @@ from ._common import (
 
 PROVIDER_NAME = "openprovider"
 CAPABILITIES = frozenset(
-    {"nameservers.read", "nameservers.update", "domains.lookup"}
+    {
+        "nameservers.read",
+        "nameservers.update",
+        "domains.lookup",
+        "dnssec.read",
+        "dnssec.disable",
+    }
 )
 DEFAULT_BASE_URL = "https://api.openprovider.eu/v1"
 ALLOWED_ENDPOINT_HOSTS = {"api.openprovider.eu", "api.sandbox.openprovider.nl"}
@@ -96,6 +108,30 @@ class _Runtime:
 
 class _ReauthRequired(Exception):
     pass
+
+
+def _dnssec_snapshot(item: Mapping[str, Any]) -> RegistrarDnssecSnapshot:
+    """解析 OpenProvider 详情中的 DNSSEC 字段，规则与 domain-dashboard 保持一致。"""
+    raw_enabled = item.get("is_dnssec_enabled")
+    enabled = raw_enabled if isinstance(raw_enabled, bool) else None
+    raw_dnssec = item.get("dnssec")
+    dnssec = raw_dnssec.strip() if isinstance(raw_dnssec, str) else None
+    if not dnssec:
+        dnssec = None
+    text = dnssec.lower() if dnssec else None
+    if enabled is True or text == "signeddelegation":
+        status = "enabled"
+    elif (
+        enabled is False and (text == "unsigned" or dnssec is None)
+    ) or (enabled is None and text == "unsigned"):
+        status = "disabled"
+    else:
+        status = "unknown"
+    return RegistrarDnssecSnapshot(
+        status=status,
+        is_dnssec_enabled=enabled,
+        dnssec=dnssec,
+    )
 
 
 def _normalize_endpoint(raw: str) -> str:
@@ -456,6 +492,98 @@ class OpenProviderProvider(RegistrarProvider):
             domain,
             self._lookup_account,
             self._cache,
+        )
+
+    def _owned_ref(
+        self, domain: str, account: str = ""
+    ) -> tuple[_Runtime, _DomainRef]:
+        runtime = self._runtime(account)
+        key = normalize_domain_key(domain)
+        ref = self._ensure_domains(runtime).get(key)
+        if ref is None:
+            raise RegistrarError("域名不在该 OpenProvider 账号中。")
+        return runtime, ref
+
+    def _domain_detail(
+        self, runtime: _Runtime, ref: _DomainRef
+    ) -> Mapping[str, Any]:
+        id_path = quote(ref.id, safe="")
+        data = self._request_envelope(
+            runtime, "GET", f"/domains/{id_path}"
+        )
+        if not isinstance(data, Mapping):
+            raise RegistrarError("OpenProvider 域名详情响应无法解析。")
+        return data
+
+    def read_dnssec(
+        self,
+        domain: str,
+        *,
+        account: str = "",
+    ) -> RegistrarDnssecSnapshot:
+        runtime, ref = self._owned_ref(domain, account)
+        return _dnssec_snapshot(self._domain_detail(runtime, ref))
+
+    def disable_dnssec(
+        self,
+        domain: str,
+        *,
+        account: str = "",
+    ) -> RegistrarDnssecResult:
+        runtime, ref = self._owned_ref(domain, account)
+        before = _dnssec_snapshot(self._domain_detail(runtime, ref))
+        if before.status == "disabled":
+            return RegistrarDnssecResult(
+                verified=True,
+                changed=False,
+                before="disabled",
+                readback="disabled",
+            )
+        id_path = quote(ref.id, safe="")
+        try:
+            self._request_envelope(
+                runtime,
+                "PUT",
+                f"/domains/{id_path}",
+                json_body={"is_dnssec_enabled": False, "dnssec_keys": []},
+            )
+        except RegistrarConnectionError as exc:
+            return RegistrarDnssecResult(
+                verified=False,
+                changed=False,
+                before=before.status,
+                readback="",
+                message=(
+                    "OpenProvider 写入请求未收到响应，无法确认 DNSSEC 是否已关闭："
+                    f"{exc}"
+                ),
+            )
+        try:
+            readback = _dnssec_snapshot(self._domain_detail(runtime, ref))
+        except RegistrarError as exc:
+            return RegistrarDnssecResult(
+                verified=False,
+                changed=False,
+                before=before.status,
+                readback="",
+                message=f"OpenProvider 写入请求已成功，但回读失败：{exc}",
+            )
+        if readback.status == "disabled":
+            return RegistrarDnssecResult(
+                verified=True,
+                changed=True,
+                before=before.status,
+                readback="disabled",
+            )
+        return RegistrarDnssecResult(
+            verified=False,
+            changed=False,
+            before=before.status,
+            readback=readback.status,
+            message=(
+                f"OpenProvider 写入请求已提交，但回读 DNSSEC 状态为 "
+                f"{readback.status}，未确认关闭生效。"
+            ),
         )
 
     def update_nameservers(
