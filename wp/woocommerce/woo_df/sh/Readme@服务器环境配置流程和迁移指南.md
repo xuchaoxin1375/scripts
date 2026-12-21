@@ -1121,7 +1121,6 @@ fi
 
 # 通用部分(各个服务器共同的定时维护任务脚本)
 
-# */30 * * * * pkill -9 nginx;nginx
 0 0 */2 * * bash /www/sh/clean_logs.sh
 0 3 * * * bash /www/sh/nginx_conf/update_cf_ip_configs.sh && nginx -t && nginx -s reload
 50 23 * * 0 bash /www/sh/remove_deployed_sites.sh
