@@ -1673,7 +1673,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         dest="security",
         default=None,
-        help="启用基础安全设置(always_use_https/browser_check/security_level)",
+        help="启用基础安全设置(always_use_https/browser_check)",
     )
     parser.add_argument(
         "--no-security",

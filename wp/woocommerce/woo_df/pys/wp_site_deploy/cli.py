@@ -259,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="security",
         action="store_true",
         default=None,
-        help="启用 Cloudflare 基础安全设置（always_use_https/browser_check/security_level）。",
+        help="启用 Cloudflare 基础安全设置（always_use_https/browser_check）。",
     )
     security_group.add_argument(
         "--no-security",

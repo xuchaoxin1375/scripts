@@ -11,7 +11,7 @@
 | [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
 | [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
 | [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
-| [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) | DNS、SSL、基础安全、免费加速、免费套餐安全与爬虫防护建议、邮箱转发与投诉邮件区别 |
+| [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) | DNS、SSL、基础安全、免费加速、免费套餐安全与爬虫防护建议、安全配置只读审计、邮箱转发与投诉邮件区别 |
 | [Cloudflare DNS 工具说明](cf_api/ReadMe.md) | `cloudflare_dns_tool.py` 全部模式与限制 |
 | [Spaceship API 总说明](spaceship_api/README.md) | Spaceship 域名、DNS、联系人、健康检查与导出工具 |
 | [Spaceship NS 更新说明](spaceship_api/README@update_nameservers.md) | 旧独立脚本 `update_nameservers.py` 的用法与默认 NS 风险 |

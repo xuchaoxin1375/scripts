@@ -1171,7 +1171,7 @@ class ProvisionActivationOrderTest(unittest.TestCase):
         )
         self.assertEqual(result["record_status"], "@:added")
         self.assertEqual(result["ssl_status"], "flexible")
-        self.assertEqual(result["security_status"], "ok=6/6")
+        self.assertEqual(result["security_status"], "ok=5/5")
         self.assertEqual(result["activation"], "pending:pending")
         self.assertEqual(result["email_status"], "deferred:requires-active-zone")
 

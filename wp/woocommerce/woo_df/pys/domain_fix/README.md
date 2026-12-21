@@ -11,7 +11,7 @@
    - **等待 zone 激活**（可选顺带在 spaceship 侧把 NS 指向新 zone 分配的 nameservers）；
    - **重建邮箱转发**（补齐 MX/SPF/DKIM、启用 Email Routing、设置 catch-all）；
    - 设置 **SSL 模式**；
-   - 启用**基础安全**（`always_use_https` / `browser_check` / `security_level`，不含反机器人/RUM）；
+   - 启用**基础安全**（`always_use_https` / `browser_check`，不含反机器人/RUM）；
    - 启用**免费加速增益**（`speed_brain` / `0rtt` / `early_hints`）。
 
 > 前提假设：Cloudflare 上的域名是 spaceship 域名的子集，差集即为「应当存在却被 Cloudflare
@@ -236,7 +236,7 @@ python domain_fix.py --apply --record @:A:1.2.3.4 --record www:A:1.2.3.4
 | 等待激活  | 第一遍不等；批量回访轮询 `status` 到 `active`，并对未激活 zone 触发一次激活检查（默认开启） | `--no-activation`      |
 | 邮箱转发  | 补齐 MX/SPF/DKIM、启用路由、设置 catch-all                                                      | `--no-email`           |
 | SSL 模式  | 取 cf 配置 `ssl_mode` 或 `--ssl-mode`                                                       | `--no-ssl`             |
-| 基础安全  | `always_use_https` / `browser_check` / `security_level`                                   | `--no-security`        |
+| 基础安全  | `always_use_https` / `browser_check`                                                      | `--no-security`        |
 | 加速增益  | `speed_brain` / `0rtt` / `early_hints`                                                    | `--no-optimize`        |
 
 - NS：新 zone 建好后立即改 NS（不等激活），让 CF 尽早开始检测；按差集 CSV 的 `account` 列
@@ -387,7 +387,7 @@ JSON 读取上述旧字段（账号来源仍以 `--cf-config` 为准）。命令
 | `record_status`   | `@:added;www:unchanged`                                                                                        | 每条记录状态（added/updated/unchanged/error）                                                                                                                                                      |
 | `email_status`    | `ok`/`pending_verification:<msg>`/`deferred:requires-active-zone`/`error:<msg>`/`no-forward-email`     | 邮箱转发结果（`deferred` 为 zone 未激活，待激活后重跑补配）。注意：邮箱所需 MX/SPF/DKIM 若某条写入失败，目前只在详情日志的 `[邮箱] …: error（原因）` 体现，不改变本列（见第九节“已知限制”） |
 | `ssl_status`      | `flexible`/`no-ssl-mode`/`error:<msg>`                                                                     | SSL 结果                                                                                                                                                                                           |
-| `security_status` | `ok=6/6`/`ok=4/6;errors=...`                                                                                 | 安全/加速设置结果                                                                                                                                                                                  |
+| `security_status` | `ok=5/5`/`ok=3/5;errors=...`                                                                                 | 安全/加速设置结果（共 5 项）                                                                                                                                                                       |
 | `timestamp`       | ISO8601(UTC)                                                                                                     | 统一为**完成时间**：第一遍收尾时间，被回访刷新后为最近一次回访时间                                                                                                                           |
 
 ### 控制台逐域行解读（示例）

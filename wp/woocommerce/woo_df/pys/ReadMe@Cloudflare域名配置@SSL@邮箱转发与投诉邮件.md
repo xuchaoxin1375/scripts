@@ -63,12 +63,13 @@ JSON 配置示例（顶层全局字段 + 账号）：
 | --- | --- | --- |
 | DNS 记录 | 完整部署先在 zone/DNS 阶段写入 `@`、`www` 两条记录，目标为 `ip_reverse`（或回退的 `ip`），默认开启代理（橙云）；默认不写泛解析 `*`，显式传入 `--include-wildcard` 时才在 zone/DNS 与 provision 阶段同时写入 `*`。provision 阶段按相同记录名规则再次幂等写入（默认 `@`、`www`；开启时含 `*`）。记录写入采用同名同类型幂等 upsert，内容一致时跳过；域名表行内 IP 只用于 `routes.map`，不参与 Cloudflare DNS 目标选择 | `dns_status`、`provision_dns` |
 | SSL 模式 | 若 `ssl_mode` 非空，调用 zone 设置接口把 `ssl` 设为指定模式。模板默认 `flexible`：浏览器到 Cloudflare 使用 Cloudflare 颁发的证书，Cloudflare 到源站使用 HTTP，不需要在服务器上创建和安装证书 | `provision_ssl` |
-| 基础安全（`security_mode` 开启时） | `always_use_https=on`、`browser_check=on`、`security_level=medium` | `provision_security` |
+| 基础安全（`security_mode` 开启时） | `always_use_https=on`、`browser_check=on` | `provision_security` |
 | 免费加速（默认开启） | `speed_brain=on`、`0rtt=on`、`early_hints=on` | `provision_security` |
 | 单项失败处理 | 各项设置逐个容错；失败项写入 `provision_security` 的 `ok=x/y;errors=...` 文本。该失败不会写入域名的 `errors` 列，也不会改变进程退出码 | 查看结果 CSV 的 `provision_security` 列或日志 |
 
 说明：
 
+- `security_level` 不再由 provision 写入。Cloudflare 当前文档只保留 Under Attack 开关，威胁分数固定为 `0`；需要 Under Attack 模式时仅在遭受攻击期间临时开启，不作为日常配置。
 - 完整部署中 DNS 目标 IP 统一取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）；域名表中的每行 IP 只用于生成反代 `routes.map`，不会写入 Cloudflare DNS 记录。
 - `flexible` 模式要求源站能够通过 HTTP 正常响应，不要在没有源站证书的情况下改为 `full` 或 `strict`；需要修改为其他模式时，应先在源站部署证书。
 - 完整部署的 provision 阶段把 `do_activation` 设为关闭，结果 CSV 中的 `provision_activation` 固定为 `skipped`；激活状态由后续 `activation` 阶段写入。
@@ -130,6 +131,45 @@ Bot Fight Mode 是免费套餐的一键式方案，开启后普通脚本和部�
 - [AI Crawler and Agent access policies](https://developers.cloudflare.com/bots/additional-configurations/block-ai-bots/)
 - [AI Labyrinth](https://developers.cloudflare.com/bots/additional-configurations/ai-labyrinth/)
 - [Managed robots.txt 设置](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/)
+
+## 安全配置只读审计
+
+`cloudflare_dns_tool.py --audit-security` 提供只读审计模式，不修改任何 DNS、zone 设置、WAF 规则或 Bot Management 配置。适合批量建站后核对免费套餐安全基线与 robots.txt 是否按预期落地；发现的问题会以警告或错误列出，不会自动修复。
+
+```bash
+# 审计指定域名并导出 CSV
+python $pys/cf_api/cloudflare_dns_tool.py --audit-security `
+  --audit-domain example.com `
+  --audit-output /path/to/security-audit.csv
+
+# 审计账号下所有 active zone，跳过 robots.txt 的 HTTP 抓取
+python $pys/cf_api/cloudflare_dns_tool.py --audit-security --zone-status all --audit-no-http
+```
+
+模式与参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--audit-security` | 关闭 | 进入只读审计模式；不能与更新、删除、添加、导出、`--provision`、`--list-zones`、`--list-dns`、`--find-domain` 同时使用 |
+| `--audit-domain ZONE` | 审计符合 `--zone-status` 的全部 zone | 限定审计域名，可重复指定；域名不存在时记为 `error` 并返回非零退出码 |
+| `--audit-output PATH` | 不写文件 | 审计结果 CSV 路径（UTF-8-SIG），父目录自动创建 |
+| `--audit-no-http` | 开启 HTTP 检查 | 跳过抓取 `https://www.<zone>/robots.txt` |
+| `--zone-status` | `active` | 沿用全局参数；`all` 时包含非 active zone |
+
+每个 zone 检查以下项目：
+
+- DNS 代理：`@` 与 `www` 是否存在 A/AAAA/CNAME 记录以及是否开启橙云代理。
+- zone 设置：`browser_check=on`、`always_use_https=on`；记录 `security_level`，若为 `under_attack` 给出警告。
+- WAF 自定义规则：读取 `http_request_firewall_custom` 阶段入口规则集，统计规则数量与动作，检查是否存在 Managed Challenge、Challenge 或 JS Challenge 规则。
+- Bot Management：读取 `fight_mode`、`ai_search`、`ai_user`、`ai_training`、`bot_preference_sync_enabled` 与 `crawler_protection`，按本文推荐策略检查：Bot Fight Mode 宜关闭、AI Search 与 Agent 宜保持允许、AI Training 宜拦截或拒绝、Bot Preference Sync 宜关闭。
+- robots.txt：HTTP 抓取 `https://www.<zone>/robots.txt`（可用 `--audit-no-http` 跳过），检查 HTTP 状态、是否纯 ASCII、是否包含当前域名的三条 Sitemap，以及是否混入 Cloudflare 托管内容（`BEGIN Cloudflare Managed content` 或 `Content-signal:`）。
+
+权限、结果与边界：
+
+- API Token 除读取 zone、DNS 与 zone 设置的权限外，读取 WAF 自定义规则需要 `Zone WAF Read`，读取 Bot Management 需要 `Bot Management Read`。缺少某项权限时对应字段留空并在 `errors` 中记录，审计继续检查其余项目，退出码为 `1`。
+- 退出码：`0`=审计完成且无读取/查找错误（允许存在警告）；`1`=存在 API 读取错误、账号读取错误或指定域名未找到。警告项不改变退出码，适合先看 CSV 的 `result` 与 `warnings` 列。
+- CSV 列：`result`（`ok`/`warn`/`error`）、`account`、`zone`、`zone_id`、`zone_status`、`dns_proxy`、`browser_check`、`always_use_https`、`security_level`、`waf_rule_count`、`waf_actions`、`bot_fight_mode`、`ai_search`、`ai_user`、`ai_training`、`bot_preference_sync`、`ai_labyrinth`、`robots_http_status`、`robots_ascii`、`robots_sitemap_count`、`robots_sitemap_ok`、`robots_managed_content`、`warnings`、`errors`、`timestamp`。
+- WAF 规则统计只读取阶段入口规则集，不展开 `execute` 动作引用的自定义规则集；`robots.txt` 抓取直连目标域名，可能受到 WAF Challenge、网络或代理影响，不代表搜索引擎爬虫的实际抓取结果。
 
 ## 激活状态与配置时序
 
@@ -236,7 +276,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 | `provision_dns` | provision 阶段对 `@`、`www` 的 DNS 写入结果 |
 | `provision_email` | 邮箱转发结果，取值见上文状态表 |
 | `provision_ssl` | SSL 设置结果；未配置 `ssl_mode` 时为 `skipped` |
-| `provision_security` | 基础安全与免费加速的逐项结果汇总，例如 `ok=6/6` 或 `ok=4/6;errors=...` |
+| `provision_security` | 基础安全与免费加速的逐项结果汇总，共 5 项，例如 `ok=5/5` 或 `ok=3/5;errors=...` |
 | `provision_error` | provision 阶段的整体错误 |
 | `activation` | 激活等待阶段的 zone 状态 |
 

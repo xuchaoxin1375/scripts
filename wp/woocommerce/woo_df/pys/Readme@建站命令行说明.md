@@ -256,7 +256,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 
 - DNS 记录：`@`、`www` 指向 `ip_reverse`（或回退的 `ip`），默认开启橙云代理，TTL 默认 Auto；默认不写泛解析 `*`，需要时用 `--include-wildcard` 显式开启；
 - SSL 模式：`ssl_mode`，模板默认 `flexible`；由 Cloudflare 颁发边缘证书，源站不需要自建证书；证书生效需要等待；
-- 基础安全：`always_use_https`、`browser_check`、`security_level=medium`（需要 `security_mode` 或 `--security` 开启）；
+- 基础安全：`always_use_https`、`browser_check`（需要 `security_mode` 或 `--security` 开启）；
 - 免费加速：`speed_brain`、`0rtt`、`early_hints`（默认开启，可用 `--no-optimize` 关闭）；
 - 网站域名邮箱转发：通过 Cloudflare Email Routing 把所有发往网站域名的邮件 catch-all 转发到 `default_forward_email`；需要 zone `active` 且目标邮箱完成验证。目标邮箱验证邮件会发送到该目标邮箱，需要人工点击验证链接。
 

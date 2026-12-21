@@ -293,11 +293,41 @@ PROVISION_CSV_FIELDNAMES = [
     "timestamp",
 ]
 
+# --audit-security 导出 CSV 列：只读安全与 robots 审计结果。
+AUDIT_SECURITY_CSV_FIELDNAMES = [
+    "result",
+    "account",
+    "zone",
+    "zone_id",
+    "zone_status",
+    "dns_proxy",
+    "browser_check",
+    "always_use_https",
+    "security_level",
+    "waf_rule_count",
+    "waf_actions",
+    "bot_fight_mode",
+    "ai_search",
+    "ai_user",
+    "ai_training",
+    "bot_preference_sync",
+    "ai_labyrinth",
+    "robots_http_status",
+    "robots_ascii",
+    "robots_sitemap_count",
+    "robots_sitemap_ok",
+    "robots_managed_content",
+    "warnings",
+    "errors",
+    "timestamp",
+]
+
 # 基础安全设置：反机器人 / RUM 等默认不开启，只启用低风险基础项。
+# security_level 由 Cloudflare 自动管理（当前文档只保留 Under Attack 开关，威胁分数固定为 0），
+# 不再作为 provision 写入项。
 PROVISION_BASIC_SECURITY: dict[str, Any] = {
     "always_use_https": "on",
     "browser_check": "on",
-    "security_level": "medium",
 }
 # 免费加速增益（与旧 cf_config_api.py 一致），默认开启。
 PROVISION_SPEED: dict[str, Any] = {
@@ -308,6 +338,10 @@ PROVISION_SPEED: dict[str, Any] = {
 
 # zone 级读取失败时最多尝试次数（初次 + 1 次补偿重试）。
 ZONE_FETCH_MAX_ATTEMPTS = 2
+
+# --audit-security 的 robots.txt HTTP 检查参数。
+ROBOTS_FETCH_TIMEOUT = 10.0
+ROBOTS_FETCH_MAX_BYTES = 256 * 1024
 
 LOGGER = logging.getLogger("cloudflare_dns_tool")
 SENSITIVE_ARG_NAMES = {"-t", "--token", "-k", "--key", "--api-key", "-P", "--proxy"}
@@ -737,6 +771,22 @@ def write_provision_csv(path: str, rows: list[dict[str, Any]]) -> None:
         writer.writeheader()
         for row in rows:
             writer.writerow({key: row.get(key, "") for key in PROVISION_CSV_FIELDNAMES})
+
+
+def write_audit_security_csv(path: str, rows: list[dict[str, Any]]) -> None:
+    """写入安全审计结果 CSV（UTF-8-SIG）。父目录自动创建。"""
+    import csv
+
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8-sig") as file_obj:
+        writer = csv.DictWriter(file_obj, fieldnames=AUDIT_SECURITY_CSV_FIELDNAMES)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(
+                {key: row.get(key, "") for key in AUDIT_SECURITY_CSV_FIELDNAMES}
+            )
 
 
 def load_resume_entries(path: str) -> list[tuple[str, str]]:
@@ -2553,6 +2603,37 @@ class CloudflareDNSUpdater:
         return self._request(
             "PATCH", f"/zones/{zone_id}/settings/{setting_id}", json={"value": value}
         )
+
+    def get_zone_settings(self, zone_id: str) -> list[dict]:
+        """读取 zone 的全部设置（只读，安全审计使用）。"""
+        data = self._request("GET", f"/zones/{zone_id}/settings")
+        result = data.get("result", [])
+        return result if isinstance(result, list) else []
+
+    def get_bot_management_config(self, zone_id: str) -> dict:
+        """读取 zone 的 Bot Management 配置（只读；需要 Bot Management Read 权限）。"""
+        data = self._request("GET", f"/zones/{zone_id}/bot_management")
+        result = data.get("result", {})
+        return result if isinstance(result, dict) else {}
+
+    def get_custom_firewall_rules(self, zone_id: str) -> list[dict]:
+        """读取 zone 的 WAF 自定义规则入口规则集（只读）；无规则时返回空列表。"""
+        endpoint = (
+            f"/zones/{zone_id}/rulesets/phases/http_request_firewall_custom/entrypoint"
+        )
+        try:
+            data = self._request("GET", endpoint)
+        except Exception as exc:  # noqa: BLE001 - 404 表示尚未创建入口规则集
+            if str(exc).startswith("HTTP 404"):
+                return []
+            raise
+        result = data.get("result", {})
+        if not isinstance(result, dict):
+            return []
+        rules = result.get("rules", [])
+        if not isinstance(rules, list):
+            return []
+        return [rule for rule in rules if isinstance(rule, dict)]
 
     def list_email_routing_addresses(
         self, account_id: Optional[str] = None
@@ -5838,6 +5919,35 @@ def parse_args() -> argparse.Namespace:
         help="列出指定 zone 的 DNS 记录（配合 --json 输出 JSON，否则打印表格）。",
     )
     parser.add_argument(
+        "--audit-security",
+        action="store_true",
+        help=(
+            "只读审计安全与爬虫配置（不修改任何设置）：DNS 代理、zone 安全设置、"
+            "WAF 自定义规则、Bot Management 与 robots.txt。"
+        ),
+    )
+    parser.add_argument(
+        "--audit-domain",
+        action="append",
+        default=None,
+        metavar="ZONE",
+        help=(
+            "--audit-security 限定审计的域名，可重复指定；"
+            "缺省审计账号下符合 --zone-status 的全部 zone。"
+        ),
+    )
+    parser.add_argument(
+        "--audit-output",
+        default=None,
+        metavar="PATH",
+        help="--audit-security 结果 CSV 输出路径（UTF-8-SIG）。",
+    )
+    parser.add_argument(
+        "--audit-no-http",
+        action="store_true",
+        help="--audit-security 跳过抓取 https://www.<zone>/robots.txt。",
+    )
+    parser.add_argument(
         "--provision",
         action="store_true",
         help="域名配置模式：按表格对域名配置 DNS/邮箱转发/SSL/基础安全/加速。",
@@ -5876,7 +5986,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         dest="security",
         default=None,
-        help="--provision 启用基础安全设置（always_use_https/browser_check/security_level）。",
+        help="--provision 启用基础安全设置（always_use_https/browser_check）。",
     )
     parser.add_argument(
         "--no-security",
@@ -6618,6 +6728,373 @@ def run_provision_mode(
     )
     log_print(f"[PROVISION] 汇总: 域名 {len(results)} 个，失败/未找到 {failed} 个。")
     return 1 if failed else 0
+
+
+def _zone_setting_value(settings: list[dict[str, Any]], setting_id: str) -> str:
+    """从 GET /zones/{id}/settings 的结果中提取单个设置值。"""
+    for item in settings:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("id", "")) == setting_id:
+            value = item.get("value", "")
+            if isinstance(value, bool):
+                return "on" if value else "off"
+            return str(value)
+    return ""
+
+
+def summarize_dns_proxy(
+    records: list[dict[str, Any]], zone_name: str
+) -> tuple[str, list[str]]:
+    """汇总 @ 与 www 记录的代理状态，返回 (摘要, 警告列表)。"""
+    zone_lower = zone_name.lower()
+    targets = (("@", zone_lower), ("www", f"www.{zone_lower}"))
+    parts: list[str] = []
+    warnings: list[str] = []
+    for label, name in targets:
+        matched = [
+            record
+            for record in records
+            if str(record.get("name", "")).lower() == name
+            and str(record.get("type", "")).upper() in {"A", "AAAA", "CNAME"}
+        ]
+        if not matched:
+            state = "missing"
+        elif any(bool(record.get("proxied")) for record in matched):
+            state = "on"
+        else:
+            state = "off"
+        parts.append(f"{label}={state}")
+        if label == "www" and state != "on":
+            warnings.append(f"www 记录代理状态为 {state}（应开启橙云代理）")
+        elif label == "@" and state == "off":
+            warnings.append("@ 记录未开启橙云代理")
+    return ",".join(parts), warnings
+
+
+def fetch_robots_txt(zone_name: str) -> tuple[int, bytes, str]:
+    """抓取 https://www.<zone>/robots.txt，返回 (HTTP 状态码, 原始字节, 错误信息)。"""
+    url = f"https://www.{zone_name}/robots.txt"
+    try:
+        with requests.get(
+            url,
+            timeout=ROBOTS_FETCH_TIMEOUT,
+            stream=True,
+            headers={"User-Agent": "cloudflare-dns-tool-security-audit/1.0"},
+        ) as response:
+            status = int(response.status_code)
+            if status != 200:
+                return status, b"", ""
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > ROBOTS_FETCH_MAX_BYTES:
+                    return (
+                        status,
+                        b"",
+                        f"robots.txt 超过 {ROBOTS_FETCH_MAX_BYTES} 字节上限",
+                    )
+                chunks.append(chunk)
+            return status, b"".join(chunks), ""
+    except requests.RequestException as exc:
+        return 0, b"", str(exc)
+
+
+def _audit_robots(
+    zone_name: str,
+    row: dict[str, str],
+    warnings: list[str],
+    fetcher: Callable[[str], tuple[int, bytes, str]],
+) -> None:
+    """检查 robots.txt 的可访问性、ASCII、Sitemap 与 Cloudflare 托管内容。"""
+    try:
+        status, raw_bytes, fetch_error = fetcher(zone_name)
+    except Exception as exc:  # noqa: BLE001 - 审计单项失败不中断
+        status, raw_bytes, fetch_error = 0, b"", str(exc)
+    row["robots_http_status"] = str(status) if status else "error"
+    if fetch_error:
+        warnings.append(f"robots.txt 读取失败: {fetch_error}")
+        return
+    if status != 200:
+        warnings.append(f"robots.txt 返回 HTTP {status}")
+        return
+    ascii_ok = all(byte <= 0x7F for byte in raw_bytes)
+    row["robots_ascii"] = "yes" if ascii_ok else "no"
+    if not ascii_ok:
+        warnings.append("robots.txt 含非 ASCII 字符")
+    text = raw_bytes.decode("utf-8", errors="replace")
+    sitemaps = re.findall(r"(?im)^\s*Sitemap\s*:\s*(\S+)\s*$", text)
+    row["robots_sitemap_count"] = str(len(sitemaps))
+    expected = {
+        f"https://www.{zone_name.lower()}/sitemap_{name}.xml"
+        for name in ("index", "more", "new")
+    }
+    sitemap_ok = len(sitemaps) == 3 and set(sitemaps) == expected
+    row["robots_sitemap_ok"] = "yes" if sitemap_ok else "no"
+    if not sitemap_ok:
+        warnings.append(
+            f"robots.txt 的 Sitemap 与最终域名不一致（期望 3 条，实际 {len(sitemaps)} 条）"
+        )
+    managed = "BEGIN Cloudflare Managed content" in text or "Content-signal:" in text
+    row["robots_managed_content"] = "yes" if managed else "no"
+    if managed:
+        warnings.append(
+            "robots.txt 含 Cloudflare 托管内容（Bot Preference Sync 可能已开启），"
+            "需核对是否与仓库模板冲突"
+        )
+
+
+def audit_zone_security(
+    updater: CloudflareDNSUpdater,
+    zone: dict[str, Any],
+    *,
+    fetch_robots: bool = True,
+    robots_fetcher: Optional[Callable[[str], tuple[int, bytes, str]]] = None,
+) -> dict[str, str]:
+    """只读审计单个 zone 的安全与爬虫配置，返回一行 CSV 字段字典。"""
+    zone_name = str(zone.get("name") or "")
+    zone_id = str(zone.get("id") or "")
+    row: dict[str, str] = {field: "" for field in AUDIT_SECURITY_CSV_FIELDNAMES}
+    row.update(
+        {
+            "account": updater.account_name,
+            "zone": zone_name,
+            "zone_id": zone_id,
+            "zone_status": str(zone.get("status") or ""),
+        }
+    )
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    try:
+        settings = updater.get_zone_settings(zone_id)
+        row["browser_check"] = _zone_setting_value(settings, "browser_check")
+        row["always_use_https"] = _zone_setting_value(settings, "always_use_https")
+        row["security_level"] = _zone_setting_value(settings, "security_level")
+        if row["browser_check"] != "on":
+            warnings.append(
+                f"Browser Integrity Check 未开启（当前={row['browser_check'] or 'unknown'}）"
+            )
+        if row["always_use_https"] != "on":
+            warnings.append(
+                f"Always Use HTTPS 未开启（当前={row['always_use_https'] or 'unknown'}）"
+            )
+        if row["security_level"] == "under_attack":
+            warnings.append(
+                "Security Level 当前为 under_attack（Under Attack Mode），仅应在遭受攻击时临时开启"
+            )
+    except Exception as exc:  # noqa: BLE001 - 审计单项失败不中断
+        errors.append(f"读取 zone 设置失败: {exc}")
+
+    try:
+        records = updater.get_dns_records(zone_id, record_type=None)
+        dns_summary, dns_warnings = summarize_dns_proxy(records, zone_name)
+        row["dns_proxy"] = dns_summary
+        warnings.extend(dns_warnings)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"读取 DNS 记录失败: {exc}")
+
+    try:
+        rules = updater.get_custom_firewall_rules(zone_id)
+        row["waf_rule_count"] = str(len(rules))
+        action_counts = Counter(str(rule.get("action") or "unknown") for rule in rules)
+        row["waf_actions"] = ",".join(
+            f"{action}={count}" for action, count in sorted(action_counts.items())
+        )
+        if not any(
+            action in {"managed_challenge", "challenge", "js_challenge"}
+            for action in action_counts
+        ):
+            warnings.append("未发现 WAF 自定义挑战规则（Managed Challenge 等，建议项）")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"读取 WAF 自定义规则失败: {exc}")
+
+    try:
+        bot_cfg = updater.get_bot_management_config(zone_id)
+        row["bot_fight_mode"] = "on" if bool(bot_cfg.get("fight_mode")) else "off"
+        row["ai_search"] = str(bot_cfg.get("ai_search") or "unknown")
+        row["ai_user"] = str(bot_cfg.get("ai_user") or "unknown")
+        row["ai_training"] = str(bot_cfg.get("ai_training") or "unknown")
+        row["bot_preference_sync"] = (
+            "on" if bool(bot_cfg.get("bot_preference_sync_enabled")) else "off"
+        )
+        row["ai_labyrinth"] = str(bot_cfg.get("crawler_protection") or "unknown")
+        if row["bot_fight_mode"] == "on":
+            warnings.append(
+                "Bot Fight Mode 已开启：全站生效且无法用自定义规则跳过，"
+                "需核对是否影响支付回调、API 与搜索爬虫"
+            )
+        if row["ai_search"] in {"block", "only_on_ad_pages"}:
+            warnings.append(
+                f"AI Search 策略未保持允许（当前={row['ai_search']}），可能影响 AI 搜索引用流量"
+            )
+        if row["ai_user"] in {"block", "only_on_ad_pages"}:
+            warnings.append(f"AI Agent 策略未保持允许（当前={row['ai_user']}）")
+        if row["ai_training"] not in {"block", "disallow"}:
+            warnings.append(
+                f"AI Training 策略当前为 {row['ai_training']}，未在 Cloudflare 边缘拦截训练爬虫"
+            )
+        if row["bot_preference_sync"] == "on":
+            warnings.append(
+                "Bot Preference Sync 已开启：Cloudflare 会向源站 robots.txt 追加托管指令，"
+                "需核对是否与仓库模板冲突"
+            )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"读取 Bot Management 配置失败: {exc}")
+
+    if fetch_robots:
+        _audit_robots(zone_name, row, warnings, robots_fetcher or fetch_robots_txt)
+
+    row["warnings"] = "；".join(warnings)
+    row["errors"] = "；".join(errors)
+    row["result"] = "error" if errors else ("warn" if warnings else "ok")
+    row["timestamp"] = utc_now_iso()
+    return row
+
+
+def security_audit_report_lines(row: dict[str, Any]) -> list[str]:
+    """把一行审计结果格式化为终端输出。"""
+    zone = str(row.get("zone") or "-")
+    lines = [
+        f"[AUDIT] zone={zone}, account={row.get('account', '')}, "
+        f"result={row.get('result', '')}"
+    ]
+    if row.get("dns_proxy"):
+        lines.append(f"  DNS代理: {row.get('dns_proxy')}")
+    if row.get("browser_check") or row.get("always_use_https"):
+        lines.append(
+            f"  基础安全: Browser Integrity Check={row.get('browser_check') or '-'}, "
+            f"Always Use HTTPS={row.get('always_use_https') or '-'}, "
+            f"Security Level={row.get('security_level') or '-'}"
+        )
+    if row.get("waf_rule_count") != "":
+        lines.append(
+            f"  WAF自定义规则: count={row.get('waf_rule_count')}, "
+            f"actions={row.get('waf_actions') or '-'}"
+        )
+    if row.get("bot_fight_mode"):
+        lines.append(
+            f"  Bot Management: Bot Fight Mode={row.get('bot_fight_mode')}, "
+            f"AI Search={row.get('ai_search') or '-'}, "
+            f"AI Agent={row.get('ai_user') or '-'}, "
+            f"AI Training={row.get('ai_training') or '-'}, "
+            f"Bot Preference Sync={row.get('bot_preference_sync') or '-'}, "
+            f"AI Labyrinth={row.get('ai_labyrinth') or '-'}"
+        )
+    if row.get("robots_http_status"):
+        lines.append(
+            f"  robots.txt: HTTP={row.get('robots_http_status')}, "
+            f"ASCII={row.get('robots_ascii') or '-'}, "
+            f"Sitemap={row.get('robots_sitemap_count') or '-'}条/匹配={row.get('robots_sitemap_ok') or '-'}, "
+            f"Cloudflare托管内容={row.get('robots_managed_content') or '-'}"
+        )
+    if row.get("warnings"):
+        lines.append(f"  警告: {row.get('warnings')}")
+    if row.get("errors"):
+        lines.append(f"  错误: {row.get('errors')}")
+    return lines
+
+
+def run_security_audit_mode(
+    accounts: list[dict],
+    args: argparse.Namespace,
+    stop_event: Event,
+    rate_limiter: Optional[ApiRateLimiter],
+    proxy_pool: Optional[ProxyPool] = None,
+) -> int:
+    """只读审计域名安全与爬虫配置，不修改任何 Cloudflare 设置。
+
+    退出码：0=审计完成且无读取/查找错误；1=存在 API 读取错误、账号错误或指定域名未找到。
+    """
+    requested: list[str] = []
+    for raw in getattr(args, "audit_domain", None) or []:
+        normalized = (get_main_domain_name_from_str(raw) or raw.strip()).strip().lower()
+        if normalized and normalized not in requested:
+            requested.append(normalized)
+    requested_set = set(requested)
+    found_requested: set[str] = set()
+    rows: list[dict[str, Any]] = []
+
+    for account in accounts:
+        name = account.get("name") or account.get("email") or "unknown"
+        try:
+            updater = CloudflareDNSUpdater(
+                auth_method=account["auth_method"],
+                api_token=account.get("token"),
+                api_email=account.get("email"),
+                api_key=account.get("key"),
+                max_workers=args.workers,
+                account_name=name,
+                stop_event=stop_event,
+                rate_limiter=get_account_rate_limiter(args, stop_event, rate_limiter),
+                api_max_retries=args.api_max_retries,
+                api_retry_base_delay=args.api_retry_base_delay,
+                api_retry_max_sleep=args.api_retry_max_sleep,
+                proxy_pool=proxy_pool,
+            )
+            zones = updater.get_all_zones()
+        except Exception as exc:  # noqa: BLE001
+            log_print(f"[AUDIT] 账号 {name} 读取 zone 失败: {exc}")
+            row = {field: "" for field in AUDIT_SECURITY_CSV_FIELDNAMES}
+            row.update(
+                {
+                    "result": "error",
+                    "account": name,
+                    "errors": f"读取 zone 列表失败: {exc}",
+                    "timestamp": utc_now_iso(),
+                }
+            )
+            rows.append(row)
+            continue
+
+        for zone in sorted(zones, key=lambda item: str(item.get("name") or "").lower()):
+            zone_name = str(zone.get("name") or "").lower()
+            if (
+                args.zone_status != "all"
+                and str(zone.get("status") or "") != args.zone_status
+            ):
+                continue
+            if requested_set and zone_name not in requested_set:
+                continue
+            if requested_set:
+                found_requested.add(zone_name)
+            row = audit_zone_security(
+                updater,
+                zone,
+                fetch_robots=not getattr(args, "audit_no_http", False),
+            )
+            rows.append(row)
+            for line in security_audit_report_lines(row):
+                log_print(line)
+
+    for domain in requested:
+        if domain in found_requested:
+            continue
+        log_print(f"[AUDIT] 未找到指定 zone: {domain}")
+        row = {field: "" for field in AUDIT_SECURITY_CSV_FIELDNAMES}
+        row.update(
+            {
+                "result": "error",
+                "zone": domain,
+                "errors": "未找到指定 zone（可检查 --zone-status 与账号范围）",
+                "timestamp": utc_now_iso(),
+            }
+        )
+        rows.append(row)
+
+    if getattr(args, "audit_output", None):
+        write_audit_security_csv(args.audit_output, rows)
+        log_print(f"[AUDIT] 已写入 CSV: {args.audit_output}（{len(rows)} 行）")
+
+    counts = Counter(str(row.get("result") or "") for row in rows)
+    log_print(
+        f"[AUDIT] 汇总: 共 {len(rows)} 个 zone，ok={counts.get('ok', 0)}，"
+        f"warn={counts.get('warn', 0)}，error={counts.get('error', 0)}。"
+    )
+    return 1 if counts.get("error", 0) else 0
 
 
 def run_list_dns_mode(
@@ -7368,6 +7845,35 @@ def validate_worker_args(args: argparse.Namespace) -> None:
 
 def validate_action_args(args: argparse.Namespace) -> None:
     """校验运行模式参数，避免更新和删除模式同时触发。"""
+    if args.audit_domain and not args.audit_security:
+        log_print("--audit-domain 需要配合 --audit-security 使用")
+        sys.exit(1)
+    if args.audit_output and not args.audit_security:
+        log_print("--audit-output 需要配合 --audit-security 使用")
+        sys.exit(1)
+    if args.audit_no_http and not args.audit_security:
+        log_print("--audit-no-http 需要配合 --audit-security 使用")
+        sys.exit(1)
+    if args.audit_security and (
+        args.find_domain
+        or args.new_content
+        or args.delete_wildcard
+        or args.delete_ip
+        or args.delete_zone
+        or args.export
+        or args.set_proxied is not None
+        or args.set_ttl is not None
+        or args.add_domain
+        or args.add_record
+        or args.list_zones
+        or args.list_dns
+        or args.provision
+    ):
+        log_print(
+            "--audit-security 只读审计模式不能与其他更新/删除/添加/导出/配置/查询模式同时使用"
+        )
+        sys.exit(1)
+
     if args.list_dns and (
         args.find_domain
         or args.new_content
@@ -8116,6 +8622,17 @@ def main() -> None:
         )
         sys.exit(code)
 
+    # 模式 0.55：只读审计安全与爬虫相关配置。
+    if args.audit_security:
+        code = run_security_audit_mode(
+            accounts=accounts,
+            args=args,
+            stop_event=stop_event,
+            rate_limiter=rate_limiter,
+            proxy_pool=proxy_pool,
+        )
+        sys.exit(code)
+
     # 模式 0.6：按表格配置域名（DNS/邮箱/SSL/安全/加速）。
     if args.provision:
         code = run_provision_mode(
@@ -8243,6 +8760,9 @@ def main() -> None:
     log_print("- 使用 --list-zones [--zones-output out.csv] 导出所有账号的 zone。")
     log_print("- 使用 --list-dns <zone> [--json] 查看某域名的 DNS 记录。")
     log_print("- 使用 --provision --provision-table table.csv 批量配置域名。")
+    log_print(
+        "- 使用 --audit-security [--audit-domain example.com] 只读审计安全与爬虫配置。"
+    )
     sys.exit(0)
 
 

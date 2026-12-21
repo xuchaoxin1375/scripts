@@ -781,14 +781,43 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 
 - DNS：生成 `@` 与 `www` 的 `A`/`AAAA` 记录；`ip` 取域名表格的 `ip` 列、`--server-ip` 或账号配置 `default_server_ip`；默认开启代理（`proxied`），可用 `--no-proxied` 关闭；TTL 默认 `1`（Auto）。
 - SSL：当 `ssl_mode` 非空时设置 zone 的 `ssl`，模板默认 `flexible`；为空时 `ssl_status` 为 `no-ssl-mode`。SSL 设置在 zone 未激活时也会执行，不等待激活。
-- 基础安全：`always_use_https=on`、`browser_check=on`、`security_level=medium`。
+- 基础安全：`always_use_https=on`、`browser_check=on`。`security_level` 已不再写入；Cloudflare 当前只保留 Under Attack 开关，需要在受攻击时手动临时开启。
 - 免费加速：`speed_brain=on`、`0rtt=on`、`early_hints=on`。
-- 单项设置失败记录在结果 CSV 的 `security_status` 中（例如 `ok=4/6;errors=...`），不会中断其它项目。
+- 单项设置失败记录在结果 CSV 的 `security_status` 中（共 5 项，例如 `ok=4/5;errors=...`），不会中断其它项目。
 - 邮箱转发：仅当 `forward_email` 非空时执行；Email Routing 要求 zone 为 `active` 且目标邮箱已验证。开启激活等待时，先等待到 `active` 或超时（默认 300 秒、每 5 秒轮询）再配置邮箱；zone 未激活时记 `deferred:requires-active-zone`；目标邮箱未验证时记 `pending_verification`，且不会修改 DNS/MX/路由。已知限制：MX/SPF/DKIM 某条写入失败只在 `verbose` 详情日志体现，不会改变 `email_status` 的 `ok` 状态。
 - 顶层全局字段只从 JSON 读取；CSV/Excel 配置需用命令行参数显式提供 `--forward-email`、`--ssl-mode`、`--security` 等。
 - 建站流程中的“网站域名邮箱转发”与“Cloudflare 投诉通知邮件发往 CF 账号注册邮箱”的区别见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 
 库层面对应 `ZoneProvisionOptions` + `provision_zone(updater, zone_id, zone_name, domain, options)`，供 `../domain_fix/domain_fix.py` 与 PS 模块复用；结果 CSV 列见 `PROVISION_CSV_FIELDNAMES`。`ZoneProvisionOptions.verbose=True` 时会逐条打印 DNS 记录（名/类型/内容/状态与原因）与邮箱所需记录/结果，便于审计（默认关闭，不影响 CLI/PS 复用）。
+
+---
+
+## 安全与爬虫配置只读审计（--audit-security）
+
+`--audit-security` 只读检查 DNS 代理、zone 安全设置、WAF 自定义规则、Bot Management 配置与 `robots.txt`，不修改任何设置。检查项、推荐策略与 CSV 字段完整说明见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 的「安全配置只读审计」。
+
+```bash
+# 审计指定域名
+python cloudflare_dns_tool.py --audit-security --audit-domain example.com
+
+# 限定多个域名并导出 CSV
+python cloudflare_dns_tool.py --audit-security \
+    --audit-domain example.com --audit-domain example.org \
+    --audit-output audit.csv
+
+# 审计账号下所有 active zone，跳过 robots.txt HTTP 抓取
+python cloudflare_dns_tool.py --audit-security --audit-no-http
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--audit-security` | 关闭 | 只读审计模式，不能与更新/删除/添加/导出/`--provision`/`--list-zones`/`--list-dns`/`--find-domain` 同时使用 |
+| `--audit-domain ZONE` | 所有符合 `--zone-status` 的 zone | 限定审计域名，可重复指定 |
+| `--audit-output PATH` | 不写文件 | 结果 CSV 输出路径（UTF-8-SIG） |
+| `--audit-no-http` | 开启 HTTP 检查 | 跳过抓取 `https://www.<zone>/robots.txt` |
+| `--zone-status` | `active` | 沿用全局参数；`all` 时包含非 active zone |
+
+退出码：`0`=审计完成且无读取/查找错误（允许存在警告）；`1`=存在 API 读取错误、账号错误或指定域名未找到。读取 WAF 规则需要 `Zone WAF Read`，读取 Bot Management 需要 `Bot Management Read`；权限不足时记录到 `errors` 并继续其余检查。WAF 统计只覆盖 `http_request_firewall_custom` 阶段入口规则集，不展开 `execute` 引用的自定义规则集。
 
 ---
 
@@ -1230,6 +1259,10 @@ flowchart LR
 | 无             | `--zones-output PATH`                        | `--list-zones` 的 CSV 输出路径（UTF-8-SIG）                  |
 | 无             | `--zone-status {active,all}`                 | `--list-zones` 的 zone 状态过滤，默认 `active`               |
 | 无             | `--list-dns ZONE`                            | 列出指定 zone 的 DNS 记录（配合 `--json`）                   |
+| 无             | `--audit-security`                           | 只读审计安全与爬虫配置（不修改任何设置）                     |
+| 无             | `--audit-domain ZONE`                        | `--audit-security` 限定审计域名，可重复使用                  |
+| 无             | `--audit-output PATH`                        | `--audit-security` 结果 CSV 输出路径（UTF-8-SIG）            |
+| 无             | `--audit-no-http`                            | `--audit-security` 跳过抓取 `robots.txt`                     |
 | 无             | `--quiet`                                    | 日志改道 stderr，stdout 只留 JSON/CSV 等机器输出             |
 | 无             | `--provision`                                | 域名配置模式：DNS/邮箱/SSL/安全/加速                         |
 | 无             | `--provision-table PATH`                     | `--provision` 的域名表格                                     |
@@ -1334,6 +1367,8 @@ python -m unittest cf_api.tests.test_cf_dns_reliability
 | `batch_delete_wildcard()`     | 当前账号批量删除通配符记录                  |
 | `run_find_mode()`             | 多账号查找域名                              |
 | `run_list_zones_mode()`       | 多账号列出/导出 zone（active 过滤，CSV）     |
+| `run_security_audit_mode()`   | 多账号只读审计安全与爬虫配置，可导出 CSV    |
+| `audit_zone_security()`       | 单 zone 安全审计：设置、DNS、WAF、Bot 与 robots |
 | `collect_account_zones()`     | 读取单账号 zone 并转换为 CSV 行              |
 | `run_operation_for_account()` | 单账号执行更新或删除                        |
 | `create_zone()`               | 创建 zone（可带 account id）                 |
