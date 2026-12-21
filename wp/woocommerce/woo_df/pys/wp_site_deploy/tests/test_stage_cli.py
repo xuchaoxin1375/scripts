@@ -335,7 +335,7 @@ def test_activation_stage_uses_existing_zones_without_server_config(
 ) -> None:
     table = tmp_path / "sites.csv"
     table.write_text(
-        "domain,user\n"
+        "域名,数据采集员\n"
         "example.com,张三\n"
         "missing.com,李四\n",
         encoding="utf-8",
@@ -420,3 +420,48 @@ def test_stage_helpers_validate_workers_and_slice() -> None:
         stage_cli._apply_slice(
             ["a"], 5, 1, label="记录", logger=stage_logger
         )
+
+
+def test_stage_table_parsers_require_table_and_accept_server_from_table(
+    tmp_path: Path,
+) -> None:
+    parser = stage_cli.build_parser()
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "域名\t注册商\t数据采集员\t模板\t网站标题\t限制品类等级\t服务器\n"
+        "example.com\t飞船\t张三\t1.fr\t\t0\t192.0.2.20\n",
+        encoding="utf-8",
+    )
+    server_config = tmp_path / "server_config.json"
+    server_config.write_text(
+        '{"servers":{"server2":{"ip":"192.0.2.20","ip_reverse":"198.51.100.30"}}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["bt"])
+    assert exc.value.code == 2
+
+    args = parser.parse_args(
+        [
+            "bt",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+        ]
+    )
+    assert args.server == ""
+    rows, _ = stage_cli.tables.parse_domain_table(table)
+    server, _ = stage_cli._load_server_context(args, rows)
+    assert server.name == "server2"
+
+    zone_args = parser.parse_args(
+        [
+            "cf-zone-dns",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+        ]
+    )
+    assert stage_cli._resolve_reverse_ip(zone_args, rows) == "198.51.100.30"

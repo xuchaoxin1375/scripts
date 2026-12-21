@@ -43,18 +43,42 @@ class DnssecSummary:
     disable: bool = False
 
 
+def _ordered_providers(
+    providers: Sequence[RegistrarProvider],
+    registrar_hint: str = "",
+) -> list[RegistrarProvider]:
+    """注册商提示存在时把对应适配器排在前面，其余保持原顺序。"""
+    ordered = list(providers)
+    hint = str(registrar_hint or "").strip().lower()
+    if not hint:
+        return ordered
+    preferred = [
+        provider
+        for provider in ordered
+        if str(getattr(provider, "name", "")).strip().lower() == hint
+    ]
+    if not preferred:
+        return ordered
+    preferred_ids = {id(provider) for provider in preferred}
+    return preferred + [
+        provider for provider in ordered if id(provider) not in preferred_ids
+    ]
+
+
 def _find_owner(
     providers: Sequence[RegistrarProvider],
     domain: str,
+    registrar_hint: str = "",
 ) -> tuple[RegistrarProvider | None, RegistrarDomain | None, list[str]]:
-    """按配置顺序尝试所有 API 域名商。
+    """按配置顺序尝试所有 API 域名商；表内注册商提示仅用于优先尝试。
 
     返回 ``(provider, domain_info, errors)``：
+    - 提示对应适配器先尝试，未命中或出错时继续按原顺序尝试其他适配器；
     - 命中某个域名商时立即返回，其他域名商的错误不影响结果；
     - 全部未命中且有错误时由调用方判定为 error，否则判定为 manual。
     """
     errors: list[str] = []
-    for provider in providers:
+    for provider in _ordered_providers(providers, registrar_hint):
         try:
             info = provider.find_domain(domain)
         except Exception as exc:  # noqa: BLE001 - 单个域名商失败继续尝试其他域名商
@@ -236,7 +260,10 @@ def update_nameservers(
         if len(target) < 2:
             state.ns_action = "skipped"
             return True
-        provider, info, lookup_errors = _find_owner(providers, state.domain)
+        hint = str(getattr(state, "registrar_hint", "") or "").strip()
+        provider, info, lookup_errors = _find_owner(
+            providers, state.domain, hint
+        )
         if provider is None or info is None:
             if lookup_errors:
                 state.ns_action = "error"
@@ -259,6 +286,13 @@ def update_nameservers(
         state.ns_provider = (
             f"{provider.name}:{account}" if account else provider.name
         )
+        if hint and provider.name.strip().lower() != hint.lower():
+            logger.info(
+                "%s 注册商提示=%s，实际归属=%s，按实际归属继续处理",
+                state.domain,
+                hint,
+                provider.name,
+            )
         low, high = _provider_limits(provider)
         if len(target) < low or len(target) > high:
             state.ns_action = "error"
@@ -434,7 +468,10 @@ def process_dnssec(
     )
 
     def _run(state: ZoneState) -> bool:
-        provider, info, lookup_errors = _find_owner(providers, state.domain)
+        hint = str(getattr(state, "registrar_hint", "") or "").strip()
+        provider, info, lookup_errors = _find_owner(
+            providers, state.domain, hint
+        )
         if provider is None or info is None:
             if lookup_errors:
                 state.dnssec_action = "error"

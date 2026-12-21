@@ -3,8 +3,8 @@
 
 用法：
     python deploy_wpsitesonline.py --help
-    python deploy_wpsitesonline.py --server server2 --cf-account account2 \
-        --table /path/to/table.conf
+    python deploy_wpsitesonline.py --cf-account account2 \
+        --table /path/to/table.csv
     python -m wp_site_deploy --help   # 在 pys 目录下
 """
 

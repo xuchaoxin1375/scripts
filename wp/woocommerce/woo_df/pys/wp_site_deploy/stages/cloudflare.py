@@ -178,7 +178,11 @@ def prepare(
     reused = 0
     missing = 0
     for row in rows:
-        state = ZoneState(domain=row.domain, user=row.user)
+        state = ZoneState(
+            domain=row.domain,
+            user=row.user,
+            registrar_hint=row.registrar,
+        )
         zone = by_name.get(row.domain)
         if zone is not None:
             _state_from_zone(state, zone, "reused")

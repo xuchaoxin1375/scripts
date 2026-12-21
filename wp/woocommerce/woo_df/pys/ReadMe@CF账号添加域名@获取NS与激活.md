@@ -19,8 +19,9 @@
 需要一次完成上述工作时，可以直接运行 Python 主实现：
 
 ```powershell
-python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
-  --table /path/to/table.conf
+python $pys/wp_site_table.py validate --table /path/to/table.csv
+python $pys/deploy_wpsitesonline.py --cf-account account2 `
+  --table /path/to/table.csv
 ```
 
 或使用 PowerShell 包装 `Deploy-WpSitesOnline`（当前为转发到该 Python 入口的薄包装）；本文把其中的“域名入 CF 账号、取 NS、改 NS、等待激活”拆开说明。
@@ -53,7 +54,7 @@ python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
 - 域名已在注册商购买且状态正常（未过期、未暂停、未被 `clientHold`），并允许修改 NS；部分注册商可能有转移锁定期或面板限制，具体以注册商提示为准。
 - PowerShell 路线使用 `cf_config.json`（`accounts` 对象）；Python 路线使用 `--config`，支持 JSON、CSV 与 Excel 表格。
 - 需要同时配置 SSL、邮箱转发或基础安全时，注意 CF 配置的顶层默认字段只从 JSON 读取，CSV/Excel 需要使用命令行参数或单独运行 `--provision` 补配；详见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
-- 域名表可用：每行一个根域名、现有 `table.conf` 或结构化 CSV（表头 `domain,user,template,backend_ip,notes`，仅 `domain` 必需）。建议直接写根域名（如 `example.com`）；`cf_batch_activate.py` 的结构化 CSV 输入兼容 URL 并保留完整后缀，严格校验重复与非法行，规则见 [建站命令行说明](Readme@建站命令行说明.md)。PowerShell 的 DF 表解析只对部分 URL 形式做归一化。
+- Python 批量建站入口使用统一中文表头主表（CSV/TSV，显式 `--table` 传入），旧无表头 `table.conf` 与旧英文表头 CSV 会被拒绝；列规范、服务器与注册商语义见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) 与 [建站命令行说明](Readme@建站命令行说明.md)。`cf_batch_activate.py --domains` 的 CSV 输入复用同一解析入口；旧 `--provision` 专用 CSV 保持原行为。PowerShell 的旧 CF 辅助命令按原有表格式解析，不在新统一主表工作流内。
 - 注册商为 Spaceship 并准备自动改 NS 时，已配置 `spaceship_config.csv`、`spaceship_config.json` 或 Excel；默认按 CSV 优先查找 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`，也可以用 `--ss-config`/`-SsConfig` 显式指定。`update_nameservers.py` 依赖 `pandas`。JSON 与 CSV 的账号集合可能不同，选包含本批域名的那个配置。
 - 使用 PowerShell 路线时，当前会话已加载 `$cf_config`、`$spaceship_config` 与 `$pys`，并已加载 `SpiderTeam.json` 的 `DFTableStructure` 与申请人映射；纯域名单列或 Python 路线不依赖申请人映射。
 - 本机 `python` 命令可用；底层调用 `pys/cf_api/cloudflare_dns_tool.py` 与 `pys/spaceship_api/update_nameservers.py`。
@@ -195,14 +196,14 @@ python $pys/cf_api/cloudflare_dns_tool.py --list-zones --zone-status all
 python $pys/wp_site_stage.py activation `
   --cf-config /path/to/cf_config.csv `
   --cf-account account1 `
-  --table /path/to/table.conf `
+  --table /path/to/table.csv `
   --trigger-check
 
-# 或使用旧批处理脚本轮询激活状态（同时会处理 zone）
+# 或使用旧批处理脚本的 CSV 输入轮询激活状态（同时会处理 zone）
 python $pys/cf_batch_activate.py `
   --cf-config /path/to/cf_config.csv `
   --cf-account account1 `
-  --domains /path/to/table.conf `
+  --domains /path/to/table.csv `
   --skip-ns --wait --trigger-check
 ```
 
@@ -268,7 +269,7 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 | 建 zone 并改 NS | 上一行加 `Update-SSNameServers`（旧入口，仅 Spaceship），或改用 `wp_site_stage.py ns --registrar-config ...` | 调 API 域名商修改 NS；旧入口仅支持 Spaceship | NS CSV 与对应域名商配置可用 | 注册商 NS 改为 CF 分配值 |
 | 建 zone、改 NS 并等待激活 | 上一行加状态查询或轮询 | 只读 CF 状态 | NS 已改 | `active` 或超时 |
 | 手动改 NS 批次 | `deploy_wpsitesonline.py --skip-ns` 或 `cf_batch_activate.py --skip-ns`，手动修改后用 `cf_batch_activate.py --skip-ns --wait` 检查 | 只读/写 CF，不自动调用 API 域名商改 NS | NS 表已生成，注册商控制台可操作 | 结果 CSV 记录 `manual` 待办，激活后为 `active` |
-| 完整部署 | `python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 --table /path/to/table.conf` 或 `Deploy-WpSitesOnline` | 建 zone、DNS、NS、配置、宝塔建站、nginx | 完整配置 | 网站上线 |
+| 完整部署 | `python $pys/deploy_wpsitesonline.py --cf-account account2 --table /path/to/table.csv` 或 `Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2` | 建 zone、DNS、NS、配置、宝塔建站、nginx | 完整配置 | 网站上线 |
 | 幂等建 zone | Python `--provision --create-zone` 并关闭其他步骤 | 查已有 zone，缺的才创建 | CF 配置与域名表 | 已有 zone 复用，新 zone 创建，输出 CSV |
 
 ## 幂等建 zone（Python）

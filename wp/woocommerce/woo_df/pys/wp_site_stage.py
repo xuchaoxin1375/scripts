@@ -4,8 +4,8 @@
 用法：
     python wp_site_stage.py --help
     python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv
-    python wp_site_stage.py activation --table /path/to/sites.csv
-    python wp_site_stage.py cf-zone-dns --server server2 --table /path/to/sites.csv
+    python wp_site_stage.py activation --table /path/to/table.csv
+    python wp_site_stage.py cf-zone-dns --table /path/to/table.csv
 
 完整阶段说明见 ``wp_site_deploy/README.md`` 与
 ``../Readme@批量建站总览.md``。

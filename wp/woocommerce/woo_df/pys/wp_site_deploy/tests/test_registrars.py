@@ -197,6 +197,63 @@ def test_engine_manual_when_no_providers_configured() -> None:
     assert summary.manual == 1
 
 
+def test_engine_registrar_hint_tries_preferred_first_and_falls_back() -> None:
+    class TrackingProvider(FakeProvider):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.lookups: list[str] = []
+
+        def find_domain(self, domain: str) -> RegistrarDomain | None:
+            self.lookups.append(domain)
+            return super().find_domain(domain)
+
+    SpaceshipTracking = type(
+        "SpaceshipTracking", (TrackingProvider,), {"name": "spaceship"}
+    )
+    UltahostTracking = type(
+        "UltahostTracking", (TrackingProvider,), {"name": "ultahost"}
+    )
+    spaceship = SpaceshipTracking(
+        domains={
+            "hint.com": ("old1.example.net", "old2.example.net"),
+            "fallback.com": ("old1.example.net", "old2.example.net"),
+        },
+        account="sp-acc",
+    )
+    ultahost = UltahostTracking(
+        domains={"fallback.com": ("old1.example.net", "old2.example.net")},
+        account="ul-acc",
+        fail_lookup=True,
+    )
+    states = [
+        ZoneState(
+            domain="hint.com",
+            nameservers=("ns1.example.net", "ns2.example.net"),
+            registrar_hint="spaceship",
+        ),
+        ZoneState(
+            domain="fallback.com",
+            nameservers=("ns1.example.net", "ns2.example.net"),
+            registrar_hint="ultahost",
+        ),
+    ]
+    summary = engine.update_nameservers(
+        providers=[ultahost, spaceship],
+        states=states,
+        workers=1,
+        progress_interval=0,
+        logger=_logger(),
+    )
+    assert summary.updated == 2
+    assert states[0].ns_provider == "spaceship:sp-acc"
+    assert states[1].ns_provider == "spaceship:sp-acc"
+    assert "hint.com" in spaceship.lookups
+    assert spaceship.lookups.index("hint.com") == 0
+    # 提示的适配器报错时仍会继续尝试其他适配器。
+    assert "fallback.com" in ultahost.lookups
+    assert "fallback.com" in spaceship.lookups
+
+
 def test_engine_error_does_not_fall_back_to_manual_and_other_provider_can_handle() -> None:
     broken = _provider("broken", fail_lookup=True)
     owner = _provider(

@@ -1,3 +1,3 @@
-domain,user,template,backend_ip,notes
-https://www.example.com/path,张三,7.es,192.0.2.10,主站
-https://www.example.org,李四,2.us,,备用
+域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器
+https://www.example.com/path,飞船,张三,7.es,,0,192.0.2.20
+https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20

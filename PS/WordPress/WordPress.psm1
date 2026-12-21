@@ -7,18 +7,22 @@ function Remove-WpSitesLocal
     建议在建下一批网站之前执行这个清理操作!
     
     .DESCRIPTION
-    默认读取my_table.conf文件中配置的网站域名,然后逐个执行以下操作
+    读取 -Table 显式指定的统一中文建站主表中的网站域名,然后逐个执行以下操作
     - 删除网站根目录
     - 删除数据库
     - 删除nginx配置文件(调用Restart-Nginx也可以触发此动作)
     #>
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
     param(
-        $Table = "$desktop/my_table.conf",
+        $Table = "",
         $SitesDir = $my_wp_sites,
         $NginxVhostsDir = "$env:nginx_vhosts_dir",
         [switch]$Force
     )
+    if ([string]::IsNullOrWhiteSpace($Table))
+    {
+        throw '请通过 -Table 显式指定建站主表路径。'
+    }
     $domains = Get-DomainUserDictFromTableLite -Table $Table | Select-Object -ExpandProperty domain
     # Write-Host $domains
     $msg = $domains | Format-DoubleColumn | Out-String
@@ -706,7 +710,8 @@ function Deploy-WpSitesLocal
     从已有的模板中拷贝网站根目录和数据到新的域名,包括数据库的导入和修改,并且配置对应站的nginx.htaccess文件和conf文件
 
     .PARAMETER Table
-    包含表格信息的配置文本文件,默认格式为每行包含[域名,用户名,模板名],以空格分隔
+    建站主表路径，必须显式传入；仅支持统一中文表头 CSV/TSV，旧格式会被拒绝。
+    网站标题空白时以域名作为标题；限制品类等级为 1 时移除 mallpay 与 xpaid_pay。
 
     .PARAMETER WpSitesTemplatesDir
     本地Wordpress网站[模板]目录,脚本将会从这个目录下面拷贝模板站目录到指定位置(MyWpSitesHomeDir),默认值为"$env:USERPROFILE/Desktop/wp_sites_templates"
@@ -735,8 +740,8 @@ function Deploy-WpSitesLocal
     #>
     [cmdletbinding(SupportsShouldProcess)]
     param (
-        # 主要参数
-        $Table = "$desktop/my_table.conf",
+        # 主要参数：必须显式指定的建站主表路径
+        $Table = "",
         $WpSitesTemplatesDir = $wp_sites,
         $MyWpSitesHomeDir = "$Desktop/my_wp_sites",
         # 数据库文件(sql文件所在目录)
@@ -758,33 +763,19 @@ function Deploy-WpSitesLocal
         # 部分行为强制(比如xp.cn_cgi已经存在时,是否强制重启,可以重置监听端口)
         [switch]$Force
     )
-    Write-Debug $table
+    if ([string]::IsNullOrWhiteSpace($Table))
+    {
+        throw '请通过 -Table 显式指定建站主表路径（统一中文表头 CSV/TSV）。'
+    }
+    if (-not (Test-Path -LiteralPath $Table))
+    {
+        throw "建站主表不存在：$Table"
+    }
+    Write-Debug $Table
     Write-Debug $WpSitesTemplatesDir
     Write-Debug $MyWpSitesHomeDir
     Write-Debug $DBKey
-    # 配置文件规范化
-    $content = Get-Content $table -Raw
-    # 列数检查(空白字符作为列分隔符)
-    foreach ($line in $content.Split("`n"))
-    {
-        if($line -match '^\s*#')
-        {
-            continue
-        }
-        $parts = $line.Trim() -split '\s+'
-        Write-Debug "parts: $parts" -Debug
-        $n = $parts.Length
-        if($n -gt 1 -and $n -lt 3)
-        {
-            Write-Error "Invalid table structure: '[$line]'. Please check the table file.(columns: $n < 3)"
-            return $parts
-        }
-    }
-    $content = $content -replace 'https://', 'http://' -replace 'www.', '' -replace 'http://(.*)com', { $_.Value.ToLower() } 
-    
-    $content | Set-Content $Table -Verbose -Force
-    # debug
-    # return $content
+    # 表格解析与校验由 Python 适配层完成，不原地改写主表。
     # 检查关键目录
     if(!(Test-Path $WpSitesTemplatesDir))
     {
@@ -862,10 +853,9 @@ function Deploy-WpSitesLocal
     }
 
     # 解析批量表格中的各条待处理任务🎈
-    # $rows = Get-Content $table | Where-Object { $_ -notmatch "^\s*#" } | ForEach-Object { $l = $_ -split '\s+'; @{'domain' = ($l[0] | Get-MainDomain); 'user' = $l[1]; 'template' = $l[2] } }
-    $rows = Get-DomainUserDictFromTableLite -Table $table
+    $rows = Get-DomainUserDictFromTableLite -Table $Table
     # 利用write-output将结果输出到控制台,方便查看
-    Write-Output $rows | Format-Table
+    $rows | Format-Table | Out-Host
     Write-Warning "Please check the parameter table list above,especially the domain and template name!" -WarningAction Inquire
     # Pause
     $order = 1
@@ -878,8 +868,7 @@ function Deploy-WpSitesLocal
         $removeMall = $row.RemoveMall
         Write-Debug "Processing domain: [$domain], template: [$template],with title: [$title],mall remove: [$removeMall]"
 
-        $path = "$WpSitesTemplatesDir/$template"
-        $destination = "$MyWpSitesHomeDir/$domain"
+        $destination = Join-Path $MyWpSitesHomeDir $domain
         # 这里要加一层域名验证
         if ($domain -and $domain -like "*.*" -and $domain.trim() -notlike "www\.*")
         {
@@ -887,9 +876,20 @@ function Deploy-WpSitesLocal
         }
         else
         {
-            Write-Error "Invalid domain name: [$domain]. Please check the table file: $table" -WarningAction Stop
+            Write-Error "Invalid domain name: [$domain]. Please check the table file: $Table" -WarningAction Stop
             Pause
             # exit #会导致shell窗口直接关闭,不推荐使用exit
+            return $False
+        }
+        if ([string]::IsNullOrWhiteSpace($template))
+        {
+            Write-Error "Missing template for domain [$domain]. Please check the table file: $Table" -WarningAction Stop
+            return $False
+        }
+        $path = Join-Path $WpSitesTemplatesDir $template
+        if (-not (Test-Path -LiteralPath $path -PathType Container))
+        {
+            Write-Error "Template directory not found: [$path]. Please check the table file: $Table" -WarningAction Stop
             return $False
         }
         # 检查目标路径是否已经存在已经覆盖处理

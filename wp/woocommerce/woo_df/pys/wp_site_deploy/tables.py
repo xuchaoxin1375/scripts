@@ -15,10 +15,14 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .errors import ConfigError
 from .models import DomainRow, ZoneState
+
+if TYPE_CHECKING:
+    from .site_table import SiteTableConfig
 
 CSV_COLUMNS = ("domain", "user", "template", "backend_ip", "notes")
 CSV_REQUIRED_COLUMNS = ("domain",)
@@ -276,13 +280,33 @@ def read_table_text(source: str | Path) -> tuple[str, str]:
     raise ConfigError(f"域名表不存在：{candidate}")
 
 
-def parse_domain_table(source: str | Path) -> tuple[list[DomainRow], list[str]]:
+def parse_domain_table(
+    source: str | Path,
+    *,
+    table_config: str | Path | SiteTableConfig | None = None,
+    require_unified: bool = False,
+) -> tuple[list[DomainRow], list[str]]:
     """解析域名表；返回去重后的行与警告列表。
 
-    ``.csv`` 文件按带表头的结构化清单解析；其它扩展名或内联文本沿用旧
-    ``table.conf`` 规则。
+    ``require_unified=True`` 时只接受统一中文主表；新工作流入口使用该模式，
+    旧英文 CSV 与无表头 ``table.conf`` 会直接报错。默认模式保留旧格式解析
+    供历史辅助函数与离线测试使用。
     """
+    # 注：表头别名、分隔符与逐行校验实现位于 site_table.py。
     candidate = Path(str(source)).expanduser()
+    if candidate.exists() and candidate.is_file():
+        from .site_table import parse_site_table_file
+
+        parsed = parse_site_table_file(candidate, config=table_config)
+        if parsed is not None:
+            return parsed
+        if require_unified:
+            raise ConfigError(
+                f"不支持的旧格式建站表：{candidate}；新工作流仅支持统一中文表头主表"
+                "（CSV/TSV，参考 table.csv 表头）。"
+            )
+    elif require_unified:
+        raise ConfigError(f"域名表不存在：{candidate}")
     if candidate.suffix.lower() == ".csv":
         return parse_domain_csv(candidate)
 

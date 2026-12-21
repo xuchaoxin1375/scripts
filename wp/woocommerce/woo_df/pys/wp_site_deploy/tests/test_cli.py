@@ -15,9 +15,11 @@ from wp_site_deploy.stages.routes import remote_routes_path
 
 
 def _prepare_inputs(tmp_path: Path) -> tuple[Path, Path]:
-    table = tmp_path / "table.conf"
+    table = tmp_path / "table.csv"
     table.write_text(
-        "example.com 张三 7.es 4(192.0.2.10)\nexample.org 李四 2.us\n",
+        "域名\t注册商\t数据采集员\t模板\t网站标题\t限制品类等级\t服务器\r\n"
+        "example.com\t飞船\t张三\t7.es\t\t0\t192.0.2.20\r\n"
+        "example.org\tultahost\t李四\t2.us\t\t0\t192.0.2.20\r\n",
         encoding="utf-8",
     )
     server_config = tmp_path / "server_config.json"
@@ -115,8 +117,8 @@ def test_local_debug_main(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     captured = capsys.readouterr()
     assert exit_code == 0
     assert routes_map.exists()
-    assert ".example.com 192.0.2.10;" in routes_map.read_text(encoding="utf-8")
-    assert ".example.org 198.51.100.30;" in routes_map.read_text(encoding="utf-8")
+    assert ".example.com 192.0.2.20;" in routes_map.read_text(encoding="utf-8")
+    assert ".example.org 192.0.2.20;" in routes_map.read_text(encoding="utf-8")
     assert "LocalDebug" in captured.out
 
 
@@ -126,9 +128,9 @@ def test_local_debug_main_with_csv_table(
     _, server_config = _prepare_inputs(tmp_path)
     table = tmp_path / "sites.csv"
     table.write_text(
-        "domain,user,template,backend_ip,notes\n"
-        "https://www.example.co.uk/path,张三,7.es,192.0.2.10,主站\n"
-        "example.org,李四,2.us,,\n",
+        "域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器\n"
+        "https://www.example.co.uk/path,飞船,张三,7.es,,0,192.0.2.20\n"
+        "example.org,ultahost,李四,2.us,,0,192.0.2.20\n",
         encoding="utf-8",
     )
     routes_map = tmp_path / "routes.map.conf"
@@ -155,8 +157,8 @@ def test_local_debug_main_with_csv_table(
     captured = capsys.readouterr()
     assert exit_code == 0
     content = routes_map.read_text(encoding="utf-8")
-    assert ".example.co.uk 192.0.2.10;" in content
-    assert ".example.org 198.51.100.30;" in content
+    assert ".example.co.uk 192.0.2.20;" in content
+    assert ".example.org 192.0.2.20;" in content
     assert "LocalDebug" in captured.out
 
 
@@ -166,9 +168,9 @@ def test_nginx_stage_uploads_legacy_site_table_for_csv(
     _, server_config = _prepare_inputs(tmp_path)
     table = tmp_path / "sites.csv"
     table.write_text(
-        "domain,user,template,backend_ip,notes\n"
-        "https://www.example.co.uk/path,张三,7.es,192.0.2.10,主站\n"
-        "example.org,李四,2.us,,\n",
+        "域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器\n"
+        "https://www.example.co.uk/path,飞船,张三,7.es,,0,192.0.2.20\n"
+        "example.org,ultahost,李四,2.us,,0,192.0.2.20\n",
         encoding="utf-8",
     )
     args = build_parser().parse_args(
@@ -254,7 +256,7 @@ def test_local_debug_offset_and_limit(
 ) -> None:
     table, server_config = _prepare_inputs(tmp_path)
     with table.open("a", encoding="utf-8") as handle:
-        handle.write("example.net 王五 1.fr\n")
+        handle.write("example.net\t飞船\t王五\t1.fr\t\t0\t192.0.2.20\r\n")
     routes_map = tmp_path / "routes.map.conf"
     exit_code = main(
         [
@@ -283,7 +285,7 @@ def test_local_debug_offset_and_limit(
     captured = capsys.readouterr()
     assert exit_code == 0
     content = routes_map.read_text(encoding="utf-8")
-    assert ".example.org 198.51.100.30;" in content
+    assert ".example.org 192.0.2.20;" in content
     assert "example.com" not in content
     assert "example.net" not in content
     assert "offset=1，limit=1，本次处理=1" in captured.out
@@ -459,3 +461,141 @@ def test_provision_and_bt_options(tmp_path: Path) -> None:
     assert options.security is True
     assert options.optimize is False
     assert options.bt_interval == 0.2
+
+
+def _write_chinese_table(path: Path, rows: list[str]) -> Path:
+    path.write_text(
+        '域名\t注册商\t数据采集员\t模板\t网站标题\t'
+        '"mallpay/xpaid品类\r\n限制移除插件2"\t服务器\r\n'
+        + "\r\n".join(rows)
+        + "\r\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_parser_requires_table_argument() -> None:
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["--local-debug"])
+    assert exc.value.code == 2
+
+
+def test_local_debug_chinese_table_derives_server_without_server_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, server_config = _prepare_inputs(tmp_path)
+    table = _write_chinese_table(
+        tmp_path / "table.csv",
+        [
+            "example.com\t飞船\t张三\t1.fr\t\t0\t192.0.2.20",
+            "example.org\tultahost\t李四\t2.uk\tDemo\t1\t192.0.2.20",
+        ],
+    )
+    routes_map = tmp_path / "routes.map.conf"
+    exit_code = main(
+        [
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--routes-map",
+            str(routes_map),
+            "--ns-table",
+            str(tmp_path / "ns.csv"),
+            "--reverse-mode",
+            "tenants",
+            "--admin-id",
+            "admin1",
+            "--local-debug",
+            "--no-result-csv",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    content = routes_map.read_text(encoding="utf-8")
+    assert ".example.com 192.0.2.20;" in content
+    assert ".example.org 192.0.2.20;" in content
+    assert "服务器=server2" in captured.out
+
+
+def test_local_debug_chinese_table_rejects_explicit_server_mismatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, server_config = _prepare_inputs(tmp_path)
+    cfg = json.loads(server_config.read_text(encoding="utf-8"))
+    cfg["servers"]["server3"] = {"ip": "192.0.2.30", "ip_reverse": "198.51.100.31"}
+    server_config.write_text(json.dumps(cfg), encoding="utf-8")
+    table = _write_chinese_table(
+        tmp_path / "table.csv",
+        ["example.com\t飞船\t张三\t1.fr\t\t0\t192.0.2.20"],
+    )
+    routes_map = tmp_path / "routes.map.conf"
+    exit_code = main(
+        [
+            "--server",
+            "server3",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--routes-map",
+            str(routes_map),
+            "--ns-table",
+            str(tmp_path / "ns.csv"),
+            "--local-debug",
+            "--no-result-csv",
+        ]
+    )
+    assert exit_code == 1
+    assert "不一致" in capsys.readouterr().out
+    assert not routes_map.exists()
+
+
+def test_local_debug_rejects_legacy_table_format(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, server_config = _prepare_inputs(tmp_path)
+    table = tmp_path / "table-old.conf"
+    table.write_text(
+        "example.com\t张三\t7.es\t\t0\t4(192.0.2.20)\n",
+        encoding="utf-8",
+    )
+    exit_code = main(
+        [
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "--no-result-csv",
+        ]
+    )
+    assert exit_code == 1
+    assert "旧格式建站表" in capsys.readouterr().out
+
+
+def test_local_debug_chinese_table_requires_server_column(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, server_config = _prepare_inputs(tmp_path)
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "域名\t数据采集员\nexample.com\t张三\n",
+        encoding="utf-8",
+    )
+    exit_code = main(
+        [
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--routes-map",
+            str(tmp_path / "routes.map.conf"),
+            "--ns-table",
+            str(tmp_path / "ns.csv"),
+            "--local-debug",
+            "--no-result-csv",
+        ]
+    )
+    assert exit_code == 1
+    assert "缺少服务器列" in capsys.readouterr().out

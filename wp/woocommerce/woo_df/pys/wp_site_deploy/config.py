@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from collections.abc import Sequence
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ConfigError
-from .models import ServerInfo, VpsInfo
+from .models import DomainRow, ServerInfo, VpsInfo
 from .paths import (
     default_cf_config_candidates,
     default_server_config_candidates,
@@ -132,6 +133,101 @@ def resolve_server(config: dict[str, Any], name: str) -> ServerInfo:
         bt_panel=panel,
         bt_key=bt_key,
     )
+
+
+def _match_server_name(config: dict[str, Any], value: str) -> str:
+    """把服务器名称或服务器 IP 映射为 server_config 中的唯一服务器名。"""
+    servers = config.get("servers")
+    if not isinstance(servers, dict) or not servers:
+        raise ConfigError("server_config.json 缺少 servers 配置块。")
+    text = str(value or "").strip()
+    if not text:
+        raise ConfigError("服务器表为空。")
+    if text in servers and isinstance(servers[text], dict):
+        return text
+    lowered = text.lower()
+    for name in servers:
+        if str(name).lower() == lowered:
+            return str(name)
+    try:
+        ip = str(ipaddress.ip_address(text.strip("[]")))
+    except ValueError as exc:
+        available = "、".join(str(name) for name in servers)
+        raise ConfigError(
+            f"服务器 {value!r} 无法匹配 server_config.json 中的服务器；"
+            f"可用服务器：{available}"
+        ) from exc
+    matches = [
+        str(name)
+        for name, raw in servers.items()
+        if isinstance(raw, dict) and str(raw.get("ip") or "").strip() == ip
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ConfigError(
+            f"服务器 IP {ip} 同时匹配多个服务器配置：{'、'.join(matches)}"
+        )
+    available = "、".join(str(name) for name in servers)
+    raise ConfigError(
+        f"服务器 IP {ip} 未出现在 server_config.json 中；可用服务器：{available}"
+    )
+
+
+def resolve_site_server(
+    rows: Sequence[DomainRow],
+    server_config: dict[str, Any],
+    explicit_server: str = "",
+) -> ServerInfo:
+    """按统一主表的服务器列解析批次目标服务器。
+
+    - 统一主表要求服务器列存在且所有行指向同一个服务器；解析后把每行
+      ``ip`` 设为该服务器的 ``ip``，用于 routes.map 后端目标；
+    - 显式 ``--server`` 必须与主表推导结果一致；
+    - 旧格式域名表未包含服务器列时仍要求显式 ``--server``。
+    """
+    if not rows:
+        raise ConfigError("域名表为空，无法解析服务器。")
+    explicit = str(explicit_server or "").strip()
+
+    if not rows[0].unified:
+        if not explicit:
+            raise ConfigError(
+                "旧格式域名表未包含服务器列，请使用 --server 指定服务器，"
+                "或改用统一中文主表。"
+            )
+        return resolve_server(server_config, explicit)
+
+    if not rows[0].has_server_column:
+        raise ConfigError(
+            "统一主表缺少服务器列；线上部署阶段需要服务器列，"
+            "或改用旧格式表并显式传入 --server。"
+        )
+    resolved_names: list[str] = []
+    for row in rows:
+        if not str(row.server or "").strip():
+            raise ConfigError(
+                f"统一主表中域名 {row.domain} 的服务器列为空；"
+                "线上部署要求每一行填写服务器地址。"
+            )
+        name = _match_server_name(server_config, row.server)
+        if name not in resolved_names:
+            resolved_names.append(name)
+    if len(resolved_names) > 1:
+        raise ConfigError(
+            f"统一主表指向多个服务器：{'、'.join(resolved_names)}；"
+            "同一批只能部署到一个服务器，请按服务器拆表执行。"
+        )
+    server_name = resolved_names[0]
+    if explicit and explicit != server_name:
+        raise ConfigError(
+            f"--server={explicit} 与主表服务器解析结果 {server_name} 不一致；"
+            "请修正表格或命令参数。"
+        )
+    server = resolve_server(server_config, server_name)
+    for row in rows:
+        row.ip = server.ip
+    return server
 
 
 def find_vps_for_ip(config: dict[str, Any], ip: str) -> VpsInfo | None:

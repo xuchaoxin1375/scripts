@@ -841,123 +841,138 @@ function Test-IsIPAddress
 
 function Get-DomainUserDictFromTableLite
 {
-    <# 
+    <#
     .SYNOPSIS
-    简单地从约定的配置文本(包含多列数据,每一列用空白字符隔开)中提取各列(字段)的数据
+    读取统一中文建站主表（或兼容旧格式表），返回规范化记录列表。
+
+    .DESCRIPTION
+    实际解析由 Python 适配层的 wp_site_table.py export 命令完成：
+    仅支持统一中文表头主表 CSV/TSV、Tab/逗号自动识别、表头别名与注册商别名；
+    旧无表头 table.conf 与旧英文表头 CSV 会被拒绝。结果字段包含 domain、user、
+    template、title、ip、registrar、server 与 removeMall；不修改输入表。
+
+    .PARAMETER Table
+    建站主表路径；调用方应显式传入。默认保留桌面 table.conf 仅用于旧辅助命令兼容。
+
     .EXAMPLE
-    文件内容假设包含如下内容
-    
-https://www.d1.com	人名	7.ca	Title1	1	4(192.168.1.1)
-https://www.example.com	人名	7.ca	title2	1	A(192.168.1.1)
-https://www.domain1.com	人名	1.fr	title3		
-https://dm2.com	 人名	1.fr			FX192.168.1.4
-https://dms3.com	 人名	3.fr
-https://dms3.com	 行末无空格测试者	3.fr
-
-    解析结果:
-
-WARNING: 已执行域名规范化(小写化字母):[d1.com] -> [d1.com]
-
-Name                           Value
-----                           -----
-user                           人名
-domain                         d1.com
-removeMall                     False
-ip                             192.168.1.1
-template                       7.ca
-title                          Title1
-WARNING: 已执行域名规范化(小写化字母):[example.com] -> [example.com]
-user                           人名
-domain                         example.com
-removeMall                     False
-ip                             192.168.1.1
-template                       7.ca
-title                          title2
-WARNING: IP[] is empty!
-WARNING: 已执行域名规范化(小写化字母):[domain1.com] -> [domain1.com]
-user                           人名
-domain                         domain1.com
-removeMall                     False
-ip
-template                       1.fr
-title                          title3
-WARNING: 已执行域名规范化(小写化字母):[dm2.com] -> [dm2.com]
-user                           人名
-domain                         dm2.com
-removeMall                     False
-ip                             192.168.1.4
-template                       1.fr
-title
-WARNING: IP[] is empty!
-WARNING: 已执行域名规范化(小写化字母):[dms3.com] -> [dms3.com]
-user                           人名
-domain                         dms3.com
-removeMall                     False
-ip
-template                       3.fr
-title
+    $rows = Get-DomainUserDictFromTableLite -Table /path/to/table.csv
+    $rows[0].domain
     #>
     [CmdletBinding()]
     param(
-        # [Parameter(Mandatory = $true)]
-        [Alias('Path')]$Table = "$env:USERPROFILE/Desktop/table.conf"
+        [Alias('Path')][string]$Table = "$env:USERPROFILE/Desktop/table.conf"
     )
-    Get-Content $Table | Where-Object { $_.Trim() } | Where-Object { $_ -notmatch "^\s*#" } | ForEach-Object { 
-        $line = $_
-        $lineArray = $_ -split '\s+'
-        Write-Verbose "[$lineArray]" 
-        # 计算域名(网站)对应的服务器ip
-        $last = $lineArray[-1].trim()
-        Write-Verbose "last field:[$last]"
-        $ip = ""
-        if ($last)
-        {
-            if (Test-IsIPAddress $last)
-            {
-                $ip = $last
-            }
-            else
-            {
-         
-                $pattern = '(?<ip>(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3})'
 
-                if ($last -match $pattern)
-                {
-                    # 直接通过 .ip 或者 ['ip'] 拿到命名组的值
-                    
-                    $ip = $Matches.ip
-                }
-            
-                # 兼容 A192.168.1.1,A(192.168.1.1) 和2(192.168.1.1)
-                if(!(Test-IsIPAddress $ip))
-                {
-                    Write-Warning "IP[$ip] parsing error!" 
-                    
-                }
-                else
-                {
-                    Write-Verbose "line:[$line]" 
-                    $line = $line.TrimEnd($last)
-                }
-            }
+    if ([string]::IsNullOrWhiteSpace($Table))
+    {
+        throw '请显式指定建站主表路径。'
+    }
+    $pysDir = if ($env:PYS)
+    {
+        $env:PYS
+    }
+    else
+    {
+        Join-Path $PSScriptRoot '../../wp/woocommerce/woo_df/pys'
+    }
+    $tableCli = Join-Path $pysDir 'wp_site_table.py'
+    if (-not (Test-Path -LiteralPath $tableCli))
+    {
+        throw "找不到统一建站表工具：$tableCli；请检查仓库目录或设置环境变量 PYS。"
+    }
+    $pythonExe = if ($env:PYTHON)
+    {
+        $env:PYTHON
+    }
+    else
+    {
+        'python'
+    }
+    $pythonCommand = Get-Command $pythonExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $pythonCommand)
+    {
+        throw "找不到 Python 解释器：$pythonExe；请安装 Python 或设置环境变量 PYTHON。"
+    }
+
+    $tempJson = [System.IO.Path]::GetTempFileName()
+    try
+    {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $pythonCommand.Source
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $pythonArguments = @(
+            '-X', 'utf8',
+            $tableCli,
+            'export',
+            '--table', $Table,
+            '--format', 'json',
+            '--output', $tempJson
+        )
+        if ($PSVersionTable.PSVersion.Major -ge 6)
+        {
+            foreach ($arg in $pythonArguments) { $psi.ArgumentList.Add([string]$arg) }
         }
         else
         {
-            Write-Warning "IP[$ip] is empty!"
-           
+            $quoted = foreach ($arg in $pythonArguments)
+            {
+                $text = [string]$arg
+                if ($text.Length -eq 0) { '""'; continue }
+                if ($text -notmatch '[\s"]') { $text; continue }
+                $escaped = [regex]::Replace($text, '(\\*)"', '$1$1\"')
+                $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+                '"' + $escaped + '"'
+            }
+            $psi.Arguments = $quoted -join ' '
         }
-        Write-Verbose "line:[$line]"
-        # 计算标题,将模板名(例如1.us)作为分隔符,通常得到两段,取第二段(最后一段);移除末尾可能存在的记号1
-        $title = ($line -split '\d+\.\w{1,5}')[-1].trim().TrimEnd('1') -replace '"', ''
-        # 如果行以'\s+1'结尾,则返回$true
-        $removeMall = if($_ -match '.*\s+1\s*$') { $true }else { $false }
-        @{'domain'       = ($lineArray[0] | Get-MainDomain);
-            'user'       = $lineArray[1];
-            'template'   = $lineArray[2] ;
-            'title'      = $title;
-            'ip'         = $ip;
-            'removeMall' = $removeMall;
-        } 
+
+        $process = [System.Diagnostics.Process]::Start($psi)
+        try
+        {
+            $stderrTask = $process.StandardError.ReadToEndAsync()
+            $stdout = $process.StandardOutput.ReadToEnd()
+            $process.WaitForExit()
+            $stderr = $stderrTask.Result
+            if ($process.ExitCode -ne 0)
+            {
+                $detail = $stderr.Trim()
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = $stdout.Trim() }
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "退出码 $($process.ExitCode)" }
+                throw "解析建站表失败：$Table`n$detail"
+            }
+        }
+        finally
+        {
+            $process.Dispose()
+        }
+
+        $jsonText = [System.IO.File]::ReadAllText($tempJson, [System.Text.Encoding]::UTF8)
+        $records = $jsonText | ConvertFrom-Json
+        $result = @()
+        foreach ($record in @($records))
+        {
+            if ($null -eq $record) { continue }
+            $result += @{
+                'domain'     = [string]$record.domain
+                'user'       = [string]$record.user
+                'template'   = [string]$record.template
+                'title'      = [string]$record.title
+                'ip'         = [string]$record.ip
+                'registrar'  = [string]$record.registrar
+                'server'     = [string]$record.server
+                'removeMall' = [bool]$record.remove_mall
+            }
+        }
+        return $result
+    }
+    finally
+    {
+        Remove-Item -LiteralPath $tempJson -Force -ErrorAction SilentlyContinue
     }
 }
 

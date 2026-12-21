@@ -56,7 +56,7 @@ from spaceship_api import (
     load_config,
 )
 from wp_site_deploy.errors import ConfigError as DomainTableError
-from wp_site_deploy.tables import parse_domain_csv
+from wp_site_deploy.tables import parse_domain_table
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -192,7 +192,7 @@ def load_domains(path: str, limit: int = 0, offset: int = 0) -> list[str]:
         and not _is_legacy_provision_csv(path)
     ):
         try:
-            rows, _ = parse_domain_csv(source)
+            rows, _ = parse_domain_table(source, require_unified=True)
         except DomainTableError as exc:
             raise ValueError(str(exc)) from exc
         domains = [row.domain for row in rows]

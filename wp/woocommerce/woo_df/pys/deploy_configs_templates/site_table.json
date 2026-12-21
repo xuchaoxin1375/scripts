@@ -1,0 +1,15 @@
+{
+  "columns": {
+    "域名": "domain",
+    "注册商": "registrar",
+    "数据采集员": "user",
+    "模板": "template",
+    "网站标题": "title",
+    "限制品类等级": "remove_mall",
+    "服务器": "server"
+  },
+  "registrars": {
+    "飞船": "spaceship",
+    "ultahost": "ultahost"
+  }
+}

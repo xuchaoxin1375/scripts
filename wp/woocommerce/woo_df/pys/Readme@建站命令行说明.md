@@ -65,21 +65,23 @@ flowchart TB
 `$pys` 指仓库的 `wp/woocommerce/woo_df/pys` 目录，可在 shell 中配置该变量以简化绝对路径。`deploy_wpsitesonline.py` 可从任意工作目录执行：
 
 ```powershell
-python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
-  --table /path/to/table.conf
+python $pys/wp_site_table.py validate --table /path/to/table.csv
+python $pys/deploy_wpsitesonline.py --cf-account account2 `
+  --table /path/to/table.csv
 ```
 
-首次使用或修改域名表后，建议先做只解析本地配置的调试运行：
+统一中文主表路径必须通过 `--table` 显式传入；目标服务器由主表 `服务器` 列映射到 `server_config.json`，`--server` 可省略，显式提供时必须与主表一致。首次使用或修改主表后，建议先预检，再做只解析本地配置的调试运行：
 
 ```powershell
-python $pys/deploy_wpsitesonline.py --server server2 --cf-account account2 `
-  --table /path/to/table.conf --local-debug
+python $pys/deploy_wpsitesonline.py --cf-account account2 `
+  --table /path/to/table.csv --local-debug
 ```
 
 PowerShell 包装入口：
 
 ```powershell
-Deploy-WpSitesOnline -HostName server2 -CfAccount account2
+Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2
+Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2 -LocalDebug
 ```
 
 直接调用 Python 时不读取 PowerShell 会话变量 `$cf_config`、`$spaceship_config` 等；配置路径通过命令行参数或 `DESKTOP`、`DEPLOY_CONFIGS`、`SP_CONFIG_PATH`、`WP_TEAM_JSON` 环境变量指定。详细参数、默认值与阶段说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
@@ -104,65 +106,43 @@ setx PsModulePath C:/repos/scripts/PS
 
 ## 配置文件与域名表
 
-### 域名表：table.conf 与 CSV
+### 统一中文建站主表
 
-域名表默认位于桌面 `table.conf`。输入格式按扩展名区分：
-
-- `.conf` / `.txt`：沿用旧 `table.conf` 规则；
-- `.csv`：带表头的结构化建站清单，推荐新批次使用。
-
-旧 `table.conf` 解析规则：
-
-- 忽略空行与以 `#` 开头的注释；
-- 使用空白、逗号或分号拆分为多个 token；
-- 第一列：域名或 URL，归一化时去掉协议、路径、`www.`、`*.`，并取最后两段；
-- 第二列：人员名，用于人员映射和宝塔站点目录；
-- 第三列：模板代号（本地批量建站使用，在线部署不使用）；
-- 最后一个 token：可选 IP，支持 `192.0.2.10`、`4(192.0.2.10)`、`A(2001:db8::1)` 等写法；
-- 同一域名只保留第一次出现的行。
-
-示例：
-
-```conf
-https://www.example.com	张三	7.es	4(192.0.2.10)
-https://www.example.org	李四	2.us
-```
-
-#### 结构化 CSV 清单
-
-CSV 使用 UTF-8 编码（可带 BOM），第一行有效内容为表头，允许的列固定为：
-
-| 列名 | 是否必需 | 说明 |
-| --- | --- | --- |
-| `domain` | 必需 | 域名或 URL，自动归一化为完整主机名 |
-| `user` | 可选 | 人员名，用于人员映射和宝塔站点目录 |
-| `template` | 可选 | 模板代号；在线部署不使用，保留给本地工具 |
-| `backend_ip` | 可选 | 反代后端 IP，只写入 `routes.map`；留空时回退到反代 IP |
-| `notes` | 可选 | 备注；不参与部署，仅供人工维护和后续导出 |
+建站主表必须通过 `--table` 显式传入，不再使用桌面固定文件名或缺省默认表；新工作流只接受统一中文表头主表，旧无表头 `table.conf`（如桌面 `table-old.conf`）与旧英文表头 CSV 会被拒绝。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符、表头别名与换行；规范与字段说明见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
 
 示例：
 
 ```csv
-domain,user,template,backend_ip,notes
-https://www.example.com/path,张三,7.es,192.0.2.10,主站
-https://www.example.org,李四,2.us,,备用
+域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器
+https://www.example.com/path,飞船,张三,7.es,,0,192.0.2.20
+https://www.example.org,ultahost,李四,2.us,Example Site,1,192.0.2.20
 ```
 
-CSV 行为与校验规则：
+| 规范列名 | 是否必需 | 说明 |
+| --- | --- | --- |
+| `域名` | 必需 | 域名或 URL，自动归一化为完整主机名并保留多级后缀 |
+| `注册商` | 可选 | 按别名映射为域名商标识，如 `飞船` 映射为 `spaceship`；空白表示无提示；未知别名报错 |
+| `数据采集员` | 线上建站需要 | 人员名，用于人员映射和宝塔站点目录 |
+| `模板` | 本地建站需要 | 模板代号；线上部署不使用 |
+| `网站标题` | 可选 | 本地建站使用；空白时以域名作为标题 |
+| `限制品类等级` | 可选 | 仅允许空白、`0`、`1`；`1` 表示本地建站移除 `mallpay` 与 `xpaid_pay` |
+| `服务器` | 线上部署需要 | 批次目标服务器 IP 或 `server_config.json` 中的服务器名；全表必须指向同一服务器 |
 
-- `domain` 兼容 URL 或裸域名：去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀，并小写化；与旧 `table.conf` 不同，**保留完整后缀**，`https://www.example.co.uk/path` 会得到 `example.co.uk`，不再截断为 `co.uk`。
-- `backend_ip` 接受 IPv4 或 IPv6 地址；写错会直接报错，不会回退到默认 IP。
-- 未知列、缺少 `domain` 列、空域名、无法解析的域名、重复域名、非法 `backend_ip` 或字段数多于表头时，命令会在联网写入前报错并给出行号，不会静默跳过异常行。
-- 空行会被忽略；每个文件至少要有表头与一条有效数据。
-- 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始 CSV 原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
-- `cf_batch_activate.py --domains` 也支持同一套结构化 CSV；旧的 `--provision` CSV 格式（`domain,ip,forward,security,ssl,Note`）仍保持兼容。
+校验与行为：
+
+- 表头允许配置别名，例如 `mallpay/xpaid品类限制移除插件2`（含单元格内换行时归一化后）与 `限制品类等级` 都映射到同一逻辑列；别名配置见 [deploy_configs_templates/site_table.json](deploy_configs_templates/site_table.json)，默认查找 `deploy_configs/site_table.json` 或通过 `--table-config` 指定。
+- `域名` 兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀，不截断多级公共后缀。
+- 未知列、空列名、重复列名、缺少 `域名` 列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、服务器列多取值或字段数多于表头时，命令在联网写入前报错并给出行号或域名。
+- 线上部署自动由 `服务器` 列解析 `server_config.json` 的服务器名；显式 `--server` 必须与主表结果一致；表内服务器不一致时要求按服务器拆表，不做隐式分组。
+- 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始主表原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
+- `cf_batch_activate.py --domains` 的 CSV 输入复用统一解析入口；其旧 `--provision` 专用 CSV 格式（`domain,ip,forward,security,ssl,Note`）保持原行为。
 - 模板示例见 [deploy_configs_templates/sites_template.csv](deploy_configs_templates/sites_template.csv)。
 
-**IP 字段的实际语义**：
+**服务器列与 IP 语义**：
 
-- 旧 `table.conf` 行内 IP 与 CSV `backend_ip` 当前只写入反代服务器的 `routes.map`，作为该域名在反代上的后端目标；未提供时回退到反代 IP。
-- Cloudflare DNS 记录统一指向 `server_config.json` 中的 `ip_reverse`（缺失时取 `ip`），不会逐行使用域名表中的 IP。
-- 旧 `table.conf` 中站点标题等第四列文本不参与在线部署；由于表格按空白拆列，标题中含空格会被拆成多个 token，且只会从最后一个 token 提取 IP。需要提供 IP 时请把 IP 放在最后一列；结构化 CSV 请使用 `notes` 列。
+- 目标服务器解析后的 `ip` 写入本地生成的 `routes.map`，作为该域名在反代服务器上的后端目标；所有行的后端目标均为该服务器 IP。
+- Cloudflare DNS 记录统一指向该服务器的 `ip_reverse`（缺失时取 `ip`），不会逐行使用域名表中的 IP。
+- 只读预检与导出使用 `python $pys/wp_site_table.py validate --table /path/to/table.csv` 与 `python $pys/wp_site_table.py export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`。
 
 ### 服务器配置、CF 与域名商配置
 
@@ -241,7 +221,7 @@ python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv 
 - 也可以使用 `--skip-ns` 跳过全部自动 NS 更新，或使用 `cf_batch_activate.py --skip-ns` 只创建 zone 并取回 NS。只跑单个环节时，先用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用无 API 配置的 `wp_site_stage.py ns` 生成 `manual` 待办结果 CSV，修改完成后用 `wp_site_stage.py activation` 检查或等待激活。
 - 手动操作依据 `domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行；登录注册商控制台，把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS 后保存。
 - 修改后用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS（OpenProvider 可用 `wp_site_stage.py dnssec --disable` 检查并关闭，等待 DS 缓存过期后再改 NS）。
-- 手动修改完成后，可用 `wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/sites.csv --trigger-check`、`cf_batch_activate.py --skip-ns --wait --trigger-check` 或 `cloudflare_dns_tool.py --list-zones --zone-status all` 检查激活状态。
+- 手动修改完成后，可用 `wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check`、`cf_batch_activate.py --skip-ns --wait --trigger-check` 或 `cloudflare_dns_tool.py --list-zones --zone-status all` 检查激活状态。
 
 完整人工配合流程、风险提示与混合批次处理见 [批量建站总览](Readme@批量建站总览.md) 与 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。
 
@@ -277,8 +257,8 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 
 ## 流程与操作建议
 
-- **新批次优先使用结构化 CSV 清单**：CSV 带明确表头、严格校验与完整后缀归一化，比空白分隔的 `table.conf` 更容易维护；旧 `table.conf` 仍可直接使用。
-- **明确表格 IP 的语义**：当前架构是“Cloudflare DNS 指向反代 VPS（`ip_reverse`），反代按 `routes.map` 把域名转发到表格行 IP 或 CSV `backend_ip` 对应的后端服务器”。不要把表格行 IP 当作 Cloudflare DNS 目标；如果希望按域名直接把 Cloudflare DNS 指向不同服务器，需要单独设计“源站/反代目标 IP”列并显式区分两种语义，避免一个 IP 列同时承担两种含义。
+- **统一使用中文主表并先预检**：`--table` 显式传入主表，先用 `wp_site_table.py validate` 与 `--local-debug` 校验表头、注册商别名、服务器映射与行数；旧无表头表与旧英文 CSV 不再支持，检测到后会直接报错。
+- **明确服务器列与 IP 的语义**：当前架构是“Cloudflare DNS 指向反代 VPS（`ip_reverse`），反代按 `routes.map` 把域名转发到主表服务器解析出的服务器 `ip`”。`服务器` 列是批次目标服务器，不要把 Cloudflare DNS 目标与源站目标混用；同一批需要多服务器时按服务器拆表。
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
@@ -293,11 +273,11 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - **网站访问出现 404/520 等错误**：可能是 Cloudflare 配置未完整写入，可重新运行部署命令（已有 zone 会复用，按幂等补齐）或使用 `cloudflare_dns_tool.py --provision` 指定 `--ssl-mode`、`--forward-email`、`--security` 等参数补配。
 - **SSL/邮箱/基础安全没有生效**：优先检查是否使用 `cf_config.csv` 且没有传命令行参数；改用 JSON 配置或传入 `--ssl-mode`、`--forward-email`、`--security`。
 - **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
-- **域名表的 IP 没有出现在 Cloudflare DNS 中**：完整部署的 CF DNS 目标取 `server_config.json` 的 `ip_reverse`，行内 IP 只用于 `routes.map`。
+- **服务器列解析失败或与 `--server` 冲突**：确认 `server_config.json` 中存在该 IP 或服务器名，且整张表的 `服务器` 列一致；显式 `--server` 必须与主表推导结果相同，否则在写入前报错。
 - **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，按 NS 表到注册商控制台修改 NS，再用 `wp_site_stage.py activation` 或其它激活检查工具复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。如果本应自动处理的域名也显示 `manual`，检查对应域名商配置是否被自动发现以及域名归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入已受理但未获回读确认（含 Ultahost），请到注册商控制台核对，不要当作已确认成功。
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。
-- **多级公共后缀域名**：旧 `table.conf` 会按最后两段把 `example.co.uk` 归一化为 `co.uk`；使用此类后缀时请改用 CSV 清单，CSV 会保留完整域名。
+- **旧格式表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一中文表头主表（参考 [sites_template.csv](deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或旧英文表头 CSV 不再处理。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 不暴露 `--skip-*`、`--trigger-check`、`--workers`、`--ssl-mode` 等完整 Python 选项；需要这些能力时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑或调整 `--retry-gap`、`--max-retries`。
 

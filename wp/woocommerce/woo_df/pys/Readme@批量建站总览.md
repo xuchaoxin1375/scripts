@@ -6,7 +6,8 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、域名表格式、配置与常见问题 |
+| [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、统一中文主表规范、配置与常见问题 |
+| [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一中文主表规范、表头别名、服务器与注册商语义、预检与模块边界 |
 | [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
 | [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
 | [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
@@ -102,19 +103,21 @@ flowchart LR
 独立阶段命令示例（假设 `$pys` 指向仓库的 `wp/woocommerce/woo_df/pys` 目录）：
 
 ```shell
+python $pys/wp_site_table.py validate --table /path/to/table.csv
+
 python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv
 
 python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv --disable
 
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run
 
-python $pys/wp_site_stage.py cf-zone-dns --server server2 --cf-account account2 --table /path/to/sites.csv --ns-table /path/to/domains_nameservers.csv
+python $pys/wp_site_stage.py cf-zone-dns --cf-account account2 --table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv
 
-python $pys/wp_site_stage.py cf-provision --server server2 --cf-account account2 --table /path/to/sites.csv --ssl-mode flexible --forward-email inbox@example.com
+python $pys/wp_site_stage.py cf-provision --cf-account account2 --table /path/to/table.csv --ssl-mode flexible --forward-email inbox@example.com
 
-python $pys/wp_site_stage.py bt --server server2 --table /path/to/sites.csv
+python $pys/wp_site_stage.py bt --table /path/to/table.csv
 
-python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/sites.csv --trigger-check
+python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check
 ```
 
 完整参数、默认值与互斥关系以各子命令 `--help` 与 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 为准。旧的独立脚本仍保留，但能力与可靠性弱于新入口：
@@ -213,7 +216,7 @@ flowchart TD
 1. 创建或复用 CF zone 并取得每个域名的两条 NS：
 
    ```shell
-   python $pys/wp_site_stage.py cf-zone-dns --server server2 --cf-account account2 --table /path/to/sites.csv --ns-table /path/to/domains_nameservers.csv
+   python $pys/wp_site_stage.py cf-zone-dns --cf-account account2 --table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv
    ```
 
    也可以先运行完整部署并加 `--skip-ns --no-wait`，或使用 `cf_batch_activate.py --skip-ns`。
@@ -241,7 +244,7 @@ flowchart TD
 5. 核对一致后运行激活等待；需要更快检查时可加 `--trigger-check`（只是触发 CF 优先检查队列，不代表立即 `active`）：
 
    ```shell
-   python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/sites.csv --trigger-check
+   python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check
    ```
 
 6. 激活后如需补配邮箱转发或复核配置，对已激活 zone 运行 `cf-provision`，或重跑完整部署；完整部署对已存在 zone 与 DNS 采用幂等复用逻辑。

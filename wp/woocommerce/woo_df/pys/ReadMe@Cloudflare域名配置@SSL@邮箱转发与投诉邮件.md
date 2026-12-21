@@ -52,7 +52,7 @@ JSON 配置示例（顶层全局字段 + 账号）：
 }
 ```
 
-`--provision` 的域名表格支持 `domain,ip,forward,security,ssl,Note` 列，其中 `ip`、`forward`、`security`、`ssl` 可按域名覆盖默认值；`.conf`/`.txt` 表格只读取每行第一个域名。`wp_site_deploy` 的 `table.conf` 不使用这些 provision 覆盖列。
+`--provision` 的域名表格支持 `domain,ip,forward,security,ssl,Note` 列，其中 `ip`、`forward`、`security`、`ssl` 可按域名覆盖默认值；`.conf`/`.txt` 表格只读取每行第一个域名。`wp_site_deploy` 的统一中文主表不使用这些 provision 覆盖列，provision 默认值由配置与命令行参数决定。
 
 ## 实际配置内容
 

@@ -22,6 +22,9 @@ class DomainRow:
 
     CSV 输入使用带表头的列：``domain``、``user``、``template``、
     ``backend_ip``、``notes``；其中 ``backend_ip`` 对应 ``ip`` 字段。
+
+    统一中文主表另外提供 ``registrar``、``title``、``remove_mall`` 与
+    ``server``；``server`` 是服务器列原始值，``ip`` 保留反代后端目标。
     """
 
     domain: str
@@ -29,6 +32,12 @@ class DomainRow:
     template: str = ""
     ip: str = ""
     raw: str = ""
+    registrar: str = ""
+    title: str = ""
+    remove_mall: bool = False
+    server: str = ""
+    unified: bool = False
+    has_server_column: bool = False
 
 
 @dataclass
@@ -71,6 +80,7 @@ class ZoneState:
     activation: str = "skipped"
     provision: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    registrar_hint: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property

@@ -114,15 +114,20 @@ class Deployment:
         self.server_config = config_loader.load_json(
             self.options.server_config, label="服务器配置文件"
         )
-        self.server = config_loader.resolve_server(
-            self.server_config, self.options.server_name
+        parsed_rows, warnings = tables.parse_domain_table(
+            self.options.table,
+            table_config=self.options.table_config,
+            require_unified=True,
         )
+        for message in warnings:
+            self.main.warning(message)
+        self.server = config_loader.resolve_site_server(
+            parsed_rows, self.server_config, self.options.server_name
+        )
+        self.options.server_name = self.server.name
         self.vps = config_loader.find_vps_for_ip(
             self.server_config, self.server.reverse_ip
         )
-        parsed_rows, warnings = tables.parse_domain_table(self.options.table)
-        for message in warnings:
-            self.main.warning(message)
         offset = max(0, int(self.options.offset))
         limit = max(0, int(self.options.limit))
         if offset or limit:
@@ -359,7 +364,12 @@ class Deployment:
         if self.options.skip_cf:
             self.main.warning("已按 --skip-cf 跳过 Cloudflare 阶段")
             self.states = [
-                ZoneState(domain=row.domain, user=row.user) for row in self.rows
+                ZoneState(
+                    domain=row.domain,
+                    user=row.user,
+                    registrar_hint=row.registrar,
+                )
+                for row in self.rows
             ]
             return
 
@@ -381,7 +391,12 @@ class Deployment:
         except Exception as exc:  # noqa: BLE001 - 凭据/网络失败直接中止后续写入
             self._record_stage_error("CF", exc)
             self.states = [
-                ZoneState(domain=row.domain, user=row.user) for row in self.rows
+                ZoneState(
+                    domain=row.domain,
+                    user=row.user,
+                    registrar_hint=row.registrar,
+                )
+                for row in self.rows
             ]
             return
 

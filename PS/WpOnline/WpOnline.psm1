@@ -16,13 +16,16 @@ function Deploy-WpSitesOnline
 
     退出码：0=完成；1=存在失败项；3=激活等待超时；130=用户中断。
     .PARAMETER HostName
-    服务器名称，例如 server1、server2（对应 server_config.json 的 servers）。
+    可选；服务器名称，例如 server1、server2（对应 server_config.json 的 servers）。
+    省略时由主表服务器列推导，显式提供时必须与主表一致。
     .PARAMETER CfAccount
     Cloudflare 账号名称或序号，默认 account1。
     .PARAMETER SitesHome
     宝塔站点总目录，默认 /www/wwwroot。
     .PARAMETER FromTable
-    本批次域名表；默认桌面 table.conf。
+    本批次建站主表路径，必须显式传入；支持统一中文表头 CSV/TSV。
+    .PARAMETER TableConfig
+    可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。
     .PARAMETER RemoteSiteTable
     上传到目标服务器的站点表路径，默认 /www/site_table.conf。
     .PARAMETER ToTable
@@ -58,23 +61,27 @@ function Deploy-WpSitesOnline
     python，可用环境变量 PYTHON 覆盖；包目录默认取环境变量 PYS，未设置时按
     模块位置回退到仓库的 wp/woocommerce/woo_df/pys。
     .EXAMPLE
-    Deploy-WpSitesOnline -HostName server2 -CfAccount account2
+    Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2
     .EXAMPLE
-    Deploy-WpSitesOnline -HostName server2 -CfAccount account2 -LocalDebug
+    Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2 -LocalDebug
+    .EXAMPLE
+    Deploy-WpSitesOnline -FromTable /path/to/table.csv -HostName server2 -CfAccount account2
     #>
     [CmdletBinding()]
     param(
         # 解析当前批次域名要部署到的服务器（server_config.json 中的服务器名称）
         [alias('Host', 'Server', 'Ip')]
-        $HostName ,
+        $HostName = "",
         # 当前批次域名要绑定到哪个 Cloudflare 账号
         [alias('Account')]
         $CfAccount = "account1",
         # 要部署的网站在宝塔中的总目录
         [alias('wwwroot')]
         $SitesHome = "/www/wwwroot",
-        # 本批次要部署的网站域名表
+        # 本批次要部署的建站主表（必须显式传入）
         [alias('Table')]$FromTable,
+        # 可选建站表别名配置 JSON
+        $TableConfig = "",
         # 网站域名表在服务器上的路径
         $RemoteSiteTable = '/www/site_table.conf',
         # CF 分配的 NS 结果 CSV
@@ -108,9 +115,9 @@ function Deploy-WpSitesOnline
         [switch]$LocalDebug
     )
 
-    if (-not $HostName)
+    if ([string]::IsNullOrWhiteSpace($FromTable))
     {
-        throw "HostName 不能为空；请指定 server_config.json 中的服务器名称，例如 server2。"
+        throw '请通过 -FromTable 显式指定建站主表路径（统一中文表头 CSV/TSV）。'
     }
 
     # 统一编码，避免中文路径与日志在管道或重定向中乱码。
@@ -158,14 +165,7 @@ function Deploy-WpSitesOnline
     {
         [Environment]::GetFolderPath('Desktop')
     }
-    $tablePath = if ($FromTable)
-    {
-        $FromTable
-    }
-    else
-    {
-        Join-Path $desktopDir 'table.conf'
-    }
+    $tablePath = $FromTable
     $nsTablePath = if ($ToTable)
     {
         $ToTable
@@ -190,7 +190,6 @@ function Deploy-WpSitesOnline
 
     $arguments = @(
         $cli,
-        '--server', $HostName,
         '--cf-account', $CfAccount,
         '--sites-home', $SitesHome,
         '--table', $tablePath,
@@ -203,6 +202,14 @@ function Deploy-WpSitesOnline
         '--max-retries', $MaxRetryTimes,
         '--retry-gap', $retryGapArg
     )
+    if ($HostName)
+    {
+        $arguments += @('--server', $HostName)
+    }
+    if ($TableConfig)
+    {
+        $arguments += @('--table-config', $TableConfig)
+    }
     if ($AdminId)
     {
         $arguments += @('--admin-id', $AdminId)

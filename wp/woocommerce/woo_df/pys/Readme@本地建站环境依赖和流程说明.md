@@ -172,21 +172,28 @@ python $pys\woo_get_csv.py -f .webp -s $start -e $end -E $exclude -C $country  -
 
 ```powershell
 # 批量复制站点并创建对应的目录(第一次使用前请查看对应文档)
-Deploy-WpSitesLocal
+Deploy-WpSitesLocal -Table /path/to/table.csv
 
 ```
 
 运行完毕后,桌面(默认路径)会生成一份`script...ps1`文件(同一天生成的本地站点配套的命令行会写入到同一个文件中,默认放在桌面的配置文件`my_wp_sites`目录中),同时还会生成一个目录`data_ouput`
 
-#### 配置文件my_table.conf
+#### 统一建站主表
 
-每个本地站点通过域名分割,和创建的table(默认查找桌面的文件`my_table.conf`)文件中的域名是对应的
+本地建站与线上部署共用同一份统一中文表头主表，必须通过 `-Table` 显式指定；旧无表头 `my_table.conf`/`table.conf` 不再支持，检测到旧格式会报错。表格解析由 Python 适配层完成，`Deploy-WpSitesLocal` 不修改输入主表；`模板`、`网站标题` 与 `限制品类等级` 在本地产物中使用，`网站标题` 空白时以域名作为标题，`限制品类等级` 为 `1` 时删除站点中的 `mallpay` 与 `xpaid_pay` 插件。字段规范见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
 
-my_table.conf中的内容示例:
+主表内容示例：
 
+```csv
+域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器
+https://www.example.com,飞船,张三,2.de,,0,192.0.2.20
+https://www.example.org,ultahost,李四,7.de,Example Site,1,192.0.2.20
 ```
-https://lebenlshop.com	采集员1	2.de
-https://wundeshop.com	采集员1	7.de
+
+预检本地模板与字段可使用：
+
+```powershell
+python $pys/wp_site_table.py validate --table /path/to/table.csv --templates-dir /path/to/wp_sites_templates
 ```
 
 #### 输出目录my_wp_sites
@@ -225,7 +232,7 @@ Get-WpSitePacks -SiteDirecotry C:\Users\Administrator\Desktop/my_wp_sites/xit.co
 
 ```
 
-此外还有配套的清理旧站点命令行`Remove-WpSitesLocal`
+此外还有配套的清理旧站点命令行 `Remove-WpSitesLocal -Table /path/to/table.csv`（必须显式指定建站主表）
 
 下载图片(可以在构思域名前提前下载,分配好csv就可以创建临时域名开始下载,比如1.com,2.com,...)
 
@@ -238,7 +245,7 @@ python $pys\image_downloader.py -c -n -R auto -k  -rs 1000 800  --output-dir $my
 
 #### 输出目录data_output
 
-此外,还会生成对应的`data_output`,内部含有`my_table.conf`中配置的域名文件夹,将导出的csv文件分配(移动)到对应的目录中(每个域名文件夹中存放6份~7份csv)
+此外,还会生成对应的`data_output`,内部含有建站主表中配置的域名文件夹,将导出的csv文件分配(移动)到对应的目录中(每个域名文件夹中存放6份~7份csv)
 
 这个步骤需要手动分配!
 
@@ -299,7 +306,7 @@ python3 /repos/scripts/wp/woocommerce/woo_df/pys/woo_uploader_db.py --update-slu
 配套的命令为
 
 ```powershell
-Remove-WpSitesLocal 
+Remove-WpSitesLocal -Table /path/to/table.csv
 ```
 
 > 注意,网站上线后,数据库,根目录,系统hosts,服务器软件配置(nginx中的vhosts中的conf文件需要对应删除以保持系统环境的干净)

@@ -16,13 +16,13 @@ from .paths import (
     default_ns_table_path,
     default_result_csv,
     default_routes_map_path,
-    default_table_path,
 )
 from .pipeline import Deployment
 from .registrars.options import (
     parse_registrar_account_args,
     parse_registrar_config_args,
 )
+from .site_table import resolve_table_config_path
 
 
 def _record_type(value: str) -> str:
@@ -58,20 +58,20 @@ def build_parser() -> argparse.ArgumentParser:
             "日志与结果分流：进度写终端，结构化结果写 --result-csv；默认不打印任何密钥。\n\n"
             "示例：\n"
             "  # 本地调试：只解析配置、生成 routes.map，不联网\n"
-            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
-            "--table /path/to/table.conf --local-debug\n\n"
-            "  # 完整部署（默认并发 5）\n"
-            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
-            "--table /path/to/table.conf\n\n"
+            "  python deploy_wpsitesonline.py --cf-account account2 "
+            "--table /path/to/table.csv --local-debug\n\n"
+            "  # 完整部署（服务器由主表服务器列推导，默认并发 5）\n"
+            "  python deploy_wpsitesonline.py --cf-account account2 "
+            "--table /path/to/table.csv\n\n"
             "  # 只做 CF zone/DNS + NS 表，不建站、不改 nginx\n"
             "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
-            "--table /path/to/table.conf --skip-bt --skip-nginx\n\n"
+            "--table /path/to/table.csv --skip-bt --skip-nginx\n\n"
             "  # 串行执行，便于小批量观察\n"
-            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
-            "--table /path/to/table.conf --one-by-one --limit 5\n\n"
+            "  python deploy_wpsitesonline.py --cf-account account2 "
+            "--table /path/to/table.csv --one-by-one --limit 5\n\n"
             "  # 分批执行并降低进度输出频率\n"
-            "  python deploy_wpsitesonline.py --server server2 --cf-account account2 "
-            "--table /path/to/table.conf --offset 5 --limit 5 --progress-interval 5\n"
+            "  python deploy_wpsitesonline.py --cf-account account2 "
+            "--table /path/to/table.csv --offset 5 --limit 5 --progress-interval 5\n"
         ),
     )
     parser.add_argument(
@@ -80,8 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--hostname",
         "--ip",
         dest="server",
-        required=True,
-        help="server_config.json 中的服务器名称，例如 server2。",
+        default="",
+        help=(
+            "server_config.json 中的服务器名称；可省略，由统一主表的服务器列推导，"
+            "显式提供时必须与主表一致。"
+        ),
     )
     parser.add_argument(
         "--cf-account",
@@ -94,11 +97,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--table",
         "--from-table",
         dest="table",
-        default=str(default_table_path()),
+        required=True,
         help=(
-            "域名表路径：旧 table.conf 或带表头 CSV"
-            "（domain,user,template,backend_ip,notes）；默认桌面 table.conf。"
+            "中文建站主表路径（CSV/TSV，显式必填）；兼容旧无表头 table.conf "
+            "和英文表头 CSV（domain,user,template,backend_ip,notes）。"
         ),
+    )
+    parser.add_argument(
+        "--table-config",
+        default="",
+        help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。",
     )
     parser.add_argument(
         "--ns-table",
@@ -462,6 +470,11 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
     table = Path(args.table).expanduser()
     if not table.exists():
         raise ConfigError(f"域名表不存在：{table}")
+    table_config: Path | None = None
+    if args.table_config:
+        table_config = resolve_table_config_path(args.table_config)
+        if table_config is None:
+            raise ConfigError(f"建站表别名配置不存在：{args.table_config}")
 
     server_config = config.resolve_server_config_path(args.server_config)
     cf_config: Path | None = None
@@ -562,6 +575,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         log_file=args.log_file,
         result_csv=result_csv,
         metadata=metadata,
+        table_config=table_config,
     )
 
 

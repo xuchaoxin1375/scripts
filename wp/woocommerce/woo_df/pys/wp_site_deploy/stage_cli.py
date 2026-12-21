@@ -27,7 +27,6 @@ from .models import DomainRow, ZoneState
 from .paths import (
     default_ns_table_path,
     default_routes_map_path,
-    default_table_path,
     run_stamp,
 )
 from .registrars import engine as registrar_engine
@@ -54,17 +53,18 @@ def _add_output_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-result-csv", action="store_true", help="不写结果 CSV。")
 
 
-def _add_table_options(
-    parser: argparse.ArgumentParser,
-    *,
-    table_required: bool = False,
-    default_table: bool = True,
-) -> None:
+def _add_table_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--table",
-        required=table_required,
-        default=str(default_table_path()) if default_table else None,
-        help="域名表：旧 table.conf 或结构化 CSV（domain,user,template,backend_ip,notes）。",
+        required=True,
+        help=(
+            "中文建站主表路径（CSV/TSV，显式必填）；兼容旧 table.conf 与英文表头 CSV。"
+        ),
+    )
+    parser.add_argument(
+        "--table-config",
+        default="",
+        help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。",
     )
     parser.add_argument("--offset", type=int, default=0, help="跳过前 N 条记录；默认 0。")
     parser.add_argument("--limit", type=int, default=0, help="最多处理 N 条；0 为不限。")
@@ -171,7 +171,11 @@ def _load_rows(
     *,
     label: str = "域名",
 ) -> list[DomainRow]:
-    rows, warnings = tables.parse_domain_table(args.table)
+    rows, warnings = tables.parse_domain_table(
+        args.table,
+        table_config=getattr(args, "table_config", "") or None,
+        require_unified=True,
+    )
     for message in warnings:
         logger.warning(message)
     return _apply_slice(
@@ -193,24 +197,35 @@ def _load_ns_states(
 
 def _load_server_context(
     args: argparse.Namespace,
+    rows: Sequence[DomainRow],
 ) -> tuple[Any, Any]:
     raw = config.load_json(
         config.resolve_server_config_path(getattr(args, "server_config", "")),
         label="服务器配置文件",
     )
-    server = config.resolve_server(raw, getattr(args, "server", ""))
+    server = config.resolve_site_server(
+        rows, raw, getattr(args, "server", "")
+    )
     vps = config.find_vps_for_ip(raw, server.reverse_ip)
     return server, vps
 
 
-def _resolve_reverse_ip(args: argparse.Namespace) -> str:
+def _resolve_reverse_ip(
+    args: argparse.Namespace,
+    rows: Sequence[DomainRow],
+) -> str:
     explicit = str(getattr(args, "reverse_ip", "") or "").strip()
-    if explicit:
+    explicit_server = str(getattr(args, "server", "") or "").strip()
+    unified = bool(rows and rows[0].unified)
+    if explicit and not unified and not explicit_server:
         candidate = explicit
     else:
-        if not str(getattr(args, "server", "") or "").strip():
-            raise ConfigError("需要 --server 或 --reverse-ip 指定反代 IP。")
-        server, _ = _load_server_context(args)
+        server, _ = _load_server_context(args, rows)
+        if explicit and explicit != server.reverse_ip:
+            raise ConfigError(
+                f"--reverse-ip {explicit} 与服务器 {server.name} 的 "
+                f"ip_reverse {server.reverse_ip} 不一致"
+            )
         candidate = server.reverse_ip
     try:
         address = ipaddress.ip_address(candidate)
@@ -486,7 +501,7 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "CF")
     rows = _load_rows(args, stage_log)
-    reverse_ip = _resolve_reverse_ip(args)
+    reverse_ip = _resolve_reverse_ip(args, rows)
     cf_config = _cf_config_from_args(args)
     stop_event = threading.Event()
     try:
@@ -543,7 +558,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "PROVISION")
     rows = _load_rows(args, stage_log)
-    reverse_ip = _resolve_reverse_ip(args)
+    reverse_ip = _resolve_reverse_ip(args, rows)
     cf_config = _cf_config_from_args(args)
     missing_settings = cloudflare.missing_provision_settings(cf_config)
     if missing_settings:
@@ -600,7 +615,7 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--bt-interval 不能为负数。")
     stage_log = _logger_for(logger, "BT")
     rows = _load_rows(args, stage_log)
-    server, _ = _load_server_context(args)
+    server, _ = _load_server_context(args, rows)
     team_mapping = _load_team_mapping(args)
     states = [ZoneState(domain=row.domain, user=row.user) for row in rows]
     bt_config = bt.BtConfig(
@@ -636,7 +651,7 @@ def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "ROUTES")
     rows = _load_rows(args, stage_log)
-    server, vps = _load_server_context(args)
+    server, vps = _load_server_context(args, rows)
     routes_config = routes.RoutesConfig(
         map_path=Path(args.routes_map).expanduser(),
         scheme=args.scheme,
@@ -682,7 +697,7 @@ def _run_nginx(args: argparse.Namespace, logger: logging.Logger) -> int:
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "NGINX")
     rows = _load_rows(args, stage_log)
-    server, _ = _load_server_context(args)
+    server, _ = _load_server_context(args, rows)
     nginx_config = nginx.NginxConfig(
         server=server,
         remote_site_table=args.remote_site_table,
@@ -728,14 +743,14 @@ def build_parser() -> argparse.ArgumentParser:
             "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv\n\n"
             "  # 只预览 NS 更新，不提交修改\n"
             "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run\n\n"
-            "  # 只创建 CF zone 并写入 DNS，输出 NS 表\n"
-            "  python wp_site_stage.py cf-zone-dns --server server2 --cf-account account2 "
-            "--table /path/to/sites.csv --ns-table /path/to/domains_nameservers.csv\n\n"
+            "  # 只创建 CF zone 并写入 DNS，输出 NS 表（服务器由主表推导）\n"
+            "  python wp_site_stage.py cf-zone-dns --cf-account account2 "
+            "--table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv\n\n"
             "  # 只等激活（不写 DNS、不建站），必要时触发 CF 激活检查\n"
             "  python wp_site_stage.py activation --cf-config /path/to/cf_config.json "
-            "--cf-account account2 --table /path/to/sites.csv --trigger-check\n\n"
-            "  # 只在宝塔建站\n"
-            "  python wp_site_stage.py bt --server server2 --table /path/to/sites.csv\n"
+            "--cf-account account2 --table /path/to/table.csv --trigger-check\n\n"
+            "  # 只在宝塔建站（服务器由主表推导）\n"
+            "  python wp_site_stage.py bt --table /path/to/table.csv\n"
         ),
     )
     sub = parser.add_subparsers(dest="stage", required=True, metavar="STAGE")
@@ -823,9 +838,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_cf_identity_options(zone)
     _add_table_options(zone)
-    zone.add_argument("--server", default="", help="server_config.json 中的服务器名（用于取 ip_reverse）；与 --reverse-ip 二选一。")
+    zone.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导，显式提供时必须与主表一致。")
     zone.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
-    zone.add_argument("--reverse-ip", default="", help="直接指定反代 IP，优先级高于 --server。")
+    zone.add_argument("--reverse-ip", default="", help="显式反代 IP；必须与主表推导服务器的 ip_reverse 一致。")
     zone.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 输出表路径；默认桌面 domains_nameservers.csv。")
     zone.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     zone.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
@@ -848,9 +863,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_cf_identity_options(prov)
     _add_table_options(prov)
-    prov.add_argument("--server", default="", help="server_config.json 中的服务器名（用于取 ip_reverse）；与 --reverse-ip 二选一。")
+    prov.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导，显式提供时必须与主表一致。")
     prov.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
-    prov.add_argument("--reverse-ip", default="", help="直接指定反代 IP，优先级高于 --server。")
+    prov.add_argument("--reverse-ip", default="", help="显式反代 IP；必须与主表推导服务器的 ip_reverse 一致。")
     prov.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     prov.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
     prov.add_argument("--ttl", type=int, default=1, help="DNS TTL；1 表示 Auto，默认 1。")
@@ -875,7 +890,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="只在宝塔创建站点并写入 WordPress 伪静态",
         description="读取域名表与 server_config.json，在指定服务器宝塔面板批量创建空站点；已存在站点跳过，不写 CF/nginx。",
     )
-    bt_parser.add_argument("--server", required=True, help="server_config.json 中的服务器名。")
+    bt_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
     bt_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     _add_table_options(bt_parser)
     bt_parser.add_argument("--team-json", default="", help="人员到目录名映射 JSON；默认自动发现。")
@@ -893,7 +908,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="只生成并推送反代 routes.map，reload 反代 nginx",
         description="根据域名表生成 routes.map，上传到反代服务器并合并、reload nginx。",
     )
-    routes_parser.add_argument("--server", required=True, help="server_config.json 中的服务器名（用于取反代 IP）。")
+    routes_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
     routes_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     _add_table_options(routes_parser)
     routes_parser.add_argument(
@@ -920,7 +935,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="只上传站点表并维护目标机 nginx vhost",
         description="上传兼容站点表到目标服务器，执行现有远端 vhost 维护脚本并 reload nginx。",
     )
-    nginx_parser.add_argument("--server", required=True, help="server_config.json 中的服务器名。")
+    nginx_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
     nginx_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     _add_table_options(nginx_parser)
     nginx_parser.add_argument("--remote-site-table", default="/www/site_table.conf", help="远端站点表路径；默认 /www/site_table.conf。")
