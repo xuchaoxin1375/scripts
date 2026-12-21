@@ -1,12 +1,21 @@
 # robots.txt template for WooCommerce sites
 # Keep this file ASCII-only to avoid encoding problems.
+# Policy:
+# - Block crawlers that are not explicitly allowed.
+# - Allow traditional search engines, AI search index crawlers and user-triggered AI fetchers.
+# - Block AI training/data crawlers and SEO/scraper bots.
 # Sitemap directives are appended per site by the local and server deployment scripts.
 
-# Block all crawlers by default. Search engine crawlers allowed below use their own groups.
+# Block all crawlers by default.
 User-agent: *
 Disallow: /
 
-# Search engine crawlers allowed to index the store.
+# Allowed crawlers:
+# - Traditional search: Googlebot, Bingbot, YandexBot, DuckDuckBot, Applebot, Google AdsBot
+# - AI search index: OAI-SearchBot, Claude-SearchBot, PerplexityBot, meta-webindexer,
+#   Amzn-SearchBot, MistralAI-Index, DuckAssistBot
+# - User-triggered AI fetchers: ChatGPT-User, Claude-User, Claude-Agent, Perplexity-User,
+#   meta-externalfetcher, MistralAI-User, Amzn-User, Google-Agent, Google-GeminiNotebook
 User-agent: Googlebot
 User-agent: Googlebot-Image
 User-agent: AdsBot-Google
@@ -15,6 +24,23 @@ User-agent: Bingbot
 User-agent: YandexBot
 User-agent: DuckDuckBot
 User-agent: DuckDuckGo-Favicons-Bot
+User-agent: Applebot
+User-agent: OAI-SearchBot
+User-agent: Claude-SearchBot
+User-agent: PerplexityBot
+User-agent: meta-webindexer
+User-agent: Amzn-SearchBot
+User-agent: MistralAI-Index
+User-agent: DuckAssistBot
+User-agent: ChatGPT-User
+User-agent: Claude-User
+User-agent: Claude-Agent
+User-agent: Perplexity-User
+User-agent: meta-externalfetcher
+User-agent: MistralAI-User
+User-agent: Amzn-User
+User-agent: Google-Agent
+User-agent: Google-GeminiNotebook
 Allow: /
 Disallow: /wp-admin/
 Allow: /wp-admin/admin-ajax.php
@@ -34,8 +60,11 @@ Disallow: /search/
 Disallow: /*?*
 
 # AI training and data collection crawlers.
+# Google-Extended and Applebot-Extended are opt-out control tokens; they do not block search.
 User-agent: GPTBot
 User-agent: ClaudeBot
+User-agent: Claude-Web
+User-agent: anthropic-ai
 User-agent: Google-Extended
 User-agent: GoogleOther
 User-agent: GoogleOther-Image
@@ -60,27 +89,6 @@ User-agent: YouBot
 User-agent: Timpibot
 User-agent: magpie-crawler
 User-agent: PanguBot
-Disallow: /
-
-# AI search and assistant fetchers.
-User-agent: OAI-SearchBot
-User-agent: ChatGPT-User
-User-agent: Claude-SearchBot
-User-agent: Claude-User
-User-agent: Claude-Agent
-User-agent: Claude-Web
-User-agent: anthropic-ai
-User-agent: PerplexityBot
-User-agent: Perplexity-User
-User-agent: Google-Agent
-User-agent: Google-GeminiNotebook
-User-agent: DuckAssistBot
-User-agent: meta-externalfetcher
-User-agent: meta-webindexer
-User-agent: MistralAI-Index
-User-agent: MistralAI-User
-User-agent: Amzn-SearchBot
-User-agent: Amzn-User
 Disallow: /
 
 # SEO, marketing and scraping bots.

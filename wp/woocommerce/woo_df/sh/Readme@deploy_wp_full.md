@@ -18,6 +18,6 @@
 
 ## robots.txt 模板与 Sitemap 更新
 
-- 站点规则模板为同目录的 [robots.txt](robots.txt)，仅使用 ASCII 英文，不包含 `Sitemap` 行；默认拒绝未列出的爬虫，只允许 Googlebot、AdsBot-Google、Bingbot、YandexBot、DuckDuckBot 等搜索引擎爬虫访问商品页，同时屏蔽后台、购物车、结账、账户、搜索页和带查询参数的链接。
+- 站点规则模板为同目录的 [robots.txt](robots.txt)，仅使用 ASCII 英文，不包含 `Sitemap` 行；默认拒绝未列出的爬虫，允许传统搜索引擎、AI 搜索索引爬虫(OAI-SearchBot、Claude-SearchBot、PerplexityBot、meta-webindexer、Amzn-SearchBot、MistralAI-Index、DuckAssistBot 等)和用户触发的 AI 抓取器访问商品页，同时屏蔽后台、购物车、结账、账户、搜索页和带查询参数的链接；AI 模型训练/数据采集爬虫(如 GPTBot、ClaudeBot、Google-Extended、Applebot-Extended、CCBot、Bytespider)与 SEO 采集爬虫保持拒绝。
 - 本地建站继续由 `Update-WpSitesRobots` 追加当前域名的三条 `Sitemap`；服务端在 `deploy_wp_full.sh` 解压站点根目录后调用 `update_robots_sitemap`，按最终域名（包括 `-N` 指定的新域名）重写已有 `Sitemap` 行。
 - 若站点根目录缺少 `robots.txt`，`update_robots_sitemap` 会先复制 `$SH/robots.txt` 模板再写入 `Sitemap`；模板缺失时仍会创建仅含 `Sitemap` 行的文件并记录警告。
