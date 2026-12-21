@@ -73,6 +73,64 @@ JSON 配置示例（顶层全局字段 + 账号）：
 - `flexible` 模式要求源站能够通过 HTTP 正常响应，不要在没有源站证书的情况下改为 `full` 或 `strict`；需要修改为其他模式时，应先在源站部署证书。
 - 完整部署的 provision 阶段把 `do_activation` 设为关闭，结果 CSV 中的 `provision_activation` 固定为 `skipped`；激活状态由后续 `activation` 阶段写入。
 
+## 免费套餐安全与爬虫防护建议
+
+本节是面向免费套餐 WooCommerce 站点的手动配置建议，不属于 `wp_site_deploy` 或 `--provision` 自动写入范围。目标与 [robots.txt 模板与 Sitemap 更新](../sh/Readme@deploy_wp_full.md) 中的策略一致：提高普通脚本、无头浏览器的抓取成本，让正常浏览器自动通过，同时保留传统搜索引擎和 AI 搜索引用的流量。
+
+### 功能选型
+
+| 功能 | 免费套餐可用性 | 实际效果 | 建议 |
+| --- | --- | --- | --- |
+| DNS 代理（橙云） | 可用 | 让域名流量经过 Cloudflare 边缘，是所有边缘安全功能的前提 | 保持开启；现有 DNS 写入默认开启代理 |
+| Always Use HTTPS 与免费加速 | 已由 provision 自动写入 | 跳转 HTTPS，启用 `speed_brain`、`0rtt`、`early_hints` | 保持开启，即 `security_mode=1` 与默认的 `--optimize` |
+| Browser Integrity Check | 已由 provision 写入 `browser_check=on` | 检查异常或缺失的 HTTP 头，默认 Python UA 等客户端可能收到 403 与错误 1010 | 保持开启；合法 API 或监控客户端被返回 1010 时，让它发送可识别的 `User-Agent`，不需要伪装成浏览器 UA |
+| WAF 自定义规则 + Managed Challenge | 可用；免费套餐有自定义规则额度，支持除 Log 外的动作，不支持正则表达式 | 对命中规则的请求动态选择非交互 JavaScript 验证或交互验证；大多数正常浏览器自动通过，`curl` 或 Python 脚本通常收到 403 与 `cf-mitigated: challenge` | 推荐作为主要的脚本拦截手段，优先用于登录、后台、XML-RPC 等高风险路径，使用 Managed Challenge 而不是 Block |
+| Bot Fight Mode | 可用，全站开关 | 对云主机、无头浏览器等已知机器人模式发出计算型挑战；浏览器可自动通过，脚本无法执行 JavaScript | 仅建议没有 API、支付回调且不依赖搜索流量的简单站点开启；WooCommerce 主站默认不推荐开启，详见下文 |
+| AI Crawler and Agent access policies | 可用，原 Block AI bots 设置 | 可分别设置 Search、Agent、Training 三类 AI 流量的动作：允许、拦截、仅通过 robots.txt 拒绝 | 推荐配置为 Search 允许、Agent 允许、Training 拦截或拒绝，与 robots 模板放行 AI 搜索、拒绝训练的取向一致；不要整体拦截全部 AI 爬虫 |
+| AI Labyrinth | 可用 | 向页面注入仅爬虫可见的 `nofollow` 蜜罐链接，让不遵守规则且抓取蜜罐的 AI 爬虫陷入迷宫；遵守 no-crawl 指令的爬虫会忽略这些链接 | 可选开启；不影响页面外观与 SEO，也不会拦截遵守规则的允许爬虫，它不属于阻断措施 |
+| Managed robots.txt / Bot Preference Sync | 可用 | 在源站 `robots.txt` 前追加 Cloudflare 托管指令与 Content Signals 内容 | 当前不要开启；仓库的 `robots.txt` 模板是唯一维护来源，已有默认拒绝组、训练爬虫拒绝组和三条 Sitemap，追加内容会引入第二个 `User-agent: *` 组并可能产生冲突或重复规则 |
+| Under Attack Mode | 可用 | 对所有访问者展示 Managed Challenge | 仅在站点遭受攻击时临时开启，不作为日常配置，否则会影响 API、监控和正常自动化 |
+| Super Bot Fight Mode | 需要 Pro 及以上 | 可按机器人类别设置动作、放行已验证机器人、支持跳过规则和静态资源保护 | 免费套餐不可用，不在本节配置范围 |
+
+### 推荐落地方案
+
+- **保持自动配置的基线**：通过 `--security` 或 JSON 顶层 `security_mode=1` 保持 Always Use HTTPS 与 Browser Integrity Check 开启。浏览器完整性检查不占用 WAF 自定义规则额度，能先挡掉一部分默认 `Python-urllib`、异常请求头等低质量客户端。使用 CSV/Excel 配置时需要在命令行显式传 `--security`，否则基础安全开关不会开启。
+- **用 WAF 自定义规则做定向挑战**：在 Cloudflare 控制台的 **Security rules** 中创建自定义规则，动作选择 **Managed Challenge**。优先覆盖 `/wp-login.php`、`/xmlrpc.php` 和 `/wp-admin/`，同时排除 `/wp-admin/admin-ajax.php` 等 WooCommerce 或插件依赖的 AJAX 入口。Managed Challenge 对正常浏览器通常无感通过，只有可疑请求才会要求点击，脚本则无法通过并收到 403。
+- **全站挑战需要先列排除项**：如果希望商品页也出现“`curl` 收到 403、浏览器正常打开”的效果，可以在自定义规则中把范围扩大到公开页面，但启用前必须确认并排除以下流量，启用后还要观察 Cloudflare 的 Security Events：
+  - 已验证机器人，可用规则语言字段 `cf.client.bot` 配合 Skip 动作放行；如果放行的 AI 搜索爬虫不在已验证列表内，还要按其 User-Agent 额外放行，否则会与 robots 模板允许 AI 搜索索引的策略冲突。
+  - WooCommerce 必需接口与回调：`/wp-admin/admin-ajax.php`、`/wp-json/`（区块编辑器、Store API 等可能依赖）、`/wc-api/` 以及带 `wc-api=`、`wc-ajax=` 查询参数的支付或前端回调。
+  - 实际使用的支付网关 Webhook 或异步通知地址，以及站点静态资源；具体路径以启用的插件为准。
+  - 全站挑战容易触发支付失败或 AI 搜索收录下降，无法确认排除项时，建议只挑战登录、后台与 XML-RPC 等高危路径。
+- **按需设置 AI 爬虫策略**：在 **Security → Settings → Bot traffic → AI Crawler and Agent access policies** 中，将 Search 与 Agent 保持为允许，将 Training 设为拦截或拒绝。需要额外在边缘拦截不遵守 `robots.txt` 的训练爬虫时可选择拦截；Cloudflare 说明 Training 动作也适用于同时用于搜索和训练的混合用途爬虫，调整后要核对允许的 AI 搜索爬虫和常规搜索引擎仍能正常抓取。
+- **保持 `robots.txt` 单一来源**：继续由 [robots.txt 模板](../sh/robots.txt) 和部署脚本维护规则与 Sitemap，不启用 Bot Preference Sync。如果以后改由 Cloudflare 管理 robots 指令，开启后必须用浏览器或 `curl` 检查实际返回的 `/robots.txt`，确认追加的 `User-agent: *` 组没有与模板的默认拒绝规则冲突。
+- **可不开启 AI Labyrinth**：它是可选的蜜罐措施，对遵守规则的允许爬虫没有影响；如果不想让 Cloudflare 向 HTML 注入额外链接，保持关闭即可。
+
+### Bot Fight Mode 的取舍
+
+Bot Fight Mode 是免费套餐的一键式方案，开启后普通脚本和部分无头浏览器会收到计算型挑战，正常浏览器通常自动通过，表面效果与上述定向 Managed Challenge 相似，但在 WooCommerce 场景有明显限制：
+
+- Bot Fight Mode 在全站生效，没有路径范围，也不能用 WAF 自定义规则、Page Rules 或 Skip 动作跳过；唯一的例外方式是在 IP Access Rules 中命中请求，或者关闭整个功能，或者升级到 Super Bot Fight Mode。
+- 官方文档明确提示它可能挑战 API 或移动应用流量；当前文档也没有承诺对已验证搜索引擎爬虫完全豁免，社区中存在开启后误伤搜索爬虫的报告。启用后应在 Security Events 中按 Service 字段观察是否有 `Bot Fight Mode` 拦截正常流量。
+- 如果站点没有支付回调、API、监控探测，也不依赖搜索或 AI 搜索流量，只想要一个开关式的脚本拦截，可以开启 Bot Fight Mode；否则更推荐关闭它，改用按路径控制的 Managed Challenge 自定义规则。
+
+### 验证与排查
+
+- 验证脚本是否被挑战：执行 `curl -sI https://www.example.com/`，被 Managed Challenge 或 Bot Fight Mode 挑战时通常返回 403，并带有 `cf-mitigated: challenge` 响应头；普通 403 拦截页没有该响应头。
+- 验证浏览器：用正常浏览器访问同一路径，Managed Challenge 大多数情况下自动显示成功并跳转，只有可疑时才会出现交互验证。
+- 区分拦截来源：Cloudflare 的 Block 规则、速率限制、Under Attack Mode、Browser Integrity Check 错误 1010 和源站自身的 403 都可能表现为 403，需要结合响应头、错误码与 Security Events 的 Service 字段判断。
+
+官方依据与更新日期（2026-12-21 核对）：
+
+- [Cloudflare 免费套餐 Bot 功能](https://developers.cloudflare.com/bots/plans/free/)
+- [Bot Fight Mode](https://developers.cloudflare.com/bots/get-started/bot-fight-mode/)
+- [WAF 自定义规则](https://developers.cloudflare.com/waf/custom-rules/)
+- [Challenge Pages 与 Managed Challenge](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/)
+- [识别 Challenge 响应头](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
+- [Browser Integrity Check](https://developers.cloudflare.com/waf/tools/browser-integrity-check/)
+- [AI Crawler and Agent access policies](https://developers.cloudflare.com/bots/additional-configurations/block-ai-bots/)
+- [AI Labyrinth](https://developers.cloudflare.com/bots/additional-configurations/ai-labyrinth/)
+- [Managed robots.txt 设置](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/)
+
 ## 激活状态与配置时序
 
 DNS 记录、SSL 模式、基础安全与免费加速在 `pending` zone 上即可写入，不要求先激活。只有 Cloudflare Email Routing 要求 zone 为 `active`；未激活时调用返回 403/code 2009，当前实现把邮箱步骤记为 `deferred:requires-active-zone`，待激活后补配。

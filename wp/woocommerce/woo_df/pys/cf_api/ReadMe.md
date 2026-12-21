@@ -160,6 +160,7 @@ JSON 配置可以在顶层提供 `--provision` 和 `wp_site_deploy` 使用的默
 - `--provision` 可通过 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 覆盖或补齐；未传时取 JSON 顶层字段。
 - `wp_site_deploy` 同样支持这组命令行参数；若使用 CSV/Excel 且未传对应参数，SSL 设置跳过、邮箱转发不配置、基础安全不开启，启动时会输出缺失项警告。
 - 邮箱转发、SSL 生效延迟、更换 CF 账号及投诉邮箱区别的完整说明见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+- Bot Fight Mode、WAF 自定义规则配合 Managed Challenge、AI Crawler and Agent access policies、AI Labyrinth 等免费套餐安全功能由 Cloudflare 控制台按 zone 手动配置，不在 `--provision` 自动写入范围；推荐组合与限制见同一文档的「免费套餐安全与爬虫防护建议」。
 
 ---
 
