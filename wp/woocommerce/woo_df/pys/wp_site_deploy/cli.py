@@ -106,7 +106,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--from-table",
         dest="table",
         required=True,
-        help=("统一中文建站主表路径（CSV/TSV，显式必填）；旧格式建站表会被拒绝。"),
+        help=(
+            "统一中文建站主表路径（CSV/TSV，显式必填）；支持可选「反代服务器」列"
+            "按行指定入口目标（留空沿用服务器配置 ip_reverse）；旧格式建站表会被拒绝。"
+        ),
     )
     parser.add_argument(
         "--table-config",
@@ -125,7 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--hostmap",
         dest="routes_map",
         default=str(default_routes_map_path()),
-        help="本地 routes.map 路径；默认桌面 routes.map.conf。",
+        help=(
+            "本地 routes.map 路径；默认桌面 routes.map.conf。单反代目标沿用该路径；"
+            "多个独立反代目标在同目录派生 <基名>.<反代IP>.conf；基础方案行不生成路由。"
+        ),
     )
     parser.add_argument(
         "--server-config",
@@ -227,15 +233,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--reverse-nginx-conf-dir",
         default="",
         help=(
-            "独立反代 nginx 配置前缀；默认从 vps.vps_set 的 nginx.prefix 读取。"
-            "目标服务器直接作为后端时无需配置，改用 --skip-routes。"
+            "独立反代 nginx 配置前缀；显式指定时统一覆盖所有独立反代目标，"
+            "否则按各反代在 vps.vps_set 中的 nginx.prefix 读取。"
+            "基础方案（反代=后端自身）不执行 routes，无需配置。"
         ),
     )
     parser.add_argument(
         "--record-type",
         type=_record_type,
         default="auto",
-        help="DNS 记录类型：auto/A/AAAA；默认按反代 IP 自动选择。",
+        help="DNS 记录类型：auto/A/AAAA；默认按每个域名的入口目标 IP 自动选择。",
     )
     parser.add_argument(
         "--no-proxied",
@@ -400,7 +407,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-routes",
         action="store_true",
-        help="跳过 routes.map 远端更新（目标服务器直接作为后端、无独立反代时使用）。",
+        help=(
+            "强制跳过 routes.map 远端更新；默认按主表解析结果处理："
+            "基础方案（反代=后端自身）自动跳过，独立反代逐台更新。"
+        ),
     )
     parser.add_argument(
         "--skip-cf", action="store_true", help="跳过 Cloudflare zone/DNS 阶段。"

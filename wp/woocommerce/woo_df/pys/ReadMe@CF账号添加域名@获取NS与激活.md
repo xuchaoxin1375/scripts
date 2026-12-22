@@ -258,7 +258,7 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 
 激活只完成“域名归 CF 托管”，不阻塞 DNS、SSL、基础安全与加速配置；只有邮箱转发要求 zone 已激活。要上线网站，还需要：
 
-- 配置 DNS 记录：完整部署会在 zone/DNS 阶段写入 `@`、`www`（默认不写泛解析 `*`，需要时显式加 `--include-wildcard`），目标 IP 来自 `server_config.json` 的 `ip_reverse`（或回退的 `ip`），默认开启橙云代理。
+- 配置 DNS 记录：完整部署会在 zone/DNS 阶段写入 `@`、`www`（默认不写泛解析 `*`，需要时显式加 `--include-wildcard`），目标 IP 按每行解析：主表 `反代服务器` 列显式值优先（基础方案指向后端 `ip`，增强反代指向独立反代 IP），该列留空或整列缺省时取 `server_config.json` 的 `ip_reverse`（或回退的 `ip`），默认开启橙云代理。两种后端工作模式与列规则见 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
 - `cf_batch_activate.py` 只负责创建 zone、更新 NS 与等待激活，不会写 DNS 记录或执行 provision；激活后仍需运行 `wp_site_stage.py cf-zone-dns` 与 `cf-provision`（或完整部署）才能配置 DNS、代理、SSL、安全与邮箱转发。不要仅凭 zone 已 `active` 判断配置已完成。
 - 配置 SSL、基础安全与免费加速：完整部署会自动执行 provision；也可以单独使用 `Add-CFZoneConfig` 或 `cloudflare_dns_tool.py --provision`。这些设置在 zone 未激活时即可写入，不要求先等待激活。
 - 配置邮箱转发：要求 zone 为 `active` 且目标邮箱已验证；未激活时结果记 `deferred:requires-active-zone`，待激活后补配。默认参数可由独立的 JSON（`--cf-defaults` 或账号 CSV/Excel 同目录 `cf_config.json`）提供，也可用 `--ssl-mode`、`--forward-email`、`--security` 等命令行参数指定；具体见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
@@ -389,7 +389,7 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.csv -SsAccount de
 - **注册商 NS 未保存**：`Update-SSNameServers` 成功只代表 API 调用成功，仍需用 `Resolve-DnsName` 或注册商面板复核。
 - **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。
 - **限流与 zone 名额不足**：CF API 返回 429 时，底层工具按限流与重试策略处理；若错误体为 `code 1118` / `You have exceeded the limit for adding zones. Please activate some zones.`，不是普通请求频率限流，而是账号 zone 名额受限。先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对 `moved` zone 清单，确认后加 `--execute` 删除仍为 `moved` 的旧记录再重试；其它普通 429 仍应缩小单批数量或降低频率。
-- **直接后端服务器**：`ip_reverse` 不一定是独立反代服务器，也可以是目标服务器本身（或留空回退为 `ip`）；此时 Cloudflare DNS 直接指向目标服务器，不需要 `vps.vps_set`，完整部署加 `--skip-routes`，结果 CSV 中出现 `would-update`/`updated` 等 NS 状态正常。
+- **基础方案（反代与后端合为一体）**：主表 `反代服务器` 列留空并让服务器 `ip_reverse` 等于 `ip`（或留空），或显式填与 `服务器` 相同的名称/IP，Cloudflare DNS 直接指向后端服务器；不需要 `vps.vps_set`，全表基础方案时完整部署自动跳过 `routes.map`，无需再加 `--skip-routes`。若服务器默认 `ip_reverse` 指向独立反代，可在 `反代服务器` 列显式填后端服务器名或 IP 覆盖为基础方案。结果 CSV 中出现 `would-update`/`updated` 等 NS 状态正常。
 
 ## 验收
 

@@ -9,6 +9,15 @@
 - MySQL 参数基线、OOM/连接数/socket 排障和带日期的生产事件记录已独立到 [MySQL 运维与故障排查](Readme@MySQL运维与故障排查.md)。
 - 已克隆本仓库并加载 shell 环境的服务器，优先使用各节提供的仓库脚本与函数（例如 `update_repos.sh`、`update_sshd_port`、`enable_ssh_server`）；脚本不适用或需要核对时，再执行对应手动步骤。
 
+## 后端工作模式与反代服务器
+
+批量建站把服务器角色分为**后端服务器**（承载宝塔站点与目标机 nginx）与**入口（反代）服务器**（Cloudflare DNS 指向的服务器），常用两种模式：
+
+- **基础方案**：入口服务器就是后端自身，反代与后端合为一体，Cloudflare 直接回源后端、后端直接暴露；不需要在 `server_config.json` 的 `vps.vps_set` 配置反代条目，也不生成、不上传 `routes.map`。
+- **增强反代方案**：独立反代服务器作为入口，后端只与反代对接，Cloudflare 只看到反代；反代服务器需要具备 nginx、仓库中的 `merge_routes_map.sh`，并在 `server_config.json` 的 `vps.vps_set` 提供条目（`ips`、`ssh`、`nginx.prefix`），由 `wp_site_deploy` 生成并上传 `routes.map`，把域名转发到后端服务器 `ip`。
+
+主表 `服务器` 列指定后端，可选 `反代服务器` 列按行指定入口：留空沿用 `server_config.json` 的 `ip_reverse`（缺省回退 `ip`），填写与 `服务器` 相同的服务器名/IP 表示基础方案，填写独立反代（另一服务器名/IP、`vps.vps_set` 条目名或其 `ips` 中的 IP）表示增强反代；同一张表可按行混用基础方案与不同独立反代，后端服务器仍要求全表唯一。下文“代码下载和管理”中 `update_repos.sh -U -F -R` 的 `-R` 适用于隐藏在反向代理后方的后端服务器；完整列语义、校验与命令行为见 [wp_site_deploy 部署说明](../pys/wp_site_deploy/README.md) 与 [建站命令行说明](../pys/Readme@建站命令行说明.md)。
+
 ## 主线流程
 
 ### 配置主线
@@ -381,7 +390,7 @@ bash <(curl -SfL https://raw.giteeusercontent.com/xuchaoxin1375/scripts/raw/main
 
 > 其中 `-F`会覆盖 `nginx`的主配置文件(nginx.conf),酌情使用,如果不想覆盖,可以移除 `-F`
 >
-> 对于隐藏在反向代理服务器的后端服务器,通常要使用额外的`-R`选项部署.
+> 对于隐藏在反向代理服务器的后端服务器,通常要使用额外的`-R`选项部署. 两种后端工作模式与反代服务器配置见上文“后端工作模式与反代服务器”.
 
 如果仅更新脚本仓库,则可以
 

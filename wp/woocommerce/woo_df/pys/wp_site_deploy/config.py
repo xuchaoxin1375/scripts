@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ConfigError
-from .models import DomainRow, ServerInfo, VpsInfo
+from .models import DomainRow, ReverseTarget, ServerInfo, VpsInfo
 from .paths import (
     default_cf_config_candidates,
     default_server_config_candidates,
@@ -249,37 +249,268 @@ def resolve_site_server(
     return server
 
 
-def find_vps_for_ip(config: dict[str, Any], ip: str) -> VpsInfo | None:
-    """按 ``vps.vps_set.*.ips`` 查找反代服务器配置。"""
+def _normalize_ip_text(value: str) -> str:
+    """规范化 IP 文本（IPv6 压缩形式）；非 IP 原样返回并去除首尾空白。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(ipaddress.ip_address(text.strip("[]")))
+    except ValueError:
+        return text
+
+
+def _vps_set(config: dict[str, Any]) -> dict[str, Any]:
     vps_root = config.get("vps")
     if not isinstance(vps_root, dict):
-        return None
+        return {}
     vps_set = vps_root.get("vps_set")
-    if not isinstance(vps_set, dict):
-        return None
+    return vps_set if isinstance(vps_set, dict) else {}
+
+
+def _vps_info_from_raw(name: str, raw: dict[str, Any]) -> VpsInfo:
+    ssh_raw = raw.get("ssh")
+    ssh = ssh_raw if isinstance(ssh_raw, dict) else {}
+    nginx_raw = raw.get("nginx")
+    nginx = nginx_raw if isinstance(nginx_raw, dict) else {}
+    ips_raw = raw.get("ips")
+    ips = (
+        [str(item).strip() for item in ips_raw if str(item).strip()]
+        if isinstance(ips_raw, list)
+        else []
+    )
+    return VpsInfo(
+        name=str(name),
+        ips=ips,
+        ssh_user=str(ssh.get("user") or "root").strip() or "root",
+        ssh_port=_as_int(ssh.get("port"), 22),
+        nginx_prefix=str(nginx.get("prefix") or "").strip(),
+    )
+
+
+def find_vps_for_ip(config: dict[str, Any], ip: str) -> VpsInfo | None:
+    """按 ``vps.vps_set.*.ips`` 查找反代服务器配置。"""
+    vps_set = _vps_set(config)
     target = str(ip or "").strip()
     if not target:
         return None
+    target_norm = _normalize_ip_text(target)
     for name, raw in vps_set.items():
         if not isinstance(raw, dict):
             continue
-        ips = raw.get("ips")
-        if not isinstance(ips, list) or target not in {
-            str(item).strip() for item in ips
-        }:
+        ips_raw = raw.get("ips")
+        if not isinstance(ips_raw, list):
             continue
-        ssh_raw = raw.get("ssh")
-        ssh = ssh_raw if isinstance(ssh_raw, dict) else {}
-        nginx_raw = raw.get("nginx")
-        nginx = nginx_raw if isinstance(nginx_raw, dict) else {}
-        return VpsInfo(
-            name=str(name),
-            ips=[str(item).strip() for item in ips],
-            ssh_user=str(ssh.get("user") or "root").strip() or "root",
-            ssh_port=_as_int(ssh.get("port"), 22),
-            nginx_prefix=str(nginx.get("prefix") or "").strip(),
-        )
+        normalized_ips = {_normalize_ip_text(str(item)) for item in ips_raw}
+        if target not in {str(item).strip() for item in ips_raw} and (
+            target_norm not in normalized_ips
+        ):
+            continue
+        return _vps_info_from_raw(str(name), raw)
     return None
+
+
+def find_vps_by_name(config: dict[str, Any], name: str) -> VpsInfo | None:
+    """按 ``vps.vps_set`` 条目名查找反代服务器配置（大小写不敏感）。"""
+    vps_set = _vps_set(config)
+    key = str(name or "").strip()
+    if not key:
+        return None
+    if key in vps_set and isinstance(vps_set[key], dict):
+        return _vps_info_from_raw(key, vps_set[key])
+    lowered = key.lower()
+    for entry_name, raw in vps_set.items():
+        if str(entry_name).lower() == lowered and isinstance(raw, dict):
+            return _vps_info_from_raw(str(entry_name), raw)
+    return None
+
+
+def _available_names(mapping: Any) -> str:
+    if isinstance(mapping, dict) and mapping:
+        return "、".join(str(key) for key in mapping)
+    return "(无)"
+
+
+def _resolve_explicit_reverse_target(
+    *,
+    server: ServerInfo,
+    server_config: dict[str, Any],
+    domain: str,
+    value: str,
+) -> tuple[str, VpsInfo | None, bool]:
+    """解析单行显式填写的反代服务器，返回 (反代 IP, vps, 是否基础方案)。"""
+    server_ip = _normalize_ip_text(server.ip)
+    candidate = str(value or "").strip()
+    try:
+        ipaddress.ip_address(candidate.strip("[]"))
+        is_ip = True
+    except ValueError:
+        is_ip = False
+
+    if is_ip:
+        ip = _normalize_ip_text(candidate)
+        if ip == server_ip:
+            return ip, None, True
+        vps = find_vps_for_ip(server_config, ip)
+        if vps is None:
+            raise ConfigError(
+                f"域名 {domain} 的反代服务器 {candidate}（IP {ip}）未出现在 "
+                "server_config.json 的 vps.vps_set 中；请先在 vps.vps_set 配置"
+                "该反代服务器的 SSH 与 nginx 信息。"
+            )
+        return ip, vps, False
+
+    servers = server_config.get("servers")
+    server_key = ""
+    if isinstance(servers, dict):
+        if candidate in servers and isinstance(servers[candidate], dict):
+            server_key = candidate
+        else:
+            lowered = candidate.lower()
+            for key in servers:
+                if str(key).lower() == lowered and isinstance(servers[key], dict):
+                    server_key = str(key)
+                    break
+    if server_key:
+        entry = servers[server_key]  # type: ignore[index]
+        entry_ip_raw = str(entry.get("ip") or "").strip()
+        entry_ip = _normalize_ip_text(entry_ip_raw)
+        try:
+            ipaddress.ip_address(entry_ip)
+        except ValueError as exc:
+            raise ConfigError(
+                f"域名 {domain} 的反代服务器 {candidate} 对应的服务器配置 "
+                f"{server_key} 缺少合法 ip：{entry_ip_raw or '(空)'}"
+            ) from exc
+        if entry_ip == server_ip:
+            return entry_ip, None, True
+        vps = find_vps_for_ip(server_config, entry_ip)
+        if vps is None:
+            raise ConfigError(
+                f"域名 {domain} 的反代服务器 {candidate}（服务器 {server_key}，"
+                f"IP {entry_ip}）未出现在 server_config.json 的 vps.vps_set 中；"
+                "请先在 vps.vps_set 配置该反代服务器的 SSH 与 nginx 信息。"
+            )
+        return entry_ip, vps, False
+
+    vps = find_vps_by_name(server_config, candidate)
+    if vps is not None:
+        unique_ips: list[str] = []
+        for item in vps.ips:
+            normalized = _normalize_ip_text(str(item))
+            try:
+                ipaddress.ip_address(normalized)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"反代服务器条目 {vps.name} 的 ips 含非法 IP：{item}"
+                ) from exc
+            if normalized not in unique_ips:
+                unique_ips.append(normalized)
+        if not unique_ips:
+            raise ConfigError(
+                f"域名 {domain} 的反代服务器条目 {vps.name} 未配置 ips。"
+            )
+        if len(unique_ips) > 1:
+            raise ConfigError(
+                f"域名 {domain} 的反代服务器条目 {vps.name} 包含多个 IP"
+                f"（{'、'.join(unique_ips)}）；请在「反代服务器」列填写具体 IP。"
+            )
+        ip = unique_ips[0]
+        if ip == server_ip:
+            return ip, None, True
+        return ip, vps, False
+
+    raise ConfigError(
+        f"域名 {domain} 的反代服务器 {candidate!r} 无法匹配 server_config.json 的 "
+        f"servers 或 vps.vps_set；可用 servers：{_available_names(servers)}；"
+        f"可用 vps 条目：{_available_names(_vps_set(server_config))}"
+    )
+
+
+def resolve_reverse_targets(
+    rows: Sequence[DomainRow],
+    server: ServerInfo,
+    server_config: dict[str, Any],
+) -> list[ReverseTarget]:
+    """按行解析 Cloudflare 入口目标并按反代 IP 分组。
+
+    - 行内 ``reverse_server`` 留空：沿用 ``server.reverse_ip``
+      （服务器配置的 ``ip_reverse``，缺省已回退为 ``ip``）；
+    - 显式填写：匹配 ``servers`` 名称/IP 或 ``vps.vps_set`` 条目名/IP；
+      解析结果等于后端服务器 IP 时为基础方案；显式指定独立反代时要求能在
+      ``vps.vps_set`` 找到反代配置；
+    - 同步把解析结果写入每行 ``reverse_ip``；
+    - 返回顺序按目标在表中首次出现的顺序排列。
+    """
+    if not rows:
+        return []
+    server_ip = _normalize_ip_text(server.ip)
+    targets: dict[str, ReverseTarget] = {}
+    for row in rows:
+        manual = str(row.reverse_server or "").strip()
+        if not manual:
+            ip = _normalize_ip_text(server.reverse_ip)
+            if ip == server_ip:
+                vps: VpsInfo | None = None
+                is_direct = True
+            else:
+                vps = find_vps_for_ip(server_config, ip)
+                is_direct = False
+        else:
+            ip, vps, is_direct = _resolve_explicit_reverse_target(
+                server=server,
+                server_config=server_config,
+                domain=row.domain,
+                value=manual,
+            )
+        row.reverse_ip = ip
+        target = targets.get(ip)
+        if target is None:
+            target = ReverseTarget(
+                ip=ip,
+                vps=None if is_direct else vps,
+                is_direct=is_direct,
+            )
+            targets[ip] = target
+        elif target.vps is None and not target.is_direct and vps is not None:
+            target.vps = vps
+        target.rows.append(row)
+    return list(targets.values())
+
+
+def validate_reverse_record_types(
+    targets: Sequence[ReverseTarget],
+    record_type: str = "auto",
+) -> None:
+    """校验所有入口目标 IP 与 DNS 记录类型设置是否兼容。"""
+    requested = str(record_type or "auto").strip().upper()
+    for target in targets:
+        candidate = str(target.ip or "").strip()
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError as exc:
+            raise ConfigError(
+                f"反代 IP 不是合法 IP：{candidate}；请检查 server_config.json 的 "
+                "ip_reverse 或主表「反代服务器」列。"
+            ) from exc
+        if requested == "A" and address.version == 6:
+            raise ConfigError("--record-type A 不能用于 IPv6 反代 IP。")
+        if requested == "AAAA" and address.version == 4:
+            raise ConfigError("--record-type AAAA 不能用于 IPv4 反代 IP。")
+
+
+def format_reverse_targets(targets: Sequence[ReverseTarget]) -> str:
+    """输出拓扑摘要：基础方案/独立反代及各自行数。"""
+    parts: list[str] = []
+    for target in targets:
+        if target.is_direct:
+            label = f"基础方案(反代=后端 {target.ip})"
+        elif target.vps is not None:
+            label = f"反代 {target.vps.name}({target.ip})"
+        else:
+            label = f"反代 {target.ip}(未匹配 vps_set)"
+        parts.append(f"{label}={len(target.rows)}行")
+    return "；".join(parts) if parts else "(无)"
 
 
 def load_team_mapping(path: str | Path | None) -> dict[str, str]:

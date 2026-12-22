@@ -21,10 +21,10 @@
 
 ## 建站主流程
 
-1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，并生成本地 `routes.map`。
-2. 在 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`。主表 `CF账号` 列非空的行使用该账号，空白行使用 `--cf-account` 默认账号；DNS 记录默认开启橙云代理，目标 IP 取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。
+1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，按 `服务器` 与可选 `反代服务器` 列解析每行入口目标，并按独立反代目标生成本地 `routes.map`。
+2. 在 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`。主表 `CF账号` 列非空的行使用该账号，空白行使用 `--cf-account` 默认账号；DNS 记录默认开启橙云代理，每个域名的目标 IP 按行解析：`反代服务器` 列留空时取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`），显式填值时以表列为准（基础方案指向后端 IP，增强反代指向反代 IP）。
 3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual` 并记录 `ns_manual_reason`，写入结果不明或确认不一致的记 `unverified`；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
-4. 等待后台 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行。
+4. 等待后台各独立反代 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行；基础方案行不生成路由，全表基础方案时自动跳过 routes。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
 6. 输出结果 CSV 与控制台汇总。之后由用户通过 SFTP 等方式上传站点数据并部署（本流程不处理）。
 
@@ -70,7 +70,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv
 ```
 
-统一中文主表路径必须通过 `--table` 显式传入；目标服务器由主表 `服务器` 列映射到 `server_config.json`，`--server` 可省略，显式提供时必须与主表一致。首次使用或修改主表后，建议先预检，再做只解析本地配置的调试运行：
+统一中文主表路径必须通过 `--table` 显式传入；后端服务器由主表 `服务器` 列映射到 `server_config.json`，可选的 `反代服务器` 列按行指定 Cloudflare 入口目标，`--server` 可省略，显式提供时必须与主表一致。首次使用或修改主表后，建议先预检，再做只解析本地配置的调试运行：
 
 ```powershell
 python $pys/deploy_wpsitesonline.py --cf-account account2 `
@@ -113,9 +113,9 @@ setx PsModulePath C:/repos/scripts/PS
 示例：
 
 ```csv
-域名,注册商,CF账号,数据采集员,模板,网站标题,限制品类等级,服务器
-https://www.example.com/path,飞船,account1,张三,7.es,,0,192.0.2.20
-https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20
+域名,注册商,CF账号,数据采集员,模板,网站标题,限制品类等级,服务器,反代服务器
+https://www.example.com/path,飞船,account1,张三,7.es,,0,192.0.2.20,server2
+https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20,198.51.100.30
 ```
 
 | 规范列名 | 是否必需 | 说明 |
@@ -127,25 +127,35 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20
 | `模板` | 本地建站需要 | 模板代号；线上部署不使用 |
 | `网站标题` | 可选 | 本地建站使用；空白时以域名作为标题 |
 | `限制品类等级` | 可选 | 仅允许空白、`0`、`1`；`1` 表示本地建站移除 `mallpay` 与 `xpaid_pay` |
-| `服务器` | 线上部署需要 | 批次目标服务器 IP 或 `server_config.json` 中的服务器名；全表必须指向同一服务器 |
+| `服务器` | 线上部署需要 | 后端服务器 IP 或 `server_config.json` 中的服务器名；全表必须指向同一后端服务器 |
+| `反代服务器` | 可选 | 每行 Cloudflare 入口目标：留空沿用服务器 `ip_reverse`（缺省回退 `ip`）；可填 `servers` 的服务器名/IP 或 `vps.vps_set` 条目名/IP；填与 `服务器` 相同的取值表示基础方案，填独立反代表示增强方案；同一张表可按行混用 |
 
 校验与行为：
 
-- 表头允许配置别名，例如 `mallpay/xpaid品类限制移除插件2`（含单元格内换行时归一化后）与 `限制品类等级` 都映射到同一逻辑列；别名配置见 [deploy_configs_templates/site_table.json](deploy_configs_templates/site_table.json)，默认查找 `deploy_configs/site_table.json` 或通过 `--table-config` 指定。
+- 表头允许配置别名，例如 `mallpay/xpaid品类限制移除插件2`（含单元格内换行时归一化后）与 `限制品类等级` 都映射到同一逻辑列；`反代服务器` 也可写作 `反向代理服务器`、`reverse_server` 等别名；别名配置见 [deploy_configs_templates/site_table.json](deploy_configs_templates/site_table.json)，默认查找 `deploy_configs/site_table.json` 或通过 `--table-config` 指定。
 - `域名` 兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀，不截断多级公共后缀。
-- 未知列、空列名、重复列名、缺少 `域名` 列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、服务器列多取值或字段数多于表头时，命令在联网写入前报错并给出行号或域名。
+- 未知列、空列名、重复列名、缺少 `域名` 列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、非法反代服务器地址、服务器列多取值或字段数多于表头时，命令在联网写入前报错并给出行号或域名。
 - `CF账号` 非空值必须是账号配置（CSV/Excel 的 `account` 列或旧版 JSON 的 `accounts`）中的账号名，未知账号在 `cf-zone-dns`、`cf-provision`、`activation`、完整部署与 `cf-status` 联网前报错；可用 `python $pys/wp_site_table.py validate --table /path/to/table.csv --cf-config /path/to/cf_config.csv` 提前校验。
-- 线上部署自动由 `服务器` 列解析 `server_config.json` 的服务器名；显式 `--server` 必须与主表结果一致；表内服务器不一致时要求按服务器拆表，不做隐式分组。
+- 线上部署自动由 `服务器` 列解析 `server_config.json` 的服务器名；显式 `--server` 必须与主表结果一致；表内服务器不一致时要求按服务器拆表，不做隐式分组。`反代服务器` 列允许整列缺省或按行留空，旧表行为不变。
+- `反代服务器` 列的非空值必须能匹配 `server_config.json` 的 `servers` 名称/IP 或 `vps.vps_set` 条目名/其 `ips` 中的 IP；`vps.vps_set` 条目名含多个 IP 时须改填具体 IP；显式填写独立反代但未在 `vps.vps_set` 配置时在解析/预检报错。
 - 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始主表原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
 - `cf_batch_activate.py --domains` 复用统一解析入口，仅接受统一中文主表；旧 `.conf`/`.txt`、旧英文表头 CSV 与旧 `--provision` CSV 均会直接报错。`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表。
 - 模板示例见 [deploy_configs_templates/sites_template.csv](deploy_configs_templates/sites_template.csv)。
 
-**服务器列与 IP 语义**：
+**后端工作模式与 IP 语义**：
 
-- `ip_reverse` 表示 Cloudflare DNS 记录要指向的 IP；它可以是独立反代服务器 IP，也可以等于目标服务器 `ip`（或省略让其回退到 `ip`），此时目标服务器直接作为后端/回源服务器。
-- 使用独立反代时，目标服务器解析后的 `ip` 写入本地 `routes.map`，作为反代服务器上的后端目标；反代服务器按 `vps.vps_set` 匹配 `ip_reverse`。直接后端场景不需要配置 `vps.vps_set`，完整部署加 `--skip-routes` 跳过 `routes.map`；Cloudflare DNS 直接指向目标服务器，宝塔建站与目标机 nginx 维护仍在目标服务器上执行。
-- Cloudflare DNS 记录统一指向该服务器的 `ip_reverse`（缺失时取 `ip`），不会逐行使用域名表中的 IP。
-- 只读预检与导出使用 `python $pys/wp_site_table.py validate --table /path/to/table.csv` 与 `python $pys/wp_site_table.py export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`。
+批量建站用“后端服务器 + 入口（反代）服务器”统一描述两种常用模式。主表 `服务器` 列是后端（宝塔、目标机 nginx、`routes.map` 后端目标）；`反代服务器` 列是 Cloudflare DNS 指向的入口：
+
+| 模式 | 入口服务器 | Cloudflare DNS | 路由与配置 |
+| --- | --- | --- | --- |
+| **基础方案** | 反代服务器就是后端自身，后端直接暴露给 Cloudflare | 指向后端 `ip` | 不生成、不上传 `routes.map`；不需要 `vps.vps_set` 与 `--skip-routes` |
+| **增强反代** | 独立反代服务器，后端只与反代对接，Cloudflare 只看到反代 | 指向反代 IP | `routes.map` 把域名转发到后端 `ip` 并上传到对应反代；反代须在 `vps.vps_set` 配置 SSH 与 `nginx.prefix` |
+
+- **解析优先级**：显式 `反代服务器` 列 > `servers.<name>.ip_reverse` > `servers.<name>.ip`。列留空沿用服务器默认入口；显式填与 `服务器` 相同的名称/IP 即切到基础方案（覆盖服务器默认的独立 `ip_reverse`）；填独立反代即增强方案。
+- **按行混合**：同一张表可按行使用基础方案和不同独立反代；后端 `服务器` 列仍要求全表唯一，多后端按服务器拆表。留空继承 `ip_reverse` 且指向独立反代但缺少 `vps.vps_set` 配置时，在 routes 写入前报错，可用 `--skip-routes` 跳过；显式填写的独立反代缺少配置则在解析/预检直接报错。
+- **Cloudflare DNS**：每个域名的 `@`、`www`（开启 `--include-wildcard` 时含 `*`）指向该行解析出的入口 IP；`--record-type auto` 按每个目标独立判定 `A`/`AAAA`，同表可混用 IPv4/IPv6；显式 `A` 或 `AAAA` 与任一目标冲突时在预检报错。`wp_site_stage.py cf-zone-dns` / `cf-provision` 的 `--reverse-ip` 仅用于全表目标一致时的显式核对，多目标批次不适用。
+- **routes.map**：仅独立反代行生成路由，后端目标为后端服务器 `ip`；按反代 IP 分组，每组只含该反代的域名。单个独立反代目标沿用 `--routes-map` 路径；多个目标在同目录派生 `<基名>.<反代IP>.conf`（IPv6 的 `:` 换成 `-`），并分别进行 SSH 预检、上传、合并与 reload。全表基础方案时自动跳过 routes（保留 `--skip-routes` 作为强制跳过开关）。切回基础方案或换反代后，旧反代远端 map 中的域名行不会自动删除，需要时手动清理并 reload nginx。
+- **预检与导出**：`python $pys/wp_site_table.py validate --table /path/to/table.csv` 输出 `服务器` 与 `反代目标` 摘要（基础方案与各独立反代及行数）并校验显式反代与 `vps.vps_set`；`python $pys/wp_site_table.py export --table /path/to/table.csv --format json --output /path/to/table.normalized.json` 导出的记录包含 `reverse_server`（表列规范化值，不解析为 IP）。
 
 ### 服务器配置、CF 与域名商配置
 
@@ -253,7 +263,7 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
 
 Cloudflare provision 阶段实际配置以下内容，详细说明、前置条件与状态字段见 [ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)：
 
-- DNS 记录：`@`、`www` 指向 `ip_reverse`（或回退的 `ip`），默认开启橙云代理，TTL 默认 Auto；默认不写泛解析 `*`，需要时用 `--include-wildcard` 显式开启；
+- DNS 记录：`@`、`www` 指向按行解析出的入口目标 IP（`反代服务器` 列留空时取服务器 `ip_reverse`，缺省回退 `ip`；基础方案即后端 IP），默认开启橙云代理，TTL 默认 Auto；默认不写泛解析 `*`，需要时用 `--include-wildcard` 显式开启；
 - SSL 模式：`ssl_mode`，模板默认 `flexible`；由 Cloudflare 颁发边缘证书，源站不需要自建证书；证书生效需要等待；
 - 基础安全：`always_use_https`、`browser_check`（需要 `security_mode` 或 `--security` 开启）；
 - 免费加速：`speed_brain`、`0rtt`、`early_hints`（默认开启，可用 `--no-optimize` 关闭）；
@@ -304,8 +314,8 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 
 ## 流程与操作建议
 
-- **统一使用中文主表并先预检**：`--table` 显式传入主表，先用 `wp_site_table.py validate` 与 `--local-debug` 校验表头、注册商别名、服务器映射与行数；旧无表头表与旧英文 CSV 不再支持，检测到后会直接报错。
-- **明确服务器列与 IP 的语义**：`ip_reverse` 是 Cloudflare DNS 记录指向的 IP，不一定是独立反代服务器——它可以是独立反代 VPS（由反代按 `routes.map` 转发到主表服务器解析出的后端 `ip`），也可以等于目标服务器 `ip` 或留空回退为 `ip`，表示目标服务器直接作为后端/回源服务器。直接后端批次不需要配置 `vps.vps_set`，完整部署加 `--skip-routes` 即可（本地调试不会再为缺少 `vps_set` 警告）。`服务器` 列是批次目标服务器，同一批需要多服务器时按服务器拆表。
+- **统一使用中文主表并先预检**：`--table` 显式传入主表，先用 `wp_site_table.py validate` 与 `--local-debug` 校验表头、注册商别名、服务器与逐行反代目标映射及行数；旧无表头表与旧英文 CSV 不再支持，检测到后会直接报错。
+- **明确后端工作模式与入口列语义**：`服务器` 列是批次后端服务器，`反代服务器` 列是 Cloudflare 入口，可留空沿用服务器 `ip_reverse`、填与 `服务器` 相同的值切到基础方案，或填独立反代（`servers` 名称/IP、`vps.vps_set` 条目名/IP）切到增强反代；同一张表可按行混合，多后端仍需拆表。基础方案不需要 `vps.vps_set`，全表基础方案自动跳过 routes，无需 `--skip-routes`；增强反代由反代按 `routes.map` 转发到后端 `ip`。完整说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md) 的 **后端工作模式：基础方案与增强反代**。
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
@@ -321,6 +331,9 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **SSL/邮箱/基础安全没有生效**：检查是否只用了账号 CSV/Excel 而没有同目录 `cf_config.json`、`--cf-defaults` 或对应命令行参数；补充默认参数 JSON 或传入 `--ssl-mode`、`--forward-email`、`--security`。
 - **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
 - **服务器列解析失败或与 `--server` 冲突**：确认 `server_config.json` 中存在该 IP 或服务器名，且整张表的 `服务器` 列一致；显式 `--server` 必须与主表推导结果相同，否则在写入前报错。
+- **反代服务器列报错**：显式填写的独立反代必须能在 `vps.vps_set` 按 IP 或条目名匹配到 SSH 与 nginx 配置；填 `vps.vps_set` 条目名时其 `ips` 必须唯一，含多个 IP 时改为填写具体 IP。若只是想直连后端，在 `反代服务器` 列填与 `服务器` 相同的服务器名/IP（或整列留空并将该服务器 `ip_reverse` 设为自身或留空）。基础方案全表时自动跳过 routes，不必再传 `--skip-routes`。
+- **切换模式后旧反代仍残留域名映射**：从增强反代切回基础方案或换到另一台反代后，旧反代远端 `routes.map` 中的对应域名行不会自动删除；Cloudflare DNS 已指向新目标，解析不受影响，如需清理请在旧反代 map 文件中删除对应行并执行 `nginx -t && nginx -s reload`。
+- **`--reverse-ip` 在独立阶段报多目标不适用**：`cf-zone-dns` / `cf-provision` 的 `--reverse-ip` 只在全表入口目标一致时用于核对；表中存在多个反代目标时删除该参数，由 `反代服务器` 列逐行决定。
 - **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，先看结果 CSV 的 `ns_manual_reason`、自动生成的 `<结果名>-manual-ns.csv` 与汇总中的下一步命令，按待办到注册商控制台修改 NS，再用 `wp_site_stage.py activation --trigger-check` 复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。`registrar-not-integrated` 表示注册商未接入（如西部数码），`provider-not-configured` 表示已有适配器但未加载到配置，`account-not-covered` 表示已接入 API 但当前配置账号未覆盖该域名；如果本应自动处理的域名显示 `manual`，按原因检查配置与账号归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入结果不明或确认不一致，请到注册商控制台核对，不要当作已确认成功；Ultahost 无回读接口，但请求成功且响应回显与目标一致时按成功处理并记 `updated`。
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。

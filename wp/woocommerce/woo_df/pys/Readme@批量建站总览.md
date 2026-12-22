@@ -7,7 +7,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、统一中文主表规范、配置与常见问题 |
-| [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一中文主表规范、表头别名、服务器与注册商语义、预检与模块边界 |
+| [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一中文主表规范、表头别名、服务器与反代服务器语义、预检与模块边界 |
 | [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
 | [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
 | [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
@@ -48,14 +48,14 @@ flowchart TB
 
 | 环节 | 作用 | 主要输入 | 主要输出 | 独立入口 |
 | --- | --- | --- | --- | --- |
-| 本地计划 | 解析配置与域名表、生成本地 `routes.map`，不联网 | 域名表（可选 `CF账号` 列）、`server_config.json`、人员映射 | 控制台计划、本地 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
-| CF zone/DNS | 按行目标账号创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启）；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、DNS 目标 IP（`--server` 或 `--reverse-ip`） | `domains_nameservers.csv`、结果 CSV（含 `cf_account`） | `wp_site_stage.py cf-zone-dns` |
+| 本地计划 | 解析配置与域名表（含逐行反代入口目标）、按独立反代目标生成本地 `routes.map`，不联网 | 域名表（可选 `CF账号`、`反代服务器` 列）、`server_config.json`、人员映射 | 控制台计划与拓扑摘要、本地分组 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
+| CF zone/DNS | 按行目标账号创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启）；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account`；DNS 目标 IP 按主表 `反代服务器` 列与服务器配置逐行解析 | 域名表、CF 配置、逐行入口目标 IP（由主表与 `server_config.json` 解析） | `domains_nameservers.csv`、结果 CSV（含 `cf_account`） | `wp_site_stage.py cf-zone-dns` |
 | CF moved zone 清理 | 删除指定 CF 账号中 `status=moved` 的旧 zone，释放 zone 名额；默认只预览，`--execute` 才删除 | CF 配置、`--cf-account`（必须显式指定单个账号）、可选 `--offset/--limit` | 结果 CSV（`zone_action=would-remove/removed/skipped-not-moved/error`） | `wp_site_stage.py cf-remove-moved` |
 | DNSSEC 检查/关闭 | 检查域名 DNSSEC 状态；显式 `--disable` 时关闭已开启或状态未知的域名并回读确认（当前仅 OpenProvider） | 与 `ns` 相同的 NS 表、域名商配置 | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | `wp_site_stage.py dnssec` |
 | 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一中文主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |
-| CF provision | 对已有 zone 补齐 DNS、SSL 模式、基础安全、加速与邮箱转发；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、反代 IP | 结果 CSV 的 `provision_*` 字段与 `cf_account` | `wp_site_stage.py cf-provision` |
-| 宝塔建站 | 在目标服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
-| 反代路由 | 生成并上传 `routes.map`，合并后 reload 反代 nginx | 域名表、`server_config.json` | 远端 `routes.map`、结果 CSV | `wp_site_stage.py routes` |
+| CF provision | 对已有 zone 逐行补齐 DNS、SSL 模式、基础安全、加速与邮箱转发；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、逐行入口目标 IP | 结果 CSV 的 `provision_*` 字段与 `cf_account` | `wp_site_stage.py cf-provision` |
+| 宝塔建站 | 在后端服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
+| 反代路由 | 按独立反代目标分组生成并上传 `routes.map`，分别合并后 reload 各反代 nginx；基础方案行不参与，全表基础方案时跳过 | 域名表（含 `反代服务器` 列）、`server_config.json` | 各反代远端 `routes.map`、本地分组 map、结果 CSV | `wp_site_stage.py routes` |
 | 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、`server_config.json` | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
 | 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置 | 结果 CSV（`activation`、`cf_account`） | `wp_site_stage.py activation` |
 | CF 只读状态检查 | 按建站表只读核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关；不修改任何远端配置 | 域名表、CF 凭据（配置或环境变量）、可选域名商配置 | 结果 CSV（`result`、`zone_status`、`cf_ns`、`public_ns*`、`registrar_ns*`、DNS/邮箱/功能字段）与汇总 | `wp_site_stage.py cf-status` |
@@ -67,7 +67,7 @@ flowchart TB
 
 | 类型 | 关系 | 说明 |
 | --- | --- | --- |
-| 必须串行 | 本地解析/预检 → 远端写入 | 解析配置与域名表、生成本地 `routes.map`，预检 SSH、宝塔、API 域名商与 CF 凭据；CF 读取现有 zone 并校验凭据通过后才开始写 zone 和上传 routes。 |
+| 必须串行 | 本地解析/预检 → 远端写入 | 解析配置与域名表、按反代目标生成本地 `routes.map`，预检 SSH（后端与本批独立反代）、宝塔、API 域名商与 CF 凭据；CF 读取现有 zone 并校验凭据通过后才开始写 zone 和上传 routes。 |
 | 必须串行 | CF zone/DNS → NS 表 → NS/DNSSEC 阶段 | `cf-zone-dns` 创建或复用 zone、写 DNS 并生成含每个 zone NS 的 `domains_nameservers.csv`；`ns` 与 `dnssec` 读取该表，已有完整 NS 表时可直接运行。 |
 | 建议串行 | CF 账号名额不足 → `cf-remove-moved` 预览/删除 → `cf-zone-dns` | 账号已有大量 `moved` zone 时创建新 zone 会返回 `429 code 1118`；先运行 `cf-remove-moved` 默认预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone 释放名额，再重试创建。 |
 | 必须串行 | 存在 zone → `cf-provision` / `activation` | `cf-provision` 与 `activation` 只处理 CF 账号中已有的 zone；`cf-provision` 对缺失 zone 的域名报错并提示先运行 `cf-zone-dns`，`activation` 将缺失 zone 记为 `activation=missing-zone` 并写入错误。 |
@@ -76,7 +76,7 @@ flowchart TB
 | 必须串行 | 首次 CF provision → CF 激活 → 邮箱转发补配 | 仅邮箱转发要求 zone 为 `active`；DNS、SSL 模式、基础安全与加速在首次 provision 中直接写入，不等激活。首次 provision 的邮箱通常记 `deferred:requires-active-zone`，激活后自动补配；目标邮箱未验证会停在 `pending_verification`，需人工验证后重跑。 |
 | 必须串行 | 全部阶段 → 结果 CSV 与汇总 | 完整部署与独立阶段都在收口写结果 CSV 与汇总；失败或中断也保留已完成状态。 |
 | 可并行 | 完整部署的 NS / CF provision / 宝塔建站 | CF zone/DNS 完成并写出 NS 表后，三者在同一并行阶段由独立线程池同时执行，互不依赖业务结果。 |
-| 可并行 | 后台 `routes.map` 上传与 CF zone/DNS、NS、provision、宝塔 | CF 凭据校验通过后即后台启动；流程在并行阶段结束并等待 routes 完成后才维护目标机 nginx。 |
+| 可并行 | 后台 `routes.map` 上传（逐台独立反代）与 CF zone/DNS、NS、provision、宝塔 | CF 凭据校验通过后即后台依次启动；基础方案行不生成路由，全表基础方案时无此任务；流程在并行阶段结束并等待 routes 完成后才维护目标机 nginx。 |
 | 可并行 | 独立阶段的 `bt` / `routes` / `nginx` 与 `ns`、`cf-provision` | 操作对象分别为目标服务器、反代服务器、目标机 nginx、注册商与 Cloudflare，在各自输入就绪后可并行；`routes` 与 `nginx` 位于不同服务器。 |
 | 可并行 | 各阶段内部按域名并发 | CF zone/DNS、NS、DNSSEC、CF provision、邮箱补配、宝塔与激活查询各自使用线程池，由并发参数控制；同一注册商账号的请求仍按账号串行限速，宝塔受调用间隔限制。 |
 | 建议串行 | 只读检查/预览 → 写入；大批量先小批量试跑 | 先跑 `--local-debug`、`ns --dry-run` 与 `dnssec` 只读检查；大批量用 `--offset` / `--limit` 和小并发试跑；建站后可用 `cf-status` 只读核对实际 zone/NS/DNS/邮箱/功能状态。 |
@@ -158,7 +158,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.csv --cf-
 - **读请求重试与写请求对账**：遵循参考项目 `domain-dashboard` 的原则——只对幂等读请求在连接错误/429 时做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或重试耗尽即失败并熔断）；写请求不自动重发，超时/5xx/422 等结果不明时先回读核对，回读与目标一致才确认 `updated`，否则记 `unverified`；Ultahost 无回读接口，通常以更新请求是否成功返回并校验收货回显为准：请求成功且响应 `domainid`/`ns1..ns5` 与目标一致即记 `updated`，只有请求异常、结果不明或回显不一致才记 `unverified`。401/403/429 会触发账号级熔断，本次运行内不再请求该账号；其他账号与域名商继续执行。
 - **配置缺失与输出细节**：自动发现到但缺少密钥/格式无效的域名商配置会输出警告并跳过，显式指定的配置仍严格报错；未配置对应 API 的域名转 `manual`。NS 阶段结果 CSV 新增 `registrar` 与 `ns_manual_reason`：`registrar-not-integrated`（注册商未接入，如西部数码）、`provider-not-configured`（已有适配器但未加载配置）、`account-not-covered`（已接入 API 但当前账号未找到域名）、`no-api-provider`（无可用 API 配置）、`unmatched-provider`（无注册商提示且未命中）、`read-only-provider`（适配器只读）；存在 manual 行时自动生成 `<结果名>-manual-ns.csv`，汇总按“手动原因 + 注册商”分组并打印待办文件与下一步 `activation --trigger-check`、`cf-provision` 命令。NS/DNSSEC 阶段启动日志会列出各域名商账号数、节流间隔与能力（如 `ultahost[账号=1/1，间隔=1.00s，无回读]`），结束汇总显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；`--log-file` 保留第三方库 DEBUG，控制台默认隐藏库的 INFO 日志，`--verbose` 才显示。
 - **CF moved zone 清理**：Cloudflare 创建新 zone 返回 `429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，常见原因是账号内积累了大量 `status=moved` 的旧 zone 占用名额。`wp_site_stage.py cf-remove-moved --cf-account <账号>` 默认只读取并预览 `moved` zone、写结果 CSV，不发送删除请求；显式加 `--execute` 才逐个回读确认仍为 `moved` 后删除，回读状态已变化记 `skipped-not-moved` 并跳过，删除失败记 `error` 并继续其它项。只处理 `moved`，不会删除 `active`/`pending`；支持 `--offset/--limit` 先验证少量条目，`--workers` 与 `--cf-rate-interval` 控制并发和请求间隔。
-- **直接后端与独立反代**：`server_config.json` 的 `ip_reverse` 是 Cloudflare DNS 指向的 IP，不一定是独立反代服务器；它可以是独立反代 VPS，也可以等于目标服务器 `ip` 或留空回退 `ip`，表示目标服务器直接作为后端/回源服务器。直接后端批次不需要 `vps.vps_set` 中的反代条目，完整部署使用 `--skip-routes` 跳过 `routes.map`，宝塔与目标机 nginx 仍在目标服务器上维护，Cloudflare DNS 直接指向该服务器。
+- **后端工作模式与反代服务器列**：批量建站用“后端服务器 + 入口（反代）服务器”统一描述两种方案：**基础方案**的反代服务器就是后端自身，Cloudflare DNS 直接指向后端 `ip`，不生成、不上传 `routes.map`，不需要 `vps.vps_set` 与 `--skip-routes`；**增强反代**使用独立反代服务器，后端只与反代对接、Cloudflare 只看到反代，DNS 指向反代 IP，反代按 `routes.map` 转发到后端 `ip`，并在 `vps.vps_set` 配置 SSH 与 `nginx.prefix`。主表可选 `反代服务器` 列按行指定入口目标：留空沿用该服务器 `ip_reverse`（缺省回退 `ip`），填与 `服务器` 相同的名称/IP 即基础方案（覆盖默认 `ip_reverse`），填独立反代（`servers` 名称/IP 或 `vps.vps_set` 条目名/IP）即增强反代；同一张表可按行混用基础方案与不同独立反代，`服务器` 列仍要求全表唯一后端。`routes.map` 按独立反代 IP 分组生成并逐台上传，单目标沿用 `--routes-map`，多目标在同目录派生 `<基名>.<反代IP>.conf`；切回基础方案或换反代后，旧反代远端 map 中的域名行需手动清理。详细规则、校验与示例见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 与 [建站命令行说明](Readme@建站命令行说明.md)。
 - **回读与未确认**：`updated` 在写入后回读确认 NS 与目标一致时记录；支持回读的适配器若回读失败或回读不一致记为 `unverified` 并写入 `errors`；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`，请求异常、结果不明或回显不一致才记 `unverified`，需要到控制台核对。
 - **DNSSEC 检查与关闭（当前 OpenProvider）**：`wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 默认只读检查并输出结果；支持 `--disable` 时先实时读取 OpenProvider 状态，原本已关闭的域名直接记 `unchanged`（不发 PUT），仅对 `enabled` / `unknown` 提交 `{is_dnssec_enabled:false, dnssec_keys:[]}` 并回读确认，回读失败或仍非关闭记 `unverified` 并写入 `errors`。关闭后等待 DS 缓存过期（常见 24–48 小时）再跑 `ns`；`ns` 阶段对 OpenProvider `enabled` / `unknown` 记 `ns_action=blocked`，需先处理 DNSSEC 或显式使用 `--allow-dnssec-risk` 放行。未接入 DNSSEC API 的域名记为 `manual`；DNSSEC 关闭的真实写入与请求体语义需用测试域名验证。
 - **Cloudflare 配置格式**：CSV/Excel 只提供账号凭证，不包含 `ssl_mode`、`default_forward_email`、`security_mode` 等顶层字段；完整 provision 建议使用 JSON 配置或显式命令行参数。

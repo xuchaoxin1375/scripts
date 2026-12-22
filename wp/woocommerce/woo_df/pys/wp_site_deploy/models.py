@@ -15,11 +15,13 @@ class DomainRow:
 
     字段对应主表列：``domain``（域名）、``registrar``（注册商）、``user``
     （数据采集员）、``template``（模板）、``title``（网站标题）、
-    ``remove_mall``（限制品类等级）与 ``server``（服务器）。
+    ``remove_mall``（限制品类等级）、``server``（服务器）与
+    ``reverse_server``（反代服务器，可选）。
 
     ``ip`` 保存线上部署使用的后端目标 IP（服务器列解析后的值），
-    ``raw`` 保留主表原始行文本；``has_server_column`` 标记主表是否包含
-    服务器列，供线上阶段校验。
+    ``reverse_ip`` 保存该行 Cloudflare 入口目标 IP（反代服务器列解析后的值），
+    ``raw`` 保留主表原始行文本；``has_server_column`` 与
+    ``has_reverse_server_column`` 标记主表是否包含对应列。
     """
 
     domain: str
@@ -33,6 +35,9 @@ class DomainRow:
     server: str = ""
     has_server_column: bool = False
     cf_account: str = ""
+    reverse_server: str = ""
+    reverse_ip: str = ""
+    has_reverse_server_column: bool = False
 
 
 @dataclass
@@ -53,6 +58,20 @@ class VpsInfo:
     ssh_user: str = "root"
     ssh_port: int = 22
     nginx_prefix: str = ""
+
+
+@dataclass
+class ReverseTarget:
+    """解析后的 Cloudflare 入口目标；同一目标 IP 的行聚合为一组。
+
+    ``is_direct`` 为真表示基础方案（反代服务器就是后端服务器自身）：
+    Cloudflare DNS 直接指向后端 IP，不生成、不上传 routes.map。
+    """
+
+    ip: str
+    vps: VpsInfo | None = None
+    rows: list[DomainRow] = field(default_factory=list)
+    is_direct: bool = False
 
 
 @dataclass

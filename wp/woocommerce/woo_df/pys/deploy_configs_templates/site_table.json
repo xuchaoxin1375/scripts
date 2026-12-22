@@ -7,7 +7,8 @@
     "模板": "template",
     "网站标题": "title",
     "限制品类等级": "remove_mall",
-    "服务器": "server"
+    "服务器": "server",
+    "反代服务器": "reverse_server"
   },
   "registrars": {
     "飞船": "spaceship",

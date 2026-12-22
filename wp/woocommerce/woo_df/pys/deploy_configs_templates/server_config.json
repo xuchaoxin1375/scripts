@@ -100,7 +100,7 @@
         }
     },
     "vps": {
-        "comment": "反代服务器配置；ips 与 servers.<name>.ip_reverse 对应，nginx.prefix 用于 routes.map 与目标机 nginx 维护",
+        "comment": "独立反代服务器配置：ips 可供主表「反代服务器」列按 IP 解析或与 servers.<name>.ip_reverse 默认值匹配，条目名（如 vps1）也可直接填入「反代服务器」列（要求 ips 唯一）；ssh 用于 routes.map 上传，nginx.prefix 用于 routes.map 与目标机 nginx 维护；基础方案（反代=后端自身）无需在此配置条目",
         "vps_set": {
             "vps1": {
                 "ips": [" "],

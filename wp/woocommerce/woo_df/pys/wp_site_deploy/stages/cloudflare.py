@@ -546,12 +546,30 @@ def _apply_one(
 def apply(
     context: CloudflareContext,
     *,
-    reverse_ip: str,
+    reverse_ip: str = "",
+    reverse_ips: Mapping[str, str] | None = None,
     config: CloudflareConfig,
     logger: StageLogger,
 ) -> None:
-    """并发创建缺失 zone，并为所有目标域名补齐 DNS 记录。"""
-    if not reverse_ip:
+    """并发创建缺失 zone，并为目标域名补齐 DNS 记录。
+
+    ``reverse_ips`` 按域名提供各自的入口 IP（反代服务器或后端自身）；
+    未提供时回退到全表统一的 ``reverse_ip``。
+    """
+    if reverse_ips is not None:
+        missing = [
+            state.domain
+            for state in context.states
+            if not str(reverse_ips.get(state.domain) or "").strip()
+        ]
+        if missing:
+            more = "…" if len(missing) > 10 else ""
+            raise StageError(
+                "以下域名缺少反代目标 IP："
+                + "、".join(missing[:10])
+                + more
+            )
+    elif not reverse_ip:
         raise StageError("Cloudflare DNS 记录需要反代服务器 IP，但当前为空。")
 
     states = context.states
@@ -574,7 +592,11 @@ def apply(
                 _apply_one,
                 updater=context.updater_for(state),
                 state=state,
-                ip=reverse_ip,
+                ip=(
+                    str(reverse_ips.get(state.domain) or "").strip()
+                    if reverse_ips is not None
+                    else reverse_ip
+                ),
                 config=config,
                 logger=logger,
             ): state
@@ -867,41 +889,36 @@ def provision_with_updater(
     updater: Any,
     states: Sequence[ZoneState],
     config: CloudflareConfig,
-    reverse_ip: str,
+    reverse_ip: str = "",
+    reverse_ips: Mapping[str, str] | None = None,
     logger: StageLogger,
     updaters: Mapping[str, Any] | None = None,
 ) -> None:
-    """``provision`` 的实际实现；单独暴露 updater 便于 pipeline 复用连接。"""
+    """``provision`` 的实际实现；单独暴露 updater 便于 pipeline 复用连接。
+
+    ``reverse_ips`` 按域名提供各自的入口 IP；未提供时回退到全表统一的
+    ``reverse_ip``。每条 DNS 记录的类型按所属域名的目标 IP 单独判定。
+    """
     cloudflare = deps.cloudflare()
     settings = resolve_provision_settings(config)
     forward_email = settings.forward_email
     ssl_mode = settings.ssl_mode
     security = settings.security
-    record_type = _resolve_record_type(reverse_ip, config.record_type)
-    records = [
-        {
-            "name": name,
-            "type": record_type,
-            "content": reverse_ip,
-            "proxied": config.proxied,
-            "ttl": config.ttl,
-            "priority": None,
-        }
-        for name in dns_record_names(config)
-    ]
-    options = cloudflare.ZoneProvisionOptions(
-        records=records,
-        forward_email=forward_email,
-        ssl_mode=ssl_mode,
-        do_dns=True,
-        do_activation=False,
-        do_email=True,
-        do_ssl=bool(ssl_mode),
-        do_security=security,
-        do_optimize=settings.optimize,
-        allow_multi_value=False,
-        verbose=config.verbose,
-    )
+    if reverse_ips is not None:
+        missing = [
+            state.domain
+            for state in states
+            if not str(reverse_ips.get(state.domain) or "").strip()
+        ]
+        if missing:
+            more = "…" if len(missing) > 10 else ""
+            raise StageError(
+                "以下域名缺少反代目标 IP："
+                + "、".join(missing[:10])
+                + more
+            )
+    elif not reverse_ip:
+        raise StageError("Cloudflare provision 需要反代服务器 IP，但当前为空。")
     targets = [state for state in states if state.zone_id]
     reporter = ProgressReporter(
         logger,
@@ -915,6 +932,36 @@ def provision_with_updater(
 
     def _run(state: ZoneState) -> bool:
         try:
+            ip = (
+                str(reverse_ips.get(state.domain) or "").strip()
+                if reverse_ips is not None
+                else reverse_ip
+            )
+            record_type = _resolve_record_type(ip, config.record_type)
+            records = [
+                {
+                    "name": name,
+                    "type": record_type,
+                    "content": ip,
+                    "proxied": config.proxied,
+                    "ttl": config.ttl,
+                    "priority": None,
+                }
+                for name in dns_record_names(config)
+            ]
+            options = cloudflare.ZoneProvisionOptions(
+                records=records,
+                forward_email=forward_email,
+                ssl_mode=ssl_mode,
+                do_dns=True,
+                do_activation=False,
+                do_email=True,
+                do_ssl=bool(ssl_mode),
+                do_security=security,
+                do_optimize=settings.optimize,
+                allow_multi_value=False,
+                verbose=config.verbose,
+            )
             _provision_one(
                 cloudflare=cloudflare,
                 updater=_state_updater(state, updater, updaters),

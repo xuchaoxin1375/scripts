@@ -59,8 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
         "validate",
         help="只读校验主表并输出解析摘要",
         description=(
-            "解析主表并校验表头、域名、注册商别名、插件标记与服务器列；"
-            "指定或默认发现 server_config.json 时校验服务器映射，指定 "
+            "解析主表并校验表头、域名、注册商别名、插件标记、服务器列与可选的反代服务器列；"
+            "指定或默认发现 server_config.json 时校验服务器映射与逐行反代目标"
+            "（基础方案/独立反代及 vps.vps_set 匹配），指定 "
             "--templates-dir 时检查模板目录。"
         ),
     )
@@ -154,6 +155,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     warning_messages = list(warnings)
 
     server = None
+    reverse_targets = None
     try:
         server_config_path = config.resolve_server_config_path(
             args.server_config or None
@@ -166,6 +168,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     if server_config_path is not None:
         raw = config.load_json(server_config_path, label="服务器配置文件")
         server = config.resolve_site_server(rows, raw, "")
+        reverse_targets = config.resolve_reverse_targets(rows, server, raw)
+        config.validate_reverse_record_types(reverse_targets, "auto")
 
     cf_account_summary: str | None = None
     if any(row.cf_account for row in rows) or args.cf_config:
@@ -217,6 +221,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print(
             f"服务器：{server.name}（ip={server.ip}，ip_reverse={server.reverse_ip}）"
         )
+    if reverse_targets is not None:
+        print(f"反代目标：{config.format_reverse_targets(reverse_targets)}")
     registrar_counts = Counter(row.registrar or "(空)" for row in rows)
     print(
         "注册商："

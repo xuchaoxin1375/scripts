@@ -29,6 +29,7 @@ CANONICAL_COLUMNS = (
     "title",
     "remove_mall",
     "server",
+    "reverse_server",
 )
 CANONICAL_DISPLAY = {
     "domain": "域名",
@@ -39,6 +40,7 @@ CANONICAL_DISPLAY = {
     "title": "网站标题",
     "remove_mall": "限制品类等级",
     "server": "服务器",
+    "reverse_server": "反代服务器",
 }
 # 旧英文建站 CSV 与旧 --provision CSV 的列名；仅用于识别旧表并给出明确拒绝信息。
 LEGACY_ENGLISH_COLUMNS = frozenset(
@@ -119,6 +121,15 @@ def _build_column_aliases() -> dict[str, str]:
             "backend_ip",
             "backendip",
             "ip",
+        ),
+        "reverse_server": (
+            "反代服务器",
+            "反向代理服务器",
+            "反代",
+            "reverse_server",
+            "reverse-server",
+            "reverseserver",
+            "reverseproxy",
         ),
     }
     aliases: dict[str, str] = {}
@@ -376,7 +387,7 @@ def _validate_header(
     return mapped
 
 
-def _normalize_server_value(value: str) -> tuple[str, str]:
+def _normalize_server_value(value: str, *, label: str = "服务器") -> tuple[str, str]:
     """返回 (规范化值, 是否为 IP)；非 IP 时要求是合理服务器名称。"""
     text = str(value or "").strip()
     if not text:
@@ -387,7 +398,7 @@ def _normalize_server_value(value: str) -> tuple[str, str]:
     except ValueError:
         pass
     if not _SERVER_NAME_PATTERN.fullmatch(text):
-        raise ConfigError(f"服务器取值既不是合法 IP 也不是服务器名称：{text}")
+        raise ConfigError(f"{label}取值既不是合法 IP 也不是服务器名称：{text}")
     return text.lower(), "name"
 
 
@@ -489,6 +500,17 @@ def _parse_unified_text(
                     break
                 server_values[server_value] = (line_no, domain)
 
+            reverse_raw = values.get("reverse_server", "")
+            reverse_value = ""
+            if reverse_raw:
+                try:
+                    reverse_value, _ = _normalize_server_value(
+                        reverse_raw, label="反代服务器"
+                    )
+                except ConfigError as exc:
+                    errors.append(f"第 {line_no} 行 {exc}")
+                    continue
+
             rows.append(
                 DomainRow(
                     domain=domain,
@@ -502,6 +524,8 @@ def _parse_unified_text(
                     server=server_value,
                     has_server_column="server" in mapped,
                     cf_account=values.get("cf_account", "").strip(),
+                    reverse_server=reverse_value,
+                    has_reverse_server_column="reverse_server" in mapped,
                 )
             )
     except csv.Error as exc:
@@ -550,6 +574,7 @@ def export_rows(rows: list[DomainRow]) -> list[dict[str, Any]]:
                 "remove_mall": row.remove_mall,
                 "server": row.server or row.ip,
                 "ip": row.ip or row.server,
+                "reverse_server": row.reverse_server,
                 "raw": row.raw,
             }
         )

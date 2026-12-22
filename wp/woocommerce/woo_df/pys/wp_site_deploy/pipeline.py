@@ -2,11 +2,11 @@
 
 阶段顺序（与现有 PowerShell 流程对齐，并修正两处明显问题）：
 
-1. 读取配置/域名表，生成本地 routes.map；
+1. 读取配置/域名表，按反代目标生成本地 routes.map；
 2. 预检 SSH、宝塔、API 域名商配置；
 3. 读取 CF 现有 zone（同时验证凭据）；
-4. 后台上传/合并 routes.map；
-5. 并发创建缺失 zone 并补齐 DNS；
+4. 后台上传/合并各独立反代的 routes.map；
+5. 并发创建缺失 zone 并按行补齐 DNS；
 6. 写 domains_nameservers.csv；
 7. 并发执行 API 域名商 NS 更新、CF provision、宝塔建站；
 8. 上传站点表并维护目标机 nginx vhost；
@@ -19,7 +19,6 @@ PowerShell 版本在激活循环里只对未激活域名重复查询，且 `-Wai
 
 from __future__ import annotations
 
-import ipaddress
 import tempfile
 import threading
 import time
@@ -33,7 +32,7 @@ from . import report, tables
 from .errors import ConfigError, DeployError, PreflightError
 from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
 from .logging_utils import StageLogger
-from .models import DomainRow, ServerInfo, VpsInfo, ZoneState
+from .models import DomainRow, ReverseTarget, ServerInfo, ZoneState
 from .options import DeployOptions
 from .registrars import engine as registrar_engine
 from .registrars.base import RegistrarConfigError
@@ -56,13 +55,13 @@ class Deployment:
         self.stage_errors: dict[str, str] = {}
         self.activation_timeout = False
         self.server: ServerInfo | None = None
-        self.vps: VpsInfo | None = None
+        self.reverse_targets: list[ReverseTarget] = []
         self.team_mapping: dict[str, str] = {}
         self.server_config: dict[str, Any] = {}
         self.cf_context: cloudflare.CloudflareContext | None = None
         self.bt_client: Any = None
         self.registrar_providers: list[Any] | None = None
-        self.local_map: Path | None = None
+        self.local_maps: list[routes.LocalRouteMap] = []
         self.ns_count = 0
         self.routes_thread: threading.Thread | None = None
         self.result_csv: Path | None = None
@@ -127,9 +126,6 @@ class Deployment:
             parsed_rows, self.server_config, self.options.server_name
         )
         self.options.server_name = self.server.name
-        self.vps = config_loader.find_vps_for_ip(
-            self.server_config, self.server.reverse_ip
-        )
         offset = max(0, int(self.options.offset))
         limit = max(0, int(self.options.limit))
         if offset or limit:
@@ -153,64 +149,91 @@ class Deployment:
         else:
             self.rows = parsed_rows
             self.main.info("域名表=%s，目标域名=%d", self.options.table, len(self.rows))
+        self.reverse_targets = config_loader.resolve_reverse_targets(
+            self.rows, self.server, self.server_config
+        )
         self.team_mapping = config_loader.load_team_mapping(self.options.team_json)
         self.main.info(
-            "服务器=%s，部署 IP=%s，反代 IP=%s",
+            "服务器=%s，部署 IP=%s，默认反代 IP=%s",
             self.server.name,
             self.server.ip,
             self.server.reverse_ip,
         )
-        if self.vps is None:
-            if self.options.skip_routes:
-                self.main.info(
-                    "IP %s 未匹配独立反代 vps.vps_set；已按 --skip-routes "
-                    "跳过 routes.map，按该服务器直接作为后端处理",
-                    self.server.reverse_ip,
-                )
+        self.main.info(
+            "反代目标：%s",
+            config_loader.format_reverse_targets(self.reverse_targets),
+        )
+        for target in self.reverse_targets:
+            if target.is_direct:
+                continue
+            if target.vps is None:
+                if self.options.skip_routes:
+                    self.main.info(
+                        "反代 IP %s 未匹配独立反代 vps.vps_set；已按 --skip-routes "
+                        "跳过 routes.map",
+                        target.ip,
+                    )
+                else:
+                    self.main.warning(
+                        "反代 IP %s 未出现在 vps.vps_set 中；若该批应直连后端，"
+                        "请在「反代服务器」列填写与「服务器」相同的取值，"
+                        "或将服务器 ip_reverse 设为自身 IP；若需独立反代请配置 "
+                        "vps.vps_set，或用 --reverse-nginx-conf-dir 指定。",
+                        target.ip,
+                    )
             else:
-                self.main.warning(
-                    "反代 IP %s 未出现在 vps.vps_set 中；若该服务器直接作为后端"
-                    "（无独立反代），请加 --skip-routes 跳过 routes.map；"
-                    "否则请确认 server_config.json 或使用 --reverse-nginx-conf-dir。",
-                    self.server.reverse_ip,
+                self.main.info(
+                    "反代 VPS=%s（IP=%s），nginx.prefix=%s",
+                    target.vps.name,
+                    target.ip,
+                    target.vps.nginx_prefix or "(空)",
                 )
-        else:
-            self.main.info(
-                "反代 VPS=%s，nginx.prefix=%s",
-                self.vps.name,
-                self.vps.nginx_prefix or "(空)",
-            )
 
     def _prepare_local_map(self) -> None:
         routes_config = self._routes_config(skip_upload=True)
-        self.local_map = routes.write_local_map(
-            rows=self.rows,
-            reverse_ip=self._reverse_ip(),
+        self.local_maps = routes.write_local_maps(
+            targets=self.reverse_targets,
             config=routes_config,
             logger=StageLogger(self.logger, "ROUTES"),
         )
 
     def _print_plan(self) -> None:
         self.main.info("========== [LocalDebug] 本地计划 ==========")
-        self.main.info("代理/反代 IP：%s", self._reverse_ip())
-        self.main.info("本地 routes.map：%s", self.local_map)
-        if self.options.skip_routes:
+        self.main.info(
+            "反代模式：%s",
+            config_loader.format_reverse_targets(self.reverse_targets),
+        )
+        if not self.local_maps:
+            self.main.info("本地 routes.map：无需生成（全部域名为基础方案）")
+        for local_map in self.local_maps:
             self.main.info(
-                "远端 routes.map：已按 --skip-routes 跳过（目标服务器直接作为后端）"
+                "本地 routes.map：%s（反代 %s，%d 行）",
+                local_map.path,
+                routes.target_label(local_map.target),
+                len(local_map.lines),
             )
+        if self.options.skip_routes:
+            self.main.info("远端 routes.map：已按 --skip-routes 跳过")
+        elif not self.local_maps:
+            self.main.info("远端 routes.map：无需更新（全部域名为基础方案）")
         else:
-            try:
-                remote_map = routes.remote_routes_path(
-                    reverse_mode=self.options.reverse_mode,
-                    nginx_prefix=(
-                        self.options.reverse_nginx_conf_dir
-                        or (self.vps.nginx_prefix if self.vps else "")
-                    ),
-                    admin_id=self.options.admin_id,
-                )
-                self.main.info("远端 routes.map：%s", remote_map)
-            except ConfigError as exc:
-                self.main.warning("远端 routes.map 路径未解析：%s", exc)
+            routes_config = self._routes_config(skip_upload=False)
+            for local_map in self.local_maps:
+                try:
+                    remote_map = routes.resolve_remote_map_path(
+                        target=local_map.target, config=routes_config
+                    )
+                    self.main.info(
+                        "远端 routes.map（反代 %s）：%s",
+                        routes.target_label(local_map.target),
+                        remote_map,
+                    )
+                except ConfigError as exc:
+                    self.main.warning(
+                        "远端 routes.map 路径未解析（反代 %s）：%s",
+                        routes.target_label(local_map.target),
+                        exc,
+                    )
         self.main.info(
             "CF 账号默认=%s，配置=%s",
             self.options.cf_account,
@@ -267,14 +290,13 @@ class Deployment:
             self.options.progress_interval,
             self.options.wait_log_interval,
         )
-        preview = tables.build_routes_map_lines(
-            self.rows,
-            reverse_ip=self._reverse_ip(),
-            scheme=self.options.scheme,
-            reverse_mode=self.options.reverse_mode,
-        )[0][:5]
-        for line in preview:
-            self.main.info("  routes.map: %s", line)
+        for local_map in self.local_maps:
+            for line in local_map.lines[:5]:
+                self.main.info(
+                    "  routes.map[%s]: %s",
+                    routes.target_label(local_map.target),
+                    line,
+                )
         self.main.info("==========================================")
 
     def _validate_full_run(self) -> None:
@@ -290,24 +312,16 @@ class Deployment:
                 self.options.skip_activation = True
         if not self.options.skip_cf and self.options.cf_config is None:
             raise ConfigError("执行 Cloudflare 阶段需要 --cf-config 或默认配置文件。")
-        if (
-            self.options.reverse_mode == "tenants"
-            and not self.options.admin_id
-            and not self.options.skip_routes
-        ):
-            raise ConfigError(
-                "reverse_mode=tenants 需要管理员 ID；请设置 SERVER_ADMIN_ID "
-                "或用 --admin-id 指定。"
-            )
-        if not self.options.skip_routes:
-            prefix = self.options.reverse_nginx_conf_dir or (
-                self.vps.nginx_prefix if self.vps else ""
-            )
-            if not prefix:
+        if not self.options.skip_routes and self._independent_targets():
+            if self.options.reverse_mode == "tenants" and not self.options.admin_id:
                 raise ConfigError(
-                    "未找到反代服务器的 nginx.prefix；请检查 server_config.json 的 "
-                    "vps.vps_set，或用 --reverse-nginx-conf-dir 指定。"
+                    "reverse_mode=tenants 需要管理员 ID；请设置 SERVER_ADMIN_ID "
+                    "或用 --admin-id 指定。"
                 )
+            routes.validate_route_targets(
+                targets=self.reverse_targets,
+                config=self._routes_config(skip_upload=False),
+            )
         self._validate_ip_and_record_type()
         if (
             self.options.skip_routes
@@ -319,21 +333,13 @@ class Deployment:
             raise ConfigError("所有阶段都被跳过，没有可执行的工作。")
 
     def _validate_ip_and_record_type(self) -> None:
-        reverse = self._reverse_ip()
-        try:
-            address = ipaddress.ip_address(reverse)
-        except ValueError as exc:
-            raise ConfigError(
-                f"反代 IP 不是合法 IP：{reverse}；请检查 server_config.json 的 ip_reverse。"
-            ) from exc
-        requested = self.options.record_type.upper()
-        if requested == "A" and address.version == 6:
-            raise ConfigError("--record-type A 不能用于 IPv6 反代 IP。")
-        if requested == "AAAA" and address.version == 4:
-            raise ConfigError("--record-type AAAA 不能用于 IPv4 反代 IP。")
+        config_loader.validate_reverse_record_types(
+            self.reverse_targets, self.options.record_type
+        )
 
     def _preflight(self) -> None:
-        need_routes = not self.options.skip_routes
+        independent_targets = self._independent_targets()
+        need_routes = not self.options.skip_routes and bool(independent_targets)
         need_nginx = not self.options.skip_nginx
         if need_routes or need_nginx:
             require_command("ssh")
@@ -346,9 +352,16 @@ class Deployment:
                 self.main.info("SSH 预检：%s", target.label)
                 check_ssh(target, StageLogger(self.logger, "PREFLIGHT"))
             if need_routes:
-                reverse_target = self._routes_ssh_target()
-                self.main.info("SSH 预检（反代）：%s", reverse_target.label)
-                check_ssh(reverse_target, StageLogger(self.logger, "PREFLIGHT"))
+                for target in independent_targets:
+                    reverse_target = self._routes_ssh_target(target)
+                    self.main.info(
+                        "SSH 预检（反代 %s）：%s",
+                        routes.target_label(target),
+                        reverse_target.label,
+                    )
+                    check_ssh(
+                        reverse_target, StageLogger(self.logger, "PREFLIGHT")
+                    )
 
         # 宝塔和 API 域名商客户端只做只读连接/配置检查，尽量在写入前暴露配置问题。
         if not self.options.skip_bt and self.server is not None:
@@ -444,7 +457,7 @@ class Deployment:
         try:
             cloudflare.apply(
                 self.cf_context,
-                reverse_ip=self._reverse_ip(),
+                reverse_ips=self._reverse_ips(),
                 config=cf_config,
                 logger=cf_logger,
             )
@@ -456,21 +469,25 @@ class Deployment:
         if self.options.skip_routes:
             self.main.warning("已按 --skip-routes 跳过 routes.map 远端更新")
             return
+        if not self.local_maps:
+            self.main.info("全部域名为基础方案，无需上传 routes.map")
+            return
         routes_config = self._routes_config(skip_upload=False)
 
         def _worker() -> None:
-            try:
-                assert self.local_map is not None
-                routes.push_map(
-                    map_path=self.local_map,
-                    reverse_ip=self._reverse_ip(),
-                    vps=self.vps,
-                    config=routes_config,
-                    logger=StageLogger(self.logger, "ROUTES"),
-                )
-            except Exception as exc:  # noqa: BLE001 - 路由更新失败不阻断后续阶段
-                self._record_stage_error("ROUTES", exc)
-                self.logger.error("[ROUTES] 更新失败：%s", exc)
+            for local_map in self.local_maps:
+                label = routes.target_label(local_map.target)
+                try:
+                    routes.push_map(
+                        map_path=local_map.path,
+                        reverse_ip=local_map.target.ip,
+                        vps=local_map.target.vps,
+                        config=routes_config,
+                        logger=StageLogger(self.logger, "ROUTES"),
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单台反代失败不阻断其他阶段
+                    self._record_stage_error("ROUTES", f"反代 {label}：{exc}")
+                    continue
 
         self.routes_thread = threading.Thread(
             target=_worker,
@@ -478,7 +495,9 @@ class Deployment:
             daemon=True,
         )
         self.routes_thread.start()
-        self.main.info("routes.map 上传/合并已在后台启动")
+        self.main.info(
+            "routes.map 上传/合并已在后台启动（%d 台反代）", len(self.local_maps)
+        )
 
     def _join_routes(self) -> None:
         if self.routes_thread is not None:
@@ -548,7 +567,7 @@ class Deployment:
                     updater=self.cf_context.updater,
                     states=self.states,
                     config=cf_config,
-                    reverse_ip=self._reverse_ip(),
+                    reverse_ips=self._reverse_ips(),
                     logger=StageLogger(self.logger, "PROVISION"),
                     updaters=self.cf_context.updaters,
                 )
@@ -754,8 +773,11 @@ class Deployment:
         return 0
 
     # -------------------------------------------------------------- 小工具
-    def _record_stage_error(self, stage: str, exc: BaseException) -> None:
-        message = str(exc).strip() or exc.__class__.__name__
+    def _record_stage_error(self, stage: str, exc: BaseException | str) -> None:
+        fallback = (
+            exc.__class__.__name__ if isinstance(exc, BaseException) else "未知错误"
+        )
+        message = str(exc).strip() or fallback
         existing = self.stage_errors.get(stage, "")
         self.stage_errors[stage] = (
             f"{existing}；{message}"
@@ -764,10 +786,13 @@ class Deployment:
         )
         self.logger.error("[%s] %s", stage, message)
 
-    def _reverse_ip(self) -> str:
+    def _reverse_ips(self) -> dict[str, str]:
         if self.server is None:
             raise PreflightError("服务器尚未解析")
-        return self.server.reverse_ip
+        return {row.domain: row.reverse_ip for row in self.rows}
+
+    def _independent_targets(self) -> list[ReverseTarget]:
+        return [target for target in self.reverse_targets if not target.is_direct]
 
     def _routes_config(self, *, skip_upload: bool) -> routes.RoutesConfig:
         return routes.RoutesConfig(
@@ -782,7 +807,7 @@ class Deployment:
     def _ssh_target(self, server: ServerInfo) -> SshTarget:
         return SshTarget(host=server.ip, user=server.ssh_user, port=server.ssh_port)
 
-    def _routes_ssh_target(self) -> SshTarget:
-        user = self.vps.ssh_user if self.vps else "root"
-        port = self.vps.ssh_port if self.vps else 22
-        return SshTarget(host=self._reverse_ip(), user=user, port=port)
+    def _routes_ssh_target(self, target: ReverseTarget) -> SshTarget:
+        user = target.vps.ssh_user if target.vps else "root"
+        port = target.vps.ssh_port if target.vps else 22
+        return SshTarget(host=target.ip, user=user, port=port)

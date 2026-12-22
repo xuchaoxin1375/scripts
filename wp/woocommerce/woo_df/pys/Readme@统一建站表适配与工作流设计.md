@@ -13,11 +13,11 @@
 
 **非目标**：
 
-- 不实现同批多服务器混合部署；同一张表内服务器 IP 必须一致，多服务器场景按服务器拆表执行；
+- 不实现同批多后端服务器混合部署；同一张表内 `服务器` 列必须一致，多后端场景按服务器拆表执行；`反代服务器` 列允许按行不同（基础方案或不同独立反代）；
 - 不在线上空站阶段写入网站标题或删除站点插件；网站标题和插件移除属于本地建站阶段；
 - 不新增域名商 API 适配器，不改变 DNSSEC 与 NS 更新语义；
 - 不直接读取 `.xlsx` 工作簿；用户通过 Excel 复制 TSV 或另存 CSV UTF-8 作为输入；
-- 不改变 Cloudflare、宝塔、反代与结果 CSV 的既有阶段职责。
+- 不改变 Cloudflare、宝塔、反代与结果 CSV 的阶段职责分工；仅将入口目标改为按行解析并按反代分组执行 routes。
 
 ## 统一主表规范
 
@@ -34,7 +34,8 @@
 | `模板` | `template` | 本地建站 | 本地模板目录名；线上部署不使用；本地建站要求非空且模板存在 |
 | `网站标题` | `title` | 本地建站 | 空值在本地建站视图中归一化为域名；非空时使用填写值 |
 | `限制品类等级` | `remove_mall` | 本地建站 | 允许空白、`0`、`1`；`1` 表示移除 `mallpay` 与 `xpaid_pay`，`0` 与空白表示不移除；其他值报错 |
-| `服务器` | `server_ip` / `ip` | 线上目标服务器；使用独立反代时也是 `routes.map` 后端目标 | 值为 IP 或 `server_config.json` 中的服务器名称；映射为服务器名，并把解析后的服务器 IP 作为 `routes.map` 后端目标（直接后端批次配合 `--skip-routes` 不执行 routes）；线上批次要求所有行指向同一服务器 |
+| `服务器` | `server_ip` / `ip` | 线上后端服务器（宝塔、目标机 nginx）；增强反代时也是 `routes.map` 后端目标 | 值为 IP 或 `server_config.json` 中的服务器名称；映射为服务器名并写入该服务器 IP；线上批次要求所有行指向同一后端服务器 |
+| `反代服务器` | `reverse_server` | 可选；每行 Cloudflare 入口目标 | 可空（留空沿用服务器 `ip_reverse`，缺省回退 `ip`）；可填 `servers` 名称/IP 或 `vps.vps_set` 条目名/其 `ips` 中的 IP；解析结果等于后端 IP 时为基础方案，不同时为增强反代（显式指定独立反代须在 `vps.vps_set` 匹配到配置）；允许按行混用基础方案与不同独立反代 |
 
 表头别名采用内置映射加可选 JSON 配置覆盖的方式：
 
@@ -54,10 +55,10 @@
 
 ### 预检与校验边界
 
-- 结构校验：必需列、未知列、重复列名、空域名、非法域名、重复域名、非法 `remove_mall` 值、非法服务器地址；
-- 运行上下文校验由统一预检与各阶段预检完成：服务器地址可映射到 `server_config.json` 中的服务器且全表一致、本地模板存在、人员映射未命中警告、要求数据库写入的标题内容检查；
+- 结构校验：必需列、未知列、重复列名、空域名、非法域名、重复域名、非法 `remove_mall` 值、非法服务器地址与非法反代服务器地址；
+- 运行上下文校验由统一预检与各阶段预检完成：服务器地址可映射到 `server_config.json` 中的服务器且全表一致；`反代服务器` 列按行解析入口目标（留空继承 `ip_reverse`，显式值匹配 `servers` 或 `vps.vps_set`，显式独立反代必须匹配到 `vps.vps_set` 配置，`vps.vps_set` 条目名含多个 IP 时报错要求填具体 IP），并校验所有入口目标 IP 与 DNS 记录类型兼容；本地模板存在、人员映射未命中警告、要求数据库写入的标题内容检查；
 - `CF账号` 列的结构解析只做去空白；账号名是否存在由 CF 阶段预检校验（`wp_site_table.py validate --cf-config` 可选预检，各 CF 阶段在联网写入/查询前统一校验）；`CF账号` 只接受配置中的账号名，不接受邮箱或序号，空白行按默认账号处理；
-- 线上完整部署或需要目标服务器的阶段必须能解析出唯一服务器；同一张表出现多个服务器地址时直接报错并提示拆表，不做隐式分组；
+- 线上完整部署或需要目标服务器的阶段必须能解析出唯一后端服务器；同一张表出现多个后端服务器地址时直接报错并提示拆表，不做隐式分组；`反代服务器` 列允许按行指向不同入口目标并按其分组执行；
 - 显式 `--server` 与主表解析出的服务器不一致时，在预检和任何写入前报错；
 - 注册商别名在预检阶段解析；独立 `ns` 与 `dnssec` 阶段读取 NS 表时没有主表提示，继续按现有配置顺序自动识别，不因缺少主表而失败。
 
@@ -76,8 +77,9 @@ flowchart LR
 **线上部署**：
 
 - `wp_site_deploy` 完整流程与 `wp_site_stage.py` 的表格类阶段统一调用适配层；`--table` 成为必填参数；
-- 表格解析出的服务器 IP 或名称通过 `server_config.json` 映射为服务器名；`--server` 可省略并由主表推导，显式提供时必须与主表一致；
-- 表格的 `ip` 继续作为 `routes.map` 后端目标（使用独立反代时）；Cloudflare DNS 仍使用解析后服务器的 `ip_reverse`（缺省回退 `ip`）；`ip_reverse` 也可以等于目标服务器 `ip`，表示目标服务器直接作为后端/回源服务器，此时不需要 `vps.vps_set` 条目，完整部署用 `--skip-routes` 跳过反代路由；
+- 表格解析出的服务器 IP 或名称通过 `server_config.json` 映射为后端服务器名；`--server` 可省略并由主表推导，显式提供时必须与主表一致；
+- 每行入口目标按显式 `反代服务器` 列 > `servers.<name>.ip_reverse` > `servers.<name>.ip` 解析：入口 IP 等于后端 IP 时为基础方案（反代与后端合为一体，Cloudflare DNS 直接指向后端 IP，不生成、不上传 `routes.map`，也不需要 `vps.vps_set` 与 `--skip-routes`）；入口 IP 为独立反代时为增强方案（Cloudflare DNS 指向反代 IP，`routes.map` 以表格解析出的后端 `ip` 为目标并按反代 IP 分组上传到 `vps.vps_set` 对应的反代服务器）；同一张表可按行混用两种模式与不同反代；
+- Cloudflare DNS 按行写入各自入口目标 IP，`auto` 记录类型按每个目标 IP 判定；routes 单目标沿用 `--routes-map`，多目标在同目录派生 `<基名>.<反代IP>.conf`；基础方案自动跳过 routes，`--skip-routes` 保留为强制跳过开关；
 - `registrar` 提示传入 NS 阶段的域名状态；引擎在尝试域名商时先尝试提示对应的已配置适配器，未命中或查询报错时继续按现有配置顺序尝试其他适配器，最终命中结果以实际归属为准，不因表内标签过时阻断批次；独立阶段没有提示时保持原有顺序。
 
 **本地建站**：
@@ -91,16 +93,16 @@ flowchart LR
 
 新增 `pys/wp_site_table.py` 作为适配层命令行入口，只负责只读预检与导出：
 
-- `validate --table /path/to/table.csv [--server-config /path/to/server_config.json] [--team-json /path/to/SpiderTeam.json] [--templates-dir /path/to/wp_sites_templates] [--cf-config /path/to/cf_config.csv] [--table-config /path/to/site_table.json]`：输出解析后的行数、服务器映射、各注册商计数、CF账号计数与警告/逐行错误；表内含 CF账号 且未传 `--cf-config` 时尝试自动发现默认配置，找不到仅警告并跳过账号校验；无错误退出码 `0`，有错误退出码 `1`；
-- `export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`：输出统一模型 JSON（含 `cf_account` 字段），供 PowerShell 本地建站和后续阶段消费；输出路径由调用方决定，不覆盖主表；
+- `validate --table /path/to/table.csv [--server-config /path/to/server_config.json] [--team-json /path/to/SpiderTeam.json] [--templates-dir /path/to/wp_sites_templates] [--cf-config /path/to/cf_config.csv] [--table-config /path/to/site_table.json]`：输出解析后的行数、服务器映射、反代目标摘要（基础方案与各独立反代及行数）、各注册商计数、CF账号计数与警告/逐行错误；校验显式反代配置与 `vps.vps_set` 匹配；表内含 CF账号 且未传 `--cf-config` 时尝试自动发现默认配置，找不到仅警告并跳过账号校验；无错误退出码 `0`，有错误退出码 `1`；
+- `export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`：输出统一模型 JSON（含 `cf_account` 与 `reverse_server` 字段），供 PowerShell 本地建站和后续阶段消费；输出路径由调用方决定，不覆盖主表；
 - 模块归属放在 `wp_site_deploy` 包内；`parse_domain_table(...)` 作为唯一解析入口，只接受中文主表，旧格式直接报错；旧格式解析函数已移除。
 
 主要触及位置：
 
-- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`cf_account`、`title`、`remove_mall`；`ZoneState` 增加注册商提示、`cf_account`（实际/目标 CF 账号）、NS 手动原因字段；结果 CSV 增加 `registrar`、`cf_account` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Wix`/`Truehost` 等未接入注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
+- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`cf_account`、`title`、`remove_mall`、`reverse_server`、`reverse_ip`；新增 `ReverseTarget` 表示按入口 IP 聚合的行组（含 `is_direct` 与可选 `VpsInfo`）；`ZoneState` 增加注册商提示、`cf_account`（实际/目标 CF 账号）、NS 手动原因字段；结果 CSV 增加 `registrar`、`cf_account` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Wix`/`Truehost` 等未接入注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
 - `wp_site_deploy/site_table.py`、`tables.py`：编码与分隔符识别、表头别名、别名配置、逐行校验；旧格式只做检测并直接拒绝，不再保留解析分支；
 - `wp_site_deploy/paths.py`、`cli.py`、`stage_cli.py`、`options.py`：`--table` 改为必填；`--server` 可省略并由主表推导；表格类阶段统一解析与一致性检查；
-- `wp_site_deploy/config.py`：根据服务器 IP 或服务器名在 `server_config.json` 中解析唯一服务器，并校验显式 `--server` 一致性；
+- `wp_site_deploy/config.py`：根据服务器 IP 或服务器名在 `server_config.json` 中解析唯一后端服务器，并校验显式 `--server` 一致性；新增按行反代目标解析与分组（`resolve_reverse_targets`、`validate_reverse_record_types`、`format_reverse_targets`），按 `vps.vps_set` 与 `servers` 匹配并校验显式独立反代配置；
 - `wp_site_deploy/pipeline.py`、`wp_site_deploy/registrars/engine.py`：把 `registrar` 提示传入 NS 阶段，按提示优先、失败回退的顺序调用适配器；
 - `cf_batch_activate.py` 的 `--domains` 复用统一解析入口，仅接受统一中文主表，不再兼容旧 `.conf`/`.txt`、旧英文 CSV 或旧 `--provision` CSV；`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表；
 - `PS/Web/Web.psm1` 的 `Get-DomainUserDictFromTableLite`、[PS/WordPress/WordPress.psm1](../../../../PS/WordPress/WordPress.psm1) 的 `Deploy-WpSitesLocal` 与相关帮助文档：改为使用适配层导出的 JSON，删除原地写回主表逻辑；
@@ -115,7 +117,9 @@ flowchart LR
 | 解析实现位置 | Python 统一适配层，一份实现服务 Python 与 PowerShell | PowerShell 重写一套解析会随表头别名、分隔符处理漂移；只在转换脚本生成派生文件则与“主表直接驱动”目标不符，JSON 仅作为跨语言内部边界 |
 | 主表格式 | 中文表头，兼容 Tab/逗号，表头别名可配置 | 固定英文表头最省解析逻辑，但牺牲现有录入习惯；严格精确表头无法容忍已观察到的列名变化 |
 | 默认路径 | 所有消费者显式传入表格路径 | 保留桌面默认路径省一次参数，但容易把样例表或旧批次当实际批次执行 |
-| 服务器列 | 作为批次目标服务器并映射 `server_config` | 仅当反代后端 IP 会让目标服务器仍需手填，且与表格语义不一致；同批多服务器分组执行改动面更大，先明确禁止混合 |
+| 服务器列 | 作为批次后端服务器并映射 `server_config` | 同一批多后端分组执行改动面更大，先明确禁止混合，多后端按服务器拆表 |
+| 反代服务器列 | 可选、按行指定 Cloudflare 入口目标；留空沿用 `ip_reverse`，显式与后端同值即基础方案，独立反代必须匹配 `vps.vps_set` | 全表统一一个反代会让同一张表无法混用直连与不同反代；默认强制等于后端会改变现有依赖 `ip_reverse` 的批次行为，因此留空保持沿用 `ip_reverse`；反代目标不校验 `vps.vps_set` 会在 routes 阶段才失败，故显式独立反代在解析/预检报错 |
+| 基础方案 routes | 入口 IP 等于后端 IP 时自动不生成、不上传 `routes.map`，保留 `--skip-routes` 作为强制跳过开关 | 继续要求基础方案必须传 `--skip-routes` 会让行级混合表无法表达，且列已能明确判定基础方案 |
 | 注册商列 | 可配置别名，NS 阶段优先尝试并允许回退 | 作为严格限定会在表内标签过时时误报失败；完全不用则失去减少无效查询的机会 |
 | CF账号列 | 可选账号名；非空行按表列账号查询/写入，空白行用 `--cf-account`/默认/环境变量规则；未知账号在联网前报错 | 只靠命令行单账号无法在同一张表跟踪多账号；若接受邮箱/序号/自由文本会引入歧义与拼写风险，因此仅接受配置账号名并保持整列可缺省兼容旧表 |
 | 标题空白 | 本地建站使用域名作为标题 | 保留模板原标题不改变模板内容，但与确认的“空白时用域名作标题”不一致；强制报错增加录入负担 |
@@ -123,18 +127,21 @@ flowchart LR
 
 ## 失败处理、回滚与数据安全
 
-- **写入边界**：表格解析与预检在任何 Cloudflare、域名商、SSH、宝塔或本地站点文件写入前完成；失败时不产生外部修改；
+- **写入边界**：表格解析与预检在任何 Cloudflare、域名商、SSH、宝塔或本地站点文件写入前完成；失败时不产生外部修改；显式独立反代未在 `vps.vps_set` 配置、`vps.vps_set` 条目名含多个 IP、入口 IP 非法或 DNS 记录类型不兼容均在解析/预检报错；
 - **不修改主表**：本地建站删除对输入文件的原地规范化写回；导出的 JSON 写到临时目录或调用方指定路径；主表只被人和编辑器修改；
-- **主表错误可定位**：解析错误包含表头列名、行号和原因；多条错误合并输出并截断后续明细，退出码非零；
-- **服务器冲突**：表内多服务器、服务器无法映射、显式 `--server` 不一致均在写入前中止；所有阶段共享同一解析结果，避免部分阶段跑在错误服务器上；
-- **回滚**：本设计不迁移或删除用户数据，也不改写现有结果 CSV 与远端配置；代码回滚后旧读取逻辑仍可运行；别名配置缺失时回退内置映射，删除可选配置文件不会影响已有主表读取；
+- **主表错误可定位**：解析错误包含表头列名、行号和原因；多条错误合并输出并截断后续明细，退出码非零；反代解析错误包含域名与取值；
+- **服务器与反代冲突**：表内多后端服务器、服务器无法映射、显式 `--server` 不一致、反代服务器无法匹配配置均在写入前中止；所有阶段共享同一解析结果，避免部分阶段跑在错误服务器或错误入口上；
+- **模式切换残留**：把域名从增强反代切回基础方案或换到另一台反代后，旧反代远端 `routes.map` 中的对应域名行不会自动删除；此时 Cloudflare DNS 已指向新入口，不影响解析，需要时手动清理旧反代 map 并 reload nginx；
+- **回滚**：本设计不迁移或删除用户数据，也不改写现有结果 CSV 与远端配置；代码回滚后旧读取逻辑仍可运行；旧表无 `反代服务器` 列或整列为空时行为与旧逻辑一致（留空沿用 `ip_reverse`）；别名配置缺失时回退内置映射，删除可选配置文件不会影响已有主表读取；
 - **兼容边界**：不兼容旧无表头表、旧英文 CSV 与旧 provision CSV；检测到旧格式时直接报错并提示转换，旧格式解析函数与兼容分支已移除。
 
 ## 验证计划
 
-- Python 离线单元测试覆盖：带引号换行/CRLF/BOM 的中文 TSV、中文逗号 CSV、自动分隔符识别、表头别名与换行归一化、可配置注册商别名、空白标题归一化为域名、插件标记三态、非法列/重复域名/非法服务器/多服务器表、`--server` 冲突、旧无表头表/旧英文 CSV/旧 provision CSV 被拒绝；
+- Python 离线单元测试覆盖：带引号换行/CRLF/BOM 的中文 TSV、中文逗号 CSV、自动分隔符识别、表头别名与换行归一化、可配置注册商别名、空白标题归一化为域名、插件标记三态、非法列/重复域名/非法服务器与反代服务器/多服务器表、`--server` 冲突、旧无表头表/旧英文 CSV/旧 provision CSV 被拒绝；
+- 反代目标测试覆盖：留空继承 `ip_reverse`、显式与后端同值的基础方案、显式独立反代按 `servers` 名称/IP 或 `vps.vps_set` 条目名/IP 解析、`vps.vps_set` 缺失/多 IP 报错、按行混合分组与 `reverse_ip` 写回、记录类型与 IPv4/IPv6 目标兼容；
+- routes 与 Cloudflare 阶段测试覆盖：按独立反代分组生成 map 且排除基础方案行、单目标沿用 `--routes-map`、多目标按反代 IP 派生路径与 IPv6 名称清理、按行写入不同目标 IP 与 A/AAAA 记录、全表基础方案无需 `vps.vps_set`/`admin_id`/`--skip-routes`；
 - 域名商引擎测试覆盖：注册商提示命中优先、提示未命中回退其他适配器、提示对应适配器报错后继续尝试、无提示保持原顺序；
-- CLI 测试覆盖：完整部署与各阶段 `--table` 必填、`--server` 可由主表推导、`--local-debug` 只读计划、预检命令退出码与错误输出；
+- CLI 测试覆盖：完整部署与各阶段 `--table` 必填、`--server` 可由主表推导、`--local-debug` 只读计划与分组 map 输出、`--reverse-ip` 仅适用全表统一目标、预检命令退出码与错误输出；
 - PowerShell 适配验证：用合成中文表运行 `wp_site_table.py export`，确认 `Get-DomainUserDictFromTableLite` 字段映射、`Deploy-WpSitesLocal` 读取工作副本且不修改输入文件；
 - 全量离线测试与 `ruff`、`pyright` 检查；真实账号的 Cloudflare、域名商与宝塔写入不在本轮自动化验证范围，先用实际主表运行只读 `validate` 与 `--local-debug` 核对服务器、注册商和行数；
 - 验收前使用合成数据覆盖成功与失败路径，不在仓库提交任何真实域名、服务器 IP、人员映射或账号配置。

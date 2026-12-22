@@ -20,11 +20,11 @@
 | `default_forward_email` | `--forward-email` 优先；否则读取默认参数 JSON 顶层 `default_forward_email` | `--forward-email` 优先；否则读取默认参数 JSON 顶层 `default_forward_email` | 空 | 不配置邮箱转发，`provision_email` 为 `no-forward-email` |
 | `security_mode` | `--security` / `--no-security` 优先；否则读取默认参数 JSON 顶层 `security_mode` | `--security` / `--no-security` 优先；否则读取默认参数 JSON 顶层 `security_mode` | `1` | 不修改基础安全设置；未配置时按关闭处理 |
 | 免费加速开关 | `--optimize`（默认）/ `--no-optimize` | `--optimize`（默认）/ `--no-optimize` | 开启 | 不修改加速设置 |
-| DNS 记录类型 | `--record-type`，默认 `auto` 按目标 IP 自动选择 `A` 或 `AAAA` | 按域名表格 `ip` 或 `--server-ip` 自动选择 | `auto` | 无可用 IP 时不生成记录 |
+| DNS 记录类型 | `--record-type`，默认 `auto` 按每个域名的入口目标 IP 独立选择 `A` 或 `AAAA`（同一批可混用 IPv4/IPv6） | 按域名表格 `ip` 或 `--server-ip` 自动选择 | `auto` | 无可用 IP 时不生成记录 |
 | DNS 代理状态 | 默认开启；`--no-proxied` 关闭 | 默认开启；`--no-proxied` 关闭 | 开启（橙云） | 记录为仅 DNS 解析，不经过 Cloudflare 代理 |
 | 泛解析记录 | 默认不写入 `*`；`--include-wildcard` 开启 | 默认不写入 `*`；`--include-wildcard` 开启 | 不写入 | 已存在的 `*` 记录不会被删除 |
 | DNS TTL | `--ttl`，默认 `1` | `--ttl`，默认 `1` | `1`（Auto） | 使用 Cloudflare 自动 TTL |
-| DNS 目标 IP | `server_config.json` 中目标服务器的 `ip_reverse`；缺失时回退到 `ip` | 域名表格中该域名的 `ip`、`--server-ip` 或账号 `default_server_ip` | `auto` | 无 IP 时不写入 DNS 记录 |
+| DNS 目标 IP | 按主表每行解析：显式 `反代服务器` 列优先（基础方案为后端 `ip`，增强反代为独立反代 IP）；列留空或整列缺省时回退该服务器 `ip_reverse`，缺失再回退 `ip` | 域名表格中该域名的 `ip`、`--server-ip` 或账号 `default_server_ip` | `auto` | 无 IP 时不写入 DNS 记录 |
 
 ### 账号配置与默认参数配置
 
@@ -67,7 +67,7 @@ account1,your_account@example.com,,your_global_api_key,true,可选备注
 
 | 项目 | 实际设置与行为 | 结果字段 |
 | --- | --- | --- |
-| DNS 记录 | 完整部署先在 zone/DNS 阶段写入 `@`、`www` 两条记录，目标为 `ip_reverse`（或回退的 `ip`），默认开启代理（橙云）；默认不写泛解析 `*`，显式传入 `--include-wildcard` 时才在 zone/DNS 与 provision 阶段同时写入 `*`。provision 阶段按相同记录名规则再次幂等写入（默认 `@`、`www`；开启时含 `*`）。记录写入采用同名同类型幂等 upsert，内容一致时跳过；域名表行内 IP 只用于 `routes.map`，不参与 Cloudflare DNS 目标选择 | `dns_status`、`provision_dns` |
+| DNS 记录 | 完整部署先在 zone/DNS 阶段为每个域名写入 `@`、`www` 两条记录，目标为该行解析出的入口 IP（基础方案为后端 `ip`，增强反代为独立反代 IP；`反代服务器` 列留空时取服务器 `ip_reverse`，缺省回退 `ip`），默认开启代理（橙云）；默认不写泛解析 `*`，显式传入 `--include-wildcard` 时才在 zone/DNS 与 provision 阶段同时写入 `*`。provision 阶段按相同记录名规则与逐行目标再次幂等写入（默认 `@`、`www`；开启时含 `*`）。记录写入采用同名同类型幂等 upsert，内容一致时跳过；`反代服务器` 列只决定 Cloudflare 入口 IP，增强反代时 `routes.map` 仍以后端服务器 `ip` 为回源目标 | `dns_status`、`provision_dns` |
 | SSL 模式 | 若 `ssl_mode` 非空，调用 zone 设置接口把 `ssl` 设为指定模式。模板默认 `flexible`：浏览器到 Cloudflare 使用 Cloudflare 颁发的证书，Cloudflare 到源站使用 HTTP，不需要在服务器上创建和安装证书 | `provision_ssl` |
 | 基础安全（`security_mode` 开启时） | `always_use_https=on`、`browser_check=on` | `provision_security` |
 | 免费加速（默认开启） | `speed_brain=on`、`0rtt=on`、`early_hints=on` | `provision_security` |
@@ -76,7 +76,7 @@ account1,your_account@example.com,,your_global_api_key,true,可选备注
 说明：
 
 - `security_level` 不再由 provision 写入。Cloudflare 当前文档只保留 Under Attack 开关，威胁分数固定为 `0`；需要 Under Attack 模式时仅在遭受攻击期间临时开启，不作为日常配置。
-- 完整部署中 DNS 目标 IP 统一取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）；域名表中的每行 IP 只用于生成反代 `routes.map`，不会写入 Cloudflare DNS 记录。
+- 完整部署与 `wp_site_stage.py cf-zone-dns` / `cf-provision` 的 DNS 目标 IP 按行解析，不再全表统一一个 IP：主表 `反代服务器` 列显式值时覆盖服务器默认 `ip_reverse`（基础方案指向后端 `ip`，增强反代指向独立反代 IP）；该列留空或整列缺省时取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`）。两种后端工作模式、列取值与 `vps.vps_set` 校验见 [wp_site_deploy/README.md](wp_site_deploy/README.md) 的 **后端工作模式：基础方案与增强反代**。独立的 `cloudflare_dns_tool.py --provision` 仍按其域名表/参数提供的 IP 写入。
 - `flexible` 模式要求源站能够通过 HTTP 正常响应，不要在没有源站证书的情况下改为 `full` 或 `strict`；需要修改为其他模式时，应先在源站部署证书。
 - 完整部署的 provision 阶段把 `do_activation` 设为关闭，结果 CSV 中的 `provision_activation` 固定为 `skipped`；激活状态由后续 `activation` 阶段写入。
 

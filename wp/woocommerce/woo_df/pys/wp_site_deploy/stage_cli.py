@@ -23,7 +23,7 @@ from . import config, report, tables
 from .errors import ConfigError, DeployError, PreflightError, StageError
 from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
 from .logging_utils import StageLogger, setup_logging
-from .models import DomainRow, ZoneState
+from .models import DomainRow, ReverseTarget, ServerInfo, ZoneState
 from .paths import (
     default_ns_table_path,
     default_routes_map_path,
@@ -220,28 +220,53 @@ def _load_server_context(
     return server, vps
 
 
+def _resolve_reverse_plan(
+    args: argparse.Namespace,
+    rows: Sequence[DomainRow],
+) -> tuple[ServerInfo, list[ReverseTarget]]:
+    """解析后端服务器与逐行反代目标，并校验 --reverse-ip 与记录类型。"""
+    raw = config.load_json(
+        config.resolve_server_config_path(getattr(args, "server_config", "")),
+        label="服务器配置文件",
+    )
+    server = config.resolve_site_server(rows, raw, getattr(args, "server", ""))
+    targets = config.resolve_reverse_targets(rows, server, raw)
+    explicit = str(getattr(args, "reverse_ip", "") or "").strip()
+    if explicit:
+        try:
+            explicit_ip = str(ipaddress.ip_address(explicit.strip("[]")))
+        except ValueError as exc:
+            raise ConfigError(f"--reverse-ip 不是合法 IP：{explicit}") from exc
+        target_ips = [target.ip for target in targets]
+        if len(target_ips) > 1:
+            raise ConfigError(
+                f"--reverse-ip {explicit} 不能用于存在多个反代目标的批次"
+                f"（当前目标：{'、'.join(target_ips)}）；请删除 --reverse-ip，"
+                "由主表「反代服务器」列逐行决定"
+            )
+        if target_ips and explicit_ip != target_ips[0]:
+            raise ConfigError(
+                f"--reverse-ip {explicit} 与主表反代目标 {target_ips[0]} 不一致"
+            )
+    config.validate_reverse_record_types(
+        targets, getattr(args, "record_type", "auto") or "auto"
+    )
+    return server, targets
+
+
 def _resolve_reverse_ip(
     args: argparse.Namespace,
     rows: Sequence[DomainRow],
 ) -> str:
-    explicit = str(getattr(args, "reverse_ip", "") or "").strip()
-    server, _ = _load_server_context(args, rows)
-    if explicit and explicit != server.reverse_ip:
+    _server, targets = _resolve_reverse_plan(args, rows)
+    ips = [target.ip for target in targets]
+    if len(ips) != 1:
         raise ConfigError(
-            f"--reverse-ip {explicit} 与服务器 {server.name} 的 "
-            f"ip_reverse {server.reverse_ip} 不一致"
+            "主表存在多个反代目标（"
+            + "、".join(ips)
+            + "）；请使用「反代服务器」列逐行指定并按目标拆表处理"
         )
-    candidate = server.reverse_ip
-    try:
-        address = ipaddress.ip_address(candidate)
-    except ValueError as exc:
-        raise ConfigError(f"反代 IP 不是合法 IP：{candidate}") from exc
-    requested = str(getattr(args, "record_type", "auto") or "auto").upper()
-    if requested == "A" and address.version == 6:
-        raise ConfigError("--record-type A 不能用于 IPv6 反代 IP。")
-    if requested == "AAAA" and address.version == 4:
-        raise ConfigError("--record-type AAAA 不能用于 IPv4 反代 IP。")
-    return candidate
+    return ips[0]
 
 
 def _load_team_mapping(args: argparse.Namespace) -> dict[str, str]:
@@ -565,7 +590,9 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "CF")
     rows = _load_rows(args, stage_log)
-    reverse_ip = _resolve_reverse_ip(args, rows)
+    _server, targets = _resolve_reverse_plan(args, rows)
+    stage_log.info("反代目标：%s", config.format_reverse_targets(targets))
+    reverse_ips = {row.domain: row.reverse_ip for row in rows}
     cf_config = _cf_config_from_args(args)
     stop_event = threading.Event()
     try:
@@ -578,7 +605,7 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
     try:
         cloudflare.apply(
             context,
-            reverse_ip=reverse_ip,
+            reverse_ips=reverse_ips,
             config=cf_config,
             logger=stage_log,
         )
@@ -622,7 +649,9 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "PROVISION")
     rows = _load_rows(args, stage_log)
-    reverse_ip = _resolve_reverse_ip(args, rows)
+    _server, targets = _resolve_reverse_plan(args, rows)
+    stage_log.info("反代目标：%s", config.format_reverse_targets(targets))
+    reverse_ips = {row.domain: row.reverse_ip for row in rows}
     cf_config = _cf_config_from_args(args)
     missing_settings = cloudflare.missing_provision_settings(cf_config)
     if missing_settings:
@@ -658,7 +687,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
             updater=context.updater,
             states=states,
             config=cf_config,
-            reverse_ip=reverse_ip,
+            reverse_ips=reverse_ips,
             logger=stage_log,
             updaters=context.updaters,
         )
@@ -900,7 +929,12 @@ def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "ROUTES")
     rows = _load_rows(args, stage_log)
-    server, vps = _load_server_context(args, rows)
+    server, targets = _resolve_reverse_plan(args, rows)
+    stage_log.info(
+        "服务器=%s，反代目标：%s",
+        server.name,
+        config.format_reverse_targets(targets),
+    )
     routes_config = routes.RoutesConfig(
         map_path=Path(args.routes_map).expanduser(),
         scheme=args.scheme,
@@ -908,28 +942,20 @@ def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
         admin_id=args.admin_id,
         reverse_nginx_conf_dir=args.reverse_nginx_conf_dir,
     )
-    nginx_prefix = (
-        str(args.reverse_nginx_conf_dir or "").strip()
-        or (vps.nginx_prefix if vps else "")
-    )
-    routes.remote_routes_path(
-        reverse_mode=args.reverse_mode,
-        nginx_prefix=nginx_prefix,
-        admin_id=args.admin_id,
-    )
-    routes.write_local_map(
-        rows=rows,
-        reverse_ip=server.reverse_ip,
+    routes.validate_route_targets(targets=targets, config=routes_config)
+    local_maps = routes.write_local_maps(
+        targets=targets,
         config=routes_config,
         logger=stage_log,
     )
-    routes.push_map(
-        map_path=routes_config.map_path,
-        reverse_ip=server.reverse_ip,
-        vps=vps,
-        config=routes_config,
-        logger=stage_log,
-    )
+    if local_maps:
+        routes.push_maps(
+            local_maps=local_maps,
+            config=routes_config,
+            logger=stage_log,
+        )
+    else:
+        stage_log.info("全部域名为基础方案，无需生成或上传 routes.map")
     states = [
         ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
         for row in rows
@@ -1120,7 +1146,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_table_options(zone)
     zone.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导，显式提供时必须与主表一致。")
     zone.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
-    zone.add_argument("--reverse-ip", default="", help="显式反代 IP；必须与主表推导服务器的 ip_reverse 一致。")
+    zone.add_argument(
+        "--reverse-ip",
+        default="",
+        help=(
+            "显式核对全表统一的入口 IP；必须与按主表解析出的各域名目标一致，"
+            "存在多个反代目标时不适用（请用「反代服务器」列逐行指定）。"
+        ),
+    )
     zone.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 输出表路径；默认桌面 domains_nameservers.csv。")
     zone.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     zone.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
@@ -1152,7 +1185,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_table_options(prov)
     prov.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导，显式提供时必须与主表一致。")
     prov.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
-    prov.add_argument("--reverse-ip", default="", help="显式反代 IP；必须与主表推导服务器的 ip_reverse 一致。")
+    prov.add_argument(
+        "--reverse-ip",
+        default="",
+        help=(
+            "显式核对全表统一的入口 IP；必须与按主表解析出的各域名目标一致，"
+            "存在多个反代目标时不适用（请用「反代服务器」列逐行指定）。"
+        ),
+    )
     prov.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     prov.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
     prov.add_argument("--ttl", type=int, default=1, help="DNS TTL；1 表示 Auto，默认 1。")
@@ -1305,7 +1345,10 @@ def build_parser() -> argparse.ArgumentParser:
     routes_parser = sub.add_parser(
         "routes",
         help="只生成并推送反代 routes.map，reload 反代 nginx",
-        description="根据域名表生成 routes.map，上传到反代服务器并合并、reload nginx。",
+        description=(
+            "根据域名表与「反代服务器」列解析各行的入口目标：基础方案（反代=后端自身）"
+            "不生成路由；每个独立反代生成只含其域名的 routes.map 并上传合并、reload nginx。"
+        ),
     )
     routes_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
     routes_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
@@ -1313,7 +1356,11 @@ def build_parser() -> argparse.ArgumentParser:
     routes_parser.add_argument(
         "--routes-map",
         default=str(default_routes_map_path()),
-        help="本地 routes.map 路径；默认桌面 routes.map.conf。",
+        help=(
+            "本地 routes.map 路径；默认桌面 routes.map.conf。"
+            "单反代目标沿用该路径；多个独立反代目标在同目录派生"
+            "<基名>.<反代IP>.conf。"
+        ),
     )
     routes_parser.add_argument("--scheme", type=_scheme, default="auto", help="routes.map 协议：auto/http/https/none；默认 auto。")
     routes_parser.add_argument("--reverse-mode", choices=("base", "tenants"), default="tenants", help="反代模式；默认 tenants。")
