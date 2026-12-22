@@ -192,7 +192,7 @@ DNS 记录、SSL 模式、基础安全与免费加速在 `pending` zone 上即�
 
 ## 网站域名邮箱转发
 
-Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按规则转发到目标邮箱。当前实现设置的是 catch-all 规则：把所有收件地址转发到 `default_forward_email`。域名邮箱的常见用法、风险与限制、Cloudflare API 支持以及本仓库配套工具的覆盖范围见 [Cloudflare 域名邮箱(Email Routing)：用法、限制、API 与工具支持](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
+Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按规则转发到目标邮箱。当前实现设置的是 catch-all 规则：把所有收件地址转发到 `default_forward_email`。域名邮箱的常见用法、风险与限制、Cloudflare API 支持以及本仓库配套工具的覆盖范围见 [Cloudflare 域名邮箱(Email Routing)：用法、限制、API 与工具支持](ReadMe@Cloudflare域名邮箱@EmailRouting.md)；需要单独管理目标邮箱、命名规则、catch-all、子地址或只配置邮箱路由时，可使用配套 [cloudflare_email_routing_tool.py](cf_api/cloudflare_email_routing_tool.py)，用法见 [cf_api/ReadMe.md](cf_api/ReadMe.md)。
 
 需要注意它的边界：
 

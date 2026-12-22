@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from threading import Event
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -140,6 +141,248 @@ class EmailRoutingReadTest(unittest.TestCase):
                 )
             ],
         )
+
+
+class EmailRoutingManageTest(unittest.TestCase):
+    def make_updater(self, handler):
+        updater = object.__new__(CloudflareDNSUpdater)
+        calls = []
+
+        def request(method, endpoint, **kwargs):
+            item = (method, endpoint, kwargs)
+            calls.append(item)
+            return handler(method, endpoint, kwargs)
+
+        updater._request = request  # type: ignore[method-assign]
+        updater._check_stop = lambda: None  # type: ignore[method-assign]
+        updater._stop_event = Event()
+        return updater, calls
+
+    def test_find_address_matches_case_insensitive_and_normalizes_legacy_string(self):
+        updater = object.__new__(CloudflareDNSUpdater)
+        addresses = [
+            {"id": "a1", "email": "Inbox@Example.org", "verified": "2026-01-01T00:00:00Z"},
+            "legacy@example.org",
+        ]
+        updater.list_email_routing_addresses = lambda account_id=None: addresses  # type: ignore[method-assign]
+        self.assertEqual(
+            CloudflareDNSUpdater.find_email_routing_address(
+                updater, "inbox@example.org"
+            ),
+            addresses[0],
+        )
+        self.assertEqual(
+            CloudflareDNSUpdater.find_email_routing_address(
+                updater, "LEGACY@example.org"
+            ),
+            {"email": "legacy@example.org", "verified": None},
+        )
+        self.assertIsNone(
+            CloudflareDNSUpdater.find_email_routing_address(updater, "missing@example.org")
+        )
+        self.assertIsNone(CloudflareDNSUpdater.find_email_routing_address(updater, " "))
+
+    def test_ensure_address_reuses_find_result_without_new_create(self):
+        updater = object.__new__(CloudflareDNSUpdater)
+        updater.list_email_routing_addresses = lambda account_id=None: [  # type: ignore[method-assign]
+            {"id": "a1", "email": "inbox@example.org", "verified": None}
+        ]
+        calls = []
+        updater.create_email_routing_address = lambda email, account_id=None: calls.append(  # type: ignore[method-assign]
+            email
+        )
+        self.assertEqual(
+            CloudflareDNSUpdater.ensure_email_routing_address(
+                updater, "inbox@example.org"
+            ),
+            (False, "unverified"),
+        )
+        self.assertEqual(calls, [])
+
+    def test_delete_address_uses_account_endpoint_and_rejects_empty_id(self):
+        updater, calls = self.make_updater(lambda method, endpoint, kwargs: {"success": True})
+        updater.get_account_id = lambda: "acc123"  # type: ignore[method-assign]
+        self.assertEqual(
+            CloudflareDNSUpdater.delete_email_routing_address(updater, " addr1 "),
+            {"success": True},
+        )
+        self.assertEqual(
+            calls,
+            [("DELETE", "/accounts/acc123/email/routing/addresses/addr1", {})],
+        )
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.delete_email_routing_address(updater, "  ")
+
+    def test_list_rules_paginates_and_passes_enabled_filter(self):
+        def handler(method, endpoint, kwargs):
+            page = kwargs["params"]["page"]
+            return {
+                "result": [{"id": f"r{page}"}],
+                "result_info": {"total_pages": 2},
+            }
+
+        updater, calls = self.make_updater(handler)
+        rules = CloudflareDNSUpdater.list_email_routing_rules(
+            updater, "z1", enabled=True
+        )
+        self.assertEqual([rule["id"] for rule in rules], ["r1", "r2"])
+        self.assertEqual(calls[0][1], "/zones/z1/email/routing/rules")
+        self.assertEqual(calls[0][2]["params"]["enabled"], "true")
+        self.assertEqual(calls[1][2]["params"]["page"], 2)
+
+    def test_create_rule_builds_forward_and_drop_payloads(self):
+        updater, calls = self.make_updater(lambda method, endpoint, kwargs: {"result": {}})
+        CloudflareDNSUpdater.create_email_routing_rule(
+            updater,
+            "z1",
+            "support@example.com",
+            forward_email="inbox@example.org",
+            name="support",
+        )
+        forward_payload = calls[-1][2]["json"]
+        self.assertEqual(calls[-1][0], "POST")
+        self.assertEqual(calls[-1][1], "/zones/z1/email/routing/rules")
+        self.assertEqual(forward_payload["name"], "support")
+        self.assertEqual(
+            forward_payload["matchers"],
+            [{"type": "literal", "field": "to", "value": "support@example.com"}],
+        )
+        self.assertEqual(
+            forward_payload["actions"],
+            [{"type": "forward", "value": ["inbox@example.org"]}],
+        )
+        CloudflareDNSUpdater.create_email_routing_rule(
+            updater, "z1", "spam@example.com", drop=True, enabled=False
+        )
+        drop_payload = calls[-1][2]["json"]
+        self.assertEqual(drop_payload["actions"], [{"type": "drop"}])
+        self.assertFalse(drop_payload["enabled"])
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.create_email_routing_rule(
+                updater, "z1", "no-at-sign", drop=True
+            )
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.create_email_routing_rule(
+                updater, "z1", "a@example.com"
+            )
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.create_email_routing_rule(
+                updater,
+                "z1",
+                "a@example.com",
+                forward_email="inbox@example.org",
+                drop=True,
+            )
+
+    def test_update_rule_preserves_matcher_and_changes_state_or_target(self):
+        current = {
+            "id": "r1",
+            "enabled": True,
+            "name": "support",
+            "priority": 2,
+            "matchers": [{"type": "literal", "field": "to", "value": "support@example.com"}],
+            "actions": [{"type": "forward", "value": ["inbox@example.org"]}],
+        }
+        responses = [{"result": current}, {"result": {}}, {"result": {}}]
+        updater, calls = self.make_updater(
+            lambda method, endpoint, kwargs: responses.pop(0)
+        )
+        CloudflareDNSUpdater.update_email_routing_rule(
+            updater, "z1", "r1", enabled=False, forward_email="new@example.org"
+        )
+        put_call = calls[-1]
+        self.assertEqual(put_call[0], "PUT")
+        self.assertEqual(put_call[1], "/zones/z1/email/routing/rules/r1")
+        payload = put_call[2]["json"]
+        self.assertFalse(payload["enabled"])
+        self.assertEqual(payload["name"], "support")
+        self.assertEqual(payload["priority"], 2)
+        self.assertEqual(
+            payload["matchers"],
+            [{"type": "literal", "field": "to", "value": "support@example.com"}],
+        )
+        self.assertEqual(
+            payload["actions"],
+            [{"type": "forward", "value": ["new@example.org"]}],
+        )
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.update_email_routing_rule(updater, "z1", "r1")
+
+        drop_updater, _ = self.make_updater(
+            lambda method, endpoint, kwargs: {
+                "result": {
+                    "enabled": True,
+                    "matchers": [{"type": "literal", "value": "x@example.com"}],
+                    "actions": [{"type": "drop"}],
+                }
+            }
+        )
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.update_email_routing_rule(
+                drop_updater,
+                "z1",
+                "r2",
+                forward_email="inbox@example.org",
+            )
+
+    def test_delete_rule_and_update_settings_and_catch_all(self):
+        updater, calls = self.make_updater(
+            lambda method, endpoint, kwargs: {
+                "result": {
+                    "name": "existing-catch",
+                    "actions": [{"type": "forward", "value": ["inbox@example.org"]}],
+                }
+            }
+        )
+        CloudflareDNSUpdater.delete_email_routing_rule(updater, "z1", "r1")
+        self.assertEqual(
+            calls[-1],
+            ("DELETE", "/zones/z1/email/routing/rules/r1", {}),
+        )
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.delete_email_routing_rule(updater, "z1", " ")
+
+        CloudflareDNSUpdater.update_email_routing_settings(
+            updater, "z1", support_subaddress=True
+        )
+        self.assertEqual(
+            calls[-1],
+            ("PATCH", "/zones/z1/email/routing", {"json": {"support_subaddress": True}}),
+        )
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.update_email_routing_settings(updater, "z1")
+
+        CloudflareDNSUpdater.set_email_routing_catch_all(
+            updater, "z1", enabled=True, forward_email="inbox@example.org"
+        )
+        self.assertEqual(calls[-1][2]["json"]["enabled"], True)
+        self.assertEqual(
+            calls[-1][2]["json"]["actions"],
+            [{"type": "forward", "value": ["inbox@example.org"]}],
+        )
+        CloudflareDNSUpdater.set_email_routing_catch_all(
+            updater, "z1", enabled=False
+        )
+        self.assertEqual(calls[-1][2]["json"]["enabled"], False)
+        self.assertEqual(
+            calls[-1][2]["json"]["actions"],
+            [{"type": "forward", "value": ["inbox@example.org"]}],
+        )
+        self.assertEqual(calls[-1][2]["json"]["name"], "existing-catch")
+        CloudflareDNSUpdater.set_email_routing_catch_all(
+            updater, "z1", enabled=True, drop=True
+        )
+        self.assertEqual(calls[-1][2]["json"]["actions"], [{"type": "drop"}])
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.set_email_routing_catch_all(updater, "z1")
+        with self.assertRaises(ValueError):
+            CloudflareDNSUpdater.set_email_routing_catch_all(
+                updater,
+                "z1",
+                enabled=True,
+                forward_email="inbox@example.org",
+                drop=True,
+            )
 
 
 if __name__ == "__main__":

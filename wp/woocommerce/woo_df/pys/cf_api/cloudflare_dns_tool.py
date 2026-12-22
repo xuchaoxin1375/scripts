@@ -2694,6 +2694,28 @@ class CloudflareDNSUpdater:
             json={"email": email},
         )
 
+    def find_email_routing_address(
+        self, email: str, account_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """按邮箱精确查找账号级转发目标（忽略大小写）；未找到返回 None。
+
+        兼容 API 返回对象或旧格式字符串列表：字符串元素无法确认验证状态，
+        归一化为 verified=None 的字典，避免调用方按已存在且已验证处理。
+        """
+        target = (email or "").strip().lower()
+        if not target:
+            return None
+        for address in self.list_email_routing_addresses(account_id):
+            if isinstance(address, str):
+                if address.strip().lower() == target:
+                    return {"email": address.strip(), "verified": None}
+                continue
+            if not isinstance(address, dict):
+                continue
+            if str(address.get("email", "")).strip().lower() == target:
+                return address
+        return None
+
     def ensure_email_routing_address(
         self, email: str, account_id: Optional[str] = None
     ) -> tuple[bool, str]:
@@ -2704,20 +2726,27 @@ class CloudflareDNSUpdater:
         target = (email or "").strip().lower()
         if not target:
             return False, "empty"
-        for address in self.list_email_routing_addresses(account_id):
-            # API 在不同账号/版本下可能返回字符串列表或对象列表，二者均兼容；
-            # 字符串元素无法确认验证状态，一律按未验证处理，不启用路由。
-            if isinstance(address, str):
-                addr_email, addr_verified = address, False
-            elif isinstance(address, dict):
-                addr_email = str(address.get("email", ""))
-                addr_verified = bool(address.get("verified"))
-            else:
-                continue
-            if addr_email.strip().lower() == target:
-                return addr_verified, "verified" if addr_verified else "unverified"
+        existing = self.find_email_routing_address(target, account_id)
+        if existing is not None:
+            verified = bool(existing.get("verified"))
+            return verified, "verified" if verified else "unverified"
         self.create_email_routing_address(target, account_id)
         return False, "created_pending_verification"
+
+    def delete_email_routing_address(
+        self, address_id: str, account_id: Optional[str] = None
+    ) -> dict:
+        """删除账号级转发目标；指向该目标的规则会被 Cloudflare 自动停用。"""
+        aid = account_id or self.get_account_id()
+        if not aid:
+            raise Exception("无法获取账号 ID,不能删除邮箱转发地址")
+        identifier = (address_id or "").strip()
+        if not identifier:
+            raise ValueError("目标地址 ID 不能为空")
+        return self._request(
+            "DELETE",
+            f"/accounts/{aid}/email/routing/addresses/{identifier}",
+        )
 
     def get_email_routing_settings(
         self, zone_id: str, *, raise_errors: bool = False
@@ -2777,6 +2806,236 @@ class CloudflareDNSUpdater:
         }
         return self._request(
             "PUT", f"/zones/{zone_id}/email/routing/rules/catch_all", json=payload
+        )
+
+    def set_email_routing_catch_all(
+        self,
+        zone_id: str,
+        *,
+        enabled: bool = True,
+        forward_email: Optional[str] = None,
+        drop: bool = False,
+        name: str = "",
+    ) -> dict:
+        """设置 catch-all 的启停与动作（forward/drop/禁用）。
+
+        启用时必须明确指定 ``forward_email`` 或 ``drop=True``；禁用且未指定
+        动作时保留云端当前动作，避免丢失原配置。
+        """
+        target = (forward_email or "").strip()
+        if target and drop:
+            raise ValueError("forward_email 与 drop 不能同时指定")
+        if enabled and not target and not drop:
+            raise ValueError("启用 catch-all 时必须指定 forward_email 或 drop=True")
+        existing: dict = {}
+        if not enabled or (not target and not drop):
+            existing = self.get_email_routing_catch_all(zone_id)
+        if target:
+            actions: list[dict[str, Any]] = [
+                {"type": "forward", "value": [target]}
+            ]
+        elif drop:
+            actions = [{"type": "drop"}]
+        else:
+            existing_actions = existing.get("actions")
+            if isinstance(existing_actions, list) and existing_actions:
+                actions = existing_actions
+            else:
+                actions = [{"type": "drop"}]
+        payload = {
+            "name": name.strip()
+            or str(existing.get("name") or f"catch-all-{zone_id}"),
+            "enabled": bool(enabled),
+            "matchers": [{"type": "all"}],
+            "actions": actions,
+        }
+        return self._request(
+            "PUT", f"/zones/{zone_id}/email/routing/rules/catch_all", json=payload
+        )
+
+    def update_email_routing_settings(
+        self,
+        zone_id: str,
+        *,
+        support_subaddress: Optional[bool] = None,
+        skip_wizard: Optional[bool] = None,
+    ) -> dict:
+        """更新 zone 级 Email Routing 设置（PATCH /zones/{zone_id}/email/routing）。
+
+        文档说明 ``enabled`` 在该接口上是 no-op；启用/停用必须使用
+        ``POST/DELETE /zones/{zone_id}/email/routing/dns``，因此这里只开放
+        子地址等布尔设置，避免调用方误以为可以停用路由。
+        """
+        payload: dict[str, Any] = {}
+        if support_subaddress is not None:
+            payload["support_subaddress"] = bool(support_subaddress)
+        if skip_wizard is not None:
+            payload["skip_wizard"] = bool(skip_wizard)
+        if not payload:
+            raise ValueError("至少需要指定一个要更新的设置项")
+        return self._request(
+            "PATCH", f"/zones/{zone_id}/email/routing", json=payload
+        )
+
+    def list_email_routing_rules(
+        self, zone_id: str, enabled: Optional[bool] = None
+    ) -> list[dict]:
+        """分页列出 zone 的命名路由规则（不含 catch-all 规则）。"""
+        rules: list[dict] = []
+        page = 1
+        while True:
+            self._check_stop()
+            params: dict[str, Any] = {"page": page, "per_page": 50}
+            if enabled is not None:
+                params["enabled"] = "true" if enabled else "false"
+            data = self._request(
+                "GET",
+                f"/zones/{zone_id}/email/routing/rules",
+                params=params,
+            )
+            result = data.get("result", [])
+            if isinstance(result, list):
+                rules.extend(rule for rule in result if isinstance(rule, dict))
+            result_info = data.get("result_info", {})
+            total_pages = int(result_info.get("total_pages", 1) or 1)
+            if page >= total_pages:
+                break
+            page += 1
+            interruptible_sleep(0.1, self._stop_event)
+        return rules
+
+    def get_email_routing_rule(self, zone_id: str, rule_id: str) -> dict:
+        """读取单条命名路由规则；rule_id 为空时拒绝请求。"""
+        identifier = (rule_id or "").strip()
+        if not identifier:
+            raise ValueError("路由规则 ID 不能为空")
+        data = self._request(
+            "GET", f"/zones/{zone_id}/email/routing/rules/{identifier}"
+        )
+        result = data.get("result", {})
+        if not isinstance(result, dict):
+            raise Exception("路由规则响应格式异常")
+        return result
+
+    def create_email_routing_rule(
+        self,
+        zone_id: str,
+        address: str,
+        *,
+        forward_email: Optional[str] = None,
+        drop: bool = False,
+        name: str = "",
+        enabled: bool = True,
+        priority: Optional[int] = None,
+    ) -> dict:
+        """创建命名路由规则（literal 匹配完整收件地址）。
+
+        ``forward_email`` 与 ``drop`` 必须二选一；转发目标必须是账号内已验证
+        地址，未验证时 Cloudflare API 会返回 400/code 2054。
+        """
+        target_address = (address or "").strip()
+        if not target_address or "@" not in target_address:
+            raise ValueError("路由规则地址必须是完整邮箱地址")
+        forward_target = (forward_email or "").strip()
+        if bool(forward_target) == bool(drop):
+            raise ValueError("forward_email 与 drop 必须二选一")
+        if drop:
+            actions: list[dict[str, Any]] = [{"type": "drop"}]
+            default_name = f"drop {target_address}"
+        else:
+            actions = [{"type": "forward", "value": [forward_target]}]
+            default_name = f"forward {target_address} to {forward_target}"
+        payload: dict[str, Any] = {
+            "name": name.strip() or default_name,
+            "enabled": bool(enabled),
+            "matchers": [
+                {"type": "literal", "field": "to", "value": target_address}
+            ],
+            "actions": actions,
+        }
+        if priority is not None:
+            payload["priority"] = int(priority)
+        return self._request(
+            "POST", f"/zones/{zone_id}/email/routing/rules", json=payload
+        )
+
+    def update_email_routing_rule(
+        self,
+        zone_id: str,
+        rule_id: str,
+        *,
+        enabled: Optional[bool] = None,
+        forward_email: Optional[str] = None,
+    ) -> dict:
+        """更新命名规则的启停状态，或将 forward 动作目标改为另一邮箱。
+
+        API 要求 PUT 提交完整 actions/matchers，因此先读取当前规则再合并；
+        仅支持修改 forward 规则的转发目标，不改变 matcher 与动作类型。
+        """
+        identifier = (rule_id or "").strip()
+        if not identifier:
+            raise ValueError("路由规则 ID 不能为空")
+        if enabled is None and forward_email is None:
+            raise ValueError("至少需要指定 enabled 或 forward_email 中的一项变更")
+        current = self.get_email_routing_rule(zone_id, identifier)
+        actions: list[dict[str, Any]] = []
+        for action in current.get("actions") or []:
+            if not isinstance(action, dict):
+                continue
+            item: dict[str, Any] = {"type": action.get("type", "")}
+            if "value" in action:
+                raw_value = action.get("value")
+                if isinstance(raw_value, list):
+                    item["value"] = list(raw_value)
+                elif raw_value is not None:
+                    item["value"] = [raw_value]
+            actions.append(item)
+        matchers: list[dict[str, Any]] = []
+        for matcher in current.get("matchers") or []:
+            if isinstance(matcher, dict):
+                matchers.append(dict(matcher))
+        if not matchers:
+            raise Exception("路由规则缺少匹配条件，无法更新")
+        if forward_email is not None:
+            target = forward_email.strip()
+            if not target:
+                raise ValueError("转发目标不能为空")
+            forward_index = next(
+                (
+                    index
+                    for index, action in enumerate(actions)
+                    if action.get("type") == "forward"
+                ),
+                -1,
+            )
+            if forward_index < 0:
+                raise ValueError("当前规则不是 forward 动作，无法修改转发目标")
+            actions[forward_index] = {"type": "forward", "value": [target]}
+        payload: dict[str, Any] = {
+            "matchers": matchers,
+            "actions": actions,
+            "enabled": bool(current.get("enabled", True))
+            if enabled is None
+            else bool(enabled),
+        }
+        name = str(current.get("name") or "").strip()
+        if name:
+            payload["name"] = name
+        if current.get("priority") is not None:
+            payload["priority"] = current.get("priority")
+        return self._request(
+            "PUT",
+            f"/zones/{zone_id}/email/routing/rules/{identifier}",
+            json=payload,
+        )
+
+    def delete_email_routing_rule(self, zone_id: str, rule_id: str) -> dict:
+        """删除单条命名路由规则。"""
+        identifier = (rule_id or "").strip()
+        if not identifier:
+            raise ValueError("路由规则 ID 不能为空")
+        return self._request(
+            "DELETE", f"/zones/{zone_id}/email/routing/rules/{identifier}"
         )
 
     def apply_zone_settings(

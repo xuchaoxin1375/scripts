@@ -56,16 +56,19 @@ try {
   Invoke-Step 'engine-unittest' {
     & python -X utf8 -m unittest `
       cf_api.tests.test_cf_dns_reliability `
-      cf_api.tests.test_email_routing_engine
+      cf_api.tests.test_email_routing_engine `
+      cf_api.tests.test_email_routing_cli
   }
 
   # Python 语法编译
-  Invoke-Step 'engine-compile' { & python -m py_compile cf_api/cloudflare_dns_tool.py }
+  Invoke-Step 'engine-compile' {
+    & python -m py_compile cf_api/cloudflare_dns_tool.py cf_api/cloudflare_email_routing_tool.py
+  }
 
   # Ruff（缺失则 SKIP 并给出安装指引）
   if (Get-Command ruff -ErrorAction SilentlyContinue) {
     Invoke-Step 'engine-ruff' {
-      & ruff check --select F401,F811,E9 cf_api/cloudflare_dns_tool.py cf_api/tests
+      & ruff check --select F401,F811,E9 cf_api/cloudflare_dns_tool.py cf_api/cloudflare_email_routing_tool.py cf_api/tests
     }
   }
   else {
@@ -74,7 +77,9 @@ try {
 
   # Pyright（缺失则 SKIP）
   if (Get-Command pyright -ErrorAction SilentlyContinue) {
-    Invoke-Step 'engine-pyright' { & pyright cf_api/cloudflare_dns_tool.py }
+    Invoke-Step 'engine-pyright' {
+      & pyright cf_api/cloudflare_dns_tool.py cf_api/cloudflare_email_routing_tool.py
+    }
   }
   else {
     Add-Step 'engine-pyright' 'SKIP' '未安装 pyright'
@@ -94,7 +99,7 @@ try {
   else {
     Invoke-Step 'whitespace-tracked' {
       & git -c core.whitespace=cr-at-eol diff --check -- `
-        cf_api/cloudflare_dns_tool.py cf_api/tests cf_api/examples cf_api/legacy
+        cf_api/cloudflare_dns_tool.py cf_api/cloudflare_email_routing_tool.py cf_api/tests cf_api/examples cf_api/legacy
     }
   }
 }

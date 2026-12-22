@@ -11,6 +11,7 @@
 
 ```text
 cloudflare_dns_tool.py
+cloudflare_email_routing_tool.py
 ```
 
 ---
@@ -31,6 +32,7 @@ cloudflare_dns_tool.py
 | 请求异常报告 | 域名最终成功/失败统计，按状态码分段的异常表与 CSV | [请求异常报告](#请求异常报告含重试成功) |
 | 出口代理 | 代理出口访问 API，故障切换 | [出口代理](#出口代理) |
 | 限流/中断/日志 | 速度档位，Ctrl+C，审计日志 | [限流模式](#限流模式) |
+| 域名邮箱(Email Routing)管理 | 账号级目标邮箱、命名规则、catch-all、子地址、仅邮箱路由 setup 与状态 | [域名邮箱(Email Routing)管理](#域名邮箱email-routing管理) |
 
 ---
 
@@ -73,6 +75,29 @@ DNS:Edit
 ```
 
 如果账号内有多个 zone，需要确保 token 覆盖目标 zone。
+
+### 管理域名邮箱（Email Routing）
+
+账号级目标邮箱需要：
+
+```text
+Email Routing Addresses:Read
+Email Routing Addresses:Edit
+```
+
+Zone 级规则、设置与路由启用需要：
+
+```text
+Email Routing Rules:Read
+Email Routing Rules:Edit
+Zone Settings:Read
+Zone Settings:Edit
+DNS:Read
+DNS:Edit
+Zone:Read
+```
+
+仅查询规则时可用只读权限；`setup`、`--provision` 会写入路由所需 DNS 记录，需要 DNS 编辑权限。控制台权限页可能把 Edit 标为 Write；跨账号或跨 zone 列规则时还需 `Email Routing Account Rules:Read`。权限不足时对应步骤会返回 403 并在结果或错误信息中体现。
 
 ---
 
@@ -731,8 +756,17 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
 | `ensure_dns_record(...)` | 幂等写入单条 DNS 记录（存在且一致则跳过） |
 | `update_zone_setting(zone_id, setting_id, value)` | 更新单个 zone 设置（ssl、speed_brain 等） |
 | `apply_zone_settings(zone_id, settings)` | 批量应用设置，逐项容错 |
+| `find_email_routing_address(email)` | 按邮箱精确查找账号级目标地址（忽略大小写，兼容旧字符串响应） |
 | `ensure_email_routing_address(email)` | 确保转发目标邮箱存在（返回是否已验证） |
-| `configure_email_routing(zone_id, name, email)` | 目标邮箱验证通过后补齐 MX/SPF/DKIM、启用路由、设置 catch-all；未验证时只确保目标地址存在并返回 pending |
+| `delete_email_routing_address(address_id)` | 按目标地址 ID 删除；指向它的规则由 Cloudflare 自动停用 |
+| `update_email_routing_settings(zone_id, support_subaddress=..., skip_wizard=...)` | 更新 zone 设置；`enabled` 在该接口上是 no-op |
+| `set_email_routing_catch_all(zone_id, enabled=..., forward_email=..., drop=...)` | 设置 catch-all 的转发/丢弃/禁用状态；禁用时可保留原动作 |
+| `list_email_routing_rules(zone_id, enabled=None)` | 分页列出命名路由规则（不含 catch-all） |
+| `get_email_routing_rule(zone_id, rule_id)` | 读取单条命名路由规则 |
+| `create_email_routing_rule(zone_id, address, forward_email=.../drop=...)` | 创建 literal 匹配的转发/丢弃命名规则 |
+| `update_email_routing_rule(zone_id, rule_id, enabled=..., forward_email=...)` | 读取当前规则后合并更新启停或转发目标 |
+| `delete_email_routing_rule(zone_id, rule_id)` | 删除命名路由规则 |
+| `configure_email_routing(zone_id, name, email, catch_all=True)` | 目标邮箱验证通过后补齐 MX/SPF/DKIM、启用路由、可选设置 catch-all；未验证时只确保目标地址存在并返回 pending |
 | `load_cf_globals(config_path)` | 读取默认参数 JSON 顶层默认值 |
 | `resolve_cf_defaults_path(accounts_path, defaults_path="")` | 解析与账号配置独立的默认参数 JSON 路径 |
 
@@ -799,6 +833,81 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 - 建站流程中的“网站域名邮箱转发”与“Cloudflare 投诉通知邮件发往 CF 账号注册邮箱”的区别见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 
 库层面对应 `ZoneProvisionOptions` + `provision_zone(updater, zone_id, zone_name, domain, options)`，供 `../domain_fix/domain_fix.py` 与 PS 模块复用；结果 CSV 列见 `PROVISION_CSV_FIELDNAMES`。`ZoneProvisionOptions.verbose=True` 时会逐条打印 DNS 记录（名/类型/内容/状态与原因）与邮箱所需记录/结果，便于审计（默认关闭，不影响 CLI/PS 复用）。
+
+---
+
+## 域名邮箱(Email Routing)管理
+
+`cloudflare_email_routing_tool.py` 是独立的 Email Routing 管理 CLI，复用 `cloudflare_dns_tool.py` 的账号配置、API Token/Global Key 认证、限流、重试与错误报告。它适合管理网站域名收信：账号级目标邮箱、zone 级命名路由规则、catch-all、子地址匹配，以及不改 SSL/安全/加速的仅邮箱路由配置。概念、Cloudflare 限制、风险与 API 详情见 [Cloudflare 域名邮箱(Email Routing)使用说明](../ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
+
+### 前置条件与账号范围
+
+- Python >= 3.9 且安装 `requests`；账号配置与 `cloudflare_dns_tool.py` 相同（`-C/--config`，支持 CSV/Excel 或旧版 JSON，也支持 `-t`、`-e`+`-k`）。
+- 目标邮箱、规则与 catch-all 转发校验：目标邮箱必须已在同一 Cloudflare 账号中添加并完成 Cloudflare 验证邮件；删除目标地址后，指向它的规则会被自动停用。
+- `rules add/update/delete`、`rules list`、`status`、`setup`、`catch-all set`、`subaddress` 以及 `addresses add/delete` 均需要定位到单个 Cloudflare 账号；连接了多个账号时必须用 `-s/--select-account` 指定，仅配置一个账号时可省略。`addresses list` 未指定 `-s` 时列出全部账号。
+- `setup` 需要 zone 已 `active` 且域名使用 Cloudflare DNS；它会写入路由所需 MX/SPF/DKIM 记录、启用 Email Routing 并可选设置 catch-all，不会修改 SSL、基础安全或加速。`--provision` / `wp_site_deploy` 的整站流程不受影响。
+- 全局参数需放在子命令之前，例如 `-s account1 --json rules list example.com`。
+
+### 模式与写入行为
+
+| 命令 | 触发方式 | 写入/连接行为 | 结果与退出码 |
+| --- | --- | --- | --- |
+| 列出目标邮箱 | `addresses list` | 只读；可跨全部账号 | 打印/JSON 输出目标邮箱、验证状态与 ID |
+| 添加目标邮箱 | `addresses add EMAIL` | 写：`POST` 创建并触发验证邮件；已存在不重复创建 | 已存在且已验证返回 0；新添加或待验证返回 2；错误返回 1 |
+| 删除目标邮箱 | `addresses delete EMAIL [--dry-run]` | 写：`DELETE`；`--dry-run` 只读查找并打印将删除项 | 成功 0；不存在/缺 ID/接口失败 1 |
+| 仅配置邮箱路由 | `setup DOMAIN --forward-to EMAIL [--no-catch-all]` | 写：确保目标存在、补齐所需 DNS、启用路由、可选设置 catch-all | 成功 0；目标待验证或 zone 未激活 2；错误 1 |
+| 只读状态 | `status DOMAIN` | 只读：设置、catch-all、命名规则、所需 DNS 与目标验证状态汇总 | 成功 0；设置读取失败 1；部分读取失败写入 `warnings` |
+| 列出命名规则 | `rules list DOMAIN` | 只读 | 输出规则 ID、地址、动作与启停状态 |
+| 添加命名规则 | <code>rules add DOMAIN --address ADDRESS (--forward-to EMAIL &#124; --drop) [--name NAME] [--disabled]</code> | 写：`POST` 创建 literal 规则；只写本地部分自动补 `@DOMAIN`；转发目标须已验证 | 成功 0；目标未验证/接口失败 1 |
+| 更新命名规则 | <code>rules update DOMAIN RULE_ID [--forward-to EMAIL] [--enable &#124; --disable] [--dry-run]</code> | 写：读取当前规则后 `PUT` 合并更新启停或 forward 目标；`--dry-run` 只读 | 成功 0；未提供变更/目标未验证/非 forward 规则 1 |
+| 删除命名规则 | `rules delete DOMAIN RULE_ID [--dry-run]` | 写：`DELETE`；`--dry-run` 只读确认并打印将删除项 | 成功 0；规则不存在/接口失败 1 |
+| 设置 catch-all | <code>catch-all set DOMAIN (--forward-to EMAIL &#124; --drop &#124; --disable)</code> | 写：`PUT`；转发目标须已验证；`--disable` 保留现有动作仅关闭开关 | 成功 0；目标未验证/接口失败 1 |
+| 开关子地址匹配 | <code>subaddress DOMAIN on&#124;off</code> | 写：`PATCH` zone 设置 `support_subaddress` | 成功 0；接口失败 1 |
+
+### 通用选项与输出
+
+- `--json`：结果输出 JSON，同时将日志改道 stderr，适合脚本处理；`--quiet` 只将人类可读日志改道 stderr。
+- `-P/--proxy`：HTTP/HTTPS 出口代理，可多次指定；`--request-interval SECONDS`：相邻 API 请求最小间隔，默认 0.5 秒，0 表示不额外限速。
+- `--dry-run`：只在 `addresses delete`、`rules delete`、`rules update` 上提供，先读取远端对象并打印计划，不调用写接口。
+- 退出码：`0` 成功；`1` 参数、API 或状态错误；`2` 操作已受理但需要人工跟进（目标邮箱待验证或 zone 未激活）；`130` 用户中断。
+- 删除目标地址、删除规则、禁用 catch-all、修改转发目标都会改变实际收信行为；先使用 `status`、`--dry-run` 或控制台核对影响范围。
+
+### 常用示例
+
+```bash
+# 列出账号级目标邮箱（所有账号）
+python cloudflare_email_routing_tool.py --json addresses list
+
+# 添加目标邮箱并在收件箱完成验证后重跑 setup
+python cloudflare_email_routing_tool.py -s account1 addresses add inbox@example.org
+python cloudflare_email_routing_tool.py -s account1 setup example.com --forward-to inbox@example.org
+
+# 只启用路由并补齐 DNS，不设置 catch-all；随后创建指定地址规则
+python cloudflare_email_routing_tool.py -s account1 setup example.com --forward-to inbox@example.org --no-catch-all
+python cloudflare_email_routing_tool.py -s account1 rules add example.com --address support --forward-to inbox@example.org
+python cloudflare_email_routing_tool.py -s account1 rules add example.com --address spam --drop
+
+# 查看状态；暂停/恢复/修改规则；预览删除
+python cloudflare_email_routing_tool.py -s account1 status example.com
+python cloudflare_email_routing_tool.py -s account1 rules update example.com RULE_ID --disable
+python cloudflare_email_routing_tool.py -s account1 rules delete example.com RULE_ID --dry-run
+
+# 切换子地址、设置/禁用 catch-all、删除目标邮箱（先预览）
+python cloudflare_email_routing_tool.py -s account1 subaddress example.com on
+python cloudflare_email_routing_tool.py -s account1 catch-all set example.com --forward-to inbox@example.org
+python cloudflare_email_routing_tool.py -s account1 catch-all set example.com --disable
+python cloudflare_email_routing_tool.py -s account1 addresses delete inbox@example.org --dry-run
+
+# 机器可读输出
+python cloudflare_email_routing_tool.py -s account1 --json --quiet rules list example.com
+```
+
+### 已知限制
+
+- 当前 API 参考没有独立的重发验证邮件接口；目标待验证时 CLI 只提示到目标邮箱或 Cloudflare 控制台 Destination Addresses 操作。
+- CLI 仅创建 `forward`/`drop` 命名规则，未暴露 Worker 动作、`worker` 目标、规则优先级调整、停用 Email Routing、解锁 DNS 记录或 `skip_wizard` 设置；这些操作使用 Cloudflare 控制台/API。
+- 子命令只支持上述显式参数，不支持批量表格导入；批量建站场景继续使用 `--provision` / `wp_site_deploy` 的 `default_forward_email` catch-all 流程。
+- Cloudflare 账号级目标地址上限 200、每个域名规则上限 200、单封入站邮件上限 25 MiB；超过限制或权限不足时由 API 返回错误。
 
 ---
 
