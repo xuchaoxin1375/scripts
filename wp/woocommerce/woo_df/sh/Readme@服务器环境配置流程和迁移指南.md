@@ -1408,9 +1408,10 @@ same.example.org same.example.org
 
 - 第一列 `a` 是待拉取/部署的源包域名（对应 `<a>.zst` 与 `<a>.sql.zst`），同时充当部署白名单：只有映射中列出的源包会被处理；第二列 `b` 是部署后的新站点域名，`a` 与 `b` 相同表示原名部署。
 - 每行源域名和目标域名分别唯一，目标域名不能与其他行的源域名冲突；同一站点的站点包与 SQL 包必须位于同一 `<sN>/<user>/deployed/` 目录；缺失包、重复包、跨层/跨用户配对或映射格式错误会在生成计划时失败。
-- 部署规则：每站调用一次 `deploy_wp_full.sh`，把站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库按目标新域名导入，并复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`；同时自动替换 Elementor 数据中的旧域名、清理样式缓存元数据与生成 CSS 文件（见 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md)）。本封装不创建宝塔站点或 nginx vhost，需另行创建。需要数据库与目录权限满足 `deploy_wp_full.sh` 要求。
+- 部署规则：每站调用一次 `deploy_wp_full.sh`，把站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库按目标新域名导入，按目标新域名重写 `robots.txt` Sitemap，并复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`；同时自动替换 Elementor 数据中的旧域名、清理样式缓存元数据与生成 CSS 文件（见 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md)）。本封装不创建宝塔站点或 nginx vhost，需另行创建。需要数据库与目录权限满足 `deploy_wp_full.sh` 要求。
 - 默认保留原压缩包（`-K`）、默认 4 个 worker；状态按源域名保存在 `<pack-root>/deploy_status`，支持中断/失败后自动续跑。运行中进度写 stderr，日志、计划、结果清单和逐站结果持久化保存；`--quiet`/`--verbose` 控制详略。
 - `--force` 会忽略完成标记、映射不一致和已有目标目录冲突并覆盖目标站点目录与数据库（旧内容不保留），只在确认需要重新部署时使用；正常续跑不要加 `--force`。
+- 改名部署只自动更新站点运行必需的部分内容（站点目录、数据库名、`wp-config.php` 数据库配置、`home`/`siteurl`、robots Sitemap、Elementor 数据中的旧域名引用与生成样式缓存）；其余数据库正文与序列化内容、旧域名 vhost/rewrite、反代路由和 Cloudflare DNS 等仍需按 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理** 核对与清理。
 
 ```bash
 # 预览计划、映射与冲突：只写计划 TSV，不创建状态/日志/结果目录，不部署
@@ -1829,3 +1830,5 @@ crontab -l |grep backup|sed 's/.*bash/bash/'
 ```bash
 bash   /deploy.sh --user-dir Bsite -K --ssp "" -n old.com -N new.com
 ```
+
+使用 `-N` 直接部署时，`robots.txt` Sitemap、数据库 `home`/`siteurl` 与 Elementor 数据中的旧域名会按新域名更新，但其余数据库正文、旧域名 vhost/rewrite 与入口配置等仍需按 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理** 检查；该方式当前会把伪静态写到源域名 rewrite 文件，需要另行补写目标域名 rewrite 并清理旧域名配置。

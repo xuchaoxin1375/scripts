@@ -153,7 +153,7 @@ bash /path/to/get_site_pkgs.sh -u xcx -I \
 - **退出码**：`0` 表示全部完成或预览成功；`1` 表示依赖缺失、连接失败或备份失败；`2` 表示参数或配置错误。
 - **部分恢复**：`full` 模式下目录包和数据库包分别判断是否已完成；只补齐缺失的那一个，不重复覆盖已完成的包，除非使用 `--force`。
 - **普通模式**：以目标备份包是否存在判断是否已完成；目标包已存在且未指定 `--force` 时跳过。
-- **改名导出**：启用 `--as` 或 `--rename` 时，站点扫描和数据库探测仍按源域名(及站点路径提取的用户名)进行，候选库依次为源站点 `wp-config.php` 的 `DB_NAME`、`<username>_<源域名>`、`<源域名>`、`www.<源域名>`；目标包路径、包内 SQL 文件名、并发锁文件名与状态标记名改用新域名，CSV 日志与失败列表的 `domain` 仍记录源域名，站点日志前缀和进度行以 `<用户>/<源域名>→<新域名>` 标识映射关系。SQL 内容保持原样，不替换其中的站点 URL，部署到新域名时由 `deploy_wp_full.sh` 的 `-N` 处理。改名为已存在的目标包且未指定 `--force` 时同样按已完成跳过。
+- **改名导出**：启用 `--as` 或 `--rename` 时，站点扫描和数据库探测仍按源域名(及站点路径提取的用户名)进行，候选库依次为源站点 `wp-config.php` 的 `DB_NAME`、`<username>_<源域名>`、`<源域名>`、`www.<源域名>`；目标包路径、包内 SQL 文件名、并发锁文件名与状态标记名改用新域名，CSV 日志与失败列表的 `domain` 仍记录源域名，站点日志前缀和进度行以 `<用户>/<源域名>→<新域名>` 标识映射关系。SQL 内容保持原样，不替换其中的站点 URL；部署到新域名时由 `deploy_wp_full.sh` 的 `-N` 改写数据库 `home`/`siteurl`、`wp-config.php` 数据库配置与 `robots.txt` Sitemap，正文与其它旧域名残留按 [Readme@deploy_wp_full.md](../Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理** 处理。改名为已存在的目标包且未指定 `--force` 时同样按已完成跳过。
 - **强制覆盖模式**：`--force` 对 `-m` 指定的目录包和数据库包分别生效，只影响本次筛选命中的站点。新包先在目标目录的隐藏临时文件或临时目录中生成，经 `zstd -t` 校验并设置权限后再用 `mv -fT` 原子替换旧包；任何准备步骤失败都会清理临时产物并保留旧包。旧包被替换后不可恢复，需要版本保留时应依赖远端或独立备份。
 - **即时传输模式**：启用标记时以标记文件判断是否已完成，标记路径为 `$STATUS_TAG_DIR/<username>/<pkg_name>`，文件记录时间、用户、包路径、模式；传输失败不会创建标记且保留本机包，下次运行会重新处理。禁用标记时，本机包已被删除视为传输完成，残留本机包会重试。
 - **即时传输 + 强制模式**：开始前先清除目标旧成功标记；rsync 使用 `--ignore-times` 绕过大小/时间快速检查，确保重新上传；上传失败保留新本机包且不写新标记，后续普通运行会重试；上传成功后写入新标记。
@@ -333,7 +333,7 @@ shop.example.net shop.example.com
 
 - 同一站的站点包 `<source>.zst` 与 SQL 包 `<source>.sql.zst` 必须位于同一 `<sN>/<user>/deployed/` 目录；同一域名同一类型存在多份包、缺包或同站两包跨层/跨用户时，计划生成失败并返回 `2`。
 - `sN` 作为 `--pack-root` 传给部署脚本；`archived` 目录不属于有效 `*/deployed/*` 路径，归档包需先移到同站另一包所在的 `deployed` 层级。
-- 每站调用一次部署脚本，同时处理站点包与 SQL 包（`-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`，或加 `--remove-after-deploy`）。默认保留原包；成功后补充复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`。
+- 每站调用一次部署脚本，同时处理站点包与 SQL 包（`-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`，或加 `--remove-after-deploy`）。默认保留原包；部署脚本按目标新域名重写 `robots.txt` Sitemap、数据库 `home`/`siteurl` 与 `wp-config.php` 数据库配置，成功后包装脚本补充复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`。改名部署不清理数据库正文、旧域名 vhost/rewrite、反代路由与 Cloudflare DNS 等残留，清理清单见 [Readme@deploy_wp_full.md](../Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理**。
 - 本脚本不创建宝塔站点或 nginx vhost；如需外网访问，站点创建方案、方式对比与验收步骤见[设计说明中的宝塔站点批量创建设计](DESIGN.backup_sites.md#宝塔站点批量创建设计)。
 
 #### 工作模式

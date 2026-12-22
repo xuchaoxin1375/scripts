@@ -18,6 +18,19 @@
 
 ## robots.txt 模板与 Sitemap 更新
 
+### 修改环节与职责
+
+`robots.txt` 的规则统一来自 [robots.txt](robots.txt) 模板，域名相关部分由部署环节按站点目标域名生成。各环节的位置与职责如下：
+
+| 环节 | 入口与调用位置 | 域名来源 | 行为 |
+| --- | --- | --- | --- |
+| 本地批量建站 | `Deploy-WpSitesLocal` 复制模板站后，在目标目录存在 `wp-config.php` 时调用 `Update-WpSitesRobots`；调用位于 [WordPress.psm1](../../../../PS/WordPress/WordPress.psm1)，命令定义位于 [WpOnline.psm1](../../../../PS/WpOnline/WpOnline.psm1) | 建站主表中的当前站点域名 | 移除已有 `Sitemap:` 行，追加三条 `https://www.<域名>/sitemap_*.xml`，保留其余规则；文件不存在时优先用仓库模板初始化，模板也缺失时只写三条 Sitemap；输出 UTF-8 无 BOM、LF，重复执行结果一致 |
+| 服务端解压部署 | [deploy_wp_full.sh](deploy_wp_full.sh) 的 `process_site_root` 在解压站点并修改 `wp-config.php` 后调用 `update_robots_sitemap` | 最终域名：`-N` / `UPDATE_DOMAIN_NAME` 指定值，未指定时使用包名源域名 | 重写逻辑与本地一致；文件不存在时优先复制 `$SH/robots.txt`；写入失败只记录警告并继续部署，随后随站点统一设置权限和属主 |
+| 双列映射迁移部署 | [deploy_recovery_sites.sh](backup_sites/deploy_recovery_sites.sh) 逐站调用 `deploy_wp_full.sh -n <source> -N <target>` | 目标新域名 `<target>` | 由 `deploy_wp_full.sh` 按目标新域名重写 Sitemap；包装脚本另补目标域名的伪静态文件 |
+| 存量站点规则同步 | 手工运行 [update_robots.sh](update_robots.sh)，默认预览，加 `--apply` 才写入 | `robots.txt` 所在目录名（无效时回退上一级目录），或 `--domain-map` 中为 `robots` 所在目录指定的域名 | 支持 `--mode template`（默认，用同目录模板整份替换规则）与 `--mode sitemap`（保留现有规则，仅移除旧 Sitemap 行并追加三条 Sitemap）；在 `--root` 下最多向下 `--depth` 层扫描 `robots.txt`；写入前备份；不会随解压部署自动执行 |
+| 线上开通流程 | `wp_site_deploy` 的宝塔阶段只创建空站点并写入伪静态 | 域名表中的域名 | 不写站点文件，也不生成 `robots.txt`；站点包解压部署时才生成 |
+| 只读巡检 | [cloudflare_dns_tool.py](../pys/cf_api/cloudflare_dns_tool.py) 的 `--audit-security` | Cloudflare zone 域名 | 抓取 `https://www.<zone>/robots.txt`，检查 HTTP 状态、纯 ASCII、三条 Sitemap 与 Cloudflare 托管内容；说明见 [Cloudflare 域名配置说明](../pys/ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) |
+
 ### 模板与爬虫策略
 
 - 标准模板位于同目录的 [robots.txt](robots.txt)，仅使用 ASCII 英文，避免编码导致乱码；模板不包含 `Sitemap` 行，由本地或服务端部署脚本按站点域名追加。
@@ -33,18 +46,29 @@
 ### 本地建站与模板站
 
 - 准备模板站根目录的 `robots.txt` 时直接使用上述模板；不要预先写入 `Sitemap` 行，也不要写入中文。
-- 本地 `Deploy-WpSitesLocal` 复制模板后会调用 `Update-WpSitesRobots`。该函数会移除已有的 `Sitemap:` 行，按当前域名重写三条 Sitemap：`Sitemap: https://www.<域名>/sitemap_index.xml`、`Sitemap: https://www.<域名>/sitemap_more.xml`、`Sitemap: https://www.<域名>/sitemap_new.xml`，保留其余规则，并以 UTF-8 无 BOM 与 LF 换行写入；重复执行结果一致。
-- `Update-WpSitesRobots` 会把 `https://www.<域名>/...` 形式的域名规范化为裸域名，可处理协议、路径、`www.` 前缀与大小写；`robots.txt` 不存在时优先从仓库模板初始化，模板也不存在时生成仅含 Sitemap 行的文件。模板仍保持不含 `Sitemap`，作为唯一的标准规则来源。
+- 本地 `Deploy-WpSitesLocal` 复制模板站后，仅在目标目录存在 `wp-config.php` 时调用 `Update-WpSitesRobots`。该函数会移除已有的 `Sitemap:` 行，按当前域名重写三条 Sitemap：`Sitemap: https://www.<域名>/sitemap_index.xml`、`Sitemap: https://www.<域名>/sitemap_more.xml`、`Sitemap: https://www.<域名>/sitemap_new.xml`，保留其余规则，并以 UTF-8 无 BOM 与 LF 换行写入；重复执行结果一致。目标目录缺少 `wp-config.php` 时不会执行该调用，需要补齐站点结构后重跑或手工调用。
+- `Update-WpSitesRobots` 会把 `https://www.<域名>/...` 形式的域名规范化为裸域名，可处理协议、路径、`www.` 前缀与大小写；`robots.txt` 不存在时优先从仓库模板初始化，模板也不存在时只生成三条 Sitemap 行。模板仍保持不含 `Sitemap`，作为唯一的标准规则来源。
 
 ### 服务端解压部署
 
 - `deploy_wp_full.sh` 在 `process_site_root` 解压站点根目录并修改 `wp-config.php` 后调用 `update_robots_sitemap "$site_root" "$final_domain_name"`。
-- 最终域名取 `UPDATE_DOMAIN_NAME`（`-N` 指定的新域名）或原 `domain_name`；函数移除现有 `Sitemap:` 行（大小写不敏感，兼容前导空白与 CRLF），按 `https://www.<最终域名>` 追加三条 Sitemap，保留其余自定义规则。重复执行结果一致，可用于域名更新部署。
+- 最终域名取 `UPDATE_DOMAIN_NAME`（`-N` 指定的新域名）或原 `domain_name`；`-N` 应传裸域名（不带协议与 `www.`，服务端按原值拼接 `https://www.<域名>` 并用于数据库名）。函数移除现有 `Sitemap:` 行（大小写不敏感，兼容前导空白与 CRLF），按 `https://www.<最终域名>` 追加三条 Sitemap，保留其余自定义规则。重复执行结果一致，可用于域名更新部署。
 - 若站点根目录缺少 `robots.txt`，先从 `$SH/robots.txt` 复制模板再写入 Sitemap；模板也不存在时创建仅含 Sitemap 行的文件并记录警告。
 - 更新失败时只记录警告并继续站点部署；写入成功后由同一流程后续的 `chmod` 与 `chown` 统一设置权限和属主。
 - `update_robots.sh` 是现有站点的批量同步工具，不会自动在解压部署中执行。它默认只预览，需要显式传入 `--apply` 才会写入；写入前备份原文件。支持两种 `--mode`：默认 `template` 用同目录 `robots.txt` 模板替换规则并按站点目录名重写三条 Sitemap（模板必须是纯 ASCII 英文且不包含 `Sitemap` 行）；`sitemap` 保留现有规则，仅移除旧 Sitemap 行并追加三条 Sitemap。两种模式都在 `--root` 下最多向下 `--depth` 层查找 `robots.txt`，不要求路径包含 `wordpress/` 目录。
 - 批量同步常用参数：`--root` 指定扫描起点目录（默认 `/www/wwwroot`）；`--depth` 指定最大扫描深度（默认 `4`）；`--mode` 选择 `template` 或 `sitemap`；`--template` 指定其他模板（仅 `template` 模式）；`--backup-dir` 指定备份根目录（默认系统临时目录下 `robots_backup_<时间>`）；`--domain-map` 用每行 `<robots所在目录> <domain>` 覆盖按路径推导的域名。站点域名默认取 `robots.txt` 所在目录名，无效时回退取上一级目录名，仍无法推导时需使用 `--domain-map`。
 - 修改模板或部署脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v`，验证模板纯 ASCII、不含 Sitemap，批量同步两种模式的 dry-run、备份、幂等、域名映射与深度范围，以及服务端 `update_robots_sitemap` 的旧 Sitemap 替换与缺文件兜底。
+
+### 配置方式与边界
+
+总体看，这套配置方式合理：规则集中在单一模板，域名相关的 Sitemap 在本地与服务端部署时按目标域名生成。需要注意以下边界：
+
+- **规则与域名分离**：模板只维护爬虫策略与路径规则，保持纯 ASCII 且不含 Sitemap；三条 Sitemap 在本地建站或服务端部署时按站点域名生成。模板站复制、站点部署和站点改名都不会沿用模板或旧站点中的旧域名 Sitemap，这是当前配置方式合理的主要部分。
+- **本地与服务端双环节**：本地建站负责生成站点包的 `robots.txt`；服务端解压部署会按最终域名再次重写 Sitemap，因此服务端部署不依赖本地包内的 Sitemap 是否正确，也覆盖了 `-N` 改名部署。线上开通流程不接触站点文件，不在该环节修改 `robots.txt`。
+- **已有规则不被模板覆盖**：本地与服务端在文件已存在时只移除 `Sitemap:` 行并追加新 Sitemap，保留其余规则。若旧站点的自定义规则或注释中硬编码了旧域名，改名部署不会改写这些行；策略升级也不会自动同步到存量站点，需要使用 `update_robots.sh --apply`（`--mode template` 整份替换规则，`--mode sitemap` 仅刷新 Sitemap）并先备份。
+- **模板缺失兜底有限**：`sh/robots.txt` 不存在时，服务端会记录警告并生成仅含三条 Sitemap 的文件；本地函数只生成三条 Sitemap，不保证爬虫规则完整。模板站应预置标准模板生成的 `robots.txt`，服务端应保持 `/www/sh/robots.txt` 可用。
+- **Sitemap 文件名多处维护**：`Update-WpSitesRobots`、`deploy_wp_full.sh` 的 `update_robots_sitemap`、`update_robots.sh` 都硬编码 `sitemap_index.xml`、`sitemap_more.xml`、`sitemap_new.xml`，`cloudflare_dns_tool.py --audit-security` 也按三条检查；修改 Sitemap 文件名时需同步这些位置和测试。
+- **PowerShell `Deploy-Wp` 上线路径**：`Deploy-Wp` 内嵌的 `Deploy-SiteToServer` 路径不调用 `Update-WpSitesRobots`，也不在服务端重写 `robots.txt`，依赖本地模板站里的文件；使用该路径时应在打包前对站点按目标域名执行 `Update-WpSitesRobots`，或在部署后执行 `update_robots.sh`/服务端函数。
 
 ### 修改模板时
 
@@ -68,3 +92,59 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 - 修改相关函数后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v`，验证 SQL 变体替换、URL 边界匹配、非法域名拒绝、CSS 缓存清理与幂等性；同时运行既有 robots 测试确认部署脚本函数未被破坏。
 - 已有站点需要批量修复时使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py)：默认预览，`--apply` 需显式选择站点，修改前备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 TSV 报告；不要通过重跑本部署脚本修复在线站点。
 - 故障现象、手工修复命令和验收步骤见 [Readme@服务器环境配置流程和迁移指南.md](Readme@服务器环境配置流程和迁移指南.md)，WordPress 迁移与 Elementor 问题汇总见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
+
+## 域名更换部署与旧域名清理
+
+使用 `deploy_wp_full.sh -N <new_domain>` 或 [deploy_recovery_sites.sh](backup_sites/deploy_recovery_sites.sh) 的双列映射把旧站部署到新域名时，部署脚本只自动更新站点运行必需的一部分内容（含 Elementor 数据旧域名替换与样式缓存清理）；其余数据库正文、缓存、站点层与入口层配置仍可能保留源域名。以下按当前脚本行为列出自动范围与清理清单。
+
+### 自动更新范围
+
+| 对象 | 自动更新行为 | 边界 |
+| --- | --- | --- |
+| 站点目录与数据库 | 站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库名使用 `<user>_<target>` 并导入 SQL | 旧目录与旧数据库不会自动删除 |
+| `wp-config.php` | 文件存在时改写 `DB_HOST`、`DB_NAME`、`DB_USER` 与数据库密码常量，并插入启用 HTTPS 的配置行 | 文件缺失时跳过并继续部署；不修改 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等自定义常量，也不处理其它硬编码域名 |
+| 数据库站点地址 | 执行 SQL 把 `wp_options` 中 `home`、`siteurl` 设为 `https://www.<target>` | 仅这两个选项；Elementor 数据中的旧域名引用由 Elementor 迁移修复处理，其余文章正文、`postmeta`、小工具、序列化选项、插件表等不批量替换 |
+| `robots.txt` | 移除旧 `Sitemap:` 行并按目标域名追加三条 Sitemap；文件缺失时从 `$SH/robots.txt` 初始化 | 其它规则和注释保留；非 Sitemap 行中的旧域名不替换；写入失败只记警告，不阻断部署 |
+| Elementor 数据与样式缓存 | 导入 SQL 后替换 `wp_postmeta._elementor_data` 中源域名 URL 并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后删除 `wp-content/uploads/elementor/css/*.css` | 只处理源包域名到最终域名的替换；更早的第三方模板域名、其它缓存目录与其它数据库表不在自动范围，见上文 **Elementor 迁移修复** |
+| 伪静态 rewrite | `deploy_recovery_sites.sh` 在部署成功后把伪静态模板复制到 `/www/server/panel/vhost/rewrite/<target>.conf` | `deploy_wp_full.sh` 当前按源域名写入 `<source>.conf`，直接使用 `-N` 时需自行补写目标域名 rewrite 并清理旧域名文件；包装脚本也不删除旧域名 rewrite |
+| 状态标记与历史产物 | 部署状态、已部署包、日志与归档按原有流程保存 | 开启 `--enable-tag` 时存在性检查使用最终域名而创建标记仍使用源域名，状态目录可能保留源域名标记；旧域名备份包、日志和归档目录不会自动清理 |
+
+### 手动检查与清理
+
+自动更新范围之外，按以下顺序处理旧域名残留。命令中的域名、用户与路径需替换为实际值，执行前先备份数据库和站点目录。
+
+1. 确认源/目标映射与部署方式：批量改名优先使用 `deploy_recovery_sites.sh`，先用 `--dry-run` 核对计划；单站可使用 `deploy_wp_full.sh -M single -u <user> -n <source> -N <target>`，目标域名传裸域名，不带协议与 `www.`。
+2. 检查 `wp-config.php` 与自定义代码：确认是否存在 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等硬编码常量，并搜索主题、插件与 `functions.php` 中残留的旧域名：
+
+   ```bash
+   grep -RIn --include='*.php' --include='*.js' --include='*.css' --include='*.html' 'old.example' /path/to/wordpress
+   ```
+
+3. 替换数据库正文与其它表中的旧域名：部署脚本只自动修改 `home`/`siteurl` 与 Elementor 的 `_elementor_data`，其余表需在备份后单独替换。使用 WP-CLI 时先跑 `--dry-run` 核对命中数量，再执行替换；序列化数据由 WP-CLI 处理，`--skip-columns=guid` 用于保留文章 GUID。旧域名可能同时存在 http/https 与带不带 `www` 的写法，应按实际存在的形式逐项检查：
+
+   ```bash
+   sudo -u www wp option get home --path=/path/to/wordpress
+   sudo -u www wp option get siteurl --path=/path/to/wordpress
+
+   sudo -u www wp search-replace 'https://www.old.example' 'https://www.new.example' --all-tables --skip-columns=guid --dry-run --path=/path/to/wordpress
+   sudo -u www wp search-replace 'https://www.old.example' 'https://www.new.example' --all-tables --skip-columns=guid --path=/path/to/wordpress
+   ```
+
+4. 清理生成缓存与缓存层：部署流程已清理 Elementor 缓存元数据与生成 CSS；若之后仍出现旧域名，再清理 Elementor 生成的 CSS 与页面缓存并重新生成；同时清理页面缓存、对象缓存与 CDN 缓存，并检查 `wp-content/uploads` 下是否仍有旧域名。
+5. 处理站点层与入口层：确认 `/www/server/panel/vhost/rewrite/<target>.conf` 存在并删除旧域名 rewrite；创建目标域名的宝塔站点与 nginx vhost，切换完成后停用或删除旧域名站点；使用增强反代时更新反代 `routes.map` 中的目标域名并清理旧域名路由后 reload；Cloudflare 侧为新域名完成 zone、DNS、SSL、邮箱转发与激活，旧域名 DNS/zone 是否保留或跳转按业务决定，不保留时清理相关记录。若需要把存量站点规则同步为当前模板，使用 `update_robots.sh --apply`（会先备份）。
+6. 收口旧产物：按回溯需求归档或清理旧域名备份包、旧域名目录/数据库、旧域名日志与状态标记；不要把旧域名包继续作为新域名后续部署的来源。
+
+### 旧域名残留检查
+
+- 访问 `https://www.<target>/robots.txt`，确认只包含新的三条 Sitemap、没有旧域名；需要纳入批量检查时可运行 `cloudflare_dns_tool.py --audit-security --audit-domain <target>`。
+- 检查首页、商品页与 `sitemap_index.xml` 的源码和跳转，确认 canonical、站点资源 URL 与 Sitemap 均指向新域名。
+- 用 `wp option get home`、`wp option get siteurl` 确认站点地址为 `https://www.<target>`；用 `wp search-replace ... --dry-run` 或导出 SQL 搜索确认正文、`postmeta`、序列化选项中不再命中旧域名。
+- 复查 `wp-config.php` 自定义常量、主题/插件硬编码、`robots.txt` 非 Sitemap 规则、Elementor CSS、宝塔站点与 vhost、伪静态 rewrite、反代 `routes.map` 与 Cloudflare DNS/zone 配置，确认没有把旧域名带入新站。
+- 从备份中搜索或上线后请求旧域名时，明确旧域名应返回 404、跳转还是停用，避免旧域名继续指向新站或旧缓存。
+
+## 相关文档
+
+- [服务器环境配置流程和迁移指南](Readme@服务器环境配置流程和迁移指南.md)：迁移包拉取、双列映射部署与服务器侧配置。
+- [backup_sites/README.get_site_pkgs.md](backup_sites/README.get_site_pkgs.md)：备份导出、改名导出与 `deploy_recovery_sites.sh` 用法。
+- [本地建站环境与流程说明](../pys/Readme@本地建站环境依赖和流程说明.md)：本地模板站、批量复制与站点包准备。
+- [Cloudflare 域名配置说明](../pys/ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)：Cloudflare 配置与 `--audit-security` 只读巡检。

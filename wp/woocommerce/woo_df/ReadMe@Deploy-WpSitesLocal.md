@@ -25,7 +25,8 @@
 ### 模板中的 robots.txt 检查
 
 - 模板站根目录的 `robots.txt` 使用 [标准模板](sh/robots.txt)，仅含 ASCII 英文规则，不要预先写入 `Sitemap` 行或中文。
-- 本地建站复制模板后会由 `Update-WpSitesRobots` 按当前域名重写三条 Sitemap，并移除已有的 `Sitemap:` 行；服务端解压部署时会按最终域名执行同样的 Sitemap 重写。模板策略与修改方式见 [robots.txt 模板与 Sitemap 更新](sh/Readme@deploy_wp_full.md)。
+- 本地建站复制模板后，在目标站点目录存在 `wp-config.php` 时由 `Update-WpSitesRobots` 按当前域名重写三条 Sitemap，并移除已有的 `Sitemap:` 行；服务端解压部署时会按最终域名执行同样的 Sitemap 重写。缺少 `wp-config.php` 时本地不会执行该调用，需要先补齐站点结构。模板策略、修改环节与配置边界见 [robots.txt 模板与 Sitemap 更新](sh/Readme@deploy_wp_full.md)。
+- 站点后续在服务端改用新域名重新部署时，自动更新范围、旧域名残留检查与清理步骤见 [域名更换部署与旧域名清理](sh/Readme@deploy_wp_full.md)。
 
 ### 配置环境
 
