@@ -68,7 +68,6 @@
 - **已有规则不被模板覆盖**：本地与服务端在文件已存在时只移除 `Sitemap:` 行并追加新 Sitemap，保留其余规则。若旧站点的自定义规则或注释中硬编码了旧域名，改名部署不会改写这些行；策略升级也不会自动同步到存量站点，需要使用 `update_robots.sh --apply`（`--mode template` 整份替换规则，`--mode sitemap` 仅刷新 Sitemap）并先备份。
 - **模板缺失兜底有限**：`sh/robots.txt` 不存在时，服务端会记录警告并生成仅含三条 Sitemap 的文件；本地函数只生成三条 Sitemap，不保证爬虫规则完整。模板站应预置标准模板生成的 `robots.txt`，服务端应保持 `/www/sh/robots.txt` 可用。
 - **Sitemap 文件名多处维护**：`Update-WpSitesRobots`、`deploy_wp_full.sh` 的 `update_robots_sitemap`、`update_robots.sh` 都硬编码 `sitemap_index.xml`、`sitemap_more.xml`、`sitemap_new.xml`，`cloudflare_dns_tool.py --audit-security` 也按三条检查；修改 Sitemap 文件名时需同步这些位置和测试。
-- **PowerShell `Deploy-Wp` 上线路径**：`Deploy-Wp` 内嵌的 `Deploy-SiteToServer` 路径不调用 `Update-WpSitesRobots`，也不在服务端重写 `robots.txt`，依赖本地模板站里的文件；使用该路径时应在打包前对站点按目标域名执行 `Update-WpSitesRobots`，或在部署后执行 `update_robots.sh`/服务端函数。
 
 ### 修改模板时
 
