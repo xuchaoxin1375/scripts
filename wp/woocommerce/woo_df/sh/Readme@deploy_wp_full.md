@@ -66,4 +66,4 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 - `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 与 `uploads/elementor/css/*.css` 都是可重建缓存，清理不会影响文章、页面或商品数据。
 - 清理后首次访问会触发 Elementor 重建 CSS，页面会有一次性生成开销；如需批量预生成，可在站点根目录执行 `wp elementor flush-css --regenerate`，注意使用与站点文件相同的属主并提高 WP-CLI 内存限制。
 - 修改相关函数后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v`，验证 SQL 变体替换、URL 边界匹配、非法域名拒绝、CSS 缓存清理与幂等性；同时运行既有 robots 测试确认部署脚本函数未被破坏。
-- 故障现象、手工修复命令和验收步骤见 [Readme@服务器环境配置流程和迁移指南.md](Readme@服务器环境配置流程和迁移指南.md)。
+- 故障现象、手工修复命令和验收步骤见 [Readme@服务器环境配置流程和迁移指南.md](Readme@服务器环境配置流程和迁移指南.md)，WordPress 迁移与 Elementor 问题汇总见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。

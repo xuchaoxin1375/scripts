@@ -123,6 +123,7 @@ git config --global core.autocrlf false
 | 文档 | 说明 |
 |---|---|
 | [Readme@服务器环境配置流程和迁移指南.md](Readme@服务器环境配置流程和迁移指南.md) | 服务器环境配置流程与迁移 |
+| [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) | WordPress 迁移注意事项、常见坑与 Elementor 专项问题总结 |
 | [backup_sites/README.get_site_pkgs.md](backup_sites/README.get_site_pkgs.md) | 站点备份、白名单拉取迁移包与双列映射批量部署说明 |
 | [backup_sites/DESIGN.backup_sites.md](backup_sites/DESIGN.backup_sites.md) | 备份导出、白名单拉取与映射部署设计 |
 | [Readme@MySQL运维与故障排查.md](Readme@MySQL运维与故障排查.md) | MySQL 参数基线、OOM/连接数/socket 排障与事件复盘 |

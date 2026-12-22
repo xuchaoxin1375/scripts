@@ -7,6 +7,7 @@
 - 配置主线覆盖 SSH 免密登录、系统基础设置、基础软件与宝塔环境、代码仓库与 shell 环境、工具依赖、MySQL/PHP、SSH 端口、nginx 与限流/反爬、logchart 以及定时任务。
 - 迁移主线覆盖迁移前清理、备份导出与传输、遗漏检查与拉取、解压部署、宝塔建站与插件更新、无缝切换与收尾；备份服务器迁移和少量新增站点见对应章节。
 - MySQL 参数基线、OOM/连接数/socket 排障和带日期的生产事件记录已独立到 [MySQL 运维与故障排查](Readme@MySQL运维与故障排查.md)。
+- WordPress 迁移注意事项、常见坑与 Elementor 专项问题汇总见 [WordPress 迁移注意事项与常见坑](Readme@WordPress迁移注意事项与常见坑.md)。
 - 已克隆本仓库并加载 shell 环境的服务器，优先使用各节提供的仓库脚本与函数（例如 `update_repos.sh`、`update_sshd_port`、`enable_ssh_server`）；脚本不适用或需要核对时，再执行对应手动步骤。
 
 ## 后端工作模式与反代服务器
