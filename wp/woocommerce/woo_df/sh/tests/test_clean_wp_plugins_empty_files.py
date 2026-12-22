@@ -1,4 +1,4 @@
-"""清理 WordPress 插件目录空白文件脚本回归测试。
+"""清理 WordPress 插件目录 0 字节文件脚本回归测试。
 
 运行：
     python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_clean_wp_plugins_empty_files.py" -v
@@ -63,6 +63,8 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
         write_bytes(bom_only, b"\xef\xbb\xbf")
         empty_dir = plugins_a / "empty-dir"
         empty_dir.mkdir()
+        nested_zero = plugins_a / "nested-plugin" / "nested-zero.php"
+        write_bytes(nested_zero, b"")
 
         outside_blank = self.tmp / "outside-blank.php"
         write_bytes(outside_blank, b"")
@@ -92,6 +94,7 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
             self.assertIn(f"删除: {blank}\n", result.stdout)
         self.assertNotIn(str(whitespace_only), result.stdout)
         self.assertNotIn(str(newline_only), result.stdout)
+        self.assertNotIn(str(nested_zero), result.stdout)
         self.assertNotIn(str(ignored_blank), result.stdout)
         self.assertIn("完成: 删除 0 字节文件 2 个，失败 0 个。", result.stdout)
 
@@ -101,6 +104,7 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
             bom_only,
             whitespace_only,
             newline_only,
+            nested_zero,
             outside_blank,
             external_blank,
         ):
@@ -134,9 +138,11 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
         plugins_a = self.tmp / "custom-a" / "plugins"
         plugins_b = self.tmp / "custom-b" / "plugins"
         blank_a = plugins_a / "a.txt"
-        blank_b = plugins_b / "nested" / "b.txt"
+        blank_b = plugins_b / "b.txt"
         write_bytes(blank_a, b"")
         write_bytes(blank_b, b"")
+        nested_blank = plugins_b / "nested" / "c.txt"
+        write_bytes(nested_blank, b"")
 
         result = run_script(
             [
@@ -149,6 +155,8 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(blank_a.exists())
         self.assertFalse(blank_b.exists())
+        self.assertTrue(nested_blank.is_file())
+        self.assertNotIn(str(nested_blank), result.stdout)
         self.assertIn("完成: 删除 0 字节文件 2 个，失败 0 个。", result.stdout)
 
     def test_symlinked_plugins_dir_is_skipped(self) -> None:
@@ -162,8 +170,40 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
         result = run_script(["--root", str(self.root)])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("跳过符号链接目录", result.stderr)
-        self.assertIn("未找到匹配的 plugins 目录", result.stdout)
+        self.assertEqual(result.stdout, "")
         self.assertTrue(external_blank.is_file())
+
+    def test_no_matches_is_silent(self) -> None:
+        plugins = make_plugins(self.root, "zw", "example.com")
+        keep = plugins / "keep.php"
+        write_bytes(keep, b"<?php\n")
+        nested_zero = plugins / "nested" / "zero.php"
+        write_bytes(nested_zero, b"")
+
+        for extra_args in ([], ["--dry-run"]):
+            with self.subTest(extra_args=extra_args):
+                result = run_script(["--root", str(self.root), *extra_args])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
+                self.assertTrue(keep.is_file())
+                self.assertTrue(nested_zero.is_file())
+
+    def test_outputs_only_directories_with_matches(self) -> None:
+        plugins_hit = make_plugins(self.root, "zw", "hit.example")
+        hit_file = plugins_hit / "hit.txt"
+        write_bytes(hit_file, b"")
+        plugins_miss = make_plugins(self.root, "zw", "miss.example")
+        write_bytes(plugins_miss / "keep.php", b"<?php\n")
+        write_bytes(plugins_miss / "nested" / "zero.php", b"")
+
+        result = run_script(["--root", str(self.root), "--dry-run"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("扫描: "), 1)
+        self.assertIn(f"扫描: {plugins_hit}\n", result.stdout)
+        self.assertIn(f"[dry-run] 将删除: {hit_file}\n", result.stdout)
+        self.assertNotIn(str(plugins_miss), result.stdout)
+        self.assertIn("发现 0 字节文件 1 个，未删除", result.stdout)
 
     def test_help_and_invalid_arguments(self) -> None:
         help_result = run_script(["--help"])
@@ -174,6 +214,8 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
         )
         self.assertIn("--dry-run", help_result.stdout)
 
+        bad_name_dir = self.tmp / "custom"
+        bad_name_dir.mkdir()
         cases = (
             (["--unknown"], "未知参数"),
             (["--dir"], "缺少取值"),
@@ -181,6 +223,7 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
             (["--dir", str(self.tmp / "missing")], "扫描目录不存在"),
             (["--root", str(self.tmp / "missing-root")], "扫描根目录不存在"),
             (["--dir", "/"], "不能直接扫描根目录"),
+            (["--dir", str(bad_name_dir)], "必须指向名为 plugins 的目录"),
             (
                 ["--root", str(self.root), "--dir", str(self.root / "plugins")],
                 "不能同时使用",
@@ -196,7 +239,8 @@ class CleanWpPluginsEmptyFilesTest(unittest.TestCase):
         empty_root.mkdir()
         no_match = run_script(["--root", str(empty_root)])
         self.assertEqual(no_match.returncode, 0, no_match.stderr)
-        self.assertIn("未找到匹配的 plugins 目录", no_match.stdout)
+        self.assertEqual(no_match.stdout, "")
+        self.assertEqual(no_match.stderr, "")
 
 
 if __name__ == "__main__":
