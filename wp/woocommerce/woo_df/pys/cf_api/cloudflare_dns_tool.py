@@ -126,9 +126,28 @@ AUTH_METHOD = "token"  # 可选：'token' 或 'key'
 # 默认沿用原脚本的 Windows 路径；也可以通过环境变量 CF_CONFIG_PATH 覆盖。
 DESKTOP = r"C:/Users/Administrator/Desktop"
 DEPLOY_CONFIGS = f"{DESKTOP}/deploy_configs"
-CF_CONFIG_PATH = os.getenv(
-    "CF_CONFIG_PATH", f"{DEPLOY_CONFIGS}/cf_config.csv"
-)  # cf_config.json
+CF_ACCOUNTS_CONFIG_CANDIDATES = (
+    "cf_config.csv",
+    "cf_config.xlsx",
+    "cf_config.xls",
+    "cf_config.json",
+)
+CF_DEFAULTS_FILENAME = "cf_config.json"
+
+
+def _resolve_default_cf_config_path() -> str:
+    """解析账号配置默认路径；CSV/Excel 优先，JSON 仅作旧版兼容回退。"""
+    explicit = os.getenv("CF_CONFIG_PATH", "").strip()
+    if explicit:
+        return explicit
+    for name in CF_ACCOUNTS_CONFIG_CANDIDATES:
+        candidate = os.path.join(DEPLOY_CONFIGS, name)
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.join(DEPLOY_CONFIGS, "cf_config.csv")
+
+
+CF_CONFIG_PATH = _resolve_default_cf_config_path()
 
 # Cloudflare 常见 DNS 记录类型。本脚本更新模式只处理这三类：
 # - A    -> IPv4
@@ -5300,11 +5319,76 @@ def load_whitelist(filepath: str) -> list[str]:
     return domains
 
 
+def _load_accounts_table(config_path: str, ext: str) -> dict:
+    """读取 CSV/Excel 账号表，返回 ``{"accounts": {...}}``。"""
+    try:
+        import pandas as pd
+    except ImportError:
+        log_print("读取表格格式需要安装 pandas：pip install pandas openpyxl")
+        sys.exit(1)
+
+    if ext == ".csv":
+        df = pd.read_csv(config_path)
+    else:
+        df = pd.read_excel(config_path)
+
+    # 标准化列名（去除空格、大小写）
+    df.columns = [str(c).strip().lower() for c in df.columns]
+
+    required = {"cf_api_email", "cf_api_key"}
+    if not required.issubset(set(df.columns)):
+        log_print(f"表格缺少必要列 {required}，当前列: {list(df.columns)}")
+        sys.exit(1)
+
+    accounts_dict: dict[str, dict[str, Any]] = {}
+    for row_number, (_, row) in enumerate(df.iterrows(), start=2):
+        email = normalize_config_text(row.get("cf_api_email"))
+        key = normalize_config_text(row.get("cf_api_key"))
+        if not email or not key:
+            account_name = normalize_config_text(row.get("account")) or "未命名账号"
+            log_print(
+                f"[WARN] 配置文件第 {row_number} 行 {account_name} "
+                f"缺少有效的 cf_api_email 或 cf_api_key，已跳过"
+            )
+            continue
+
+        name = normalize_config_text(row.get("account")) or email.split("@")[0]
+        acc: dict[str, Any] = {
+            "cf_api_email": email,
+            "cf_api_key": key,
+        }
+        if "password" in df.columns:
+            pwd = row.get("password")
+            if bool(pd.notna(pwd)):
+                pwd_str = normalize_config_text(pwd)
+                if pwd_str:
+                    acc["password"] = pwd_str
+        if "email_routing_verified" in df.columns:
+            val = row.get("email_routing_verified")
+            if bool(pd.notna(val)):
+                acc["email_routing_verified"] = bool(val)
+        if "default_server_ip" in df.columns:
+            val = row.get("default_server_ip")
+            if bool(pd.notna(val)):
+                value = normalize_config_text(val)
+                if value:
+                    acc["default_server_ip"] = value
+
+        accounts_dict[name] = acc
+
+    return {"accounts": accounts_dict}
+
+
 def load_config(config_path: str) -> dict:
-    """读取配置文件，支持 JSON、CSV、Excel（.xlsx/.xls）格式。
+    """读取账号配置，支持 JSON、CSV、Excel（.xlsx/.xls）格式。
 
     表格格式要求（表头）：
         account, cf_api_email, password, cf_api_key, email_routing_verified
+
+    JSON 账号配置可以是 ``{"accounts": {...}}``，也兼容直接以账号名为键的
+    旧写法；只包含 ``ssl_mode``/``security_mode``/``default_forward_email``
+    的默认参数 JSON 不能作为账号配置使用，请通过 ``--cf-defaults`` 指定，
+    账号使用 CSV/Excel 提供。
 
     返回统一结构：
         {
@@ -5323,72 +5407,65 @@ def load_config(config_path: str) -> dict:
 
     ext = os.path.splitext(config_path)[1].lower()
 
-    # JSON 格式
+    # JSON 格式（旧版内联账号配置，仍兼容顶层默认参数）
     if ext == ".json":
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-            # 兼容旧格式：如果已经是 {"accounts": {...}} 则直接返回
-            if isinstance(data, dict) and "accounts" in data:
-                return data
-            # 否则假定它是 accounts 列表/字典
+        try:
+            with open(config_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            log_print(f"读取 JSON 配置失败: {config_path}: {exc}")
+            sys.exit(1)
+        if not isinstance(data, dict):
+            log_print(f"JSON 配置顶层必须是对象: {config_path}")
+            sys.exit(1)
+        # 兼容旧格式：如果已经是 {"accounts": {...}} 则直接返回
+        if "accounts" in data:
+            return data
+        # 兼容更旧的写法：顶层直接是账号字典
+        if data and all(isinstance(value, dict) for value in data.values()):
             return {"accounts": data}
+        log_print(
+            f"Cloudflare 账号配置 {config_path} 不包含 accounts；"
+            "若它是默认参数 JSON，请用 --cf-defaults 指定；"
+            "账号配置请使用 CSV/Excel，或包含 accounts 的旧版 JSON。"
+        )
+        sys.exit(1)
 
     # 表格格式（CSV / Excel）
     elif ext in {".csv", ".xlsx", ".xls"}:
-        try:
-            import pandas as pd
-        except ImportError:
-            log_print("读取表格格式需要安装 pandas：pip install pandas openpyxl")
-            sys.exit(1)
-
-        if ext == ".csv":
-            df = pd.read_csv(config_path)
-        else:
-            df = pd.read_excel(config_path)
-
-        # 标准化列名（去除空格、大小写）
-        df.columns = [str(c).strip().lower() for c in df.columns]
-
-        required = {"cf_api_email", "cf_api_key"}
-        if not required.issubset(set(df.columns)):
-            log_print(f"表格缺少必要列 {required}，当前列: {list(df.columns)}")
-            sys.exit(1)
-
-        accounts_dict: dict[str, dict[str, Any]] = {}
-        for row_number, (_, row) in enumerate(df.iterrows(), start=2):
-            email = normalize_config_text(row.get("cf_api_email"))
-            key = normalize_config_text(row.get("cf_api_key"))
-            if not email or not key:
-                account_name = normalize_config_text(row.get("account")) or "未命名账号"
-                log_print(
-                    f"[WARN] 配置文件第 {row_number} 行 {account_name} "
-                    f"缺少有效的 cf_api_email 或 cf_api_key，已跳过"
-                )
-                continue
-
-            name = normalize_config_text(row.get("account")) or email.split("@")[0]
-            acc: dict[str, Any] = {
-                "cf_api_email": email,
-                "cf_api_key": key,
-            }
-            if "password" in df.columns:
-                pwd = row.get("password")
-                if bool(pd.notna(pwd)):
-                    pwd_str = normalize_config_text(pwd)
-                    if pwd_str:
-                        acc["password"] = pwd_str
-            if "email_routing_verified" in df.columns:
-                val = row.get("email_routing_verified")
-                if bool(pd.notna(val)):
-                    acc["email_routing_verified"] = bool(val)
-
-            accounts_dict[name] = acc
-
-        return {"accounts": accounts_dict}
+        return _load_accounts_table(config_path, ext)
 
     else:
         log_print(f"不支持的配置文件格式: {ext}")
         sys.exit(1)
+
+
+def resolve_cf_defaults_path(accounts_path: str, defaults_path: str = "") -> str:
+    """解析独立的 Cloudflare 默认参数 JSON 路径。
+
+    优先级：
+      1. 显式 ``defaults_path``；
+      2. 账号配置本身是 JSON 时读取它自身（兼容旧版全量配置）；
+      3. 账号配置为 CSV/Excel 时读取同目录的 ``cf_config.json``（存在才使用）。
+
+    返回空字符串表示未提供/未发现默认参数配置。
+    """
+    explicit = str(defaults_path or "").strip()
+    if explicit:
+        if not os.path.exists(explicit):
+            raise ValueError(f"Cloudflare 默认参数配置不存在: {explicit}")
+        if os.path.splitext(explicit)[1].lower() != ".json":
+            raise ValueError(f"Cloudflare 默认参数配置必须是 JSON 文件: {explicit}")
+        return explicit
+    if not accounts_path:
+        return ""
+    ext = os.path.splitext(accounts_path)[1].lower()
+    if ext == ".json":
+        return accounts_path
+    sibling = os.path.join(
+        os.path.dirname(os.path.abspath(accounts_path)), CF_DEFAULTS_FILENAME
+    )
+    return sibling if os.path.exists(sibling) else ""
 
 
 def get_cf_accounts(config_path: str) -> list[dict]:
@@ -5396,13 +5473,13 @@ def get_cf_accounts(config_path: str) -> list[dict]:
     从配置文件读取 Cloudflare 账号。
 
     支持格式：
-      - JSON（旧格式）
-      - CSV / Excel 表格（新格式）
+      - JSON（旧格式，需包含 accounts）
+      - CSV / Excel 表格（推荐）
 
     表格表头（必需）：
         cf_api_email, cf_api_key
     可选列：
-        account, password, email_routing_verified
+        account, password, email_routing_verified, default_server_ip
 
     返回的账号对象统一为：
       {
@@ -5477,23 +5554,26 @@ def get_cf_accounts(config_path: str) -> list[dict]:
 
 
 def load_cf_globals(config_path: str) -> dict:
-    """读取 Cloudflare 配置中的全局默认值(仅 JSON 格式支持)。
+    """读取 Cloudflare 默认参数 JSON 的顶层字段。
 
-    兼容旧 cf_config.json 的顶层字段,供域名修复流程复用:
-        default_forward_email / ssl_mode / security_mode
-
-    表格(csv/xlsx)没有顶层全局字段,返回空 dict。
+    读取 ``default_forward_email`` / ``ssl_mode`` / ``security_mode``；
+    表格(csv/xlsx)没有顶层全局字段，返回空 dict；文件不存在也返回空 dict。
+    文件存在但不是合法 JSON 对象时抛出 ``ValueError``，避免静默丢失默认配置。
     """
+    if not config_path:
+        return {}
     ext = os.path.splitext(config_path)[1].lower()
     if ext != ".json" or not os.path.exists(config_path):
         return {}
     try:
-        with open(config_path, "r", encoding="utf-8") as file_obj:
-            data = json.load(file_obj) or {}
-    except Exception:  # noqa: BLE001 - 读取失败按无全局配置处理
-        return {}
+        with open(config_path, "r", encoding="utf-8-sig") as file_obj:
+            data = json.load(file_obj)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"读取 Cloudflare 默认参数配置失败: {config_path}: {exc}"
+        ) from exc
     if not isinstance(data, dict):
-        return {}
+        raise ValueError(f"Cloudflare 默认参数配置顶层必须是对象: {config_path}")
     result: dict = {}
     for key in ("default_forward_email", "ssl_mode", "security_mode"):
         value = data.get(key)
@@ -5918,7 +5998,19 @@ def parse_args() -> argparse.Namespace:
         "-C",
         "--config",
         default=CF_CONFIG_PATH,
-        help="账号配置文件路径（多账号）。命令行显式认证优先级高于配置文件。",
+        help=(
+            "账号配置文件路径（CSV/Excel 或含 accounts 的旧版 JSON，多账号）。"
+            "命令行显式认证优先级高于配置文件。"
+        ),
+    )
+    parser.add_argument(
+        "--cf-defaults",
+        default="",
+        help=(
+            "Cloudflare 默认参数 JSON 路径（顶层 ssl_mode/security_mode/"
+            "default_forward_email），与账号配置独立；省略时若账号配置为 "
+            "CSV/Excel 则读取同目录 cf_config.json，旧版 JSON 账号配置则读取自身。"
+        ),
     )
 
     # 查询/辅助模式。
@@ -6601,7 +6693,14 @@ def run_provision_mode(
         log_print(f"--provision 表格为空或不存在: {args.provision_table}")
         return 1
 
-    globals_ = load_cf_globals(args.config)
+    try:
+        defaults_path = resolve_cf_defaults_path(
+            args.config, getattr(args, "cf_defaults", "")
+        )
+        globals_ = load_cf_globals(defaults_path) if defaults_path else {}
+    except ValueError as exc:
+        log_print(f"[ERROR] {exc}")
+        return 1
     forward_default = args.forward_email or str(
         globals_.get("default_forward_email") or ""
     )

@@ -627,50 +627,65 @@ def _read_json_file(path: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def load_cf_legacy_defaults(cf_config: str, account_name: str) -> tuple[dict, str]:
-    """读取 cf 旧配置的全局默认值与指定账号的 default_server_ip。
+def load_cf_legacy_defaults(
+    cf_config: str,
+    account_name: str,
+    defaults_path: str = "",
+) -> tuple[dict, str]:
+    """读取 Cloudflare 默认参数与指定账号的 default_server_ip。
 
-    兼容旧 cf_config.json 的顶层字段 default_forward_email/ssl_mode/security_mode
-    与账号字段 default_server_ip。若传入的是 csv,但同目录存在 cf_config.json,
-    则回退到该 json 读取这些旧字段(账号来源仍以 --cf-config 为准)。
+    默认参数读取顺序：显式 ``defaults_path`` > 账号配置自身为 JSON 时读取自身 >
+    账号配置为 CSV/Excel 时读取同目录 cf_config.json。账号来源始终以
+    ``cf_config`` 为准；账号字段 default_server_ip 从旧版内联账号 JSON 中提取。
 
     Returns:
         (globals, server_ip)
     """
-    candidate_paths = [cf_config]
-    if os.path.splitext(cf_config)[1].lower() != ".json":
-        sibling = os.path.join(
-            os.path.dirname(os.path.abspath(cf_config)), "cf_config.json"
-        )
-        if os.path.exists(sibling):
-            candidate_paths.append(sibling)
+    sibling = os.path.join(
+        os.path.dirname(os.path.abspath(cf_config)), "cf_config.json"
+    )
+    if defaults_path:
+        defaults_candidates = [defaults_path]
+    elif os.path.splitext(cf_config)[1].lower() == ".json":
+        defaults_candidates = [cf_config]
+    elif os.path.exists(sibling):
+        defaults_candidates = [sibling]
+    else:
+        defaults_candidates = []
 
     globals_: dict = {}
+    for path in defaults_candidates:
+        if not path.lower().endswith(".json") or not os.path.exists(path):
+            continue
+        data = _read_json_file(path)
+        for key in ("default_forward_email", "ssl_mode", "security_mode"):
+            value = data.get(key)
+            if value not in (None, ""):
+                globals_[key] = value
+        break
+
     server_ip = ""
     target = (account_name or "").strip().lower()
-    for path in candidate_paths:
+    account_candidates = [cf_config]
+    if sibling != cf_config and os.path.exists(sibling):
+        account_candidates.append(sibling)
+    for path in account_candidates:
         if not path.lower().endswith(".json"):
             continue
         data = _read_json_file(path)
-        if not data:
-            continue
-        if not globals_:
-            for key in ("default_forward_email", "ssl_mode", "security_mode"):
-                value = data.get(key)
-                if value not in (None, ""):
-                    globals_[key] = value
         accounts = data.get("accounts")
-        if isinstance(accounts, dict) and target:
-            for name, acc in accounts.items():
-                if not isinstance(acc, dict):
-                    continue
-                identities = {
-                    str(name).strip().lower(),
-                    str(acc.get("account") or "").strip().lower(),
-                    str(acc.get("cf_api_email") or "").strip().lower(),
-                }
-                if target in identities:
-                    server_ip = server_ip or str(acc.get("default_server_ip") or "")
+        if not isinstance(accounts, dict) or not target:
+            continue
+        for name, acc in accounts.items():
+            if not isinstance(acc, dict):
+                continue
+            identities = {
+                str(name).strip().lower(),
+                str(acc.get("account") or "").strip().lower(),
+                str(acc.get("cf_api_email") or "").strip().lower(),
+            }
+            if target in identities:
+                server_ip = server_ip or str(acc.get("default_server_ip") or "")
     return globals_, server_ip
 
 
@@ -1500,7 +1515,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--ss-config", default=ss_config, help="spaceship 配置文件路径")
     parser.add_argument(
-        "--cf-config", default=cf_config, help="Cloudflare 配置文件路径"
+        "--cf-config",
+        default=cf_config,
+        help="Cloudflare 账号配置路径（CSV/Excel，或含 accounts 的旧版 JSON）",
+    )
+    parser.add_argument(
+        "--cf-defaults",
+        default="",
+        help=(
+            "Cloudflare 默认参数 JSON 路径（顶层 default_forward_email/ssl_mode/"
+            "security_mode），与账号配置独立；省略时若 --cf-config 为 CSV/Excel "
+            "则读取同目录 cf_config.json"
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -1751,7 +1777,20 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="覆盖已有日志文件。默认追加写入，避免误删历史审计记录。",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.cf_defaults:
+        if not os.path.exists(args.cf_defaults):
+            parser.error(f"--cf-defaults 文件不存在: {args.cf_defaults}")
+        if not args.cf_defaults.lower().endswith(".json"):
+            parser.error("--cf-defaults 必须是 JSON 文件")
+        try:
+            with open(args.cf_defaults, "r", encoding="utf-8-sig") as file_obj:
+                defaults = json.load(file_obj)
+        except (OSError, json.JSONDecodeError) as exc:
+            parser.error(f"--cf-defaults 不是合法 JSON: {exc}")
+        if not isinstance(defaults, dict):
+            parser.error("--cf-defaults 顶层必须是 JSON 对象")
+    return args
 
 
 def main() -> None:
@@ -1889,7 +1928,9 @@ def main() -> None:
     account = select_target_account(accounts, args.add_account)
     account_name = account.get("name") or account.get("email") or ""
     cf_globals, legacy_server_ip = load_cf_legacy_defaults(
-        args.cf_config, str(account_name)
+        args.cf_config,
+        str(account_name),
+        getattr(args, "cf_defaults", "") or "",
     )
     server_ip = (
         args.server_ip

@@ -17,6 +17,7 @@ class DeployOptions:
     offset: int = 0
     limit: int = 0
     cf_config: Path | None = None
+    cf_defaults: Path | None = None
     spaceship_config: Path | None = None
     registrar_configs: dict[str, str] = field(default_factory=dict)
     registrar_accounts: dict[str, str] = field(default_factory=dict)

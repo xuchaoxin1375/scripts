@@ -80,13 +80,22 @@ def default_server_config_candidates() -> list[Path]:
 
 
 def default_cf_config_candidates() -> list[Path]:
+    """Cloudflare 账号配置默认候选；表格优先，JSON 仅作旧版内联账号回退。
+
+    默认参数 JSON（cf_config.json）由 ``resolve_cf_defaults_path`` 独立解析，
+    不与账号配置候选混用。
+    """
     base = deploy_configs_dir()
     return [
         base / "cf_config.csv",
-        base / "cf_config.json",
         base / "cf_config.xlsx",
         base / "cf_config.xls",
+        base / "cf_config.json",
     ]
+
+
+def default_cf_defaults_filename() -> str:
+    return "cf_config.json"
 
 
 def default_team_json_candidates() -> list[Path]:

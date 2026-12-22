@@ -72,7 +72,14 @@ def _add_table_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_cf_identity_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--cf-config", default="", help="Cloudflare 配置路径（JSON/CSV/Excel）。")
+    parser.add_argument(
+        "--cf-config",
+        default="",
+        help=(
+            "Cloudflare 账号配置路径（CSV/Excel，或含 accounts 的旧版 JSON）；"
+            "默认在 deploy_configs 中按 CSV、xlsx、xls、旧版 JSON 顺序查找。"
+        ),
+    )
     parser.add_argument(
         "--cf-account",
         default="account1",
@@ -526,9 +533,14 @@ def _cf_config_from_args(
     args: argparse.Namespace,
 ) -> cloudflare.CloudflareConfig:
     cf_path = config.resolve_cf_config_path(args.cf_config or None)
+    defaults_path = config.resolve_cf_defaults_path(
+        getattr(args, "cf_defaults", "") or None,
+        accounts_path=cf_path,
+    )
     return cloudflare.CloudflareConfig(
         config_path=cf_path,
         account_selector=args.cf_account,
+        defaults_path=defaults_path,
         workers=args.workers,
         rate_interval=args.cf_rate_interval,
         record_type=getattr(args, "record_type", "auto"),
@@ -616,7 +628,8 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
     if missing_settings:
         stage_log.warning(
             "以下 CF provision 配置为空，相关步骤将跳过：%s。"
-            "CSV/Excel 配置不提供顶层全局字段，可改用 JSON 配置或传入对应命令行参数。",
+            "可使用 --cf-defaults 指定默认参数 JSON，或在账号 CSV/Excel "
+            "同目录放置 cf_config.json，也可传入对应命令行参数。",
             "、".join(missing_settings),
         )
     stop_event = threading.Event()
@@ -988,17 +1001,20 @@ def build_parser() -> argparse.ArgumentParser:
             "  # 只预览 NS 更新，不提交修改\n"
             "  python wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --dry-run\n\n"
             "  # 只读批量核对建站表：zone/NS/DNS/邮箱转发/功能开关，不修改任何配置\n"
-            "  python wp_site_stage.py cf-status --cf-config /path/to/cf_config.json "
+            "  python wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv "
             "--cf-account account2 --table /path/to/table.csv\n\n"
             "  # 使用环境变量账号凭据，主账号未命中时回退查询配置中的其他账号\n"
             "  python wp_site_stage.py cf-status --table /path/to/table.csv "
-            "--fallback-other-accounts --cf-config /path/to/cf_config.json\n\n"
+            "--fallback-other-accounts --cf-config /path/to/cf_config.csv\n\n"
             "  # 只创建 CF zone 并写入 DNS，输出 NS 表（服务器由主表推导）\n"
             "  python wp_site_stage.py cf-zone-dns --cf-account account2 "
             "--table /path/to/table.csv --ns-table /path/to/domains_nameservers.csv\n\n"
             "  # 只等激活（不写 DNS、不建站），必要时触发 CF 激活检查\n"
-            "  python wp_site_stage.py activation --cf-config /path/to/cf_config.json "
+            "  python wp_site_stage.py activation --cf-config /path/to/cf_config.csv "
             "--cf-account account2 --table /path/to/table.csv --trigger-check\n\n"
+            "  # 补配 provision 默认参数：账号 CSV 与默认参数 JSON 可分开指定\n"
+            "  python wp_site_stage.py cf-provision --cf-config /path/to/cf_config.csv "
+            "--cf-defaults /path/to/defaults.json --table /path/to/table.csv\n\n"
             "  # 只在宝塔建站（服务器由主表推导）\n"
             "  python wp_site_stage.py bt --table /path/to/table.csv\n"
         ),
@@ -1146,8 +1162,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="同时写入泛解析 *.域名 的 A/AAAA 记录（默认只写 @ 与 www）。",
     )
-    prov.add_argument("--ssl-mode", choices=("flexible", "full", "strict", "off"), default="", help="CF SSL 模式；默认读取 cf_config JSON 顶层 ssl_mode。")
-    prov.add_argument("--forward-email", default="", help="域名邮箱转发目标；默认读取 cf_config JSON 顶层 default_forward_email。")
+    prov.add_argument(
+        "--cf-defaults",
+        default="",
+        help=(
+            "Cloudflare 默认参数 JSON 路径（顶层 ssl_mode、security_mode、"
+            "default_forward_email），与账号配置独立；省略时若账号配置为 "
+            "CSV/Excel 则读取同目录 cf_config.json，旧版 JSON 账号配置则读取自身。"
+        ),
+    )
+    prov.add_argument("--ssl-mode", choices=("flexible", "full", "strict", "off"), default="", help="CF SSL 模式；默认读取 --cf-defaults 或同目录 cf_config.json 顶层 ssl_mode。")
+    prov.add_argument("--forward-email", default="", help="域名邮箱转发目标；默认读取 --cf-defaults 或同目录 cf_config.json 顶层 default_forward_email。")
     security_group = prov.add_mutually_exclusive_group()
     security_group.add_argument("--security", dest="security", action="store_true", default=None, help="开启基础安全设置。")
     security_group.add_argument("--no-security", dest="security", action="store_false", help="关闭基础安全设置。")
@@ -1184,8 +1209,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--cf-config",
         default="",
         help=(
-            "Cloudflare 配置路径（JSON/CSV/Excel）；用于解析主表 CF账号 列、"
-            "--cf-account 默认账号、环境变量凭据模式下的回退账号。"
+            "Cloudflare 账号配置路径（CSV/Excel，或含 accounts 的旧版 JSON）；"
+            "用于解析主表 CF账号 列、--cf-account 默认账号、"
+            "环境变量凭据模式下的回退账号。"
         ),
     )
     status.add_argument(
@@ -1237,7 +1263,7 @@ def build_parser() -> argparse.ArgumentParser:
             "状态已变化的 zone 会跳过；只处理 moved，不触碰 active/pending 等其它状态。"
         ),
     )
-    moved.add_argument("--cf-config", default="", help="Cloudflare 配置路径（JSON/CSV/Excel）。")
+    moved.add_argument("--cf-config", default="", help="Cloudflare 账号配置路径（CSV/Excel，或含 accounts 的旧版 JSON）。")
     moved.add_argument(
         "--cf-account",
         required=True,

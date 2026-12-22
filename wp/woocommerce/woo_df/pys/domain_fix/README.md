@@ -328,22 +328,21 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 `--zones-file` 兼容旧 `cf_domains` 表格列：`domain,ip,forward,security,ssl,Note`（也支持
 `conf`/`txt` 每行一个域名）；`ip`/`forward`/`ssl`/`security` 按域名覆盖全局默认值。
 
-全局默认值优先从 **cf 配置的 JSON** 读取：
+全局默认值优先从独立的默认参数 JSON 读取（与账号配置分离）：
 
 | 来源        | 字段                                                       |
 | ----------- | ---------------------------------------------------------- |
-| cf 配置顶层 | `default_forward_email`、`ssl_mode`、`security_mode` |
+| 默认参数 JSON | `default_forward_email`、`ssl_mode`、`security_mode` |
 | cf 账号     | `default_server_ip`                                      |
 
-若 `--cf-config` 指向的是 `cf_config.csv`，但同目录存在 `cf_config.json`，脚本会回退到该
-JSON 读取上述旧字段（账号来源仍以 `--cf-config` 为准）。命令行 `--server-ip`、`--forward-email`、
-`--ssl-mode`、`--security/--no-security`、`--optimize/--no-optimize` 优先级最高。
+默认参数 JSON 按以下顺序解析：显式 `--cf-defaults` 路径；未指定时若 `--cf-config` 为旧版 JSON 则读取其自身顶层字段，若 `--cf-config` 为 CSV/Excel 则读取同目录 `cf_config.json`（存在才使用）。账号来源始终以 `--cf-config` 为准。命令行 `--server-ip`、`--forward-email`、`--ssl-mode`、`--security/--no-security`、`--optimize/--no-optimize` 优先级最高。
 
 ## 七、参数速查
 
 | 参数                                                              | 默认值                     | 说明                                                                        |
 | ----------------------------------------------------------------- | -------------------------- | --------------------------------------------------------------------------- |
-| `--ss-config` / `--cf-config`                                 | 自动探测                   | spaceship / Cloudflare 配置                                                 |
+| `--ss-config` / `--cf-config`                                 | 自动探测                   | spaceship / Cloudflare 账号配置（CSV/Excel 或旧版 JSON）                    |
+| `--cf-defaults`                                                 | 同目录 `cf_config.json`   | Cloudflare 默认参数 JSON（与账号配置独立）                                  |
 | `--output-dir`                                                  | `<配置目录>/domain_fix`  | CSV 输出目录                                                                |
 | `--ss-status` / `--zone-status`                               | `normal` / `active`    | 两侧状态过滤；`normal` = 未停用且未过期                                      |
 | `--exclude-expired`                                             | 关闭                       | 额外剔除过期域名；`normal` 已默认剔除，主要用于 `suspended`/`all` 或复用 CSV |

@@ -124,7 +124,7 @@ python $pys/wp_site_stage.py cf-provision --cf-account account2 --table /path/to
 
 python $pys/wp_site_stage.py bt --table /path/to/table.csv
 
-python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check
+python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.csv --cf-account account2 --table /path/to/table.csv --trigger-check
 ```
 
 完整参数、默认值与互斥关系以各子命令 `--help` 与 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 为准。旧的独立脚本仍保留，但能力与可靠性弱于新入口：
@@ -257,7 +257,7 @@ flowchart TD
 5. 核对一致后运行激活等待；需要更快检查时可加 `--trigger-check`（只是触发 CF 优先检查队列，不代表立即 `active`；单次运行内每个 pending 域名最多触发一次；等待超时汇总也会提示加该参数重试）：
 
    ```shell
-   python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check
+   python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.csv --cf-account account2 --table /path/to/table.csv --trigger-check
    ```
 
 6. 激活后如需补配邮箱转发或复核配置，对已激活 zone 运行 `cf-provision`，或重跑完整部署；完整部署对已存在 zone 与 DNS 采用幂等复用逻辑。手动待办汇总会直接打印带当前账号/主表路径的后续命令示例。

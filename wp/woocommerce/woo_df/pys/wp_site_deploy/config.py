@@ -44,11 +44,42 @@ def resolve_server_config_path(explicit: str | Path | None) -> Path:
 
 
 def resolve_cf_config_path(explicit: str | Path | None) -> Path:
+    """解析 Cloudflare 账号配置路径（CSV/Excel 或含 accounts 的旧版 JSON）。"""
     return resolve_input_path(
         explicit,
         default_cf_config_candidates(),
-        label="Cloudflare 配置文件",
+        label="Cloudflare 账号配置文件",
     )
+
+
+def resolve_cf_defaults_path(
+    explicit: str | Path | None,
+    *,
+    accounts_path: str | Path | None = None,
+) -> Path | None:
+    """解析独立的 Cloudflare 默认参数 JSON 路径。
+
+    优先级：
+      1. 显式 ``explicit``（必须存在且为 .json）；
+      2. 账号配置本身是 JSON 时读取它自身（兼容旧版内联账号 JSON）；
+      3. 账号配置为 CSV/Excel 时读取同目录的 ``cf_config.json``（存在才使用）。
+
+    未指定且未发现时返回 ``None``，由上层继续使用命令行参数与内置默认值。
+    """
+    if explicit not in (None, ""):
+        path = Path(str(explicit)).expanduser()
+        if not path.exists():
+            raise ConfigError(f"Cloudflare 默认参数配置不存在：{path}")
+        if path.suffix.lower() != ".json":
+            raise ConfigError(f"Cloudflare 默认参数配置必须是 JSON 文件：{path}")
+        return path
+    if accounts_path in (None, ""):
+        return None
+    account_config = Path(str(accounts_path)).expanduser()
+    if account_config.suffix.lower() == ".json":
+        return account_config
+    sibling = account_config.with_name("cf_config.json")
+    return sibling if sibling.exists() else None
 
 
 def resolve_team_json_path(explicit: str | Path | None) -> Path | None:

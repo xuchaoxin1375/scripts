@@ -89,7 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--cf-config",
         default="",
         help=(
-            "Cloudflare 配置路径；用于校验主表 CF账号 列中的非空账号名是否存在于配置。"
+            "Cloudflare 账号配置路径（CSV/Excel，或含 accounts 的旧版 JSON）；"
+            "用于校验主表 CF账号 列中的非空账号名是否存在于配置。"
             "未指定且表中存在 CF账号 时尝试自动发现默认配置，找不到仅警告并跳过校验。"
         ),
     )

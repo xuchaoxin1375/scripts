@@ -417,7 +417,8 @@ class Deployment:
             if missing:
                 cf_logger.warning(
                     "以下 CF provision 配置为空，相关步骤将跳过：%s。"
-                    "CSV/Excel 配置不提供顶层全局字段，可改用 JSON 配置或传入对应命令行参数。",
+                    "可使用 --cf-defaults 指定默认参数 JSON，或在账号 CSV/Excel "
+                    "同目录放置 cf_config.json，也可传入对应命令行参数。",
                     "、".join(missing),
                 )
         try:

@@ -36,6 +36,7 @@ _ZONE_EXISTS_MARKERS = (
 class CloudflareConfig:
     config_path: Path
     account_selector: str
+    defaults_path: Path | None = None
     workers: int = 5
     rate_interval: float = 0.5
     record_type: str = "auto"
@@ -87,7 +88,10 @@ def load_accounts(config_path: Path) -> list[dict[str, Any]]:
         accounts = cloudflare.get_cf_accounts(str(config_path))
     except SystemExit as exc:
         raise ConfigError(
-            f"Cloudflare 配置读取失败（{config_path}）；请检查格式与必需列。"
+            f"Cloudflare 账号配置读取失败（{config_path}）；"
+            "请检查 CSV/Excel 格式与必需列，或旧版 JSON 是否包含 accounts；"
+            "若文件仅包含 ssl_mode/security_mode/default_forward_email，"
+            "它是默认参数配置，请使用 --cf-defaults 指定。"
         ) from exc
     if not accounts:
         raise ConfigError(f"Cloudflare 配置中没有可用账号：{config_path}")
@@ -763,18 +767,29 @@ def remove_moved_zones(
     return states
 
 
-def load_globals(config_path: Path) -> dict[str, Any]:
+def load_globals(
+    config_path: Path | None,
+    defaults_path: Path | None = None,
+) -> dict[str, Any]:
+    """读取默认参数 JSON；未指定独立默认参数文件时读取账号配置自身。"""
+    path = defaults_path if defaults_path is not None else config_path
+    if path is None:
+        return {}
     cloudflare = deps.cloudflare()
-    return cloudflare.load_cf_globals(str(config_path))
+    try:
+        return cloudflare.load_cf_globals(str(path))
+    except ValueError as exc:
+        raise ConfigError(f"Cloudflare 默认参数配置无效：{exc}") from exc
 
 
 def resolve_provision_settings(config: CloudflareConfig) -> ProvisionSettings:
-    """合并命令行显式值与 cf_config JSON 顶层默认值。
+    """合并命令行显式值与默认参数 JSON 顶层字段。
 
-    优先级：命令行选项 > JSON 顶层字段 > 内置默认值。
-    CSV/Excel 配置没有顶层字段，未传命令行选项时对应步骤保持关闭。
+    优先级：命令行选项 > 默认参数 JSON 顶层字段 > 内置默认值。
+    默认参数可来自独立的 cf_config.json（与账号 CSV/Excel 同目录自动配对或
+    通过 --cf-defaults 指定），也可来自旧版内联账号 JSON 自身。
     """
-    globals_ = load_globals(config.config_path)
+    globals_ = load_globals(config.config_path, config.defaults_path)
     ssl_mode = str(config.ssl_mode or globals_.get("ssl_mode") or "").strip()
     forward_email = str(
         config.forward_email or globals_.get("default_forward_email") or ""
@@ -811,6 +826,7 @@ def provision_config_from_options(options: Any) -> CloudflareConfig:
     return CloudflareConfig(
         config_path=options.cf_config,
         account_selector=options.cf_account,
+        defaults_path=getattr(options, "cf_defaults", None),
         workers=options.cf_workers,
         rate_interval=options.cf_rate_interval,
         record_type=options.record_type,

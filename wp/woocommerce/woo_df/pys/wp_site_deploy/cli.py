@@ -135,7 +135,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cf-config",
         default="",
-        help="Cloudflare 配置路径（JSON/CSV/Excel）；默认在 deploy_configs 中查找。",
+        help=(
+            "Cloudflare 账号配置路径（CSV/Excel，或含 accounts 的旧版 JSON）；"
+            "默认在 deploy_configs 中按 CSV、xlsx、xls、旧版 JSON 顺序查找。"
+        ),
+    )
+    parser.add_argument(
+        "--cf-defaults",
+        default="",
+        help=(
+            "Cloudflare 默认参数 JSON 路径（顶层 ssl_mode、security_mode、"
+            "default_forward_email），与账号配置独立；省略时若账号配置为 "
+            "CSV/Excel 则读取同目录 cf_config.json，旧版 JSON 账号配置则读取自身。"
+        ),
     )
     parser.add_argument(
         "--spaceship-config",
@@ -248,12 +260,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--ssl-mode",
         choices=("flexible", "full", "strict", "off"),
         default="",
-        help="Cloudflare SSL 模式；默认读取 cf_config JSON 顶层 ssl_mode。",
+        help="Cloudflare SSL 模式；默认读取 --cf-defaults 或同目录 cf_config.json 顶层 ssl_mode。",
     )
     parser.add_argument(
         "--forward-email",
         default="",
-        help="网站域名邮箱转发目标地址；默认读取 cf_config JSON 顶层 default_forward_email。",
+        help="网站域名邮箱转发目标地址；默认读取 --cf-defaults 或同目录 cf_config.json 顶层 default_forward_email。",
     )
     security_group = parser.add_mutually_exclusive_group()
     security_group.add_argument(
@@ -510,6 +522,10 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         cf_config = config.resolve_cf_config_path(args.cf_config)
     elif not args.local_debug and not args.skip_cf:
         cf_config = config.resolve_cf_config_path(None)
+    cf_defaults = config.resolve_cf_defaults_path(
+        args.cf_defaults or None,
+        accounts_path=cf_config,
+    )
 
     registrar_configs = parse_registrar_config_args(args.registrar_config)
     registrar_accounts = parse_registrar_account_args(args.registrar_account)
@@ -555,6 +571,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         offset=args.offset,
         limit=args.limit,
         cf_config=cf_config,
+        cf_defaults=cf_defaults,
         spaceship_config=spaceship_config,
         registrar_configs={key: str(value) for key, value in registrar_configs.items()},
         registrar_accounts=registrar_accounts,

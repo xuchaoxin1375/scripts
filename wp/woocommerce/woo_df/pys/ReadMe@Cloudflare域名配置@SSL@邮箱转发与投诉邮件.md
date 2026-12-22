@@ -16,9 +16,9 @@
 
 | 配置项 | `wp_site_deploy` 来源 | `--provision` 来源 | 模板默认值 | 为空或关闭时的结果 |
 | --- | --- | --- | --- | --- |
-| `ssl_mode` | `--ssl-mode` 优先；否则读取 `cf_config` JSON 顶层 `ssl_mode` | `--ssl-mode` 优先；否则读取 JSON 顶层 `ssl_mode` | `flexible` | 不调用 SSL 设置，`provision_ssl` 为 `skipped`，`--provision` 结果 CSV 为 `no-ssl-mode` |
-| `default_forward_email` | `--forward-email` 优先；否则读取 `cf_config` JSON 顶层 `default_forward_email` | `--forward-email` 优先；否则读取 JSON 顶层 `default_forward_email` | 空 | 不配置邮箱转发，`provision_email` 为 `no-forward-email` |
-| `security_mode` | `--security` / `--no-security` 优先；否则读取 `cf_config` JSON 顶层 `security_mode` | `--security` / `--no-security` 优先；否则读取 JSON 顶层 `security_mode` | `1` | 不修改基础安全设置；未配置时按关闭处理 |
+| `ssl_mode` | `--ssl-mode` 优先；否则读取默认参数 JSON 顶层 `ssl_mode` | `--ssl-mode` 优先；否则读取默认参数 JSON 顶层 `ssl_mode` | `flexible` | 不调用 SSL 设置，`provision_ssl` 为 `skipped`，`--provision` 结果 CSV 为 `no-ssl-mode` |
+| `default_forward_email` | `--forward-email` 优先；否则读取默认参数 JSON 顶层 `default_forward_email` | `--forward-email` 优先；否则读取默认参数 JSON 顶层 `default_forward_email` | 空 | 不配置邮箱转发，`provision_email` 为 `no-forward-email` |
+| `security_mode` | `--security` / `--no-security` 优先；否则读取默认参数 JSON 顶层 `security_mode` | `--security` / `--no-security` 优先；否则读取默认参数 JSON 顶层 `security_mode` | `1` | 不修改基础安全设置；未配置时按关闭处理 |
 | 免费加速开关 | `--optimize`（默认）/ `--no-optimize` | `--optimize`（默认）/ `--no-optimize` | 开启 | 不修改加速设置 |
 | DNS 记录类型 | `--record-type`，默认 `auto` 按目标 IP 自动选择 `A` 或 `AAAA` | 按域名表格 `ip` 或 `--server-ip` 自动选择 | `auto` | 无可用 IP 时不生成记录 |
 | DNS 代理状态 | 默认开启；`--no-proxied` 关闭 | 默认开启；`--no-proxied` 关闭 | 开启（橙云） | 记录为仅 DNS 解析，不经过 Cloudflare 代理 |
@@ -26,32 +26,38 @@
 | DNS TTL | `--ttl`，默认 `1` | `--ttl`，默认 `1` | `1`（Auto） | 使用 Cloudflare 自动 TTL |
 | DNS 目标 IP | `server_config.json` 中目标服务器的 `ip_reverse`；缺失时回退到 `ip` | 域名表格中该域名的 `ip`、`--server-ip` 或账号 `default_server_ip` | `auto` | 无 IP 时不写入 DNS 记录 |
 
-### 配置格式的关键限制
+### 账号配置与默认参数配置
 
-- `wp_site_deploy/paths.py` 的默认查找顺序是 `cf_config.csv`、`cf_config.json`、`cf_config.xlsx`、`cf_config.xls`。
-- `load_cf_globals()` 只读取 `.json` 配置的顶层字段 `ssl_mode`、`security_mode`、`default_forward_email`；CSV/Excel 配置没有这些全局字段，读取结果为空。
-- 因此，使用 `cf_config.csv` 或 `.xlsx` 运行 `wp_site_deploy` 且未传对应命令行参数时，即使表格中账号密钥正确，也会出现以下实际结果：
-  - `provision_ssl` 为 `skipped`，SSL 模式不会被设置；
-  - `provision_email` 为 `no-forward-email`，网站域名邮箱转发不会配置；
-  - `provision_security` 只包含免费加速的设置结果，基础安全开关不会开启；
-  - 免费加速仍然生效，默认开启。
-- 启动时如果检测到上述配置为空，`wp_site_deploy` 会输出警告，列出缺失项及对应的命令行参数。
-- 可以使用 JSON 格式的 Cloudflare 配置提供顶层字段，也可以直接给 `wp_site_deploy` 传入 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 覆盖或补齐；单独运行 `cloudflare_dns_tool.py --provision` 时同样支持这些参数。
+Cloudflare 配置拆成两个相互独立的来源，可分别保存、分别指定，也兼容旧版单文件 JSON：
 
-JSON 配置示例（顶层全局字段 + 账号）：
+- **账号配置**（`--cf-config` / `--config`）：推荐使用 CSV/Excel（如 `cf_config.csv`），便于用表格批量维护账号；旧版包含 `accounts` 对象的 `cf_config.json` 仍可继续作为账号配置使用。账号配置默认按 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json` 顺序查找。
+- **默认参数配置**（`--cf-defaults`）：使用 JSON 文件（通常命名为 `cf_config.json`），只放顶层默认参数 `ssl_mode`、`security_mode`、`default_forward_email`，不放账号密码。模板见 [deploy_configs_templates/cf_config.json](deploy_configs_templates/cf_config.json)，账号表示例见 [deploy_configs_templates/cf_config_accounts.csv](deploy_configs_templates/cf_config_accounts.csv)。
+- 未显式传 `--cf-defaults` 时的自动配对规则：账号配置为 CSV/Excel 时，读取其同目录下的 `cf_config.json`（存在才使用）；账号配置为旧版 JSON 时，读取该 JSON 自身的顶层字段。显式 `--cf-defaults` 始终优先。
+- 项目内其他入口（`wp_site_stage.py` 的 `cf-provision`、`cloudflare_dns_tool.py --provision`、`domain_fix/domain_fix.py`）采用相同的独立配置规则。
+
+默认参数 JSON 示例（不包含账号）：
 
 ```json
 {
   "ssl_mode": "flexible",
   "security_mode": 1,
-  "default_forward_email": "inbox@example.com",
-  "accounts": {
-    "account1": {
-      "cf_api_token": "your_api_token"
-    }
-  }
+  "default_forward_email": "inbox@example.com"
 }
 ```
+
+账号表（CSV）示例（表头列名）：
+
+```csv
+account,cf_api_email,password,cf_api_key,email_routing_verified,notes
+account1,your_account@example.com,,your_global_api_key,true,可选备注
+```
+
+注意事项：
+
+- 没有可用的默认参数来源（例如只有账号 CSV 且同目录没有 `cf_config.json`、也没有传 `--cf-defaults` 或对应命令行参数）时：`provision_ssl` 为 `skipped`，SSL 模式不会被设置；`provision_email` 为 `no-forward-email`，网站域名邮箱转发不会配置；`provision_security` 只包含免费加速的设置结果，基础安全开关不会开启；免费加速仍然默认开启，启动时会输出缺失项警告。
+- 命令行参数 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 始终优先于默认参数 JSON；只跑单个阶段或临时覆盖时可直接传参。
+- 显式指定的 `--cf-defaults` 文件必须存在且为合法 JSON 对象；文件缺失或 JSON 格式错误会直接报错，而不是静默跳过默认参数。
+- 旧版把 `accounts` 与顶层默认字段放在同一个 `cf_config.json` 的写法仍兼容；新版建议把账号分离到 CSV/Excel，把默认参数放在独立的 `cf_config.json`，两者通过同目录自动配对或分别用 `--cf-config` 与 `--cf-defaults` 指定。
 
 `--provision` 的域名表格支持 `domain,ip,forward,security,ssl,Note` 列，其中 `ip`、`forward`、`security`、`ssl` 可按域名覆盖默认值；`.conf`/`.txt` 表格只读取每行第一个域名。`wp_site_deploy` 的统一中文主表不使用这些 provision 覆盖列，provision 默认值由配置与命令行参数决定。
 
@@ -95,7 +101,7 @@ JSON 配置示例（顶层全局字段 + 账号）：
 
 ### 推荐落地方案
 
-- **保持自动配置的基线**：通过 `--security` 或 JSON 顶层 `security_mode=1` 保持 Always Use HTTPS 与 Browser Integrity Check 开启。浏览器完整性检查不占用 WAF 自定义规则额度，能先挡掉一部分默认 `Python-urllib`、异常请求头等低质量客户端。使用 CSV/Excel 配置时需要在命令行显式传 `--security`，否则基础安全开关不会开启。
+- **保持自动配置的基线**：通过 `--security` 或默认参数 JSON 顶层 `security_mode=1` 保持 Always Use HTTPS 与 Browser Integrity Check 开启。浏览器完整性检查不占用 WAF 自定义规则额度，能先挡掉一部分默认 `Python-urllib`、异常请求头等低质量客户端。只配置了账号 CSV/Excel、没有默认参数 JSON 且未传 `--security` 时，基础安全开关不会开启。
 - **用 WAF 自定义规则做定向挑战**：在 Cloudflare 控制台的 **Security rules** 中创建自定义规则，动作选择 **Managed Challenge**。优先覆盖 `/wp-login.php`、`/xmlrpc.php` 和 `/wp-admin/`，同时排除 `/wp-admin/admin-ajax.php` 等 WooCommerce 或插件依赖的 AJAX 入口。Managed Challenge 对正常浏览器通常无感通过，只有可疑请求才会要求点击，脚本则无法通过并收到 403。
 - **全站挑战需要先列排除项**：如果希望商品页也出现“`curl` 收到 403、浏览器正常打开”的效果，可以在自定义规则中把范围扩大到公开页面，但启用前必须确认并排除以下流量，启用后还要观察 Cloudflare 的 Security Events：
   - 已验证机器人，可用规则语言字段 `cf.client.bot` 配合 Skip 动作放行；如果放行的 AI 搜索爬虫不在已验证列表内，还要按其 User-Agent 额外放行，否则会与 robots 模板允许 AI 搜索索引的策略冲突。
@@ -220,7 +226,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 | `ok` | 邮箱转发已启用并设置 catch-all | 用目标邮箱发送测试邮件确认收信 |
 | `pending_verification:<信息>` | 目标邮箱尚未验证，未修改 DNS/MX/路由 | 在目标邮箱点击验证邮件后重跑 |
 | `deferred:requires-active-zone` | zone 尚未激活，整步延期 | 等待 zone 变为 `active`；完整部署会在激活等待结束后自动补配一次 |
-| `no-forward-email` | 未提供 `default_forward_email`；CSV/Excel 配置不会提供该字段 | 配置目标邮箱或使用 `--forward-email` |
+| `no-forward-email` | 未提供 `default_forward_email`；单独的账号 CSV/Excel 不提供该字段 | 在默认参数 JSON 中配置目标邮箱、使用 `--cf-defaults` 或使用 `--forward-email` |
 | `error:<信息>` | 调用接口或设置 catch-all 失败 | 根据错误信息排查后重跑 |
 
 已知限制：邮箱路由需要的 MX/SPF/DKIM 记录在 `configure_email_routing` 中逐条 upsert，某一条写入失败时只在 `--verbose` 的详细日志或 `--provision` 的详情中体现，不会改变 `email_status`/`provision_email` 的 `ok` 结果。收信异常时请使用 `--verbose` 重跑，或直接检查该 zone 的 DNS 记录。
@@ -240,7 +246,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 1. 确认当前账号的 zone 已经是 `active`，并且 DNS 记录、SSL 模式等配置没有未修复的 API 错误，再判断是否为证书异常延迟。
 2. 在旧 Cloudflare 账号中处理该 zone：使用 Cloudflare 的转移流程，或在确认可以重建的前提下删除旧 zone。同一域名同一时间只能存在于一个 Cloudflare 账号；删除 zone 会一起移除该账号中的 DNS 记录与 zone 设置。
-3. 在 `cf_config` 中准备目标 CF 账号，重新执行部署并指定新的 `--cf-account`。部署会创建新 zone、写入 DNS、执行 provision；SSL 与邮箱转发可通过 JSON 顶层字段或 `--ssl-mode`、`--forward-email` 等命令行参数提供。
+3. 在账号配置中准备目标 CF 账号，重新执行部署并指定新的 `--cf-account`。部署会创建新 zone、写入 DNS、执行 provision；SSL 与邮箱转发可通过默认参数 JSON（`--cf-defaults` 或同目录 `cf_config.json`）或 `--ssl-mode`、`--forward-email` 等命令行参数提供。
 4. 新账号中的 zone 会分配新的两条 nameservers；NS 是按 zone 分配的，不能沿用旧账号的 NS。需要重新在注册商处改为新 NS，Spaceship 可用脚本提交，其他注册商需要在控制台手动修改。
 5. 等待 NS 传播和 zone 激活，再检查 HTTPS 和邮箱转发。新账号若仍出现证书长时间未生效，只能继续等待或再次评估账号/域名状态。
 
@@ -292,7 +298,7 @@ python $pys/cf_api/cloudflare_dns_tool.py --list-dns example.com
 # 单独补配配置；--no-activation 只跳过激活等待，DNS/SSL/安全/加速仍会写入
 python $pys/cf_api/cloudflare_dns_tool.py --provision `
   --provision-table /path/to/domains.csv `
-  --config /path/to/cf_config.json `
+  --config /path/to/cf_config.csv `
   --ssl-mode flexible `
   --forward-email inbox@example.com `
   --security `

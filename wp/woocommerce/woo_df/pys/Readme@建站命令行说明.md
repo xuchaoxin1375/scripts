@@ -134,7 +134,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20
 - 表头允许配置别名，例如 `mallpay/xpaid品类限制移除插件2`（含单元格内换行时归一化后）与 `限制品类等级` 都映射到同一逻辑列；别名配置见 [deploy_configs_templates/site_table.json](deploy_configs_templates/site_table.json)，默认查找 `deploy_configs/site_table.json` 或通过 `--table-config` 指定。
 - `域名` 兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀，不截断多级公共后缀。
 - 未知列、空列名、重复列名、缺少 `域名` 列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、服务器列多取值或字段数多于表头时，命令在联网写入前报错并给出行号或域名。
-- `CF账号` 非空值必须是 `cf_config` 的 `accounts` 账号名，未知账号在 `cf-zone-dns`、`cf-provision`、`activation`、完整部署与 `cf-status` 联网前报错；可用 `python $pys/wp_site_table.py validate --table /path/to/table.csv --cf-config /path/to/cf_config.json` 提前校验。
+- `CF账号` 非空值必须是账号配置（CSV/Excel 的 `account` 列或旧版 JSON 的 `accounts`）中的账号名，未知账号在 `cf-zone-dns`、`cf-provision`、`activation`、完整部署与 `cf-status` 联网前报错；可用 `python $pys/wp_site_table.py validate --table /path/to/table.csv --cf-config /path/to/cf_config.csv` 提前校验。
 - 线上部署自动由 `服务器` 列解析 `server_config.json` 的服务器名；显式 `--server` 必须与主表结果一致；表内服务器不一致时要求按服务器拆表，不做隐式分组。
 - 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始主表原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
 - `cf_batch_activate.py --domains` 复用统一解析入口，仅接受统一中文主表；旧 `.conf`/`.txt`、旧英文表头 CSV 与旧 `--provision` CSV 均会直接报错。`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表。
@@ -153,27 +153,24 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20
 
 API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。自动发现但缺少密钥或格式无效的配置会警告并跳过，显式指定的配置仍直接报错；Ultahost 直连被 Cloudflare 挑战时可只在当前命令环境设置 `ULTAHOST_PROXY=http://127.0.0.1:<port>`，不要在仓库或文档中保存本机代理地址与凭据。
 
-需要特别注意 Cloudflare 配置格式的差异：
+Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组合：
 
-- `wp_site_deploy` 默认优先查找 `cf_config.csv`，其次才是 `cf_config.json`；
-- `cf_config.csv`/`.xlsx`/`.xls` 只提供账号凭证，不包含顶层全局字段；
-- `ssl_mode`、`default_forward_email`、`security_mode` 只从 JSON 配置顶层读取，也可以通过命令行 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 指定；
-- 使用 CSV 配置且未传上述参数时，SSL 设置会被跳过、邮箱转发目标为空、基础安全不开启；免费加速默认开启。启动时如果发现缺少这些配置，命令会输出警告。
+- **账号配置**（`--cf-config`）：推荐 `cf_config.csv`/`.xlsx`/`.xls`，只提供账号凭证；默认按 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json` 顺序查找。旧版包含 `accounts` 的 `cf_config.json` 仍可用。
+- **默认参数配置**（`--cf-defaults`）：JSON 文件（通常为 `cf_config.json`），只放顶层 `ssl_mode`、`default_forward_email`、`security_mode`，不放账号密码；未显式指定时，若账号配置为 CSV/Excel 则自动读取同目录 `cf_config.json`（存在才使用），若账号配置是旧版 JSON 则读取其自身顶层字段。
+- 命令行 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 始终优先于默认参数 JSON。
+- 只有账号 CSV/Excel、没有默认参数 JSON 且未传上述参数时：SSL 设置被跳过、邮箱转发目标为空、基础安全不开启，免费加速默认开启；启动时输出缺失项警告。显式 `--cf-defaults` 文件缺失或非法 JSON 会直接报错。
 
-Cloudflare 配置 JSON 顶层字段示例：
+默认参数 JSON 示例（不含账号）：
 
 ```json
 {
   "ssl_mode": "flexible",
   "security_mode": 1,
-  "default_forward_email": "inbox@example.com",
-  "accounts": {
-    "account1": {
-      "cf_api_token": "your_api_token"
-    }
-  }
+  "default_forward_email": "inbox@example.com"
 }
 ```
+
+账号 CSV 模板见 [deploy_configs_templates/cf_config_accounts.csv](deploy_configs_templates/cf_config_accounts.csv)，默认参数模板见 [deploy_configs_templates/cf_config.json](deploy_configs_templates/cf_config.json)。
 
 人员映射文件 `SpiderTeam.json` 把人员名映射为目录名，文件缺失时会保留原始人员名并输出警告：
 
@@ -248,7 +245,7 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
 - 也可以使用 `--skip-ns` 跳过全部自动 NS 更新，或使用 `cf_batch_activate.py --skip-ns` 只创建 zone 并取回 NS。只跑单个环节时，先用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用无 API 配置的 `wp_site_stage.py ns --ns-table ... --table ...` 生成带原因的 `manual` 结果 CSV 与待办文件，修改完成后用 `wp_site_stage.py activation` 检查或等待激活。
 - 手动操作依据自动生成的 `manual-ns.csv`、`domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行；登录注册商控制台，把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS 后保存。
 - 修改后用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS（OpenProvider 可用 `wp_site_stage.py dnssec --disable` 检查并关闭，等待 DS 缓存过期后再改 NS）。
-- 手动修改并确认传播后，可用 `wp_site_stage.py activation --cf-config /path/to/cf_config.json --cf-account account2 --table /path/to/table.csv --trigger-check`、`cf_batch_activate.py --skip-ns --wait --trigger-check` 或 `cloudflare_dns_tool.py --list-zones --zone-status all` 检查激活状态；激活后再运行 `cf-provision` 补配邮箱转发或幂等重跑完整部署。`--trigger-check` 只是触发 CF 优先检查队列，不代表立即 `active`。
+- 手动修改并确认传播后，可用 `wp_site_stage.py activation --cf-config /path/to/cf_config.csv --cf-account account2 --table /path/to/table.csv --trigger-check`、`cf_batch_activate.py --skip-ns --wait --trigger-check` 或 `cloudflare_dns_tool.py --list-zones --zone-status all` 检查激活状态；激活后再运行 `cf-provision` 补配邮箱转发或幂等重跑完整部署。`--trigger-check` 只是触发 CF 优先检查队列，不代表立即 `active`。
 
 完整人工配合流程、风险提示与混合批次处理见 [批量建站总览](Readme@批量建站总览.md) 与 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。
 
@@ -274,13 +271,13 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 
 ```powershell
 # 显式指定 CF 配置与账号，核对主表域名
-python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.json `
+python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
   --cf-account account2 --table /path/to/table.csv
 
 # 使用环境变量中的 CF 账号凭据（如 Set-CFCredentials 设置的 CF_API_TOKEN），
 # 主账号未找到域名时回退查询配置中的其他账号
 python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
-  --fallback-other-accounts --cf-config /path/to/cf_config.json
+  --fallback-other-accounts --cf-config /path/to/cf_config.csv
 ```
 
 - 终端默认逐域名打印检查明细（NS、DNS 记录、邮箱转发、功能开关与警告/错误）并输出汇总，同时写结果 CSV；只需要汇总时加 `--summary-only`，不需要报告文件时加 `--no-result-csv`，`--quiet` 只保留警告与错误。
@@ -321,7 +318,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 
 - **HTTPS 证书错误或等待很久**：确认 SSL 模式为 `flexible` 且 `provision_ssl` 已设置；证书签发需要等待，不要反复重建 zone；极端情况更换账号需按上述流程手动操作。
 - **网站访问出现 404/520 等错误**：可能是 Cloudflare 配置未完整写入，可重新运行部署命令（已有 zone 会复用，按幂等补齐）或使用 `cloudflare_dns_tool.py --provision` 指定 `--ssl-mode`、`--forward-email`、`--security` 等参数补配。
-- **SSL/邮箱/基础安全没有生效**：优先检查是否使用 `cf_config.csv` 且没有传命令行参数；改用 JSON 配置或传入 `--ssl-mode`、`--forward-email`、`--security`。
+- **SSL/邮箱/基础安全没有生效**：检查是否只用了账号 CSV/Excel 而没有同目录 `cf_config.json`、`--cf-defaults` 或对应命令行参数；补充默认参数 JSON 或传入 `--ssl-mode`、`--forward-email`、`--security`。
 - **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
 - **服务器列解析失败或与 `--server` 冲突**：确认 `server_config.json` 中存在该 IP 或服务器名，且整张表的 `服务器` 列一致；显式 `--server` 必须与主表推导结果相同，否则在写入前报错。
 - **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，先看结果 CSV 的 `ns_manual_reason`、自动生成的 `<结果名>-manual-ns.csv` 与汇总中的下一步命令，按待办到注册商控制台修改 NS，再用 `wp_site_stage.py activation --trigger-check` 复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。`registrar-not-integrated` 表示注册商未接入（如西部数码），`provider-not-configured` 表示已有适配器但未加载到配置，`account-not-covered` 表示已接入 API 但当前配置账号未覆盖该域名；如果本应自动处理的域名显示 `manual`，按原因检查配置与账号归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入结果不明或确认不一致，请到注册商控制台核对，不要当作已确认成功；Ultahost 无回读接口，但请求成功且响应回显与目标一致时按成功处理并记 `updated`。

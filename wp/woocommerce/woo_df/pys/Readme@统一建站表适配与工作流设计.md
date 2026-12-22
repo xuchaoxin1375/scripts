@@ -91,7 +91,7 @@ flowchart LR
 
 新增 `pys/wp_site_table.py` 作为适配层命令行入口，只负责只读预检与导出：
 
-- `validate --table /path/to/table.csv [--server-config /path/to/server_config.json] [--team-json /path/to/SpiderTeam.json] [--templates-dir /path/to/wp_sites_templates] [--cf-config /path/to/cf_config.json] [--table-config /path/to/site_table.json]`：输出解析后的行数、服务器映射、各注册商计数、CF账号计数与警告/逐行错误；表内含 CF账号 且未传 `--cf-config` 时尝试自动发现默认配置，找不到仅警告并跳过账号校验；无错误退出码 `0`，有错误退出码 `1`；
+- `validate --table /path/to/table.csv [--server-config /path/to/server_config.json] [--team-json /path/to/SpiderTeam.json] [--templates-dir /path/to/wp_sites_templates] [--cf-config /path/to/cf_config.csv] [--table-config /path/to/site_table.json]`：输出解析后的行数、服务器映射、各注册商计数、CF账号计数与警告/逐行错误；表内含 CF账号 且未传 `--cf-config` 时尝试自动发现默认配置，找不到仅警告并跳过账号校验；无错误退出码 `0`，有错误退出码 `1`；
 - `export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`：输出统一模型 JSON（含 `cf_account` 字段），供 PowerShell 本地建站和后续阶段消费；输出路径由调用方决定，不覆盖主表；
 - 模块归属放在 `wp_site_deploy` 包内；`parse_domain_table(...)` 作为唯一解析入口，只接受中文主表，旧格式直接报错；旧格式解析函数已移除。
 

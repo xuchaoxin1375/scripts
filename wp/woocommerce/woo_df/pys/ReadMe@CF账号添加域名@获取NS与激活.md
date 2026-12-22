@@ -52,8 +52,8 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 - 目标 CF 账号已写入配置文件，并包含可用的 API Token（`cf_api_token`）或 API Key + Email（`cf_api_key` 与 `cf_api_email`）。
 - 域名已在注册商购买且状态正常（未过期、未暂停、未被 `clientHold`），并允许修改 NS；部分注册商可能有转移锁定期或面板限制，具体以注册商提示为准。
-- PowerShell 路线使用 `cf_config.json`（`accounts` 对象）；Python 路线使用 `--config`，支持 JSON、CSV 与 Excel 表格。
-- 需要同时配置 SSL、邮箱转发或基础安全时，注意 CF 配置的顶层默认字段只从 JSON 读取，CSV/Excel 需要使用命令行参数或单独运行 `--provision` 补配；详见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+- PowerShell 路线使用旧版 `cf_config.json`（`accounts` 对象）；Python 路线使用 `--config`/`--cf-config` 提供账号，推荐 CSV/Excel（如 `cf_config.csv`），也支持旧版含 `accounts` 的 JSON。
+- SSL、邮箱转发或基础安全使用的默认参数由独立的 JSON 文件（默认 `--cf-defaults` 或账号 CSV/Excel 同目录 `cf_config.json`）提供，也可用命令行参数指定；详见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - Python 批量建站入口使用统一中文表头主表（CSV/TSV，显式 `--table` 传入），旧无表头 `table.conf`、旧英文表头 CSV 与旧 `--provision` CSV 会被拒绝；列规范、服务器与注册商语义见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) 与 [建站命令行说明](Readme@建站命令行说明.md)。主表可选 `CF账号` 列：非空行按表列账号名执行 `cf-zone-dns`、`cf-provision`、`activation` 与 `cf-status`，空白行使用 `--cf-account` 默认账号（`cf-status` 空白行还支持环境变量凭据）；`cf_batch_activate.py --domains` 与 `Invoke-CFBatchActivate -Domains` 复用同一解析入口，只接受统一中文主表，但旧脚本不支持按行 CF账号 分流，表内含非空 `CF账号` 时会报错并提示改用 `wp_site_stage.py cf-zone-dns` 或完整部署；`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入。PowerShell 的旧 CF 辅助命令按原有表格式解析，不在新统一主表工作流内。
 - 注册商为 Spaceship 并准备自动改 NS 时，已配置 `spaceship_config.csv`、`spaceship_config.json` 或 Excel；默认按 CSV 优先查找 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`，也可以用 `--ss-config`/`-SsConfig` 显式指定。`update_nameservers.py` 依赖 `pandas`。JSON 与 CSV 的账号集合可能不同，选包含本批域名的那个配置。
 - 使用 PowerShell 路线时，当前会话已加载 `$cf_config`、`$spaceship_config` 与 `$pys`，并已加载 `SpiderTeam.json` 的 `DFTableStructure` 与申请人映射；纯域名单列或 Python 路线不依赖申请人映射。
@@ -261,7 +261,7 @@ CF 面板的 pending zone 通常提供 “Check nameservers now” 按钮；API 
 - 配置 DNS 记录：完整部署会在 zone/DNS 阶段写入 `@`、`www`（默认不写泛解析 `*`，需要时显式加 `--include-wildcard`），目标 IP 来自 `server_config.json` 的 `ip_reverse`（或回退的 `ip`），默认开启橙云代理。
 - `cf_batch_activate.py` 只负责创建 zone、更新 NS 与等待激活，不会写 DNS 记录或执行 provision；激活后仍需运行 `wp_site_stage.py cf-zone-dns` 与 `cf-provision`（或完整部署）才能配置 DNS、代理、SSL、安全与邮箱转发。不要仅凭 zone 已 `active` 判断配置已完成。
 - 配置 SSL、基础安全与免费加速：完整部署会自动执行 provision；也可以单独使用 `Add-CFZoneConfig` 或 `cloudflare_dns_tool.py --provision`。这些设置在 zone 未激活时即可写入，不要求先等待激活。
-- 配置邮箱转发：要求 zone 为 `active` 且目标邮箱已验证；未激活时结果记 `deferred:requires-active-zone`，待激活后补配。使用 CSV 配置时需要传 `--ssl-mode`、`--forward-email`、`--security` 等参数，或改用 JSON 顶层字段；具体见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+- 配置邮箱转发：要求 zone 为 `active` 且目标邮箱已验证；未激活时结果记 `deferred:requires-active-zone`，待激活后补配。默认参数可由独立的 JSON（`--cf-defaults` 或账号 CSV/Excel 同目录 `cf_config.json`）提供，也可用 `--ssl-mode`、`--forward-email`、`--security` 等命令行参数指定；具体见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 - 在宝塔创建站点、上传网站数据、更新 nginx（完整部署流程；站点数据上传与解压通常不在本流程内）。
 
 ## 模式对照
@@ -298,7 +298,7 @@ python $pys/cf_api/cloudflare_dns_tool.py --provision `
 - `--provision` 目前不使用 `--dry-run` 阻止 `--create-zone`；不要把它当预览。
 - `.conf` 或 `.txt` 表格按每行第一个 token 取域名；`.csv` 需要 `domain` 列。
 - 省略 `--select-account` 时使用配置中的全部账号，未找到的 zone 会创建在第一个账号。
-- `--provision` 默认还会配置 DNS/邮箱/SSL/安全/加速；顶层全局字段只从 JSON 读取，CSV 配置需用命令行参数显式指定，详见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+- `--provision` 默认还会配置 DNS/邮箱/SSL/安全/加速；默认参数从独立的默认参数 JSON 读取（`--cf-defaults` 或账号 CSV/Excel 同目录 `cf_config.json`），也可用命令行参数显式指定，详见 [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 
 ## 批量脚本 cf_batch_activate.py
 
@@ -360,7 +360,7 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.csv -SsAccount de
 
 - 默认真实写入；`-WhatIf`/`-Preview` 只预览；`-Apply` 仅为兼容旧命令保留，不改变行为。
 - 控制台先打印模式、`-Threads`、`-CfInterval`、`-Offset`、`-Limit`、`-Wait`，再输出 Python 的 `[并发]` 与分阶段进度；CF 间隔用 `-CfInterval` 调整。
-- `-CfConfig` 默认取 `$cf_config`；`-SsConfig` 默认按 CSV 优先查找 `$deploy_configs/spaceship_config.csv` → `$deploy_configs/domain_accounts/spaceship.csv` → `$deploy_configs/spaceship_config.json`。本机 `cf_config.json` 不存在时显式传 `-CfConfig /path/to/cf_config.csv`；`-SsConfig` 显式指定优先。
+- `-CfConfig` 默认取 `$cf_config`；`-SsConfig` 默认按 CSV 优先查找 `$deploy_configs/spaceship_config.csv` → `$deploy_configs/domain_accounts/spaceship.csv` → `$deploy_configs/spaceship_config.json`。CF 账号配置请显式传 CSV（如 `-CfConfig /path/to/cf_config.csv`），旧版 JSON 仅当包含 `accounts` 时可用作账号配置；独立的 `cf_config.json` 只保存默认参数，不能作为账号配置；`-SsConfig` 显式指定优先。
 - 返回 Python 进程的退出码：0=完成，1=存在失败项，2=激活等待超时。
 
 不修补 `Add-CFZoneDNSRecords`：它仍保持单步 zone/DNS 语义；完整部署改由 Python 入口先读取现有 zone、复用已存在项，不再依赖该函数。
