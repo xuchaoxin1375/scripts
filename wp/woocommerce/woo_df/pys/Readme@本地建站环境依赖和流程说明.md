@@ -164,23 +164,22 @@ python $pys\woo_get_csv.py -f .webp -s $start -e $end -E $exclude -C $country  -
 
 ### 批量创建本地wp站点(nginx站点)
 
-批量创建本地站点只需要一个命令,关键是配置文件
-
-
-
-> 可以在vscode中安装个powershell插件,有高亮显示
+本地建站逻辑已统一到 Python 入口 `wp_site_local.py`（包 `wp_site_deploy/local/`），无需 PowerShell 即可完成完整阶段；PowerShell 命令 `Deploy-WpSitesLocal` 等保留为薄包装，提供参数补全与交互便利。完整参数、配置和步骤控制见 [本地建站阶段说明](wp_site_deploy/local/README.md) 与 [Deploy-WpSitesLocal 说明](../ReadMe@Deploy-WpSitesLocal.md)。
 
 ```powershell
-# 批量复制站点并创建对应的目录(第一次使用前请查看对应文档)
-Deploy-WpSitesLocal -Table /path/to/table.csv
+# Python 方式（不依赖 PowerShell）
+python $pys/wp_site_local.py build --table /path/to/table.csv
+python $pys/wp_site_local.py build --table /path/to/table.csv --dry-run
 
+# PowerShell 包装方式
+Deploy-WpSitesLocal -Table /path/to/table.csv
 ```
 
-运行完毕后,桌面(默认路径)会生成一份`script...ps1`文件(同一天生成的本地站点配套的命令行会写入到同一个文件中,默认放在桌面的配置文件`my_wp_sites`目录中),同时还会生成一个目录`data_ouput`
+运行完毕后，站点目录（默认桌面 `my_wp_sites`）会生成 `scripts_YYYYMMDD.txt` 配套命令文件（同一天生成的配套命令写入同一文件，可用 `--script-format none` 关闭），同时生成 `data_output` 目录。MySQL 密码从环境变量 `MySqlKey_LOCAL` 读取；模板目录、站点目录、nginx 与打包配置可通过参数、环境变量或 `deploy_configs/deploy_defaults.json` 的 `local` 节设置。
 
 #### 统一建站主表
 
-本地建站与线上部署共用同一份统一中文表头主表，必须通过 `-Table` 显式指定；旧无表头 `my_table.conf`/`table.conf` 不再支持，检测到旧格式会报错。表格解析由 Python 适配层完成，`Deploy-WpSitesLocal` 不修改输入主表；`模板`、`网站标题` 与 `限制品类等级` 在本地产物中使用，`网站标题` 空白时以域名作为标题，`限制品类等级` 为 `1` 时删除站点中的 `mallpay` 与 `xpaid_pay` 插件；主表可选的 `CF账号` 与 `反代服务器` 列仅供线上 Cloudflare 查询、入口解析与部署使用，本地建站忽略这两列。字段规范见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
+本地建站与线上部署共用同一份统一中文表头主表，Python 入口通过 `--table`（PowerShell 包装通过 `-Table`）显式指定；旧无表头 `my_table.conf`/`table.conf` 不再支持，检测到旧格式会报错。表格解析由 Python 适配层完成，不修改输入主表；`模板`、`网站标题` 与 `限制品类等级` 在本地产物中使用，`网站标题` 空白时以域名作为标题，`限制品类等级` 为 `1` 时删除站点中的 `mallpay` 与 `xpaid_pay` 插件；主表可选的 `CF账号` 与 `反代服务器` 列仅供线上 Cloudflare 查询、入口解析与部署使用，本地建站忽略这两列。字段规范见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
 
 主表内容示例：
 
@@ -194,15 +193,16 @@ https://www.example.org,ultahost,李四,7.de,Example Site,1,192.0.2.20
 
 ```powershell
 python $pys/wp_site_table.py validate --table /path/to/table.csv --templates-dir /path/to/wp_sites_templates
+python $pys/wp_site_local.py preflight --table /path/to/table.csv
 ```
 
 #### 模板站 robots.txt
 
-准备本地模板站时，将 [robots.txt](../sh/robots.txt) 复制到模板站根目录作为 `robots.txt`。该模板仅含 ASCII 英文规则且不包含 `Sitemap` 行；`Deploy-WpSitesLocal` 复制模板后，在目标站点目录存在 `wp-config.php` 时调用 `Update-WpSitesRobots`，移除已有的 `Sitemap:` 行并按当前域名重写三条 `https://www.<域名>/sitemap_*.xml`，重复执行结果一致。模板仍保持不含 `Sitemap`，作为标准规则来源。服务端解压部署时会按最终域名执行同样的 Sitemap 重写，爬虫策略、修改环节与配置边界见 [robots.txt 模板与 Sitemap 更新](../sh/Readme@deploy_wp_full.md)；站点改用新域名重新部署时的旧域名清理见同文档的 **域名更换部署与旧域名清理**。
+准备本地模板站时，将 [robots.txt](../sh/robots.txt) 复制到模板站根目录作为 `robots.txt`。该模板仅含 ASCII 英文规则且不包含 `Sitemap` 行；本地 Python 建站阶段复制模板后，在目标站点目录存在 `wp-config.php` 时重写 robots，移除已有的 `Sitemap:` 行并按当前域名生成三条 `https://www.<域名>/sitemap_*.xml`，重复执行结果一致。模板仍保持不含 `Sitemap`，作为标准规则来源。服务端解压部署时会按最终域名执行同样的 Sitemap 重写，爬虫策略、修改环节与配置边界见 [robots.txt 模板与 Sitemap 更新](../sh/Readme@deploy_wp_full.md)；站点改用新域名重新部署时的旧域名清理见同文档的 **域名更换部署与旧域名清理**。
 
 #### 输出目录my_wp_sites
 
-执行完`deploy-wpsitelocal`命令后,最重要的本地模板站根目录集中存放在`my_wp_sites`目录下(默认位于桌面)
+执行完本地建站命令后,最重要的本地模板站根目录集中存放在`my_wp_sites`目录下(默认位于桌面)
 
 ```powershell
 #⚡️[Administrator@CXXUDESK][~\Desktop\my_wp_sites][23:38:50][UP:17.41Days]
@@ -211,10 +211,10 @@ PS> tree_lsd -depth_opt 1
 ├── ...
 ├──  lebenlshop.com
 └──  wundeshop.com
-├──  scripts_....ps1
+├──  scripts_....txt
 ```
 
-这里还附带一个脚本,同一天执行的批量本地建站生成的配套脚本会存放到同一份`scripts_....ps1`中
+这里还附带一个配套命令文件，同一天执行的批量本地建站生成的命令会存放到同一份 `scripts_YYYYMMDD.txt` 中，内部命令均为 Python 入口。
 
 ### 本地建站三部曲命令行模板🎈
 
@@ -230,13 +230,14 @@ python C:\repos/scripts/wp/woocommerce/woo_df/pys\image_downloader.py -c -n -R a
 python C:\repos/scripts/wp/woocommerce/woo_df/pys\woo_uploader_db.py --update-slugs  --csv-path C:\Users\Administrator\Desktop/data_output/xit.com --img-dir C:\Users\Administrator\Desktop/my_wp_sites/xit.com/wp-content/uploads/2025 --db-name xit.com --max-workers 20
 
 # 打包网站
-Get-WpSitePacks -SiteDirecotry C:\Users\Administrator\Desktop/my_wp_sites/xit.com -Mode zstd
+python $pys/wp_site_local.py package --site-dir C:\Users\Administrator\Desktop/my_wp_sites/xit.com --mode zstd
+# 或 PowerShell 包装：Get-WpSitePacks -SiteDirecotry C:\Users\Administrator\Desktop/my_wp_sites/xit.com -Mode zstd
 
 
 
 ```
 
-此外还有配套的清理旧站点命令行 `Remove-WpSitesLocal -Table /path/to/table.csv`（必须显式指定建站主表）
+此外还有配套的清理旧站点命令 `python $pys/wp_site_local.py clean --table /path/to/table.csv --execute`（默认预览；PowerShell 包装为 `Remove-WpSitesLocal -Table /path/to/table.csv`）
 
 下载图片(可以在构思域名前提前下载,分配好csv就可以创建临时域名开始下载,比如1.com,2.com,...)
 
@@ -310,7 +311,15 @@ python3 /repos/scripts/wp/woocommerce/woo_df/pys/woo_uploader_db.py --update-slu
 配套的命令为
 
 ```powershell
+python $pys/wp_site_local.py clean --table /path/to/table.csv --execute
+```
+
+也可使用 PowerShell 薄包装：
+
+```powershell
 Remove-WpSitesLocal -Table /path/to/table.csv
+# 仅预览清理计划：
+Remove-WpSitesLocal -Table /path/to/table.csv -WhatIf
 ```
 
 > 注意,网站上线后,数据库,根目录,系统hosts,服务器软件配置(nginx中的vhosts中的conf文件需要对应删除以保持系统环境的干净)
@@ -327,7 +336,7 @@ Remove-WpSitesLocal -Table /path/to/table.csv
 
 使用上面的本地批量建站会**自动**生成下面格式的命令行
 
-> 当然也可以**手动修改**下面的命令行,如果确实需要手动编辑,则建议复制下面的命令行保存为文本文件(后缀改为`.ps1`),然后用vscode编辑
+> 当然也可以**手动修改**下面的命令行；需要手动编辑时，建议复制保存为 `.txt` 文本文件后用编辑器修改，命令均为 Python 入口，按需在任意 shell 中执行。
 
 下面几个命令分步执行,不要连着执行(仅供参考)
 
@@ -340,8 +349,8 @@ python $pys\image_downloader.py -c -n -R auto -k  -rs 1000 800  --output-dir $ou
 # 导入产品数据到数据库中
 python $pys\woo_uploader_db.py --update-slugs  --csv-path $csv_path --img-dir $img_dir --db-name $domain_db 
 
-# 打包成压缩包(如果安装了7z,还支持更多种格式,默认打包成zip)
-Get-WpSitePacks -SiteDirecotry $site_dir
+# 打包成压缩包(支持 zip、7z、tar、lz4、zstd，默认 zstd)
+python $pys/wp_site_local.py package --site-dir $site_dir --mode zstd
 ```
 
 ## 图片

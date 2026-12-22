@@ -84,9 +84,9 @@ flowchart LR
 
 **本地建站**：
 
-- PowerShell 不重复实现中文表头解析。`Get-DomainUserDictFromTableLite` 改为调用 Python 适配层的只读导出子命令，读取统一 JSON 工作副本，再把字段映射回现有调用方使用的大小写不敏感键；
-- `Deploy-WpSitesLocal` 不再原地改写输入表，删除对源文件的规范化写回；从适配层读取行后使用 `domain`、`template`、`title`（空白已替换为域名）、`remove_mall` 与 `user`；
-- `remove_mall` 为真时沿用现有逻辑删除 `wp-content/plugins/mallpay` 与 `xpaid_pay`；
+- 本地建站主实现 `wp_site_local.py`（`wp_site_deploy/local/`）直接调用统一适配层，不原地改写输入表；使用 `domain`、`template`、`title`（空白已替换为域名）、`remove_mall` 与 `user`；
+- `Deploy-WpSitesLocal` 等 PowerShell 命令已改为薄包装，不再重复实现中文表头解析或本地建站逻辑；仍保留的 PowerShell 辅助命令（如 `Get-DomainUserDictFromTableLite`、`Get-DomainRoutesMaps`）通过 Python 适配层导出 JSON 读取统一解析结果；
+- `remove_mall` 为真时删除 `wp-content/plugins/mallpay` 与 `xpaid_pay`；
 - `Remove-WpSitesLocal`、`Get-DomainRoutesMaps` 等通过 `Get-DomainUserDictFromTableLite` 读取域的辅助命令自动获得统一解析能力。
 
 ## 入口与模块改动范围
@@ -105,7 +105,7 @@ flowchart LR
 - `wp_site_deploy/config.py`：根据服务器 IP 或服务器名在 `server_config.json` 中解析唯一后端服务器，并校验显式 `--server` 一致性；新增按行反代目标解析与分组（`resolve_reverse_targets`、`validate_reverse_record_types`、`format_reverse_targets`），按 `vps.vps_set` 与 `servers` 匹配并校验显式独立反代配置；
 - `wp_site_deploy/pipeline.py`、`wp_site_deploy/registrars/engine.py`：把 `registrar` 提示传入 NS 阶段，按提示优先、失败回退的顺序调用适配器；
 - `cf_batch_activate.py` 的 `--domains` 复用统一解析入口，仅接受统一中文主表，不再兼容旧 `.conf`/`.txt`、旧英文 CSV 或旧 `--provision` CSV；`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表；
-- `PS/Web/Web.psm1` 的 `Get-DomainUserDictFromTableLite`、[PS/WordPress/WordPress.psm1](../../../../PS/WordPress/WordPress.psm1) 的 `Deploy-WpSitesLocal` 与相关帮助文档：改为使用适配层导出的 JSON，删除原地写回主表逻辑；
+- `PS/Web/Web.psm1` 的 `Get-DomainUserDictFromTableLite` 保留为适配层 JSON 读取包装；[PS/WordPress/WordPress.psm1](../../../../PS/WordPress/WordPress.psm1) 的本地建站命令改为调用 Python `wp_site_local.py`，不再原地写回主表；
 - PowerShell 包装 `Deploy-WpSitesOnline`：`-FromTable` 显式传入，`-HostName` 可省略或作为一致性校验；文档与示例同步更新；
 - 配置模板新增 `deploy_configs_templates/site_table.json` 作为可选别名配置骨架；用户真实别名配置留在本地 `deploy_configs/`，不提交仓库；
 - 文档更新：[批量建站总览](Readme@批量建站总览.md)、[wp_site_deploy 部署说明](wp_site_deploy/README.md)、[建站命令行说明](Readme@建站命令行说明.md) 与 [本地建站环境依赖和流程说明](Readme@本地建站环境依赖和流程说明.md) 写明中文主表规范、显式路径、服务器与注册商语义。
@@ -142,6 +142,6 @@ flowchart LR
 - routes 与 Cloudflare 阶段测试覆盖：按独立反代分组生成 map 且排除基础方案行、单目标沿用 `--routes-map`、多目标按反代 IP 派生路径与 IPv6 名称清理、按行写入不同目标 IP 与 A/AAAA 记录、全表基础方案无需 `vps.vps_set`/`admin_id`/`--skip-routes`；
 - 域名商引擎测试覆盖：注册商提示命中优先、提示未命中回退其他适配器、提示对应适配器报错后继续尝试、无提示保持原顺序；
 - CLI 测试覆盖：完整部署与各阶段 `--table` 必填、`--server` 可由主表推导、`--local-debug` 只读计划与分组 map 输出、`--reverse-ip` 仅适用全表统一目标、预检命令退出码与错误输出；
-- PowerShell 适配验证：用合成中文表运行 `wp_site_table.py export`，确认 `Get-DomainUserDictFromTableLite` 字段映射、`Deploy-WpSitesLocal` 读取工作副本且不修改输入文件；
+- 本地建站适配验证：用合成中文表运行 `wp_site_table.py export` 与 `wp_site_local.py build --dry-run`，确认 `Get-DomainUserDictFromTableLite` 字段映射、本地建站读取统一解析结果且不修改输入文件；
 - 全量离线测试与 `ruff`、`pyright` 检查；真实账号的 Cloudflare、域名商与宝塔写入不在本轮自动化验证范围，先用实际主表运行只读 `validate` 与 `--local-debug` 核对服务器、注册商和行数；
 - 验收前使用合成数据覆盖成功与失败路径，不在仓库提交任何真实域名、服务器 IP、人员映射或账号配置。

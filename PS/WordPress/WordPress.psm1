@@ -1,229 +1,224 @@
 ﻿
+. (Join-Path $PSScriptRoot '../Shared/WpPythonCli.ps1')
+
 function Remove-WpSitesLocal
 {
-    <# 
+    <#
     .SYNOPSIS
-    批量删除本地Wordpress网站
-    建议在建下一批网站之前执行这个清理操作!
-    
+    批量删除本地 WordPress 站点（Python 阶段实现的 PowerShell 薄包装）。
     .DESCRIPTION
-    读取 -Table 显式指定的统一中文建站主表中的网站域名,然后逐个执行以下操作
-    - 删除网站根目录
-    - 删除数据库
-    - 删除nginx配置文件(调用Restart-Nginx也可以触发此动作)
+    实际清理由 Python 入口 wp_site_local.py clean 执行：删除站点目录、同名数据库、
+    清理指向不存在目录的 nginx vhost 与 hosts 记录。默认按 ShouldProcess 确认后
+    传入 --execute；-WhatIf 只预览清理计划。
+    .PARAMETER Table
+    建站主表路径，必须显式传入；仅支持统一中文表头 CSV/TSV。
+    .PARAMETER SitesDir
+    本地站点总目录；省略时使用 Python 配置或环境变量 MY_WP_SITES_DIR。
+    .PARAMETER NginxVhostsDir
+    nginx vhosts 目录；省略时使用 Python 配置或环境变量 nginx_vhosts_dir。
+    .PARAMETER Force
+    跳过交互确认（等价于不再按 High 影响级别询问）。
+    .PARAMETER ResultCsv
+    可选结果 CSV 输出路径。
+    .PARAMETER LogFile
+    可选日志文件路径。
     #>
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
     param(
         $Table = "",
-        $SitesDir = $my_wp_sites,
-        $NginxVhostsDir = "$env:nginx_vhosts_dir",
-        [switch]$Force
+        $SitesDir = "",
+        $NginxVhostsDir = "",
+        [switch]$Force,
+        $ResultCsv = "",
+        $LogFile = ""
     )
     if ([string]::IsNullOrWhiteSpace($Table))
     {
         throw '请通过 -Table 显式指定建站主表路径。'
     }
-    $domains = Get-DomainUserDictFromTableLite -Table $Table | Select-Object -ExpandProperty domain
-    # Write-Host $domains
-    $msg = $domains | Format-DoubleColumn | Out-String
-    Write-Verbose $msg -Verbose
-    if ($Force -and !$PSBoundParameters.ContainsKey('Confirm') )
+    $execute = -not $WhatIfPreference
+    if ($execute)
     {
-        $ConfirmPreference = "None"
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm'))
+        {
+            $ConfirmPreference = 'None'
+        }
+        if (-not $PSCmdlet.ShouldProcess($Table, '清理本地站点目录、同名数据库、nginx vhost 与 hosts 记录'))
+        {
+            return
+        }
     }
-    Write-Warning "准备并行删除相关本地站点,配套配置和数据库(如果有已经下载到网站根目录的图片也会一并删除,如果要保留图片请移动图片目录到其他位置!!!)"
-
-    Get-WpSitesLocalImagesCount
-    
-    Write-Warning "继续删除?" -WarningAction Inquire
-
-    # 多线程删除网站根目录
-    foreach ($domain in $domains)
+    $arguments = @('clean', '--table', [string]$Table)
+    if ($PSBoundParameters.ContainsKey('SitesDir') -and $SitesDir)
     {
-        $siteRoot = "$SitesDir/$domain"
-        # 正式删除前,检查一下站点目录下是否存在大量图片或文件(可能是已经下载好图片了),提示用户是否进行备份后再删除(默认停止操作)
-        # $imgDir = "$siteRoot/wp-content/uploads"
-        # $imgCount = (Get-ChildItem $imgDir -Recurse -File | Measure-Object).Count
-        # if ($imgCount -gt 1000)
-        # {
-        #     write-warning "站点目录下的uploads中存在大量($imgCount)个图片或文件,请确认是否进行备份后再删除" 
-        #     if($PSCmdlet.ShouldProcess($imgDir, "删除网站目录及其相关配置"))
-        #     {
-        #         Write-Host "删除网站目录及其相关配置(start-threadjob)..." 
-        #     }
-        #     else
-        #     {
-        #         Write-Host "取消删除网站目录及其相关配置..."
-        #         continue
-        #     }
-        # }else{
-        #     Write-Host "网站图片目录不足1000张, 删除网站目录及其相关配置(start-job)..."
-        # }
-
-        Remove-Item -Path $siteRoot -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "Removed site root: $Path" 
-
+        $arguments += @('--sites-dir', [string]$SitesDir)
     }
-
-    # 尝试删除数据库及其相关配置
-    Remove-MysqlIsolatedDB -SitesDir $SitesDir
-    Approve-NginxValidVhostsConf -NginxVhostConfDir $NginxVhostsDir
-    $domains | Remove-LineInFile -Path $hosts -Debug
-    
+    if ($PSBoundParameters.ContainsKey('NginxVhostsDir') -and $NginxVhostsDir)
+    {
+        $arguments += @('--nginx-vhosts-dir', [string]$NginxVhostsDir)
+    }
+    if ($execute)
+    {
+        $arguments += '--execute'
+    }
+    if ($PSBoundParameters.ContainsKey('ResultCsv') -and $ResultCsv)
+    {
+        $arguments += @('--result-csv', [string]$ResultCsv)
+    }
+    if ($PSBoundParameters.ContainsKey('LogFile') -and $LogFile)
+    {
+        $arguments += @('--log-file', [string]$LogFile)
+    }
+    if ($VerbosePreference -eq 'Continue')
+    {
+        $arguments += '--verbose'
+    }
+    $code = Invoke-WpPythonCli -Script 'wp_site_local.py' -Arguments $arguments
+    if ($code -ne 0)
+    {
+        Write-Error "本地清理失败（退出码 $code）。" -ErrorAction Continue
+        return $false
+    }
+    return $true
 }
-
 
 function Get-WpSitePacks
 {
-    <# 
+    <#
     .SYNOPSIS
-    获取WordPress站点的打包文件以及对应的数据库sql文件
-    .NOTES
-    为了最方便地使用此脚本自动打包和导出WordPress站点，需要满足以下条件：
-    1.站点根目录命名为域名,例如domain.com
-    2.站点配套的数据库在创建取名的时候就要是和上述domain.com一致,
-        以便于用脚本自动导出,速度很快,但要配置mysql.exe所在路径(mysql安装路径下的bin目录)到环境变量PATH中
-    满足上述两点的情况下,脚本可以正确解析域名,然后根据域名自动导出对应的sql文件并压缩
-
+    导出 WordPress 站点数据库并打包站点目录（Python 阶段实现的 PowerShell 薄包装）。
+    .DESCRIPTION
+    实际打包由 Python 入口 wp_site_local.py package 执行：导出数据库（默认要求
+    导出文件不小于 1MB，可用 -Permissive 跳过）、按模式压缩站点目录与 SQL 文件。
+    支持管道传入多个站点目录。
+    .PARAMETER SiteDirecotry
+    站点根目录；目录名默认作为域名与数据库名。
+    .PARAMETER Domain
+    可选：打包前将站点目录重命名为该域名（仅单站点使用）。
+    .PARAMETER DatabaseName
+    数据库名；省略时使用域名。
+    .PARAMETER DatabaseKey
+    MySQL 密码；省略时使用环境变量 MySqlKey_LOCAL / DF_MysqlKey。
+    .PARAMETER OutputDir
+    输出目录；省略时使用 Python 配置或桌面。
+    .PARAMETER ArchiveMode
+    压缩模式：zip、7z、tar、lz4、zstd；省略时使用配置或 zstd。
+    .PARAMETER CompressionLevel
+    zstd 压缩级别 1-22；省略时使用配置或 3。
+    .PARAMETER Threads
+    压缩线程数；省略时使用配置或 16。
+    .PARAMETER Permissive
+    跳过导出 SQL 小于 1MB 的异常检查。
+    .PARAMETER ResultCsv
+    可选结果 CSV 输出路径（包装内部默认使用临时结果文件）。
+    .PARAMETER LogFile
+    可选日志文件路径。
     #>
-    [cmdletbinding()]
+    [CmdletBinding()]
     param(
-        [parameter(Mandatory = $true, ValueFromPipeline = $true)]
-        [Alias('Directory')]$SiteDirecotry,
+        [Parameter(Mandatory = $true, ValueFromPipeline = $true)]
+        [Alias('Directory')]
+        $SiteDirecotry,
         $Domain = "",
         $DatabaseName = "",
-        $DatabaseKey = $env:MySqlKey_LOCAL,
-        $OutputDir = "$home/Desktop",
+        $DatabaseKey = "",
+        $OutputDir = "",
         [ValidateSet('zip', '7z', 'tar', 'lz4', 'zstd')]
-        [alias('Mode')]
-        $ArchiveMode = 'zstd',
-        $CompressionLevel = 3,
-        $Threads = 16,
-        #是否宽容处理导出的数据库大小(异常检查),默认情况下，数据库导出文件如果低于1MB,则会报错(数据库大概率异常,可能是系统数据库损坏或丢失)
-        [Switch]$Permissive
-
+        [Alias('Mode')]
+        $ArchiveMode = "",
+        $CompressionLevel = $null,
+        $Threads = $null,
+        [Switch]$Permissive,
+        $ResultCsv = "",
+        $LogFile = ""
     )
-
-    if ($Domain)
+    process
     {
-        $SiteParentdir = Split-Path $SiteDirecotry -Parent
-        $SiteDirecotryOld = $SiteDirecotry
-        $SiteDirecotry = Join-Path $SiteParentdir $Domain
-        Write-Host $SiteDirecotryOld -ForegroundColor Cyan
-        Write-Host $SiteDirecotry -ForegroundColor Cyan
-        Move-Item $SiteDirecotryOld $SiteDirecotry -Force -Verbose
-        Write-Debug "[+] SiteDirecotry: $SiteDirecotry"
-    }
-    # 尝试从站点根目录字符串解析站点域名
-    # $Domain = $SiteDirecotry.Split("/")[-1]
-    $Domain = Split-Path $SiteDirecotry -Leaf
-    Write-Debug "[+] Domain: $Domain"
-    # return 
-    # 站点sql文件
-    
-    $SqlFile = "$OutputDir/${Domain}.sql"
-    $SqlFileArchiveZip = "$SqlFile.zip"
-    $SqlFileArchive7z = "$SqlFile.7z"
-    $SqlFileArchiveTar = "$SqlFile.tar"
-    $SqlFileArchiveLz4 = "$SqlFile.lz4"
-    $SqlFileArchiveZstd = "$SqlFile.zst"
-    # 站点根目录
-    $SitePackArchiveZip = "$OutputDir/${Domain}.zip"
-    $SitePackArchive7z = "$OutputDir/${Domain}.7z"
-    $SitePackArchiveTar = "$OutputDir/${Domain}.tar"
-    $SitePackArchiveLz4 = "$OutputDir/${Domain}.lz4"
-    $SitePackArchiveZstd = "$OutputDir/${Domain}.zst"
-
-    $SitePackArchive = ""
-    $SqlFileArchive = ""
-    Write-Debug "[+] Trying to export database file to $SqlFile"
-    # 导出数据库文件并压缩
-    if ($DatabaseName -eq "")
-    {
-        $DatabaseName = $Domain
-        Write-Host "数据库名称未指定，使用默认值: $DatabaseName"
-    }
-    # 导出数据库sql文件🎈
-    Export-MysqlFile -Server localhost -DatabaseName $DatabaseName -key $DatabaseKey -SqlFilePath $SqlFile -Verbose
-    if(!$Permissive)
-    {
-        Write-Host "检查数据库大小是否异常"
-        $SqlFileSize = Get-Item $SqlFile | Select-Object -ExpandProperty Length
-        if ($SqlFileSize -lt 1MB)
+        $envOverrides = @{}
+        $tempResult = $false
+        $resultPath = $ResultCsv
+        if ([string]::IsNullOrWhiteSpace($resultPath))
         {
-            Write-Host "数据库文件过小，请检查！确定没错,可以使用--permissive参数跳过此检查"
-            return $False
+            $resultPath = Join-Path ([System.IO.Path]::GetTempPath()) ('wp-site-pack-' + [Guid]::NewGuid().ToString('N') + '.csv')
+            $tempResult = $true
         }
-        
-    }
-    # Compress-Archive -Path $SqlFile -DestinationPath $SqlFileArchiveZip -Force
-    # 打包站点目录
-
-
-    if($ArchiveMode -eq '7z')
-    {
-        if(Test-CommandAvailability 7z)
+        try
         {
-            $cmd1 = "7z a -t7z -mmt${Threads} $SqlFileArchive7z $SqlFile"
-            $cmd2 = "7z a -t7z -mmt${Threads} $SitePackArchive7z $SiteDirecotry"
-            $cmd1 | Invoke-Expression
-            $cmd2 | Invoke-Expression
-            
-            $SitePackArchive = $SitePackArchive7z
-            $SqlFileArchive = $SqlFileArchive7z
+            $arguments = @('package', '--site-dir', [string]$SiteDirecotry)
+            if ($PSBoundParameters.ContainsKey('Domain') -and $Domain)
+            {
+                $arguments += @('--domain', [string]$Domain)
+            }
+            if ($PSBoundParameters.ContainsKey('DatabaseName') -and $DatabaseName)
+            {
+                $arguments += @('--database-name', [string]$DatabaseName)
+            }
+            if ($PSBoundParameters.ContainsKey('DatabaseKey'))
+            {
+                $envOverrides['MySqlKey_LOCAL'] = [string]$DatabaseKey
+            }
+            if ($PSBoundParameters.ContainsKey('OutputDir') -and $OutputDir)
+            {
+                $arguments += @('--output-dir', [string]$OutputDir)
+            }
+            if ($PSBoundParameters.ContainsKey('ArchiveMode') -and $ArchiveMode)
+            {
+                $arguments += @('--mode', [string]$ArchiveMode)
+            }
+            if ($PSBoundParameters.ContainsKey('CompressionLevel') -and $null -ne $CompressionLevel)
+            {
+                $arguments += @('--compression-level', [string]$CompressionLevel)
+            }
+            if ($PSBoundParameters.ContainsKey('Threads') -and $null -ne $Threads)
+            {
+                $arguments += @('--threads', [string]$Threads)
+            }
+            if ($Permissive)
+            {
+                $arguments += '--permissive'
+            }
+            if ($PSBoundParameters.ContainsKey('ResultCsv') -and $ResultCsv)
+            {
+                $arguments += @('--result-csv', [string]$ResultCsv)
+            }
+            if ($PSBoundParameters.ContainsKey('LogFile') -and $LogFile)
+            {
+                $arguments += @('--log-file', [string]$LogFile)
+            }
+            if ($VerbosePreference -eq 'Continue')
+            {
+                $arguments += '--verbose'
+            }
+            $code = Invoke-WpPythonCli -Script 'wp_site_local.py' -Arguments $arguments -Environment $envOverrides
+            if ($code -ne 0)
+            {
+                Write-Error "站点打包失败（退出码 $code）：$SiteDirecotry" -ErrorAction Continue
+                return $false
+            }
+            if (Test-Path -LiteralPath $resultPath)
+            {
+                foreach ($row in @(Import-Csv -LiteralPath $resultPath -Encoding UTF8))
+                {
+                    foreach ($file in @($row.sql_archive, $row.site_archive))
+                    {
+                        if ($file -and (Test-Path -LiteralPath $file))
+                        {
+                            Get-Item -LiteralPath $file
+                        }
+                    }
+                }
+            }
         }
-    }
-    elseif ($ArchiveMode -eq 'zip')
-    {
-        Write-Host "使用默认的zip打包方式"
-        Compress-Archive -Path $SqlFile -DestinationPath $SqlFileArchiveZip -Force
-        Compress-Archive -Path $SiteDirecotry -DestinationPath $SitePackArchiveZip -Force
-        $SitePackArchive = $SitePackArchiveZip
-        $SqlFileArchive = $SqlFileArchiveZip
-    }
-    elseif($ArchiveMode -eq 'tar')
-    {
-        if(Test-CommandAvailability 7z)
+        finally
         {
-
-            Write-Host "使用tar打包方式"
-            7z a -ttar $SqlFileArchiveTar $SqlFile 
-            7z a -ttar $SitePackArchiveTar $SiteDirecotry
-            $SitePackArchive = $SitePackArchiveTar
-            $SqlFileArchive = $SqlFileArchiveTar
+            if ($tempResult -and (Test-Path -LiteralPath $resultPath))
+            {
+                Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
+            }
         }
     }
-    elseif($ArchiveMode -eq 'lz4')
-    {
-        Write-Host "使用lz4打包方式"
-        Compress-Lz4Package -Path $SqlFile -OutputFile $SqlFileArchiveLz4 -Threads $Threads -NoTarExtension
-        Compress-Lz4Package -Path $SiteDirecotry -OutputFile $SitePackArchiveLz4 -Threads $Threads -NoTarExtension
-        $SitePackArchive = $SitePackArchiveLz4
-        $SqlFileArchive = $SqlFileArchiveLz4
-        Write-Debug $SitePackArchive -Debug
-    }
-    elseif($ArchiveMode -eq "zstd")
-    {
-        Write-Host "使用zstd打包方式"
-        Compress-ZstdPackage -Path $SqlFile -OutputFile $SqlFileArchiveZstd -Threads $Threads -CompressionLevel $CompressionLevel -NoTarExtension
-        Compress-ZstdPackage -Path $SiteDirecotry -OutputFile $SitePackArchiveZstd -Threads $Threads -CompressionLevel $CompressionLevel -NoTarExtension
-        $SitePackArchive = $SitePackArchiveZstd
-        $SqlFileArchive = $SqlFileArchiveZstd
-        Write-Debug $SitePackArchive -Debug
-    }
-    else
-    {
-        Write-Error "不支持的打包方式: $ArchiveMode"
-        return
-    }
-    # $SitePackArchive = Compress-Tar -Directory $SiteDirecotry 
-
-    # 列出已经打包的文件
-    Get-Item $SqlFileArchive  
-    Get-Item $SitePackArchive
-    # 移除数据库sql文件
-    Remove-Item $SqlFile -Verbose
 }
+
 function Get-MoreSites
 {
     <# 
@@ -378,108 +373,35 @@ function Get-MoreSites
 }
 function Confirm-WpEnvironment
 {
-    <# 
+    <#
     .SYNOPSIS
-    检查部署本地wordpress所需要的环境
+    检查本地 WordPress 建站所需环境（Python preflight 的 PowerShell 薄包装）。
     .DESCRIPTION
-    检查必要的环境变量是否配置,以及取值是否有效
-    检查指定程序是否可以成功调用
+    调用 wp_site_local.py preflight 检查目录、模板与 SQL、nginx 模板与二进制、
+    MySQL 连接；可用 -NoMysqlCheck 跳过 MySQL 连接检查。
     #>
-    [cmdletbinding()]
-    param (
-        
+    [CmdletBinding()]
+    param(
+        [switch]$NoMysqlCheck,
+        $LogFile = ""
     )
-    Write-Verbose "检查wordpress本地建站部署所需的环境"
-    #检查密钥类的环境变量是否配置
-    if($env:MySqlKey_LOCAL)
+    $arguments = @('preflight')
+    if ($NoMysqlCheck)
     {
-        Write-Host "MySqlKey_LOCAL: $env:MySqlKey_LOCAL"
+        $arguments += '--no-mysql-check'
     }
-    else
+    if ($PSBoundParameters.ContainsKey('LogFile') -and $LogFile)
     {
-        Write-Host "请配置环境变量: MySqlKey_LOCAL" -ForegroundColor Red
+        $arguments += @('--log-file', [string]$LogFile)
     }
-    $Dirs = @{
-        pys                 = $env:PYS
-        woo_df              = $env:WOO_DF
-        locoy_spider_data   = $env:LOCOY_SPIDER_DATA
-        phpstudy_extensions = $env:phpstudy_extensions
-        nginx_conf_dir      = $env:nginx_conf_dir
-    }
-    
-    # 检查上述变量(目录)是否存在,不存在则报错并退出
-    foreach ($var in $Dirs.Keys)
+    if ($VerbosePreference -eq 'Continue')
     {
-        Write-Debug "正在检测环境变量: $var"
-        if (-not $Dirs[$var])
-        {
-            Write-Error "❌ 缺少必要环境变量:[ $var]"
-            return $false
-        }
-        else 
-        {
-            if (-not (Test-Path $Dirs[$var]))
-            {
-                
-                Write-Error "❌ 环境变量[ $var ]指定的目录不存在"
-                return $false
-            }
-            else
-            {
-                Write-Verbose "环境变量[ $var ]指定的目录存在: $Dirs[$var]" -Verbose
-            }
-        }
+        $arguments += '--verbose'
     }
-    # 检查多值环境变量
-    $multiValueVars = @{
-        # psmodulepath = $env:PsModulePath #能够运行此函数,此变量一定是配好了的,用不着此函数检查此环境变量
-        pythonpath = $env:PYTHONPATH
-    }
-    Write-Debug "正在检测环境变量: $var`n============="
-    foreach ($var in $multiValueVars.Keys)
-    {
-        Write-Debug "正在检测环境变量: $var`n***********"
-        if (-not $multiValueVars[$var])
-        {
-            Write-Error "❌ 缺少必要环境变量:[ $var]"
-            return $false
-        }
-
-    }
-    
-    # 检查基本命令行软件(mysql,nginx,php)是否存在且可以直接调用
-    $cmds = @(
-        'mysql',
-        'nginx'
-        # 'php'
-    )
-    $cmds | ForEach-Object {
-        if(!(Test-CommandAvailability $_))
-        {
-            Write-Error "❌ 缺少[$_]命令行软件"
-            return $false
-        }
-        else
-        {
-            Write-Host "✅ 检测到 $_ 命令行软件:$(Get-Command $_)"
-        }
-
-    }
-    # 检查mysql及其密码是否搭配
-    $res = mysql -uroot -p"$env:MySqlKey_LOCAL" -P 3306 -e "use mysql;show tables;"
-    $res = ($res -join "`n")
-    Write-Debug $res.ToString()
-    if($LASTEXITCODE)
-    {
-        Write-Error "❌ MySql数据库密码错误"
-        return $false
-    }
-    else
-    {
-        Write-Host "✅ MySql数据库密码正确"
-    }
-
+    $code = Invoke-WpPythonCli -Script 'wp_site_local.py' -Arguments $arguments
+    return ($code -eq 0)
 }
+
 function Get-XpCgiPort
 {
     <# 
@@ -704,323 +626,138 @@ function Start-XpCgi
 }
 function Deploy-WpSitesLocal
 {
-    <# 
+    <#
     .SYNOPSIS
-    批量部署本地Wordpress网站
-    从已有的模板中拷贝网站根目录和数据到新的域名,包括数据库的导入和修改,并且配置对应站的nginx.htaccess文件和conf文件
-
+    批量部署本地 WordPress 网站（Python 阶段实现的 PowerShell 薄包装）。
+    .DESCRIPTION
+    实际建站逻辑由 Python 入口 wp_site_local.py build 执行：复制模板、移除受限
+    插件、修改 wp-config.php、重写 robots.txt Sitemap、写入 nginx.htaccess 与
+    vhost、生成配套命令文件、导入模板 SQL 并更新站点地址/标题、写入 hosts。
+    未显式指定的参数由 Python 配置、环境变量（PYS、MySqlKey_LOCAL、
+    nginx_vhosts_dir、nginx_conf_dir、NGINX_HOME、CgiPort 等）与部署默认参数
+    deploy_defaults.json 的 local 节解析；本包装只透传显式参数。
     .PARAMETER Table
-    建站主表路径，必须显式传入；仅支持统一中文表头 CSV/TSV，旧格式会被拒绝。
-    网站标题空白时以域名作为标题；限制品类等级为 1 时移除 mallpay 与 xpaid_pay。
-
+    建站主表路径，必须显式传入；仅支持统一中文表头 CSV/TSV。网站标题空白时以
+    域名作为标题；限制品类等级为 1 时移除 mallpay 与 xpaid_pay。
     .PARAMETER WpSitesTemplatesDir
-    本地Wordpress网站[模板]目录,脚本将会从这个目录下面拷贝模板站目录到指定位置(MyWpSitesHomeDir),默认值为"$env:USERPROFILE/Desktop/wp_sites_templates"
-
+    本地 WordPress 模板总目录；省略时使用配置/环境变量/默认 C:/sites/wp_sites。
     .PARAMETER MyWpSitesHomeDir
-    本地各个Wordpress网站根目录聚集的目录,用来保存从WpSitesTemplatesDir拷贝的网站目录,这里保存的各个网站根目录,是之后装修的对象,默认值为"$env:USERPROFILE/Desktop/my_wp_sites"
-
+    本地站点根目录聚集目录；省略时使用配置/环境变量/默认桌面 my_wp_sites。
+    .PARAMETER SqlFileDir
+    模板 SQL 目录；省略时默认 <templates-dir>/base_sqls。
+    .PARAMETER CgiPort
+    php-cgi 监听端口；省略时读取 CgiPort 环境变量/配置。
     .PARAMETER DBKey
-    mysql密码
-
+    MySQL 密码；省略时使用 MySqlKey_LOCAL/DF_MysqlKey 环境变量。
     .PARAMETER NginxVhostsDir
-    nginx配置文件目录
-
+    nginx vhosts 目录；省略时读取 nginx_vhosts_dir/NGINX_HOME/配置。
+    .PARAMETER NginxConfDir
+    nginx 配置目录（用于写入 nginx.conf）；省略时读取 nginx_conf_dir/配置。
     .PARAMETER NginxVhostConfigTemplate
-    nginx配置文件模板
-
+    可选 vhost 模板路径；省略时使用仓库 Config/nginx_vhost_template.conf 或配置。
+    .PARAMETER NginxConfigTemplate
+    可选 nginx 主配置模板路径；省略时使用仓库 Config/nginx_template.conf 或配置。
+    .PARAMETER NginxHtaccessTemplate
+    可选 nginx.htaccess 模板路径；省略时使用仓库 Config/nginx.htaccess 或配置。
     .PARAMETER SiteImageDirRelative
-    网站图片目录相对路径
-
+    站点图片目录相对路径；省略时默认 wp-content/uploads/<当年>。
     .PARAMETER CsvDir
-    csv数据输出目录,如果不存在,将会创建该目录
-
-    .PARAMETER Confirm
-    确认提示,默认值为$false
-
+    CSV 输出分配目录；省略时默认桌面 data_output。
+    .PARAMETER Steps
+    只执行指定步骤，逗号分隔；可选 copy、plugins、config、robots、web、scripts、db、hosts、reload。
+    .PARAMETER SkipSteps
+    跳过指定步骤，逗号分隔。
+    .PARAMETER ScriptFormat
+    配套命令文件格式：txt 或 none；默认 txt。
+    .PARAMETER Force
+    建站结束后强制重启 nginx（默认 reload）。
+    .PARAMETER ResultCsv
+    可选结果 CSV 输出路径。
+    .PARAMETER LogFile
+    可选日志文件路径。
     #>
-    [cmdletbinding(SupportsShouldProcess)]
+    [cmdletbinding(SupportsShouldProcess = $true)]
     param (
-        # 主要参数：必须显式指定的建站主表路径
         $Table = "",
-        $WpSitesTemplatesDir = $wp_sites,
-        $MyWpSitesHomeDir = "$Desktop/my_wp_sites",
-        # 数据库文件(sql文件所在目录)
-        $SqlFileDir = "$WpSitesTemplatesDir/base_sqls",
-        # 可以配置环境变量来设置
-        $CgiPort = "$env:CgiPort", 
-        # 一般不需要更改的参数
-        $TableStructure = "Domain,User,Template",
-        $DBKey = $env:MySqlKey_LOCAL,
-        $NginxVhostsDir = "$env:nginx_vhosts_dir", # 例如:C:\phpstudy_pro\Extensions\Nginx1.25.2\conf\vhosts
-        $NginxConfDir = "$env:nginx_conf_dir",
-        $NginxVhostConfigTemplate = "$scripts/Config/nginx_vhost_template.conf",
-        $NginxConfigTemplate = "$scripts/Config/nginx_template.conf",
-        $NginxHtaccessTemplate = "$scripts/Config/nginx.htaccess",
-        # nginx.exe所在目录的完整路径(如果Path中的%nginx_home%没有被正确解析,可以指定完整路径)
-        # $NginxHome="",
-        $SiteImageDirRelative = "wp-content/uploads/$((Get-Date).Year)",
-        $CsvDir = "$Desktop/data_output",
-        # 部分行为强制(比如xp.cn_cgi已经存在时,是否强制重启,可以重置监听端口)
-        [switch]$Force
+        $WpSitesTemplatesDir = "",
+        $MyWpSitesHomeDir = "",
+        $SqlFileDir = "",
+        $CgiPort = $null,
+        $TableStructure = "",
+        $DBKey = "",
+        $NginxVhostsDir = "",
+        $NginxConfDir = "",
+        $NginxVhostConfigTemplate = "",
+        $NginxConfigTemplate = "",
+        $NginxHtaccessTemplate = "",
+        $SiteImageDirRelative = "",
+        $CsvDir = "",
+        [switch]$Force,
+        $Steps = "",
+        $SkipSteps = "",
+        $ScriptFormat = "",
+        $ResultCsv = "",
+        $LogFile = ""
     )
     if ([string]::IsNullOrWhiteSpace($Table))
     {
         throw '请通过 -Table 显式指定建站主表路径（统一中文表头 CSV/TSV）。'
     }
-    if (-not (Test-Path -LiteralPath $Table))
-    {
-        throw "建站主表不存在：$Table"
+    $arguments = @('build', '--table', [string]$Table)
+    $envOverrides = @{}
+    $mapping = @{
+        WpSitesTemplatesDir    = '--templates-dir'
+        MyWpSitesHomeDir       = '--sites-dir'
+        SqlFileDir             = '--sql-dir'
+        NginxVhostsDir         = '--nginx-vhosts-dir'
+        NginxConfDir           = '--nginx-conf-dir'
+        NginxVhostConfigTemplate = '--nginx-vhost-template'
+        NginxConfigTemplate    = '--nginx-config-template'
+        NginxHtaccessTemplate  = '--nginx-htaccess-template'
+        SiteImageDirRelative   = '--site-image-relative'
+        CsvDir                 = '--csv-dir'
+        Steps                  = '--steps'
+        SkipSteps              = '--skip-steps'
+        ScriptFormat           = '--script-format'
+        ResultCsv              = '--result-csv'
+        LogFile                = '--log-file'
     }
-    Write-Debug $Table
-    Write-Debug $WpSitesTemplatesDir
-    Write-Debug $MyWpSitesHomeDir
-    Write-Debug $DBKey
-    # 表格解析与校验由 Python 适配层完成，不原地改写主表。
-    # 检查关键目录
-    if(!(Test-Path $WpSitesTemplatesDir))
+    foreach ($name in $mapping.Keys)
     {
-        Write-Error "Wordpress templates directory not found: $WpSitesTemplatesDir"
-        return
-    }
-
-    if(!(Test-Path $NginxVhostsDir))
-    {
-        Write-Error "Nginx conf directory not found: $NginxVhostsDir"
-        return 
-    }
-    New-Item -ItemType Directory -Path $MyWpSitesHomeDir -ErrorAction SilentlyContinue -Verbose
-    # 覆盖小皮nginx配置文件(nginx.conf)
-    if((Test-Path $NginxConfigTemplate) -and $NginxConfDir)
-    {
-        Copy-Item -Path $NginxConfigTemplate -Destination $NginxConfDir\nginx.conf -Verbose -Force
-    }
-    else
-    {
-        Write-Error "Nginx Path Environment Variable not found or invalid: [$NginxConfigTemplate] or [$NginxConfDir]"
-        return $False
-    }
-    # 部署前检查或启动必要的服务(nginx,mysql,xp.cn_cgi)
-    Start-XpNginx
-    Start-Service MySQL* -Verbose -ErrorAction SilentlyContinue
-    
-    if($CgiPort)
-    {
-        # 确保xp.cn_cgi进程启动(如果已经存在nginx进程,则返回进程对象)
-        $cgi = Start-XpCgi -CgiPort $CgiPort -Force:$Force 
-        if(!$cgi)
+        if ($PSBoundParameters.ContainsKey($name))
         {
-            Write-Error "xp.cn_cgi进程启动失败,请检查相关配置和日志"
-            return $False
-        }
-        $cgiExist = Get-XpCgiPort -ByPort 900*
-        $portExsit = $cgiExist.LocalPort
-        if($portExsit -and ($portExsit -ne $CgiPort))
-        {
-            Write-Warning "指定的CgiPort端口[$CgiPort]和现有进程监听的端口[$portExsit]不一致,以指定值[$CgiPort]进行部署配置文件"
-            Write-Host "如果和指定端口不一致,可以考虑追加-Force参数重新启动CGI服务,让其监听指定端口(如果端口未被占用的话)" 
-        }
-    }
-    # 如果未指定CgiPort,则尝试自动获取CGI服务监听的端口(如果相关进程没有启动,则先启动进程)
-    if(!$CgiPort)
-    {
-        Write-Warning "未指定CgiPort,也没有配置CgiPort环境变量,建议检查xp.ini中的端口指示(注意php版本对应,通常为9000系列端口),并配置环境变量"
-        Get-Content $phpstudy_ini
-        Write-Warning "现在尝试扫描现有xp_cgi进程监听的端口号..."
-        $CgiPort = $Cgi | Get-XpCgiPort -ByPort 900* | Select-Object -ExpandProperty LocalPort
-        Write-Host "CGI服务已启动,注意当前进程监听的端口: $CgiPort " -ForegroundColor Cyan
-    }
- 
-    # 检查nginx/mysql服务是否正常运行
-    $nginx_status = Get-Process nginx
-    $mysqld_status = Get-Process mysqld
-    if(!$nginx_status)
-    {
-        Write-Error "Nginx服务未正常启动" 
-        return
-    }
-    if(!$mysqld_status)
-    {
-        Write-Error "Mysql服务未正常启动" 
-        return
-    }
-
-    # $rows = Get-DomainUserDictFromTable -Table $table -Structure $TableStructure
-
-    # 始终不提示确认，即使用户没指定 -Confirm:$false
-    if (-not $PSBoundParameters.ContainsKey('Confirm'))
-    {
-        $ConfirmPreference = 'None'
-    }
-
-    # 解析批量表格中的各条待处理任务🎈
-    $rows = Get-DomainUserDictFromTableLite -Table $Table
-    # 利用write-output将结果输出到控制台,方便查看
-    $rows | Format-Table | Out-Host
-    Write-Warning "Please check the parameter table list above,especially the domain and template name!" -WarningAction Inquire
-    # Pause
-    $order = 1
-    # 逐条数据解析出各个参数,并处理任务🎈
-    foreach ($row in $rows)
-    {
-        $domain = $row.Domain
-        $template = $row.Template
-        $title = $row.Title
-        $removeMall = $row.RemoveMall
-        Write-Debug "Processing domain: [$domain], template: [$template],with title: [$title],mall remove: [$removeMall]"
-
-        $destination = Join-Path $MyWpSitesHomeDir $domain
-        # 这里要加一层域名验证
-        if ($domain -and $domain -like "*.*" -and $domain.trim() -notlike "www\.*")
-        {
-            Write-Verbose "processing domain: [$domain]" -Verbose
-        }
-        else
-        {
-            Write-Error "Invalid domain name: [$domain]. Please check the table file: $Table" -WarningAction Stop
-            Pause
-            # exit #会导致shell窗口直接关闭,不推荐使用exit
-            return $False
-        }
-        if ([string]::IsNullOrWhiteSpace($template))
-        {
-            Write-Error "Missing template for domain [$domain]. Please check the table file: $Table" -WarningAction Stop
-            return $False
-        }
-        $path = Join-Path $WpSitesTemplatesDir $template
-        if (-not (Test-Path -LiteralPath $path -PathType Container))
-        {
-            Write-Error "Template directory not found: [$path]. Please check the table file: $Table" -WarningAction Stop
-            return $False
-        }
-        # 检查目标路径是否已经存在已经覆盖处理
-        if(Test-Path $destination)
-        {
-            Write-Verbose "Removing $destination(Enter 'A' to Continue)" -Verbose 
-            Remove-Item $destination -Force -Recurse -Confirm:$Confirm
-        }
-        # Pause
-        # Copy-Item -Path $path/* -Destination $destination  -Force 
-        # Copy-Item -Path $path -Destination $MyWpSitesHomeDir -Force -Recurse -WhatIf:$WhatIfPreference 
-        # 使用robocopy多线程拷贝
-        $robocopyLog = "$env:TEMP/$(Get-Date -Format 'yyyyMMdd')robocopy.log"
-        # Write-Verbose "Use robocopy to copy files from $path to $destination "
-        Copy-Robocopy -Source $path -Destination $destination -Force -Recurse -LogFile $robocopyLog -Threads 32
-        # 根据需要移除mallpay(和其他可能的严格通道)🎈
-        if($removeMall)
-        {
-            Remove-Item "$destination/wp-content/plugins/mallpay" -Force -Recurse -Verbose -ErrorAction SilentlyContinue #-WhatIf:$WhatIfPreference
-            Remove-Item "$destination/wp-content/plugins/xpaid_pay" -Force -Recurse -Verbose -ErrorAction SilentlyContinue
-        }
-        $template_temp = "$MyWpSitesHomeDir/$template"
-        if(Test-Path $template_temp)
-        {
-
-            Move-Item -Path $template_temp -Destination $destination -Force -Verbose -WhatIf:$WhatIfPreference
-        }
-        # 修改wp-config.php配置文件以及robots文件🎈
-        $wp_config = "$destination/wp-config.php"
-        Write-Debug $wp_config
-        if (Test-Path $wp_config)
-        {
-            # 更新wp-config.php文件
-            $s = Get-Content $wp_config -Raw
-            Write-Debug "modify the wp-config.php file : the db name"
-            $ns = $s -replace "(define\(\s*'DB_NAME')(.*)\)", "`$1,'$domain')" -replace "(define\(\s*'DB_PASSWORD')(.*)\)", "`$1,'$DBKey')"
-            # Write-output $ns
-            $ns > $wp_config
-
-            # 更新robots.txt文件
-            $robots = "$destination/robots.txt"
-            Write-Verbose "Update the robots.txt file [$robots]"
-            Update-WpSitesRobots -Path $robots -Domain $domain
-            # 显式复制wordpress的nginx.htaccess文件(包含伪静态配置),
-            # 理论上会自动把模板站中的对应文件一同复制,但是个别情况复制的文件内容为空,
-            # 且考虑到统一覆盖的便利性,这里将nginx.htaccess文件(内容)放到一个固定的位置,然后统一读取和复制此文件到目标位置
-            Copy-Item -Path $NginxHtaccessTemplate -Destination $destination/nginx.htaccess -Force -Verbose 
-            # 配置本地网站对应的nginx.conf文件(比如使用小皮的nginx环境)
-            $tpl = "$NginxVhostConfigTemplate"
-            Write-Debug $tpl
-            if (!(Test-Path $tpl))
+            $value = Get-Variable -Name $name -ValueOnly
+            if ($null -ne $value -and ([string]$value) -ne '')
             {
-                Write-Error "nginx tpl.conf file not found in path: $NginxVhostConfigTemplate"
-                # return 
+                $arguments += @($mapping[$name], [string]$value)
             }
-            else
-            {
-                # 配置本地站点根目录对应的nginx配置文件
-                $tpl_content = Get-Content $tpl -Raw
-                $tpl_content = $tpl_content -replace "domain.com", $domain #"`"$domain`"" 
-                $tpl_content = $tpl_content -replace "CgiPort", $CgiPort
-                $nginx_target = "$NginxVhostsDir/${domain}_80.conf"
-                $tpl_content > $nginx_target #对于https协议,则为 _443.conf
-                Write-Debug "nginx 配置内容将被写入到文件:[ $nginx_target]" -Debug
-                Write-Debug $tpl_content 
-            }
-         
-            Write-Warning "please restart nginx service to apply the new nginx.conf file!🎈"
-            # 导出后续步骤要用到的命令行,创建对应的目录(如果没有的话)
-            $CsvDirHome = "$CsvDir/$domain"
-            $ImgDir = "$destination/$SiteImageDirRelative"
-            New-Item -ItemType Directory -Path $CsvDirHome -ErrorAction SilentlyContinue -Verbose
-            
-            $script = @"
-# =========[($order)    http://$domain/login  ]:[ cd  $destination  ]=>[图片目录: explorer $destination\wp-content\uploads\$((Get-Date).Year) ]==========
-
-
-# 下载图片
-python $pys\image_downloader.py --output-dir $ImgDir --dir-input $CsvDirHome  -w 5 # -U cffi
-
-# 导入产品数据到数据库(线程数不必太高,通常效果不明显)
-python $pys\woo_uploader_db.py --update-slugs  --csv-path $CsvDirHome --img-dir $ImgDir --db-name $domain --max-workers 2
-
-# 打包网站
-Get-WpSitePacks -SiteDirecotry $destination -Mode zstd
-
-
-"@| Get-PathStyle -Style posix -KeepColon2Slash
-
-            
-            # 更新计数器$order
-            $order++
-            Write-Host $scripts
-            $scripts_dir = "$MyWpSitesHomeDir"
-            $script_path = "$scripts_dir/scripts_$(Get-Date -Format "yyyyMMdd").ps1"
-            "" >> $script_path
-            # 检查是否重复写入
-            if (Get-Content $script_path | Select-String -Pattern $domain)
-            {
-                Write-Warning "This site [$domain] already exist in the script file,ignore it!"
-            }
-            else
-            {
-
-                $script >> $script_path
-            }
-            Write-Host "Script has been saved to: $script_path" -ForegroundColor Cyan
         }
-        else
-        {
-            Write-Error "wp-config.php file not found in $destination"
-            Pause
-        }
-        # 导入数据库并执行基础的修改
-        $sqlFile = "$SqlFileDir/$template.sql"
-        
-        Import-MysqlFile -Server localhost -key $DBKey -SqlFilePath $sqlFile -DatabaseName $domain -Verbose:$verbosePreference
-        Update-WpUrl -Server localhost -key $DBKey -NewDomain $domain -OldDomain $template -protocol http -Verbose:$VerbosePreference
-        Update-WpTitle -Server localhost -key $DBKey -NewTitle $title -DatabaseName $domain -Verbose:$VerbosePreference
-        
-        # 修改(追加当前域名映射新行)到hosts文件(127.0.0.1  $domain)
-        Add-NewDomainToHosts -Domain $domain
-
-
     }
-
-    # 可以考虑定期清理hosts文件!
-    Write-Debug "Modify hosts file [$hosts]"
-    # 重启(重载)nginx服务器(如果重载不能生效,请使用-Force参数强制重启)
-    
-    Restart-Nginx -Force:$Force
-    # 打开输出的脚本
-    Start-Process $script_path
+    if ($PSBoundParameters.ContainsKey('CgiPort') -and $null -ne $CgiPort -and ([string]$CgiPort) -ne '')
+    {
+        $arguments += @('--cgi-port', ([string]$CgiPort))
+    }
+    if ($PSBoundParameters.ContainsKey('DBKey'))
+    {
+        $envOverrides['MySqlKey_LOCAL'] = [string]$DBKey
+    }
+    if ($WhatIfPreference)
+    {
+        $arguments += '--dry-run'
+    }
+    if ($Force)
+    {
+        $arguments += '--force'
+    }
+    if ($VerbosePreference -eq 'Continue')
+    {
+        $arguments += '--verbose'
+    }
+    $code = Invoke-WpPythonCli -Script 'wp_site_local.py' -Arguments $arguments -Environment $envOverrides
+    if ($code -eq 0)
+    {
+        return $true
+    }
+    Write-Error "本地建站失败（退出码 $code）。" -ErrorAction Continue
+    return $false
 }

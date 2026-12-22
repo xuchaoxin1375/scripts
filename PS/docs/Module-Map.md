@@ -73,8 +73,8 @@
 | `Git` | 548/16 | git 日常：浅克隆、一键提交、镜像加速下载（`Get-SpeedUpUri` 轻量单链版，2026-09-24 补）；镜像单点配置（`Update-GitMirrorConfig`/`Get-GitMirrorStatus`/`gitm`，includeIf + insteadOf + pushInsteadOf） |
 | `RepoSync` | 556/8 | 多仓库同步/开发环境同步：`Push/Update-ReposesConfiged*`、`update_functions`（`Update-ReposesConfiged` 按名单选源：`$CommonRepos` 走 GitHub 加速镜像，其余仓库（含 `$CxxuRepos`）默认走 gitee；支持 `-RepoSource auto/github/gitee`、`-GithubMirror`/`-NoMirror`、`-PrivateRepos` 与 `-Proxy`/`-NoProxy`；已有仓库 origin 指向本账号同名仓库时按名单迁移主机；拉取前检测已跟踪文件的未提交改动，镜像失败自动直连重试（rebase 冲突除外）；2026-09-22 从 `Basic` 迁入，B 档 5.1） |
 | `MySql` | 905/12 | MySQL 库表备份/建删/查询（`Get-MySqlDatabaseNameCmdletDeprecated` 已删，2026-09-22） |
-| `WordPress` | 1026/8 | WP 本地建站（`Deploy-WpSitesLocal` 等）；线上运维 18 函数已迁 `WpOnline`、内容处理 6 函数已迁 `WpContent`（2026-09-22，命令名不变） |
-| `WpOnline` | 2818/21 | WP 线上运维：建站上线/插件/订单/远程更新/文件批量推送/cron 批量部署（2026-09-22 从 `WordPress` 迁入，冷路径按需加载） |
+| `WordPress` | 763/8 | WP 本地建站命令薄包装（`Deploy-WpSitesLocal`、`Remove-WpSitesLocal`、`Get-WpSitePacks`、`Confirm-WpEnvironment` 等），逻辑由 Python `wp_site_local.py` 实现；线上运维 18 函数已迁 `WpOnline`、内容处理 6 函数已迁 `WpContent`（2026-09-22，命令名不变） |
+| `WpOnline` | 3009/21 | WP 线上运维：建站上线/插件/订单/远程更新/文件批量推送/cron 批量部署；robots/DB URL/标题命令为 Python `wp_site_local.py` 薄包装（2026-09-22 从 `WordPress` 迁入，冷路径按需加载） |
 | `WpContent` | 748/6 | WP 内容处理：图片搬运/Shopify 采集/SQL 批量（2026-09-22 从 `WordPress` 迁入，冷路径按需加载） |
 | `CSV` | 837/9 | CSV 预览/切分/导出 |
 | `Sitemap` | 838/6 | sitemap 抓取/解析/URL 提取 |

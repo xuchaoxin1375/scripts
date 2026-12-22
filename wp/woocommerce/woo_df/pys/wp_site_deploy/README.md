@@ -709,6 +709,7 @@ Deploy-WpSitesOnline -ShowEffectiveConfig
 | `deploy_wpsitesonline.py` | 跨平台完整流程入口，可从任意工作目录运行 |
 | `wp_site_stage.py`、`wp_site_deploy/stage_cli.py` | 独立阶段入口与各阶段子命令实现 |
 | `wp_site_table.py`、`wp_site_deploy/site_table.py` | 统一中文主表预检、规范化导出、表头与注册商别名解析 |
+| `wp_site_local.py`、`wp_site_deploy/local/` | 本地批量建站阶段（preflight/build/clean/package/robots/db-url/db-title），说明见 [本地建站阶段](local/README.md) |
 | `wp_site_deploy/__main__.py`、`cli.py`、`options.py` | `python -m wp_site_deploy` 入口、参数解析与选项模型 |
 | `wp_site_deploy/pipeline.py`、`stage_cli.py`、`paths.py`、`config.py`、`defaults.py` | 阶段编排、独立阶段入口、默认路径发现、配置解析、统一部署默认参数加载与优先级合并 |
 | `wp_site_deploy/ledger.py`、`ledger_import.py` | 部署记录读写/参数指纹/跳过规则、历史结果 CSV 导入与进度汇总 |
@@ -730,6 +731,7 @@ pyright wp_site_deploy wp_site_stage.py deploy_wpsitesonline.py wp_site_table.py
 python deploy_wpsitesonline.py --help
 python wp_site_stage.py --help
 python wp_site_table.py --help
+python wp_site_local.py --help
 python wp_site_table.py validate --table /path/to/table.csv
 python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
@@ -741,6 +743,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
 
 - [建站命令行说明](../Readme@建站命令行说明.md)
 - [批量建站总览：流程、域名商接入与阶段独立执行](../Readme@批量建站总览.md)
+- [本地建站阶段 wp_site_local](local/README.md)
 - [域名商适配器开发约定](registrars/README.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)
 - [Cloudflare 域名配置、SSL、邮箱转发与投诉邮件](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)

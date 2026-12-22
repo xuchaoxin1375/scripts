@@ -17,6 +17,7 @@
 | [Spaceship NS 更新说明](spaceship_api/README@update_nameservers.md) | 旧独立脚本 `update_nameservers.py` 的用法与默认 NS 风险 |
 | [域名差集修复工具](domain_fix/README.md) | Spaceship 正常域名与 Cloudflare zone 差集检测、补齐与回源修复 |
 | [本地建站环境与流程说明](Readme@本地建站环境依赖和流程说明.md) | 本地模板站、图片下载、产品导入与打包 |
+| [wp_site_local 本地建站阶段](wp_site_deploy/local/README.md) | 本地建站 Python 阶段（preflight/build/clean/package/robots/db-url/db-title）与 PowerShell 薄包装 |
 | [服务器环境配置流程和迁移指南](../sh/Readme@服务器环境配置流程和迁移指南.md) | 目标服务器与反代服务器环境、nginx 与站点部署脚本 |
 
 ## 批量建站环节与独立执行

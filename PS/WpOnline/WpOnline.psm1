@@ -4,6 +4,8 @@ WpOnline 模块:WordPress 线上运维(建站上线/插件/订单/远程更新)�
 调用方命令名不变(自动发现同名模块)。
 #>
 
+. (Join-Path $PSScriptRoot '../Shared/WpPythonCli.ps1')
+
 function Deploy-WpSitesOnline
 {
     <#
@@ -1439,17 +1441,17 @@ function Update-WpSitesRobots
 {
     <#
     .SYNOPSIS
-    更新 WordPress 站点 robots.txt 中的 Sitemap 指令。
+    更新 WordPress 站点 robots.txt 中的 Sitemap 指令（Python 工具的 PowerShell 薄包装）。
     .DESCRIPTION
-    按最终域名重写 robots.txt 的三条 Sitemap 指令：移除已有的 Sitemap 行（大小写不敏感），再追加 sitemap_index.xml、sitemap_more.xml、sitemap_new.xml 三条记录，其余规则原样保留。写入采用 UTF-8 无 BOM 与 LF 换行，重复执行结果一致；文件不存在时优先从模板初始化。
+    调用 wp_site_local.py robots：按最终域名重写三条 Sitemap；移除已有 Sitemap 行
+    （大小写不敏感），其余规则原样保留；写入 UTF-8 无 BOM 与 LF 换行，重复执行幂等。
+    文件不存在时优先从模板初始化。
     .PARAMETER Path
     robots.txt 文件路径，所在目录必须存在。
     .PARAMETER Domain
-    站点域名，可带 http(s)://、路径或 www. 前缀，函数会规范化为裸域名。
+    站点域名，可带 http(s)://、路径或 www. 前缀。
     .PARAMETER TemplatePath
-    robots.txt 不存在时使用的模板路径；缺省尝试使用仓库中的 wp/woocommerce/woo_df/sh/robots.txt，模板不存在时生成仅含 Sitemap 行的文件。
-    .EXAMPLE
-    Update-WpSitesRobots -Path /path/to/site/robots.txt -Domain example.com
+    robots.txt 不存在时使用的模板路径；省略时使用仓库模板。
     #>
     [CmdletBinding()]
     param(
@@ -1459,7 +1461,6 @@ function Update-WpSitesRobots
         [string]$Domain,
         [string]$TemplatePath = ''
     )
-
     if ([string]::IsNullOrWhiteSpace($Path))
     {
         throw 'robots.txt 路径不能为空。'
@@ -1468,127 +1469,79 @@ function Update-WpSitesRobots
     {
         throw '域名不能为空。'
     }
-
-    $normalizedDomain = $Domain.Trim().ToLowerInvariant()
-    $normalizedDomain = $normalizedDomain -replace '^https?://', ''
-    $normalizedDomain = ($normalizedDomain -split '[/?#]', 2)[0]
-    $normalizedDomain = $normalizedDomain -replace '^www\.', ''
-    $normalizedDomain = $normalizedDomain.TrimEnd('.')
-    if ([string]::IsNullOrWhiteSpace($normalizedDomain) -or $normalizedDomain -notmatch '^[a-z0-9.-]+$' -or $normalizedDomain -notmatch '\.' -or $normalizedDomain -match '\.\.')
+    $arguments = @('robots', '--path', $Path, '--domain', $Domain)
+    if (-not [string]::IsNullOrWhiteSpace($TemplatePath))
     {
-        throw "无效域名: [$Domain]。请提供形如 example.com 的域名。"
+        $arguments += @('--template-path', $TemplatePath)
     }
-
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $parentDir = [System.IO.Path]::GetDirectoryName($fullPath)
-    if ([string]::IsNullOrWhiteSpace($parentDir) -or -not (Test-Path -LiteralPath $parentDir -PathType Container))
+    if ($VerbosePreference -eq 'Continue')
     {
-        throw "robots.txt 所在目录不存在: [$parentDir]。"
+        $arguments += '--verbose'
     }
-
-    $templateFile = $TemplatePath
-    if ([string]::IsNullOrWhiteSpace($templateFile))
+    $code = Invoke-WpPythonCli -Script 'wp_site_local.py' -Arguments $arguments
+    if ($code -ne 0)
     {
-        $templateFile = Join-Path $PSScriptRoot '../../wp/woocommerce/woo_df/sh/robots.txt'
+        throw "更新 robots.txt 失败（退出码 $code）：$Path"
     }
-
-    $content = ''
-    if (Test-Path -LiteralPath $fullPath -PathType Leaf)
-    {
-        $content = [System.IO.File]::ReadAllText($fullPath, [System.Text.Encoding]::UTF8)
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($templateFile) -and (Test-Path -LiteralPath $templateFile -PathType Leaf))
-    {
-        $tmplFullPath = [System.IO.Path]::GetFullPath($templateFile)
-        $content = [System.IO.File]::ReadAllText($tmplFullPath, [System.Text.Encoding]::UTF8)
-    }
-
-    $rawLines = $content -replace "`r`n", "`n" -replace "`r", "`n"
-    $lines = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrEmpty($rawLines))
-    {
-        foreach ($line in ($rawLines -split "`n"))
-        {
-            if ($line -match '^\s*Sitemap\s*:')
-            {
-                continue
-            }
-            $lines.Add($line)
-        }
-    }
-    while ($lines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$lines.Count - 1]))
-    {
-        $lines.RemoveAt($lines.Count - 1)
-    }
-
-    $siteUrl = "https://www.$normalizedDomain"
-    $outputLines = New-Object System.Collections.Generic.List[string]
-    foreach ($line in $lines)
-    {
-        $outputLines.Add($line)
-    }
-    if ($outputLines.Count -gt 0)
-    {
-        $outputLines.Add('')
-    }
-    $outputLines.Add("Sitemap: $siteUrl/sitemap_index.xml")
-    $outputLines.Add("Sitemap: $siteUrl/sitemap_more.xml")
-    $outputLines.Add("Sitemap: $siteUrl/sitemap_new.xml")
-    $newContent = ($outputLines -join "`n") + "`n"
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $tmpFile = Join-Path $parentDir ('.robots.txt.tmp.' + [Guid]::NewGuid().ToString('N'))
-    try
-    {
-        [System.IO.File]::WriteAllText($tmpFile, $newContent, $utf8NoBom)
-        Move-Item -LiteralPath $tmpFile -Destination $fullPath -Force -ErrorAction Stop
-    }
-    finally
-    {
-        if (Test-Path -LiteralPath $tmpFile)
-        {
-            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-        }
-    }
-    Write-Verbose "已更新 robots.txt: $fullPath -> $siteUrl"
+    return
 }
+
 function Update-WpTitle
 {
-    <# 
+    <#
     .SYNOPSIS
-    更新Wordpress网站的标题
-     #>
+    更新 WordPress 网站标题（Python 工具的 PowerShell 薄包装）。
+    .DESCRIPTION
+    调用 wp_site_local.py db-title 更新 wp_options 的 blogname。
+    #>
     [cmdletbinding()]
     param(
-
         [parameter(Mandatory = $true)]
-        $DatabaseName ,
+        $DatabaseName,
         [parameter(Mandatory = $true)]
         [alias('Title')]
         $NewTitle,
-        # 以下参数继承自 Import-MysqlFile 
-        $Server = "localhost",
-        # $SqlFilePath,
-        $MySqlUser = "root",
-        [Alias('MySqlKey')]$key = $env:MySqlKey_LOCAL
+        $Server = 'localhost',
+        $MySqlUser = 'root',
+        [Alias('MySqlKey')]$key = $env:DF_MySqlKey
     )
-    $key = Get-MysqlKeyInline $key
-    #  mysql -h localhost -u root  -p15a58524d3bd2e49 -e  "use 1.de;  UPDATE wp_options SET option_value = `'1.de.titlex`' WHERE option_name = `'blogname`';"
-    $cmd = " mysql -h $Server -u $MySqlUser $key -e " + " `"use $DatabaseName; UPDATE wp_options SET option_value = '$NewTitle' WHERE option_name = 'blogname';`"" 
-    Write-Warning $cmd
-    $cmd | Invoke-Expression
-
+    $arguments = @(
+        'db-title',
+        '--database-name', [string]$DatabaseName,
+        '--title', [string]$NewTitle
+    )
+    if ($PSBoundParameters.ContainsKey('Server') -and $Server)
+    {
+        $arguments += @('--mysql-host', [string]$Server)
+    }
+    if ($PSBoundParameters.ContainsKey('MySqlUser') -and $MySqlUser)
+    {
+        $arguments += @('--mysql-user', [string]$MySqlUser)
+    }
+    $envOverrides = @{}
+    if ($PSBoundParameters.ContainsKey('key') -or $key)
+    {
+        $envOverrides['MySqlKey_LOCAL'] = [string]$key
+    }
+    if ($VerbosePreference -eq 'Continue')
+    {
+        $arguments += '--verbose'
+    }
+    $code = Invoke-WpPythonCli -Script 'wp_site_local.py' -Arguments $arguments -Environment $envOverrides
+    if ($code -ne 0)
+    {
+        throw "更新站点标题失败（退出码 $code）：$DatabaseName"
+    }
 }
+
 function Update-WpUrl
 {
-
-    <# 
+    <#
     .SYNOPSIS
-    更新 WordPress 数据库中的站点地址
+    更新 WordPress 数据库中的站点地址（Python 工具的 PowerShell 薄包装）。
     .DESCRIPTION
-    一般用于网站迁移,需要修改数据库中的站点地址,一般需要修改wp_options表中的'home'和'siteurl'选项
-
-    
+    调用 wp_site_local.py db-url 将 wp_options 的 home/siteurl 中
+    http(s)://旧域名替换为新站点地址，支持 -Start3w 使用 www 前缀。
     #>
     [cmdletbinding(SupportsShouldProcess)]
     param(
@@ -1596,130 +1549,58 @@ function Update-WpUrl
         $OldDomain,
         [parameter(Mandatory = $true)]
         $NewDomain,
-        $DatabaseName = $NewDomain,
-        # 以下参数继承自 Import-MysqlFile 
-        $Server = "localhost",
-        # $SqlFilePath,
-        $MySqlUser = "root",
+        $DatabaseName = '',
+        $Server = 'localhost',
+        $MySqlUser = 'root',
         [Alias('MySqlKey')]$key = $env:DF_MySqlKey,
         [Alias('WWW')][switch]$Start3w,
-        $protocol = "https"
-        
+        $protocol = 'https'
     )
+    if ($WhatIfPreference)
+    {
+        Write-Host "[WhatIf] 更新 WordPress 数据库站点地址：$OldDomain -> $NewDomain"
+        return
+    }
+    $arguments = @(
+        'db-url',
+        '--old-domain', [string]$OldDomain,
+        '--new-domain', [string]$NewDomain
+    )
+    if ($PSBoundParameters.ContainsKey('DatabaseName') -and $DatabaseName)
+    {
+        $arguments += @('--database-name', [string]$DatabaseName)
+    }
+    if ($PSBoundParameters.ContainsKey('Server') -and $Server)
+    {
+        $arguments += @('--mysql-host', [string]$Server)
+    }
+    if ($PSBoundParameters.ContainsKey('MySqlUser') -and $MySqlUser)
+    {
+        $arguments += @('--mysql-user', [string]$MySqlUser)
+    }
+    if ($PSBoundParameters.ContainsKey('protocol') -or $protocol)
+    {
+        $arguments += @('--protocol', [string]$protocol)
+    }
     if ($Start3w)
     {
-        # 将domain.com,http(s)://domain.com,http(s)://www.domain.com统一规范化为$protocol://www.domain.com
-        $NewUrl3w = $NewDomain.Trim() -replace '^(https?://)?(www\.)?', "${protocol}://www."
-        Write-Verbose "Change:[$NewDomain] to:[$NewUrl3w]" -Verbose
-        $new = $NewUrl3w
+        $arguments += '--start-www'
     }
-    else
+    $envOverrides = @{}
+    if ($PSBoundParameters.ContainsKey('key') -or $key)
     {
-        # 将domain.com,http(s)://domain.com,http(s)://www.domain.com统一规范化为$protocol://newdomain.com
-        $new = $NewDomain.Trim() -replace '^(https?://)?(www\.)?', "${protocol}://"
+        $envOverrides['MySqlKey_LOCAL'] = [string]$key
     }
-    $Olds = 'http', 'https' | ForEach-Object { $_ + '://' + ($OldDomain.Trim()) }
-    Write-Verbose "Updating WordPress database:[$DatabaseName] from [$OldDomain] to [$NewDomain]" -Verbose
-    $sql = ""
-    foreach ($old in $Olds)
+    if ($VerbosePreference -eq 'Continue')
     {
-        
-    
-        $url_var_sql = @"
--- 定义旧域名和新域名变量
-
---
-/* 
-修改下面的变量,注意带上[http(s)://+域名或ip],其他做法容易翻车
- */
-SET
-    @old_domain = CONVERT(
-        '$Old' USING utf8mb4
-    ) COLLATE utf8mb4_unicode_520_ci;
-
-SET
-    @new_domain = CONVERT(
-        '$New' USING utf8mb4
-    ) COLLATE utf8mb4_unicode_520_ci;
-
-"@ 
-        $replace_sql = @'
--- 更新 wp_options 表中的 'home' 和 'siteurl' 选项
-
-UPDATE wp_options
-SET
-    option_value =
-REPLACE (
-        option_value,
-        @old_domain,
-        @new_domain
-    )
-WHERE
-    option_name IN ('home', 'siteurl');
-
-'@
-        $sql += ($url_var_sql + $replace_sql)
+        $arguments += '--verbose'
     }
-    #     $common = @'
-    # -- 更新 wp_options 表中的 'home' 和 'siteurl' 选项
-
-    # UPDATE wp_options
-    # SET
-    #     option_value =
-    # REPLACE (
-    #         option_value,
-    #         @old_domain,
-    #         @new_domain
-    #     )
-    # WHERE
-    #     option_name IN ('home', 'siteurl');
-
-    # -- 更新 wp_posts 表中的 'post_content' 和 'guid' 字段
-    # UPDATE wp_posts
-    # SET
-    #     post_content =
-    # REPLACE (
-    #         post_content,
-    #         @old_domain,
-    #         @new_domain
-    #     ),
-    #     guid =
-    # REPLACE (
-    #         guid,
-    #         @old_domain,
-    #         @new_domain
-    #     );
-
-    # -- 更新 wp_comments 表中的 'comment_content' 和 'comment_author_url' 字段
-    # UPDATE wp_comments
-    # SET
-    #     comment_content =
-    # REPLACE (
-    #         comment_content,
-    #         @old_domain,
-    #         @new_domain
-    #     ),
-    #     comment_author_url =
-    # REPLACE (
-    #         comment_author_url,
-    #         @old_domain,
-    #         @new_domain
-    #     );
-
-    # ALTER TABLE `wp_terms`
-    # CHANGE `name` `name` VARCHAR(8000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci NULL DEFAULT NULL;
-
-    # ALTER TABLE `wp_terms`
-    # CHANGE `slug` `slug` VARCHAR(8000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '';
-    # '@
-    $sqlPath = "$env:TEMP/update-wp-url.sql"
-    $sql | Out-File $sqlPath
-    Write-Verbose $sql 
-    
-    Import-MysqlFile -Server $Server -SqlFilePath $sqlPath -MySqlUser $MySqlUser -key $key -DatabaseName $DatabaseName 
-
+    $code = Invoke-WpPythonCli -Script 'wp_site_local.py' -Arguments $arguments -Environment $envOverrides
+    if ($code -ne 0)
+    {
+        throw "更新数据库站点地址失败（退出码 $code）：$DatabaseName / $NewDomain"
+    }
 }
-
 
 function Deploy-WpServerDF
 {

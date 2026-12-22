@@ -41,10 +41,38 @@ _TOP_LEVEL_KEYS = {
     "table",
     "paths",
     "deploy",
+    "local",
     "cloudflare",
     "registrars",
     "output",
 }
+_LOCAL_PATH_KEYS = (
+    "templates_dir",
+    "sites_dir",
+    "sql_dir",
+    "csv_dir",
+    "output_dir",
+    "nginx_home",
+    "nginx_conf_dir",
+    "nginx_vhosts_dir",
+    "nginx_conf",
+    "nginx_config_template",
+    "nginx_vhost_template",
+    "nginx_htaccess_template",
+    "xp_cgi_path",
+    "php_cgi_path",
+    "hosts_file",
+    "robots_template",
+)
+_LOCAL_STRING_KEYS = (
+    "db_host",
+    "db_user",
+    "mysql_bin",
+    "mysqldump_bin",
+    "nginx_exe",
+    "site_image_dir_relative",
+)
+_LOCAL_INT_KEYS = ("db_port", "cgi_port", "threads", "compression_level")
 _PATH_KEYS = (
     "table_config",
     "ns_table",
@@ -104,6 +132,7 @@ class DeployDefaults:
     registrar_configs: dict[str, str] = field(default_factory=dict)
     registrar_accounts: dict[str, str] = field(default_factory=dict)
     registrar_proxies: dict[str, str] = field(default_factory=dict)
+    local: dict[str, Any] = field(default_factory=dict)
     results_dir: str = ""
     log_dir: str = ""
 
@@ -269,6 +298,51 @@ def _parse_deploy_section(
             scalar[key] = _require_str(value, path, label, allow_empty=True)
 
 
+def _parse_local_section(
+    raw: Any, path: Path, base_dir: Path, defaults: DeployDefaults
+) -> None:
+    section = _require_mapping(raw, path, "local")
+    unknown = sorted(
+        set(section)
+        - set(_LOCAL_PATH_KEYS)
+        - set(_LOCAL_STRING_KEYS)
+        - set(_LOCAL_INT_KEYS)
+        - {"archive_mode"}
+    )
+    if unknown:
+        _fail(path, f"local.{unknown[0]}", "未知配置项。")
+    for key, value in section.items():
+        label = f"local.{key}"
+        if key in _LOCAL_PATH_KEYS:
+            defaults.local[key] = _resolve_path_value(
+                value, path, label, base_dir
+            )
+        elif key in _LOCAL_STRING_KEYS:
+            defaults.local[key] = _require_str(
+                value, path, label, allow_empty=key == "site_image_dir_relative"
+            )
+        elif key == "archive_mode":
+            defaults.local[key] = _require_enum(
+                value, path, label, {"zip", "7z", "tar", "lz4", "zstd"}
+            )
+        elif key == "db_port":
+            defaults.local[key] = _require_int(
+                value, path, label, minimum=1, maximum=65535
+            )
+        elif key == "cgi_port":
+            defaults.local[key] = _require_int(
+                value, path, label, minimum=0, maximum=65535
+            )
+        elif key == "threads":
+            defaults.local[key] = _require_int(
+                value, path, label, minimum=1, maximum=128
+            )
+        elif key == "compression_level":
+            defaults.local[key] = _require_int(
+                value, path, label, minimum=1, maximum=22
+            )
+
+
 def _parse_cloudflare_section(
     raw: Any, path: Path, scalar: dict[str, Any]
 ) -> None:
@@ -393,6 +467,8 @@ def load_deploy_defaults(
             )
     if "deploy" in raw:
         _parse_deploy_section(raw["deploy"], path, scalar)
+    if "local" in raw:
+        _parse_local_section(raw["local"], path, base_dir, defaults)
     if "cloudflare" in raw:
         _parse_cloudflare_section(raw["cloudflare"], path, scalar)
     if "registrars" in raw:
