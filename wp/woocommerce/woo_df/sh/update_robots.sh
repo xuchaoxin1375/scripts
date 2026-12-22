@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 将同目录标准 robots.txt 模板同步到现有站点根目录。
+# 批量更新现有站点的 robots.txt。
+# 支持两种模式：
+# - template（默认）：用标准模板生成 robots.txt 并覆盖，按站点域名追加三条 Sitemap；
+# - sitemap：保留现有规则，仅移除旧 Sitemap 行并按站点域名追加三条 Sitemap。
 # 默认只预览；写入需显式传入 --apply，且写入前先备份旧文件。
-# 目标布局：<root>/<user>/<domain>/wordpress/robots.txt。
-# 模板要求：纯 ASCII 英文，且不包含 Sitemap 行（Sitemap 按站点域名生成）。
+# 扫描起点由 --root 指定，最大扫描深度由 --depth 指定（默认 4）。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
@@ -39,27 +41,36 @@ usage() {
     cat <<EOF
 用法: $(basename "$0") [选项]
 
-将同目录标准 robots.txt 模板同步到现有站点根目录（默认只预览，不写入）：
-- 查找 <root>/*/*/wordpress/robots.txt 布局的站点文件；
-- 用模板替换站点 robots 规则，并按站点域名重写三条 Sitemap；
+将 robots.txt 模板或现有站点的 Sitemap 行批量同步到现有站点（默认只预览，不写入）：
+
+工作模式:
+  template                从模板生成 robots.txt 并覆盖原文件，再按站点域名追加三条 Sitemap（默认）
+  sitemap                 保留现有 robots.txt 其余规则，仅移除旧 Sitemap 行并追加三条 Sitemap
+
+扫描规则:
+- 在 --root 下最多向下 --depth 层查找文件名为 robots.txt 的文件；
+- 站点域名默认取 robots.txt 所在目录名，无效时回退取上一级目录名，可用 --domain-map 覆盖；
 - 默认 dry-run；写入需要显式 --apply，写入前先备份旧文件。
 
 选项:
   --apply                 执行写入；不加时只预览将变更的站点
-  --root DIR              站点项目根目录（默认: /www/wwwroot）
-  --template PATH         robots 模板路径（默认: 同目录 robots.txt）
+  --mode MODE             工作模式: template（默认）或 sitemap
+  --root DIR              扫描起点目录（默认: /www/wwwroot）
+  --depth N               最大扫描深度（默认: 4；在 --root 下最多向下 N 层查找 robots.txt）
+  --template PATH         robots 模板路径，仅 template 模式使用（默认: 同目录 robots.txt）
   --backup-dir DIR        备份根目录（默认: 系统临时目录下 robots_backup_<时间>）
-  --domain-map FILE       域名映射表，每行 "<site-root> <domain>"，用于覆盖按路径推导的域名
+  --domain-map FILE       域名映射表，每行 "<robots所在目录> <domain>"，用于覆盖按路径推导的域名
   -h, --help              显示本帮助
 
 前置条件:
-  - 模板必须是纯 ASCII 英文，且不包含 Sitemap 行；
-  - 目标布局为 <root>/<user>/<domain>/wordpress/robots.txt；
+  - template 模式的模板必须是纯 ASCII 英文，且不包含 Sitemap 行；
+  - 目标 robots.txt 相对 --root 的深度不超过 --depth，路径不以 wordpress/ 结尾时同样会处理；
   - --apply 会覆盖目标 robots.txt，写入前将原文件备份到 --backup-dir。
 
 示例:
   $(basename "$0") --root /www/wwwroot
-  $(basename "$0") --root /www/wwwroot --apply
+  $(basename "$0") --mode sitemap --root /www/wwwroot --apply
+  $(basename "$0") --root /www/wwwroot/zjh --depth 3 --apply
   $(basename "$0") --root /www/wwwroot --apply --backup-dir /path/to/backup
   $(basename "$0") --root /www/wwwroot --domain-map /path/to/domain-map.txt --apply
 EOF
@@ -79,6 +90,18 @@ normalize_domain() {
         return 1
     fi
     printf '%s' "$domain"
+}
+
+derive_domain_from_path() {
+    local site_root="$1"
+    local candidate normalized
+    for candidate in "$(basename "$site_root")" "$(basename "$(dirname "$site_root")")"; do
+        if normalized=$(normalize_domain "$candidate"); then
+            printf '%s' "$normalized"
+            return 0
+        fi
+    done
+    return 1
 }
 
 validate_template() {
@@ -112,11 +135,21 @@ load_domain_map() {
     done <"$map_file"
 }
 
+append_sitemap_lines() {
+    local output="$1"
+    local domain="$2"
+    local site_url="https://www.${domain}"
+    if [[ -s "$output" ]]; then
+        printf '\n' >>"$output"
+    fi
+    printf 'Sitemap: %s/sitemap_index.xml\nSitemap: %s/sitemap_more.xml\nSitemap: %s/sitemap_new.xml\n' \
+        "$site_url" "$site_url" "$site_url" >>"$output"
+}
+
 render_robots() {
     local template="$1"
     local domain="$2"
     local output="$3"
-    local site_url="https://www.${domain}"
     awk '
         {
             sub(/\r$/, "")
@@ -128,16 +161,33 @@ render_robots() {
             for (i = 1; i <= n; i++) print lines[i]
         }
     ' "$template" >"$output"
-    if [[ -s "$output" ]]; then
-        printf '\n' >>"$output"
-    fi
-    printf 'Sitemap: %s/sitemap_index.xml\nSitemap: %s/sitemap_more.xml\nSitemap: %s/sitemap_new.xml\n' \
-        "$site_url" "$site_url" "$site_url" >>"$output"
+    append_sitemap_lines "$output" "$domain"
+}
+
+render_sitemap_only() {
+    local source="$1"
+    local domain="$2"
+    local output="$3"
+    LC_ALL=C awk '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^[[:space:]]*[Ss][Ii][Tt][Ee][Mm][Aa][Pp][[:space:]]*:/) next
+            lines[++n] = line
+        }
+        END {
+            while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+            for (i = 1; i <= n; i++) print lines[i]
+        }
+    ' "$source" >"$output"
+    append_sitemap_lines "$output" "$domain"
 }
 
 main() {
     local apply=false
+    local mode="template"
     local root="$DEFAULT_ROOT"
+    local depth=4
     local template="$DEFAULT_TEMPLATE"
     local backup_dir=""
     local domain_map=""
@@ -148,9 +198,29 @@ main() {
                 apply=true
                 shift
                 ;;
+            --mode)
+                [[ $# -ge 2 ]] || die "--mode 需要一个参数"
+                case "$2" in
+                    template | sitemap)
+                        mode="$2"
+                        ;;
+                    *)
+                        die "无效模式: $2（可选 template、sitemap）"
+                        ;;
+                esac
+                shift 2
+                ;;
             --root)
                 [[ $# -ge 2 ]] || die "--root 需要一个目录参数"
                 root="$2"
+                shift 2
+                ;;
+            --depth)
+                [[ $# -ge 2 ]] || die "--depth 需要一个正整数参数"
+                if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    die "--depth 需要正整数: $2"
+                fi
+                depth="$2"
                 shift 2
                 ;;
             --template)
@@ -178,19 +248,21 @@ main() {
         esac
     done
 
-    [[ -d "$root" ]] || die "站点根目录不存在: $root"
+    [[ -d "$root" ]] || die "扫描起点目录不存在: $root"
     root="${root%/}"
-    validate_template "$template"
+    if [[ "$mode" == "template" ]]; then
+        validate_template "$template"
+    fi
     if [[ -n "$domain_map" ]]; then
         load_domain_map "$domain_map"
     fi
 
     WORK_DIR=$(mktemp -d)
     local targets_file="$WORK_DIR/targets"
-    find "$root" -type f -path '*/wordpress/robots.txt' -print0 >"$targets_file" ||
+    find "$root" -maxdepth "$depth" -type f -name 'robots.txt' -print0 >"$targets_file" ||
         die "扫描站点 robots.txt 失败: $root"
     if [[ ! -s "$targets_file" ]]; then
-        die "未找到任何目标文件: $root/*/*/wordpress/robots.txt"
+        die "未找到任何目标文件: $root 下最大深度 $depth 的 robots.txt"
     fi
 
     if [[ "$apply" == true ]]; then
@@ -203,16 +275,16 @@ main() {
                 warn "备份目录位于站点根目录内，备份文件可能被 Web 访问: $BACKUP_DIR"
                 ;;
         esac
-        log "写入模式：变更文件将备份到 $BACKUP_DIR"
+        log "写入模式（$mode）：变更文件将备份到 $BACKUP_DIR"
     else
-        log "预览模式：不写入任何文件；加 --apply 才会执行写入"
+        log "预览模式（$mode）：不写入任何文件；加 --apply 才会执行写入"
     fi
 
     local total=0
     local changed=0
     local skipped=0
     local failed=0
-    local robots_file site_root domain_dir domain normalized rendered_key backup_path tmp_target
+    local robots_file site_root normalized rendered_key backup_path tmp_target
 
     while IFS= read -r -d '' robots_file; do
         total=$((total + 1))
@@ -222,8 +294,7 @@ main() {
         if [[ -n "${DOMAIN_MAP[$rendered_key]:-}" ]]; then
             normalized="${DOMAIN_MAP[$rendered_key]}"
         else
-            domain_dir=$(dirname "$site_root")
-            if ! normalized=$(normalize_domain "$(basename "$domain_dir")"); then
+            if ! normalized=$(derive_domain_from_path "$site_root"); then
                 warn "无法从路径推导有效域名，请使用 --domain-map 指定: $robots_file"
                 failed=$((failed + 1))
                 continue
@@ -232,10 +303,18 @@ main() {
 
         local rendered
         rendered=$(mktemp "$WORK_DIR/rendered.XXXXXX")
-        if ! render_robots "$template" "$normalized" "$rendered"; then
-            warn "生成 robots.txt 失败: $robots_file"
-            failed=$((failed + 1))
-            continue
+        if [[ "$mode" == "template" ]]; then
+            if ! render_robots "$template" "$normalized" "$rendered"; then
+                warn "生成 robots.txt 失败: $robots_file"
+                failed=$((failed + 1))
+                continue
+            fi
+        else
+            if ! render_sitemap_only "$robots_file" "$normalized" "$rendered"; then
+                warn "重写 Sitemap 行失败: $robots_file"
+                failed=$((failed + 1))
+                continue
+            fi
         fi
 
         if [[ -f "$robots_file" ]] && cmp -s "$rendered" "$robots_file"; then

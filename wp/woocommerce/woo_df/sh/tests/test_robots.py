@@ -220,6 +220,176 @@ class UpdateRobotsBatchScriptTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Sitemap", result.stderr)
 
+    def test_deeper_wordpress_robots_outside_layout_is_ignored(self) -> None:
+        deep = self.root / "alice" / "example.com" / "wordpress" / "wp-content" / "wordpress"
+        deep_robots = deep / "robots.txt"
+        write_text(deep_robots, "User-agent: *\nDisallow: /\n")
+        before_deep = deep_robots.read_bytes()
+        backup_dir = self.tmp / "backup-layout"
+        applied = run_bash(
+            [
+                str(BATCH_SCRIPT),
+                "--root",
+                self.root.as_posix(),
+                "--apply",
+                "--backup-dir",
+                backup_dir.as_posix(),
+            ]
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("扫描 2 个文件", applied.stdout)
+        self.assertEqual(deep_robots.read_bytes(), before_deep)
+
+    def test_sitemap_mode_only_rewrites_sitemap_lines_and_is_idempotent(self) -> None:
+        old_a = (
+            "# 中文说明\n"
+            "User-agent: *\n"
+            "Disallow: /private/\n"
+            "Sitemap: https://www.old.example/sitemap.xml\n"
+            "\n"
+            "User-agent: CustomBot\n"
+            "Disallow: /secret/\n"
+        )
+        write_text(self.site_a / "robots.txt", old_a, newline="\r\n")
+        before_a = (self.site_a / "robots.txt").read_bytes()
+        backup_dir = self.tmp / "backup-sitemap"
+        args = [
+            str(BATCH_SCRIPT),
+            "--root",
+            self.root.as_posix(),
+            "--mode",
+            "sitemap",
+            "--template",
+            (self.tmp / "missing-template.txt").as_posix(),
+            "--apply",
+            "--backup-dir",
+            backup_dir.as_posix(),
+        ]
+        applied = run_bash(args)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        expected_a = (
+            "# 中文说明\n"
+            "User-agent: *\n"
+            "Disallow: /private/\n"
+            "\n"
+            "User-agent: CustomBot\n"
+            "Disallow: /secret/\n"
+            "\n"
+            "Sitemap: https://www.example.com/sitemap_index.xml\n"
+            "Sitemap: https://www.example.com/sitemap_more.xml\n"
+            "Sitemap: https://www.example.com/sitemap_new.xml\n"
+        )
+        content_a = (self.site_a / "robots.txt").read_text(encoding="utf-8")
+        self.assertEqual(content_a, expected_a)
+        self.assertNotIn("\r", content_a)
+        content_b = (self.site_b / "robots.txt").read_text(encoding="utf-8")
+        self.assertEqual(
+            content_b,
+            "User-agent: *\n"
+            "Disallow: /private/\n"
+            "\n"
+            "Sitemap: https://www.fresh.org/sitemap_index.xml\n"
+            "Sitemap: https://www.fresh.org/sitemap_more.xml\n"
+            "Sitemap: https://www.fresh.org/sitemap_new.xml\n",
+        )
+        self.assertEqual(
+            (backup_dir / "alice/example.com/wordpress/robots.txt").read_bytes(),
+            before_a,
+        )
+        rerun = run_bash(args)
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertIn("未变更", rerun.stdout)
+        self.assertEqual(
+            (self.site_a / "robots.txt").read_text(encoding="utf-8"), expected_a
+        )
+
+    def test_root_and_depth_limit_scan_scope(self) -> None:
+        before_b = (self.site_b / "robots.txt").read_bytes()
+        backup_dir = self.tmp / "backup-depth"
+        applied = run_bash(
+            [
+                str(BATCH_SCRIPT),
+                "--root",
+                (self.root / "alice").as_posix(),
+                "--depth",
+                "3",
+                "--apply",
+                "--backup-dir",
+                backup_dir.as_posix(),
+            ]
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("扫描 1 个文件", applied.stdout)
+        self.assertEqual((self.site_b / "robots.txt").read_bytes(), before_b)
+        self.assertIn(
+            "Sitemap: https://www.example.com/sitemap_index.xml",
+            (self.site_a / "robots.txt").read_text(encoding="utf-8"),
+        )
+
+    def test_depth_is_maximum_depth(self) -> None:
+        shallow = self.root / "shallow.example" / "wordpress"
+        write_text(
+            shallow / "robots.txt",
+            "User-agent: *\nDisallow: /\nSitemap: https://www.old.example/sitemap.xml\n",
+        )
+        backup_dir = self.tmp / "backup-max-depth"
+        applied = run_bash(
+            [
+                str(BATCH_SCRIPT),
+                "--root",
+                self.root.as_posix(),
+                "--depth",
+                "4",
+                "--mode",
+                "sitemap",
+                "--apply",
+                "--backup-dir",
+                backup_dir.as_posix(),
+            ]
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("扫描 3 个文件", applied.stdout)
+        content = (shallow / "robots.txt").read_text(encoding="utf-8")
+        self.assertIn(
+            "Sitemap: https://www.shallow.example/sitemap_index.xml", content
+        )
+        self.assertIn(
+            "Sitemap: https://www.example.com/sitemap_index.xml",
+            (self.site_a / "robots.txt").read_text(encoding="utf-8"),
+        )
+
+    def test_robots_without_wordpress_prefix_is_processed(self) -> None:
+        site_dir = self.root / "carol" / "plain.example"
+        write_text(
+            site_dir / "robots.txt",
+            "User-agent: *\nDisallow: /x/\nSitemap: https://www.old.example/sitemap.xml\n",
+        )
+        backup_dir = self.tmp / "backup-plain-root"
+        applied = run_bash(
+            [
+                str(BATCH_SCRIPT),
+                "--root",
+                self.root.as_posix(),
+                "--depth",
+                "4",
+                "--mode",
+                "sitemap",
+                "--apply",
+                "--backup-dir",
+                backup_dir.as_posix(),
+            ]
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("扫描 3 个文件", applied.stdout)
+        content = (site_dir / "robots.txt").read_text(encoding="utf-8")
+        self.assertNotIn("old.example", content)
+        self.assertIn(
+            "Sitemap: https://www.plain.example/sitemap_index.xml", content
+        )
+        self.assertIn(
+            "Sitemap: https://www.plain.example/sitemap_new.xml", content
+        )
+
     def test_unknown_argument_and_missing_root_fail(self) -> None:
         result = run_bash([str(BATCH_SCRIPT), "--not-a-real-option"])
         self.assertNotEqual(result.returncode, 0)
@@ -228,6 +398,9 @@ class UpdateRobotsBatchScriptTest(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("不存在", result.stderr)
+        for bad_args in (["--mode", "bad"], ["--depth", "0"], ["--depth", "4x"]):
+            result = run_bash([str(BATCH_SCRIPT), *bad_args])
+            self.assertNotEqual(result.returncode, 0)
 
 
 class DeployRobotsFunctionTest(unittest.TestCase):

@@ -42,9 +42,9 @@
 - 最终域名取 `UPDATE_DOMAIN_NAME`（`-N` 指定的新域名）或原 `domain_name`；函数移除现有 `Sitemap:` 行（大小写不敏感，兼容前导空白与 CRLF），按 `https://www.<最终域名>` 追加三条 Sitemap，保留其余自定义规则。重复执行结果一致，可用于域名更新部署。
 - 若站点根目录缺少 `robots.txt`，先从 `$SH/robots.txt` 复制模板再写入 Sitemap；模板也不存在时创建仅含 Sitemap 行的文件并记录警告。
 - 更新失败时只记录警告并继续站点部署；写入成功后由同一流程后续的 `chmod` 与 `chown` 统一设置权限和属主。
-- `update_robots.sh` 是现有站点的批量同步工具，不会自动在解压部署中执行。它默认只预览，需要显式传入 `--apply` 才会写入；写入前备份原文件，按 `<root>/*/*/wordpress/robots.txt` 布局扫描站点，用同目录 `robots.txt` 模板替换规则并按站点目录名重写三条 Sitemap。模板必须是纯 ASCII 英文且不包含 `Sitemap` 行。
-- 批量同步常用参数：`--root` 指定站点项目根目录（默认 `/www/wwwroot`）；`--template` 指定其他模板；`--backup-dir` 指定备份根目录（默认系统临时目录下 `robots_backup_<时间>`）；`--domain-map` 用每行 `<site-root> <domain>` 覆盖无法直接从路径推导的域名。站点路径不符合上述布局时不要使用该脚本。
-- 修改模板或部署脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v`，验证模板纯 ASCII、不含 Sitemap，批量同步的 dry-run、备份、幂等与域名映射，以及服务端 `update_robots_sitemap` 的旧 Sitemap 替换与缺文件兜底。
+- `update_robots.sh` 是现有站点的批量同步工具，不会自动在解压部署中执行。它默认只预览，需要显式传入 `--apply` 才会写入；写入前备份原文件。支持两种 `--mode`：默认 `template` 用同目录 `robots.txt` 模板替换规则并按站点目录名重写三条 Sitemap（模板必须是纯 ASCII 英文且不包含 `Sitemap` 行）；`sitemap` 保留现有规则，仅移除旧 Sitemap 行并追加三条 Sitemap。两种模式都在 `--root` 下最多向下 `--depth` 层查找 `robots.txt`，不要求路径包含 `wordpress/` 目录。
+- 批量同步常用参数：`--root` 指定扫描起点目录（默认 `/www/wwwroot`）；`--depth` 指定最大扫描深度（默认 `4`）；`--mode` 选择 `template` 或 `sitemap`；`--template` 指定其他模板（仅 `template` 模式）；`--backup-dir` 指定备份根目录（默认系统临时目录下 `robots_backup_<时间>`）；`--domain-map` 用每行 `<robots所在目录> <domain>` 覆盖按路径推导的域名。站点域名默认取 `robots.txt` 所在目录名，无效时回退取上一级目录名，仍无法推导时需使用 `--domain-map`。
+- 修改模板或部署脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v`，验证模板纯 ASCII、不含 Sitemap，批量同步两种模式的 dry-run、备份、幂等、域名映射与深度范围，以及服务端 `update_robots_sitemap` 的旧 Sitemap 替换与缺文件兜底。
 
 ### 修改模板时
 
