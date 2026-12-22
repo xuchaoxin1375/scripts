@@ -24,6 +24,7 @@
 | 非 Windows 系统 | `Feature-Guide.md §12`（`doctor`/readiness 按平台过滤并汇总已跳过项） | 哪些可用、哪些是 Windows 专属 |
 | 5.1 兼容 | `Feature-Guide.md §13`（B 档兼容集，`init` 零失败；Tab 补全走 5.1 专用活件；PSReadLine 可选用 `-IncludePSReadLine51` 升级到最新稳定版，完全重开 5.1 生效，`Sync-Ps51PSReadLine` 跟随 pwsh） | 降级清单、加码禁区 |
 | 启动太慢 | `Startup-Optimization.md`（基线表 + 档位 + 搬迁史）→ `Set-PsStartupTier` / `init -Timing` | 先选档位，再定位慢项 |
+| 批量/快速删除大量文件 | [Fast-Delete-Large-Files.md](Fast-Delete-Large-Files.md) | 各方案实测对比、适用场景、风险与仓库实现现状 |
 | 写 agent/自动化 | `AGENTS.md`（仓库根入口）→ `Dev-Notes.md`（决策要点，必读） | 红线、换行、提交规范 |
 
 ## 全表（一句话版）
@@ -40,6 +41,7 @@
 | `Module-Conventions.md` | 规范：命名/编码铁律 + 文档语言（§11 术语表、§12 行文风格） | 中 |
 | `Module-Map.md` | 模块画像表：找功能先查表，别 grep 大海捞针 | 中 |
 | `Startup-Optimization.md` | 性能基线 + 搬迁史：动热路径先看基线表 | 长（历史日志） |
+| [Fast-Delete-Large-Files.md](Fast-Delete-Large-Files.md) | 批量删除大量文件：方案对比、实测数据、风险与仓库实现现状 | 中 |
 | [macOS-Pwsh-Runtime.md](macOS-Pwsh-Runtime.md) | macOS 运行层故障：假死与残留 pwsh 空转的判据、清理与防复发 | 短 |
 | [macOS-Shell-Setup.md](macOS-Shell-Setup.md) | macOS shell 配置现状：profile 接线、mamba/conda 停用记录、实测变化与恢复方式 | 短 |
 | [Git 镜像单点](../Git/readme.md) | `includeIf` 单点、fetch/push 分流、测速缓存、迁移与卸载 | 短 |
