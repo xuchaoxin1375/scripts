@@ -225,11 +225,11 @@ def test_cloudflare_apply_creates_and_reuses() -> None:
     assert states[1].zone_action == "created"
     assert states[1].zone_id == "id-new.com"
     assert states[1].nameservers == ("ns1.example.net", "ns2.example.net")
-    assert [call[1] for call in updater.dns_calls] == [
-        "@",
-        "www",
-        "@",
-        "www",
+    assert sorted((call[0], call[1]) for call in updater.dns_calls) == [
+        ("existing.com", "@"),
+        ("existing.com", "www"),
+        ("new.com", "@"),
+        ("new.com", "www"),
     ]
     assert all(call[2] == "A" for call in updater.dns_calls)
     assert all(call[3] == "198.51.100.30" for call in updater.dns_calls)
