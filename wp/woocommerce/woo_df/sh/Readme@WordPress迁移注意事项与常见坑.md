@@ -81,6 +81,69 @@ Elementor 及 Elementor Pro 把页面结构、样式和模板分散保存在数�
 - 若 Elementor 数据残留不属于源域名或目标域名的历史第三方域名，需要先备份，再对每个旧 URL 变体（`http://`、`https://`、带 `www.`、JSON 转义形式）分别执行 `wp elementor replace-urls`。
 - 验收至少覆盖首页、Header、Footer、普通页面、商品详情、商品归档、购物车、结账和我的账户；检查浏览器控制台、Network 请求状态和 PHP 错误日志。
 
+## 迁移后审计与修复策略
+
+### 为什么有的站点正常、有的异常
+
+- **首页 CSS 文件是否存在**：Elementor 首页 CSS `post-<首页ID>.css` 与 kit/Header/Footer 模板 CSS 完整时，页面可以直接加载完整样式；文件缺失但 `_elementor_css` 仍标记 `status=file` 时会持续 404。即使同一主题、同一批迁移，不同站点备份包中的 CSS 文件完整度也可能不同。
+- **旧域名所在位置不同**：旧域名只出现在已生成的 CSS 文件里时，旧部署脚本的 CSS 文本替换可以让页面暂时正常；旧域名仍存在于 `_elementor_data` 的 JSON 中时属于潜在问题，一旦保存页面、升级插件或清理缓存触发 CSS 重建，旧图片地址会重新出现。
+- **表面正常不代表没有隐患**：首页 CSS 文件存在且已修补的站点，其首页数据里仍可能残留旧域名；另一些站点只有搜索、归档、弹窗等模板 CSS 元数据指向缺失文件，首页正常但访问对应页面才会异常。
+- **主题相关性不是根因**：Astra、Woostify 等主题都有受影响站点。主题主要影响页面布局对 Elementor CSS 与 Theme Builder 模板的依赖程度，真正根因仍是数据库元数据、生成 CSS 文件和旧 URL 的一致性。
+- **备份包与数据库可能不同步**：只更新数据库包的增量备份不会刷新站点目录包；如果数据库中的 `_elementor_data`、`_elementor_css` 或元素缓存比目录包里的生成 CSS 更新，部署后就会出现元数据指向缺失文件的问题。
+
+### 修复放在迁移部署后，而不是改备份导出脚本
+
+- **备份导出脚本保持通用**：`get_site_pkgs.sh` 负责扫描、打包、数据库导出、压缩校验、原子替换、改名导出和传输；不应解析 Elementor 私有元数据或绑定具体插件缓存策略，否则会降低脚本整洁性和通用性。
+- **部署后修复更贴近问题**：修复对象是已部署站点的数据库元数据、旧 URL 和生成缓存，与 `deploy_wp_full.sh` 共用替换规则，可对已有站点幂等重跑，也能按首页影响、模板影响分批处理。
+- **不要用部署脚本充当批量修复工具**：在在线站点上重跑 `deploy_wp_full.sh` 会重新解压站点包并导入 SQL，可能覆盖部署后的订单、内容、插件和 `functions.php` 修改。批量修复应使用独立的修复脚本。
+- **备份一致性边界**：只备份数据库时可以配合旧目录包使用，但迁移部署后需要由部署或修复流程清理并重建可再生成缓存；这属于迁移后处理，不写入备份导出脚本。
+
+### 独立修复脚本
+
+[repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 用于修复已经部署的站点：
+
+- 默认只读预览；`--apply` 必须显式指定 `--site`、`--site-file`、`--user` 或 `--all`，避免误改全部站点。
+- 自动从站点目录同级的旧域名目录推导旧域名，也支持 `--domain-map` 文件按行指定 `<当前域名> <旧域名> [更多旧域名...]`。
+- 修改前备份相关 `wp_postmeta` 行（`postmeta_elementor_before.sql.gz`，使用 `REPLACE INTO` 安全恢复格式）和 Elementor CSS 目录（`elementor_css_before.tar.gz`）。
+- 替换 `_elementor_data` 中的旧域名变体，删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据，清理 `uploads/elementor/css/*.css`。
+- `--warm` 会向本机 nginx 发送一次首页请求以触发 CSS 重建，并检查首页 CSS 文件是否生成；`--report` 输出 TSV 报告便于分批对账。
+
+常用流程：
+
+```bash
+# 只读预览指定站点或站点清单
+MYSQL_PWD='<mysql-password>' python3 /www/sh/repair_wp_elementor_migration.py \
+  --site old.example.com --report /path/to/preview.tsv
+
+# 先对 1-2 个试点站点执行，修复后自动预热
+MYSQL_PWD='<mysql-password>' python3 /www/sh/repair_wp_elementor_migration.py \
+  --site pilot1.example.com --site pilot2.example.com --apply --warm \
+  --backup-dir /www/backup/elementor_repair_<时间> --report /path/to/pilot.tsv
+
+# 按审计得到的站点清单分批修复
+MYSQL_PWD='<mysql-password>' python3 /www/sh/repair_wp_elementor_migration.py \
+  --site-file /path/to/sites.txt --apply --warm \
+  --backup-dir /www/backup/elementor_repair_<时间> --report /path/to/result.tsv
+
+# 修复后幂等复查：needs_repair/front_css_missing 应为 False，old_hosts 应为空
+MYSQL_PWD='<mysql-password>' python3 /www/sh/repair_wp_elementor_migration.py \
+  --site-file /path/to/sites.txt --report /path/to/postcheck.tsv
+```
+
+回滚时按备份目录中的 `postmeta_elementor_before.sql.gz` 导入对应数据库恢复相关元数据，并将 `elementor_css_before.tar.gz` 解压回 `wp-content/uploads`；恢复后再次访问首页或清理缓存即可。备份 SQL 只包含 Elementor 相关 postmeta 行，使用 `REPLACE INTO`，不会删除其他文章、商品或订单数据。
+
+### 浏览器自动化验收
+
+对启用 JS 挑战或 Cloudflare 的站点，`curl` 可能返回 302、403、444 或 520，不能作为页面正常的唯一依据。可使用 Playwright 等浏览器自动化工具加载 `https://www.<domain>/` 并检查：
+
+- 等待挑战完成后，页面标题和正文是否加载；记录最终 URL 与文档响应状态。
+- `wp-content/uploads/elementor/css/post-<ID>.css` 及首页引用资源是否返回 200，浏览器控制台是否有资源 404。
+- `getComputedStyle(el).backgroundImage` 是否指向最终域名，图片是否存在破图。
+- 对比修复前后截图与页面高度，检查 Header、首页主体、Footer 和商品栅格布局是否恢复。
+- 修复脚本默认使用本机回环预热并检查 CSS 文件生成；公开访问验收仍建议用真实浏览器抽查，避免本机与 CDN/浏览器缓存差异。
+
+修改修复脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_repair_wp_elementor_migration.py" -v`，覆盖 SQL 变体与转义替换、域名/表前缀校验、CSS 清理、域名映射、站点发现和 `--apply` 选择保护。
+
 ## 迁移后验收清单
 
 - 首页、商品列表、商品详情、购物车、结算、我的账户和后台登录均能打开。

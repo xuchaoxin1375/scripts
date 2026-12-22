@@ -1739,6 +1739,7 @@ merge_dir -u yxj ./s4 ./s1 deployed
 
 - **典型原因**：Elementor 页面样式文件位于 `wp-content/uploads/elementor/css/post-<页面ID>.css`。备份包可能缺少该文件，而 `wp_postmeta._elementor_css` 仍记录为文件状态，前端继续引用缺失文件并返回 404，Elementor 不会自动重建；同时 `wp_options` 的 `home`/`siteurl` 虽已更新为新域名，但 `wp_postmeta._elementor_data` 中仍可能保存旧域名的背景图或资源 URL（模板导入时也可能带入更早的域名）。
 - **部署脚本自动处理**：`deploy_wp_full.sh` 导入数据库后会替换 Elementor 数据中的旧域名变体并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后会清理 `wp-content/uploads/elementor/css/*.css`，首次访问由 Elementor 自动重建。使用 `-N` 更换域名和 `deploy_recovery_sites.sh` 批量映射部署时同样生效；实现与边界见 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md)。
+- **已有站点批量修复**：使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 先只读预览，再按站点清单 `--apply` 修复；修改前自动备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 `--report` 报告。不要通过重跑部署脚本修复在线站点；策略、命令和浏览器验收方法见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
 - **日志确认**：检查站点错误日志，例如 `tail -n 50 /www/wwwlogs/<domain>.error.log`，常见特征为 `open() ".../wp-content/uploads/elementor/css/post-<ID>.css" failed (2: No such file or directory)`，以及浏览器 Network 中该 CSS 返回 404。
 - **已有站点手工修复**：先备份数据库，再按旧地址变体分别替换（`http://`、`https://`、带 `www.` 的旧地址都各执行一次），随后清理样式缓存：
 
