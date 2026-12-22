@@ -328,6 +328,8 @@ Remove-WpSitesLocal -Table /path/to/table.csv -WhatIf
 >
 > 清理过程需要一定的时间(大量图片小文件删除需要时间),个别环节需要用户交互确认删除
 
+清理耗时、删除工具取舍与 Robocopy 日志实测见 [本地建站阶段说明](wp_site_deploy/local/README.md) 的**清理性能与工具取舍**一节。
+
 
 
 
