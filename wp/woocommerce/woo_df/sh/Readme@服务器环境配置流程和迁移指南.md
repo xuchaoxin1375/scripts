@@ -1407,7 +1407,7 @@ same.example.org same.example.org
 
 - 第一列 `a` 是待拉取/部署的源包域名（对应 `<a>.zst` 与 `<a>.sql.zst`），同时充当部署白名单：只有映射中列出的源包会被处理；第二列 `b` 是部署后的新站点域名，`a` 与 `b` 相同表示原名部署。
 - 每行源域名和目标域名分别唯一，目标域名不能与其他行的源域名冲突；同一站点的站点包与 SQL 包必须位于同一 `<sN>/<user>/deployed/` 目录；缺失包、重复包、跨层/跨用户配对或映射格式错误会在生成计划时失败。
-- 部署规则：每站调用一次 `deploy_wp_full.sh`，把站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库按目标新域名导入，并复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`；本封装不创建宝塔站点或 nginx vhost，需另行创建。需要数据库与目录权限满足 `deploy_wp_full.sh` 要求。
+- 部署规则：每站调用一次 `deploy_wp_full.sh`，把站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库按目标新域名导入，并复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`；同时自动替换 Elementor 数据中的旧域名、清理样式缓存元数据与生成 CSS 文件（见 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md)）。本封装不创建宝塔站点或 nginx vhost，需另行创建。需要数据库与目录权限满足 `deploy_wp_full.sh` 要求。
 - 默认保留原压缩包（`-K`）、默认 4 个 worker；状态按源域名保存在 `<pack-root>/deploy_status`，支持中断/失败后自动续跑。运行中进度写 stderr，日志、计划、结果清单和逐站结果持久化保存；`--quiet`/`--verbose` 控制详略。
 - `--force` 会忽略完成标记、映射不一致和已有目标目录冲突并覆盖目标站点目录与数据库（旧内容不保留），只在确认需要重新部署时使用；正常续跑不要加 `--force`。
 
@@ -1731,6 +1731,29 @@ merge_dir -u yxj ./s4 ./s1 deployed
 
 - 数据库链接失败(可能是因为`wp-config.php`修改代码在大量并发解压部署中不够稳健)
 - 如果部分站点迁移后异常卡顿,可以考虑重启数据库服务
+
+#### WordPress Elementor 首页样式与内容异常
+
+迁移部署后如果首页样式错乱、布局像没有 CSS、Elementor 生成的样式表返回 404，或者顶部背景广告图/图片消失，可按以下顺序排查和修复：
+
+- **典型原因**：Elementor 页面样式文件位于 `wp-content/uploads/elementor/css/post-<页面ID>.css`。备份包可能缺少该文件，而 `wp_postmeta._elementor_css` 仍记录为文件状态，前端继续引用缺失文件并返回 404，Elementor 不会自动重建；同时 `wp_options` 的 `home`/`siteurl` 虽已更新为新域名，但 `wp_postmeta._elementor_data` 中仍可能保存旧域名的背景图或资源 URL（模板导入时也可能带入更早的域名）。
+- **部署脚本自动处理**：`deploy_wp_full.sh` 导入数据库后会替换 Elementor 数据中的旧域名变体并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后会清理 `wp-content/uploads/elementor/css/*.css`，首次访问由 Elementor 自动重建。使用 `-N` 更换域名和 `deploy_recovery_sites.sh` 批量映射部署时同样生效；实现与边界见 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md)。
+- **日志确认**：检查站点错误日志，例如 `tail -n 50 /www/wwwlogs/<domain>.error.log`，常见特征为 `open() ".../wp-content/uploads/elementor/css/post-<ID>.css" failed (2: No such file or directory)`，以及浏览器 Network 中该 CSS 返回 404。
+- **已有站点手工修复**：先备份数据库，再按旧地址变体分别替换（`http://`、`https://`、带 `www.` 的旧地址都各执行一次），随后清理样式缓存：
+
+  ```bash
+  # 将 old.example.com 替换为最终域名；WP-CLI 以站点属主执行并提高内存限制
+  sudo -u www php -d memory_limit=768M /usr/local/bin/wp --path=/www/wwwroot/<user>/<domain>/wordpress \
+    elementor replace-urls 'http://old.example.com' 'https://www.new.example.com'
+
+  # 可选：清理 Elementor 样式缓存并预生成（访问首页也会自动生成缺失 CSS）
+  sudo -u www php -d memory_limit=768M /usr/local/bin/wp --path=/www/wwwroot/<user>/<domain>/wordpress \
+    elementor flush-css --regenerate
+  ```
+
+  如果旧地址还包含 `https://old.example.com`、`http://www.old.example.com` 或 `https://www.old.example.com`，对每个变体各执行一次 `replace-urls`。修复的核心是替换 `wp_postmeta._elementor_data` 中的旧域名、删除 Elementor 缓存元数据，并清理 `wp-content/uploads/elementor/css/*.css`；部署脚本已自动化这些步骤。WP-CLI 继承的 PHP 内存限制较低时可能报 `Allowed memory size exhausted`，通过 `php -d memory_limit=768M` 调用即可。
+- **验收**：使用无痕窗口或强制刷新打开首页，确认 `wp-content/uploads/elementor/css/post-<ID>.css` 与首页引用的资源均返回 200，计算样式和布局恢复，背景广告图可见；再检查服务器错误日志没有新的 404。站点启用自定义 JS 挑战或反爬规则时，`curl` 可能返回 302/403/444，应使用真实浏览器或白名单 UA 打开页面，并以浏览器 Network 与渲染结果为准，不要只根据 `curl` 状态码判断。
+- **残留项**：Elementor 数据之外，Yoast 结构化数据、表单提交记录或缓存 transient 可能仍保留旧域名；它们通常不影响首页渲染。清理前先备份数据库，按需使用 `wp search-replace` 限定表或在 WP 后台重建 SEO 索引数据，避免无范围替换改动历史提交内容。
 
 ### 清理备份包
 

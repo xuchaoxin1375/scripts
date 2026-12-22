@@ -52,3 +52,18 @@
 - 新增拒绝的爬虫：把 `User-agent:` 加到对应拒绝组，保持组尾的 `Disallow: /`。
 - 模板只写 ASCII 英文，不写 `Sitemap` 行；Sitemap 由部署脚本按域名生成。
 - 修改后使用 `robots-parser` 或在线 robots.txt 测试工具验证解析结果，并抽查允许/拒绝爬虫对商品页、后台、购物车和带查询参数 URL 的判定。
+
+## Elementor 迁移修复
+
+WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首页和模板容易出现样式丢失、背景广告图消失等问题。脚本在部署流程中自动处理两类原因：
+
+- **数据库中的旧域名引用**：`process_db` 导入 SQL 后更新 `wp_options` 的 `home`/`siteurl`，再调用 `update_elementor_after_import "$db_name" "$domain_name" "$final_domain_name"`。该函数把 `wp_postmeta._elementor_data` 中旧域名的 `http://`、`https://`、带 `www.` 以及 JSON 转义（`\/`）地址统一替换为 `https://www.<最终域名>`，并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据。替换通过占位符一次完成，并匹配 URL 边界字符，避免新旧域名存在包含关系（如 `example.com` 与 `example.com.au`）时误替换或连续替换。
+- **生成的 CSS 缓存文件**：`process_site_root` 在解压站点根目录后调用 `cleanup_elementor_generated_css "$site_root"`，删除 `wp-content/uploads/elementor/css/` 下的 `*.css` 缓存文件，保留目录和其他文件；随后由同一流程的 `chmod`/`chown` 统一设置权限与属主。首次访问站点时 Elementor 会按新域名和新元数据重新生成 CSS。即使原备份包缺少某个 `post-<ID>.css` 且 `_elementor_css` 仍标记为文件状态，该流程也会通过清理元数据恢复自动重建。
+
+注意事项：
+
+- 脚本只处理源包域名（`domain_name`）与最终域名（包名或 `-N`）之间的替换；若 Elementor 数据中还残留更早的第三方模板域名，需要按迁移指南手动使用 `wp elementor replace-urls` 处理。
+- `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 与 `uploads/elementor/css/*.css` 都是可重建缓存，清理不会影响文章、页面或商品数据。
+- 清理后首次访问会触发 Elementor 重建 CSS，页面会有一次性生成开销；如需批量预生成，可在站点根目录执行 `wp elementor flush-css --regenerate`，注意使用与站点文件相同的属主并提高 WP-CLI 内存限制。
+- 修改相关函数后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v`，验证 SQL 变体替换、URL 边界匹配、非法域名拒绝、CSS 缓存清理与幂等性；同时运行既有 robots 测试确认部署脚本函数未被破坏。
+- 故障现象、手工修复命令和验收步骤见 [Readme@服务器环境配置流程和迁移指南.md](Readme@服务器环境配置流程和迁移指南.md)。

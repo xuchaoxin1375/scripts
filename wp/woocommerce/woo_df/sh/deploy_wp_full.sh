@@ -563,6 +563,129 @@ update_robots_sitemap() {
 }
 export -f update_robots_sitemap
 
+# === 函数：校验站点域名 ===
+# 允许字母、数字、点、连字符和下划线，避免域名进入 SQL 或路径拼接时引入特殊字符。
+is_valid_domain_name() {
+    local domain="$1"
+    [[ -n "$domain" && "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]
+}
+export -f is_valid_domain_name
+
+# === 函数：生成 Elementor 迁移修复 SQL ===
+# 将旧域名在 Elementor JSON 数据中的普通与转义 URL 统一替换为最终域名，
+# 并删除 Elementor 样式/元素缓存元数据；样式文件由前端首次访问时按新域名重建。
+build_elementor_migration_sql() {
+    local old_domain="$1"
+    local new_domain="$2"
+    local table_prefix="${3:-wp_}"
+    local new_host="www.${new_domain}"
+    local new_url="https://${new_host}"
+    local plain_placeholder="__ELEMENTOR_MIGRATION_URL__"
+    local escaped_placeholder="__ELEMENTOR_MIGRATION_ESCAPED_URL__"
+    local expression="meta_value"
+    local scheme
+    local host
+    local variant
+    local suffix
+    local escaped_old
+
+    if ! is_valid_domain_name "$old_domain" || ! is_valid_domain_name "$new_domain"; then
+        log "Error❌ 生成 Elementor 迁移 SQL 失败：域名无效 old=[$old_domain] new=[$new_domain]"
+        return 1
+    fi
+    if [[ ! $table_prefix =~ ^[A-Za-z0-9_]+$ ]]; then
+        log "Error❌ 生成 Elementor 迁移 SQL 失败：表前缀无效 [$table_prefix]"
+        return 1
+    fi
+
+    # 匹配旧域名时必须带上紧邻的 URL 边界字符，防止把新域名前缀里的旧域名片段
+    # （例如 old.example.com 迁移到 old.example.com.au）再次替换。
+    # 先替换为占位符，最后统一写入目标地址，避免新旧域名存在包含关系时被连续替换。
+    for variant in "http://${old_domain}" "https://${old_domain}" "http://www.${old_domain}" "https://www.${old_domain}"; do
+        for suffix in "/" "?" "#" '"' ")" "]"; do
+            expression="REPLACE(${expression}, '${variant}${suffix}', '${plain_placeholder}${suffix}')"
+        done
+        expression="REPLACE(${expression}, CONCAT('${variant}', CHAR(92)), CONCAT('${plain_placeholder}', CHAR(92)))"
+    done
+    for scheme in http https; do
+        for host in "$old_domain" "www.${old_domain}"; do
+            escaped_old="CONCAT('${scheme}:', CHAR(92), '/', CHAR(92), '/', '${host}')"
+            expression="REPLACE(${expression}, CONCAT(${escaped_old}, CHAR(92)), CONCAT('${escaped_placeholder}', CHAR(92)))"
+            for suffix in '"' "/" "?" "#"; do
+                expression="REPLACE(${expression}, CONCAT(${escaped_old}, '${suffix}'), CONCAT('${escaped_placeholder}', '${suffix}'))"
+            done
+        done
+    done
+    expression="REPLACE(${expression}, '${plain_placeholder}', '${new_url}')"
+    expression="REPLACE(${expression}, '${escaped_placeholder}', CONCAT('https:', CHAR(92), '/', CHAR(92), '/', '${new_host}'))"
+
+    printf '%s\n' \
+        "UPDATE ${table_prefix}postmeta" \
+        "SET meta_value = ${expression}" \
+        "WHERE meta_key = '_elementor_data'" \
+        "  AND meta_value LIKE '%${old_domain}%';" \
+        "DELETE FROM ${table_prefix}postmeta" \
+        "WHERE meta_key IN ('_elementor_css', '_elementor_element_cache', '_elementor_page_assets');"
+}
+export -f build_elementor_migration_sql
+
+# === 函数：在导入数据库后修复 Elementor 旧域名并清理缓存元数据 ===
+update_elementor_after_import() {
+    local db_name="$1"
+    local old_domain="$2"
+    local new_domain="$3"
+    local table_prefix="${4:-wp_}"
+    local sql
+
+    if [[ -z "$db_name" ]]; then
+        log "Error❌ 更新 Elementor 数据失败：数据库名为空"
+        return 1
+    fi
+    if ! sql="$(build_elementor_migration_sql "$old_domain" "$new_domain" "$table_prefix")"; then
+        return 1
+    fi
+    if ! mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -p"$DB_PASSWORD" "$db_name" <<<"$sql"; then
+        log "Error❌ 更新 Elementor 数据失败: 数据库=[$db_name], 旧域名=[$old_domain], 新域名=[$new_domain]"
+        return 1
+    fi
+    log "✅ Elementor 旧域名引用已替换并清理样式/元素缓存: $db_name"
+    return 0
+}
+export -f update_elementor_after_import
+
+# === 函数：清理 Elementor 生成的 CSS 文件 ===
+# 删除站点 uploads/elementor/css 下的 CSS 缓存文件；删除元数据后首次访问会重新生成。
+cleanup_elementor_generated_css() {
+    local site_root="$1"
+    local css_dir="$site_root/wp-content/uploads/elementor/css"
+    local file
+    local removed=0
+    local failed=0
+
+    if [[ -z "$site_root" ]]; then
+        log "Warning⚠️ 清理 Elementor CSS 参数无效: site_root 为空"
+        return 1
+    fi
+    if [[ ! -d "$css_dir" ]]; then
+        log "ℹ️ 未找到 Elementor CSS 目录，跳过缓存清理: $css_dir"
+        return 0
+    fi
+    while IFS= read -r -d '' file; do
+        if rm -f -- "$file"; then
+            removed=$((removed + 1))
+        else
+            failed=$((failed + 1))
+            log "Warning⚠️ 删除 Elementor CSS 文件失败: $file"
+        fi
+    done < <(find "$css_dir" -maxdepth 1 -type f -name '*.css' -print0)
+    log "✅ 已清理 Elementor 生成 CSS 文件 ${removed} 个: $css_dir"
+    if ((failed > 0)); then
+        return 1
+    fi
+    return 0
+}
+export -f cleanup_elementor_generated_css
+
 ######################################
 # === 函数：导入 SQL 文件到对应数据库 ===
 # Description:
@@ -986,6 +1109,10 @@ deploy_site() {
     local sql_file="$pack_dir/$domain_name.sql"
     # 计算可能需要更正的最终的网站域名和数据库名(如果需要网站更名,不要直接覆盖domain_name,而是另起一个新名,因为后续原名要被多词使用!)
     local final_domain_name="${UPDATE_DOMAIN_NAME:-${domain_name}}"
+    if ! is_valid_domain_name "$domain_name" || ! is_valid_domain_name "$final_domain_name"; then
+        log "Error❌ 站点域名无效: domain_name=[$domain_name], final_domain_name=[$final_domain_name]"
+        return 1
+    fi
     local db_name="${user_name}_${final_domain_name}"
     if [[ $ENABLE_TAG == true ]]; then
 
@@ -1062,7 +1189,14 @@ WHERE option_name IN ('home', 'siteurl');
 
             # === 配置数据库===
 
-            mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -p"$DB_PASSWORD" "$db_name" -e "$URL_MODE_SQL"
+            if ! mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -p"$DB_PASSWORD" "$db_name" -e "$URL_MODE_SQL"; then
+                log "Error❌ 更新站点[$db_name]的 home/siteurl 失败"
+                return 1
+            fi
+            if ! update_elementor_after_import "$db_name" "$domain_name" "$final_domain_name"; then
+                log "Error❌ 修复站点[$db_name]的 Elementor 旧域名失败"
+                return 1
+            fi
         else
             log "Error❌ 未找到 SQL 文件: $sql_file"
             return 1
@@ -1191,8 +1325,8 @@ WHERE option_name IN ('home', 'siteurl');
         # === 按最终域名更新 robots.txt 的 Sitemap（兼容 -N 更名部署）===
         update_robots_sitemap "$site_root" "$final_domain_name" || log "Warning⚠️ robots.txt Sitemap 更新失败，继续处理站点"
 
-        log "===修改element 容器背景广告图链接"
-        sed -i "s/http:\/\/$domain_name/https:\/\/www.$final_domain_name/g" "$site_root"/wp-content/uploads/elementor/css/post-*.css
+        log "===清理 Elementor 生成的样式缓存（首次访问自动重建）"
+        cleanup_elementor_generated_css "$site_root" || log "Warning⚠️ 清理 Elementor CSS 缓存失败，继续处理站点"
 
         # 设置目录权限和所有者
         log "🔒 设置目录权限和所有者..."
