@@ -12,6 +12,7 @@ import argparse
 import ipaddress
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -20,7 +21,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from . import config, report, tables
+from . import config, defaults, report, tables
 from . import ledger as ledger_module
 from .errors import ConfigError, DeployError, PreflightError, StageError
 from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
@@ -31,15 +32,11 @@ from .paths import (
     default_ledger_path,
     default_ns_table_path,
     default_routes_map_path,
-    run_stamp,
+    default_stage_result_csv,
 )
 from .registrars import engine as registrar_engine
 from .registrars.base import RegistrarConfigError, RegistrarProvider
-from .registrars.options import (
-    parse_registrar_account_args,
-    parse_registrar_config_args,
-    specs_from_options,
-)
+from .registrars.options import specs_from_options
 from .registrars.registry import build_providers, close_providers
 from .stages import activation, bt, cf_status, cloudflare, nginx, routes
 
@@ -99,7 +96,7 @@ def _add_table_options(parser: argparse.ArgumentParser) -> None:
         "--table",
         required=True,
         help=(
-            "统一中文建站主表路径（CSV/TSV，显式必填）；"
+            "统一中文建站主表路径（CSV/TSV）；未指定时可使用部署默认参数的 table 字段；"
             "旧格式建站表会被拒绝。"
         ),
     )
@@ -151,6 +148,23 @@ def _add_registrar_options(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="NAME=ACCOUNT",
         help="指定域名商单个账号，可重复；不指定时多账号配置依次尝试全部账号。",
+    )
+    parser.add_argument(
+        "--registrar-proxy",
+        action="append",
+        default=[],
+        metavar="NAME=URL",
+        help=(
+            "指定域名商使用的显式代理，可重复；如 --registrar-proxy "
+            "ultahost=http://127.0.0.1:7897。优先级：命令行 > 环境变量 > "
+            "deploy_defaults.json。"
+        ),
+    )
+    parser.add_argument(
+        "--ultahost-proxy",
+        default="",
+        metavar="URL",
+        help="等价于 --registrar-proxy ultahost=URL，供 Ultahost 常用代理快速覆盖。",
     )
 
 
@@ -405,9 +419,10 @@ def _finish_stage(
     elif args.result_csv:
         result_csv = Path(args.result_csv).expanduser()
     else:
-        source = Path(source).expanduser()
-        result_csv = source.with_name(
-            f"stage_{stage}-{source.stem}-{run_stamp()}.csv"
+        result_csv = default_stage_result_csv(
+            source,
+            stage,
+            getattr(args, "_defaults_results_dir", "") or None,
         )
     written: Path | None = None
     manual_ns_csv: Path | None = None
@@ -451,15 +466,13 @@ def _build_stage_registrar_providers(
     args: argparse.Namespace,
     logger: StageLogger | None = None,
 ) -> list[RegistrarProvider]:
-    configs = parse_registrar_config_args(args.registrar_config)
-    accounts = parse_registrar_account_args(args.registrar_account)
+    configs, accounts, proxies = defaults.effective_registrar_options(args)
     if args.spaceship_config:
-        configs.setdefault(
-            "spaceship",
-            config.resolve_spaceship_config_path(args.spaceship_config),
+        configs["spaceship"] = config.resolve_spaceship_config_path(
+            args.spaceship_config
         )
     if args.ss_account:
-        accounts.setdefault("spaceship", args.ss_account)
+        accounts["spaceship"] = args.ss_account
     specs = specs_from_options(
         registrar_configs=configs,
         registrar_accounts=accounts,
@@ -470,6 +483,7 @@ def _build_stage_registrar_providers(
             specs,
             skip_invalid_defaults=True,
             warnings=warnings,
+            proxies=proxies,
         )
     except RegistrarConfigError as exc:
         raise ConfigError(str(exc)) from exc
@@ -1267,9 +1281,10 @@ def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
     elif args.result_csv:
         result_csv = Path(args.result_csv).expanduser()
     else:
-        table_path = Path(args.table).expanduser()
-        result_csv = table_path.with_name(
-            f"stage_cf-status-{table_path.stem}-{run_stamp()}.csv"
+        result_csv = default_stage_result_csv(
+            Path(args.table).expanduser(),
+            "cf-status",
+            getattr(args, "_defaults_results_dir", "") or None,
         )
     written_csv: Path | None = result_csv
     if result_csv is not None:
@@ -1917,7 +1932,9 @@ def build_parser() -> argparse.ArgumentParser:
     act.add_argument("--max-retries", type=int, default=20, help="最大重试轮数，默认 20。")
     act.add_argument("--wait-basic", type=float, default=0.0, help="首轮检查前基础等待秒数，默认 0。")
     act.add_argument("--wait-log-interval", type=float, default=10.0, help="等待心跳输出间隔（秒），默认 10。")
-    act.add_argument("--trigger-check", action="store_true", help="等待期间对 pending zone 触发一次激活检查。")
+    act_trigger = act.add_mutually_exclusive_group()
+    act_trigger.add_argument("--trigger-check", dest="trigger_check", action="store_true", default=False, help="等待期间对 pending zone 触发一次激活检查。")
+    act_trigger.add_argument("--no-trigger-check", dest="trigger_check", action="store_false", help="等待期间不触发 activation_check。")
     _add_ledger_options(act, force_stage="activation")
     _add_output_options(act)
     _add_logging_options(act)
@@ -1949,13 +1966,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     zone.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 输出表路径；默认桌面 domains_nameservers.csv。")
     zone.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
-    zone.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
+    zone_proxied = zone.add_mutually_exclusive_group()
+    zone_proxied.add_argument("--proxied", dest="proxied", action="store_true", default=True, help="开启 Cloudflare 代理（默认开启）。")
+    zone_proxied.add_argument("--no-proxied", dest="proxied", action="store_false", help="不开启 Cloudflare 代理（默认开启）。")
     zone.add_argument("--ttl", type=int, default=1, help="DNS TTL；1 表示 Auto，默认 1。")
-    zone.add_argument(
+    zone_wildcard = zone.add_mutually_exclusive_group()
+    zone_wildcard.add_argument(
         "--include-wildcard",
+        dest="include_wildcard",
         action="store_true",
         default=False,
         help="同时写入泛解析 *.域名 的 A/AAAA 记录（默认只写 @ 与 www）。",
+    )
+    zone_wildcard.add_argument(
+        "--no-include-wildcard",
+        dest="include_wildcard",
+        action="store_false",
+        help="不写入泛解析 *.域名 记录（覆盖默认参数中的开启配置）。",
     )
     zone.add_argument("--workers", type=int, default=5, help="CF zone/DNS 并发（1-20），默认 5。")
     zone.add_argument("--cf-rate-interval", type=float, default=0.5, help="CF API 最小请求间隔（秒），默认 0.5。")
@@ -1988,13 +2015,23 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     prov.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
-    prov.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="不开启 Cloudflare 代理（默认开启）。")
+    prov_proxied = prov.add_mutually_exclusive_group()
+    prov_proxied.add_argument("--proxied", dest="proxied", action="store_true", default=True, help="开启 Cloudflare 代理（默认开启）。")
+    prov_proxied.add_argument("--no-proxied", dest="proxied", action="store_false", help="不开启 Cloudflare 代理（默认开启）。")
     prov.add_argument("--ttl", type=int, default=1, help="DNS TTL；1 表示 Auto，默认 1。")
-    prov.add_argument(
+    prov_wildcard = prov.add_mutually_exclusive_group()
+    prov_wildcard.add_argument(
         "--include-wildcard",
+        dest="include_wildcard",
         action="store_true",
         default=False,
         help="同时写入泛解析 *.域名 的 A/AAAA 记录（默认只写 @ 与 www）。",
+    )
+    prov_wildcard.add_argument(
+        "--no-include-wildcard",
+        dest="include_wildcard",
+        action="store_false",
+        help="不写入泛解析 *.域名 记录（覆盖默认参数中的开启配置）。",
     )
     prov.add_argument(
         "--cf-defaults",
@@ -2239,9 +2276,13 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
     ledger_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     ledger_parser.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
-    ledger_parser.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="DNS 记录未开启 Cloudflare 代理。")
+    ledger_proxied = ledger_parser.add_mutually_exclusive_group()
+    ledger_proxied.add_argument("--proxied", dest="proxied", action="store_true", default=True, help="DNS 记录开启 Cloudflare 代理。")
+    ledger_proxied.add_argument("--no-proxied", dest="proxied", action="store_false", help="DNS 记录未开启 Cloudflare 代理。")
     ledger_parser.add_argument("--ttl", type=int, default=1, help="DNS TTL；默认 1。")
-    ledger_parser.add_argument("--include-wildcard", action="store_true", default=False, help="当前期望包含泛解析 * 记录。")
+    ledger_wildcard = ledger_parser.add_mutually_exclusive_group()
+    ledger_wildcard.add_argument("--include-wildcard", dest="include_wildcard", action="store_true", default=False, help="当前期望包含泛解析 * 记录。")
+    ledger_wildcard.add_argument("--no-include-wildcard", dest="include_wildcard", action="store_false", help="当前期望不包含泛解析 * 记录。")
     ledger_parser.add_argument("--ssl-mode", choices=("flexible", "full", "strict", "off"), default="", help="CF SSL 模式；默认读取默认参数 JSON。")
     ledger_parser.add_argument("--forward-email", default="", help="域名邮箱转发目标；默认读取默认参数 JSON。")
     security_group = ledger_parser.add_mutually_exclusive_group()
@@ -2255,17 +2296,31 @@ def build_parser() -> argparse.ArgumentParser:
     _add_logging_options(ledger_parser)
     ledger_parser.set_defaults(handler=_run_ledger)
 
+    defaults.add_defaults_arguments(parser)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for subparser in action.choices.values():
+                defaults.add_defaults_arguments(subparser)
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        parser = build_parser()
+        args, profile = defaults.parse_args_with_defaults(
+            parser, argv, program="wp_site_stage"
+        )
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_FAILED
     logger = setup_logging(
         verbose=bool(getattr(args, "verbose", False)),
         quiet=bool(getattr(args, "quiet", False)),
         log_file=str(getattr(args, "log_file", "") or ""),
     )
+    if profile.loaded:
+        logger.info("部署默认参数：%s", defaults.defaults_log_target(profile))
     try:
         return int(args.handler(args, logger))
     except DeployError as exc:

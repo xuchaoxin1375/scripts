@@ -22,6 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 
 class RegistrarError(RuntimeError):
@@ -54,6 +55,35 @@ class RegistrarRateLimitError(RegistrarError):
     def __init__(self, message: str, *, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+def validate_proxy_url(
+    raw: str,
+    *,
+    label: str = "代理",
+    error_type: type[Exception] = RegistrarConfigError,
+) -> str:
+    """校验并规范化单个显式代理 URL；空字符串表示未配置。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise error_type(
+            f"{label} 配置无效：需要 http:// 或 https:// 代理 URL。"
+        )
+    return text
+
+
+def proxy_mapping_from_url(
+    raw: str,
+    *,
+    label: str = "代理",
+    error_type: type[Exception] = RegistrarConfigError,
+) -> dict[str, str] | None:
+    """把显式代理 URL 转成 requests 的 http/https 映射。"""
+    text = validate_proxy_url(raw, label=label, error_type=error_type)
+    return {"http": text, "https": text} if text else None
 
 
 @dataclass(frozen=True)

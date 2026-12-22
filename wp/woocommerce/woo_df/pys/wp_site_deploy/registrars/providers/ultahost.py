@@ -29,6 +29,7 @@ from ..base import (
     RegistrarRateLimitError,
     RegistrarUpdateResult,
     normalize_nameservers,
+    proxy_mapping_from_url,
     validate_nameservers,
 )
 from ._common import (
@@ -61,7 +62,8 @@ AUTH_MESSAGE = "Ultahost API Key 无效、只读或无权访问该资源。"
 RATE_LIMIT_MESSAGE = "Ultahost API 限流（每个 API Key 每分钟 60 次），请稍后重试。"
 CF_CHALLENGE_MESSAGE = (
     "Ultahost API 被 Cloudflare 挑战拦截；"
-    "请配置 ULTAHOST_PROXY 或改用可访问该 API 的网络后重试。"
+    "请配置 registrars.ultahost.proxy、--ultahost-proxy 或 ULTAHOST_PROXY，"
+    "或改用可访问该 API 的网络后重试。"
 )
 ACCEPTED_NAMESERVER_MESSAGE = (
     "Ultahost API 已接受名称服务器更新请求（响应回显与目标一致；"
@@ -131,6 +133,7 @@ class UltahostProvider(RegistrarProvider):
         transport: HttpSender | None = None,
         request_interval: float = DEFAULT_REQUEST_INTERVAL,
         base_url: str | None = None,
+        proxy: str = "",
     ) -> None:
         if not accounts:
             raise RegistrarConfigError("Ultahost 配置中没有可用账号")
@@ -142,6 +145,9 @@ class UltahostProvider(RegistrarProvider):
         self._active = select_accounts(
             self._runtimes, requested_account, label="Ultahost"
         )
+        self._explicit_proxy = proxy_mapping_from_url(
+            proxy, label="Ultahost 代理"
+        ) if str(proxy or "").strip() else None
         self._transport: HttpSender = transport or HttpTransport()
         self._cache = DomainCache()
         self._request_interval = max(0.0, float(request_interval))
@@ -238,7 +244,11 @@ class UltahostProvider(RegistrarProvider):
         is_read = method.upper() in {"GET", "HEAD"}
 
         def attempt() -> Mapping[str, Any]:
-            proxies = proxy_from_env("ULTAHOST_PROXY")
+            proxies = (
+                self._explicit_proxy
+                if self._explicit_proxy is not None
+                else proxy_from_env("ULTAHOST_PROXY")
+            )
             result = self._transport.request(
                 method,
                 self._base_url,
@@ -275,7 +285,8 @@ class UltahostProvider(RegistrarProvider):
                 text = result.text.lstrip()
                 if text.startswith("<"):
                     raise RegistrarConnectionError(
-                        "Ultahost API 返回了 HTML 响应，可能需要配置 ULTAHOST_PROXY。",
+                        "Ultahost API 返回了 HTML 响应，可能需要配置 "
+                        "registrars.ultahost.proxy、--ultahost-proxy 或 ULTAHOST_PROXY。",
                         retryable=False,
                     )
                 raise RegistrarError("Ultahost API 返回了无法解析的响应。")
@@ -451,10 +462,12 @@ class UltahostProvider(RegistrarProvider):
 
 
 def create_provider(
-    config_path: Path | None, account: str
+    config_path: Path | None, account: str, *, proxy: str = ""
 ) -> UltahostProvider:
     if config_path is None:
         raise RegistrarConfigError("Ultahost 适配器缺少配置文件路径")
     records = load_config_records(config_path, label="Ultahost")
     accounts = _parse_accounts(records, config_path)
-    return UltahostProvider(accounts, requested_account=account)
+    return UltahostProvider(
+        accounts, requested_account=account, proxy=proxy
+    )

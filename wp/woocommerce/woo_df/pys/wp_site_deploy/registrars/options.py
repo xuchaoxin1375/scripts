@@ -7,9 +7,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..errors import ConfigError
+from .base import validate_proxy_url
 from .registry import RegistrarSpec
 
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
+PROVIDER_PROXY_ENV: dict[str, str] = {"ultahost": "ULTAHOST_PROXY"}
 
 
 def _parse_pair(value: str, *, label: str, allow_empty_value: bool = False) -> tuple[str, str]:
@@ -54,6 +56,22 @@ def parse_registrar_account_args(
         if key in result and result[key] != account:
             raise ConfigError(f"--registrar-account 重复指定域名商 {key}")
         result[key] = account
+    return result
+
+
+def parse_registrar_proxy_args(
+    values: Sequence[str],
+) -> dict[str, str]:
+    """解析可重复的 ``--registrar-proxy NAME=URL``。"""
+    result: dict[str, str] = {}
+    for value in values or ():
+        key, raw_url = _parse_pair(value, label="--registrar-proxy")
+        url = validate_proxy_url(
+            raw_url, label=f"--registrar-proxy {key}", error_type=ConfigError
+        )
+        if key in result and result[key] != url:
+            raise ConfigError(f"--registrar-proxy 重复指定域名商 {key}")
+        result[key] = url
     return result
 
 

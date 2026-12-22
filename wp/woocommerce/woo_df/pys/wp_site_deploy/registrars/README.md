@@ -24,6 +24,7 @@
 - DNSSEC 当前只有 OpenProvider 提供 API 读取与关闭能力；其他内置适配器未声明 `dnssec.read` / `dnssec.disable`，`dnssec` 阶段会将其域名记为 `manual`，`ns` 阶段对它们保持原有行为。
 - 凭据字段只读取需要的列：Hostinger、NameSilo、Ultahost 的 `password` 列忽略（OpenProvider 的 `password` 用于登录）；配置中的密钥不会写入日志、错误信息或结果 CSV。
 - 可选的 API 基址覆盖环境变量用于测试或特殊网络：`HOSTINGER_API_BASE`、`NAMESILO_API_BASE`、`OPENPROVIDER_API_BASE`、`ULTAHOST_API_BASE`；Ultahost 专用代理为 `ULTAHOST_PROXY`（未设置时沿用 `requests` 的系统代理环境变量）；Spaceship 节流间隔可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖。
+- 显式代理入口：`deploy_defaults.json` 的 `registrars.<name>.proxy`、`--registrar-proxy NAME=URL` 与 `--ultahost-proxy URL`；优先级为命令行 > `ULTAHOST_PROXY` > 部署默认参数 > 系统代理。Ultahost、Hostinger、NameSilo、OpenProvider 的工厂接受 `proxy` 关键字参数；Spaceship 暂不支持独立代理配置（配置后会直接报错，继续使用系统/环境代理）。
 - 自动发现到但无法加载的配置（例如缺少 `api_key`/`api_token`）会在预检阶段输出警告并跳过该域名商，其他可用域名商继续工作；显式通过 `--registrar-config` 指定的配置仍然严格报错。未配置任何 API 域名商的域名按 `manual` 处理。
 - OpenProvider 的 `endpoint` 仅允许 `api.openprovider.eu` 与 `api.sandbox.openprovider.nl`，并自动归一为 `https://<host>/v1`；Token 模式与用户名/密码模式二选一。
 
@@ -34,7 +35,7 @@
 | [base.py](base.py) | `RegistrarProvider` 契约、`RegistrarDomain`、`RegistrarUpdateResult`、`RegistrarDnssecSnapshot`、`RegistrarDnssecResult`、错误类型、NS 归一化与校验 |
 | [engine.py](engine.py) | 与域名商无关的批量 NS 更新与 DNSSEC 检查/关闭：并发、归属探测、dry-run、NS 门禁、回读/未确认判定与汇总 |
 | [registry.py](registry.py) | 自动发现 `providers/` 模块、注册工厂、解析显式配置与默认配置；默认先 Spaceship 再按名称排序 |
-| [options.py](options.py) | 解析 `--registrar-config NAME=PATH`、`--registrar-account NAME=ACCOUNT` 并合并为 `RegistrarSpec` |
+| [options.py](options.py) | 解析 `--registrar-config NAME=PATH`、`--registrar-account NAME=ACCOUNT`、`--registrar-proxy NAME=URL` 并合并为 `RegistrarSpec` |
 | [providers/](providers/) | 各域名商实现；新增 `<name>.py` 会被自动导入注册 |
 | [providers/_common.py](providers/_common.py) | 配置文件读取、账号归并、HTTP 传输、请求节流/熔断与错误消息脱敏，文件名以下划线开头不被注册 |
 

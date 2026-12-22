@@ -12,5 +12,6 @@ if str(PYS_DIR) not in sys.path:
 
 @pytest.fixture(autouse=True)
 def _isolate_deploy_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """避免测试读写真实桌面的部署记录与结果目录。"""
+    """避免测试读写真实桌面的部署记录、结果目录与配置目录。"""
     monkeypatch.setenv("DEPLOY_RESULTS_DIR", str(tmp_path / "deploy_results"))
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path / "deploy_configs_isolated"))

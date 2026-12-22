@@ -1271,6 +1271,7 @@ class Deployment:
                 specs,
                 skip_invalid_defaults=True,
                 warnings=warnings,
+                proxies=self.options.registrar_proxies,
             )
         except RegistrarConfigError as exc:
             raise ConfigError(str(exc)) from exc

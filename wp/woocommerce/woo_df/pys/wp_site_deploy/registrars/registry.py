@@ -9,27 +9,29 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import pkgutil
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from .base import RegistrarConfigError, RegistrarError, RegistrarProvider
 
-ProviderFactory = Callable[[Path | None, str], RegistrarProvider]
+ProviderFactory = Callable[..., RegistrarProvider]
 DefaultCandidates = Callable[[], Sequence[Path]]
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 
 @dataclass(frozen=True)
 class RegistrarSpec:
-    """一次显式域名商配置：名称、配置文件路径与账号选择。"""
+    """一次显式域名商配置：名称、配置文件路径、账号选择与可选代理。"""
 
     name: str
     config_path: Path | None = None
     account: str = ""
+    proxy: str = ""
 
 
 @dataclass(frozen=True)
@@ -155,20 +157,44 @@ def _ensure_registered(name: str) -> _Registration:
     return _REGISTRY[key]
 
 
+def _factory_accepts_proxy(factory: ProviderFactory) -> bool:
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if parameter.name == "proxy" and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def build_providers(
     specs: Sequence[RegistrarSpec] = (),
     *,
     discover_defaults: bool = True,
     skip_invalid_defaults: bool = False,
     warnings: list[str] | None = None,
+    proxies: Mapping[str, str] | None = None,
 ) -> list[RegistrarProvider]:
     """根据显式配置与默认配置发现构建域名商客户端列表。
 
     ``skip_invalid_defaults=True`` 时，自动发现但配置不可用（例如缺少
     api key/token）的域名商会记录警告并跳过，不影响其他可用域名商；
     显式通过 ``--registrar-config`` 指定的配置仍严格报错。
+    ``proxies`` 按域名商标识提供显式代理 URL；适配器工厂需接受 ``proxy``
+    关键字参数，否则配置代理时会直接报错。
     """
     discover_providers()
+    proxy_map = {
+        str(name or "").strip().lower(): str(url or "").strip()
+        for name, url in (proxies or {}).items()
+        if str(name or "").strip() and str(url or "").strip()
+    }
     explicit_names = {str(spec.name or "").strip().lower() for spec in specs}
     merged: dict[str, RegistrarSpec] = {}
     for spec in specs:
@@ -177,8 +203,9 @@ def build_providers(
         if key in merged:
             raise RegistrarConfigError(f"重复指定域名商配置：{key}")
         config_path = resolve_registrar_config_path(key, spec.config_path)
+        proxy = str(spec.proxy or proxy_map.get(key, "") or "").strip()
         merged[key] = RegistrarSpec(
-            key, config_path, str(spec.account or "").strip()
+            key, config_path, str(spec.account or "").strip(), proxy
         )
 
     if discover_defaults:
@@ -187,7 +214,9 @@ def build_providers(
                 continue
             path = resolve_registrar_config_path(name, None)
             if path is not None:
-                merged[name] = RegistrarSpec(name, path, "")
+                merged[name] = RegistrarSpec(
+                    name, path, "", proxy_map.get(name, "")
+                )
 
     providers: list[RegistrarProvider] = []
     try:
@@ -201,8 +230,19 @@ def build_providers(
                     f"域名商 {spec.name!r} 未找到配置文件；"
                     f"请用 --registrar-config {spec.name}=/path/to/config 指定"
                 )
+            accepts_proxy = _factory_accepts_proxy(registration.factory)
+            if spec.proxy and not accepts_proxy:
+                raise RegistrarConfigError(
+                    f"域名商 {spec.name!r} 适配器暂不支持独立代理配置。"
+                )
             try:
-                providers.append(registration.factory(path, spec.account))
+                if accepts_proxy:
+                    provider = registration.factory(
+                        path, spec.account, proxy=spec.proxy
+                    )
+                else:
+                    provider = registration.factory(path, spec.account)
+                providers.append(provider)
             except RegistrarConfigError as exc:
                 if skip_invalid_defaults and spec.name not in explicit_names:
                     message = (

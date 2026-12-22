@@ -449,11 +449,14 @@ def test_stage_cli_ledger_status_import_and_short_options(
         "activation": 1,
     }
 
+    server_config = _server_config(tmp_path / "server_config.json")
     full_parser = cli.build_parser()
     full_args = full_parser.parse_args(
         [
             "--table",
             str(table),
+            "--server-config",
+            str(server_config),
             "--local-debug",
             "-L",
             str(default_path),
@@ -465,7 +468,16 @@ def test_stage_cli_ledger_status_import_and_short_options(
     assert options.ledger_path == default_path
     assert options.force_stages == {"cf", "provision"}
     conflict = full_parser.parse_args(
-        ["--table", str(table), "--local-debug", "-L", str(default_path), "--no-deploy-ledger"]
+        [
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--local-debug",
+            "-L",
+            str(default_path),
+            "--no-deploy-ledger",
+        ]
     )
     with pytest.raises(ConfigError, match="不能与"):
         cli.build_options(conflict)

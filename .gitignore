@@ -104,6 +104,7 @@ python/scrapling/boatid-source.html.meta.json
 python/scrapling/*.scrapling_cli.blocked.html
 
 # 真实站点/账号配置：仓库只保留模板
+**/deploy_defaults.json
 **/cf_config.json
 **/cf_config.csv
 **/cf_config.xlsx

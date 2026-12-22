@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "table": "/path/to/table.csv",
+  "paths": {
+    "table_config": "/path/to/deploy_configs/site_table.json",
+    "ns_table": "/path/to/deploy_configs/domains_nameservers.csv",
+    "routes_map": "/path/to/deploy_configs/routes.map.conf",
+    "server_config": "/path/to/deploy_configs/server_config.json",
+    "cf_config": "/path/to/deploy_configs/cf_config.csv",
+    "cf_defaults": "/path/to/deploy_configs/cf_config.json",
+    "spaceship_config": "/path/to/deploy_configs/domain_accounts/spaceship.csv",
+    "team_json": "/path/to/deploy_configs/SpiderTeam.json",
+    "ledger": "/path/to/deploy_results/table.deploy-ledger.json"
+  },
+  "deploy": {
+    "cf_account": "cf10",
+    "workers": 5,
+    "bt_interval": 0.5,
+    "cf_rate_interval": 0.5,
+    "max_retries": 20,
+    "retry_gap": 30,
+    "wait_basic": 0,
+    "progress_interval": 2,
+    "wait_log_interval": 10,
+    "trigger_check": true,
+    "sites_home": "/www/wwwroot",
+    "remote_site_table": "/www/site_table.conf",
+    "scheme": "auto",
+    "reverse_mode": "tenants",
+    "admin_id": "",
+    "reverse_nginx_conf_dir": ""
+  },
+  "cloudflare": {
+    "ssl_mode": "flexible",
+    "security_mode": 1,
+    "default_forward_email": "inbox@example.com",
+    "optimize": true,
+    "proxied": true,
+    "record_type": "auto",
+    "ttl": 1,
+    "include_wildcard": false
+  },
+  "registrars": {
+    "ultahost": {
+      "config": "/path/to/deploy_configs/domain_accounts/ultahost.csv",
+      "proxy": "http://127.0.0.1:8080"
+    }
+  },
+  "output": {
+    "results_dir": "/path/to/deploy_results",
+    "log_dir": "/path/to/deploy_results/logs"
+  }
+}

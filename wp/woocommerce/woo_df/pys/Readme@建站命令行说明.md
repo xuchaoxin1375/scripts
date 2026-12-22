@@ -70,21 +70,26 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv
 ```
 
-统一中文主表路径必须通过 `--table` 显式传入；后端服务器由主表 `服务器` 列映射到 `server_config.json`，可选的 `反代服务器` 列按行指定 Cloudflare 入口目标，`--server` 可省略，显式提供时必须与主表一致。首次使用或修改主表后，建议先预检，再做只解析本地配置的调试运行：
+统一中文主表路径通过 `--table` 显式传入，或在部署默认参数 `deploy_configs/deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `服务器` 列映射到 `server_config.json`，可选的 `反代服务器` 列按行指定 Cloudflare 入口目标，`--server` 可省略，显式提供时必须与主表一致。首次使用或修改主表后，建议先预检，再做只解析本地配置的调试运行：
 
 ```powershell
 python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv --local-debug
+
+# 使用统一部署默认参数（命令行显式参数优先）
+python $pys/deploy_wpsitesonline.py --defaults /path/to/deploy_defaults.json --local-debug
+python $pys/deploy_wpsitesonline.py --show-effective-config
 ```
 
-PowerShell 包装入口：
+PowerShell 包装入口只透传显式参数，未指定项由部署默认参数与环境变量解析：
 
 ```powershell
 Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2
-Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2 -LocalDebug
+Deploy-WpSitesOnline -Defaults /path/to/deploy_defaults.json -LocalDebug
+Deploy-WpSitesOnline -ShowEffectiveConfig
 ```
 
-直接调用 Python 时不读取 PowerShell 会话变量 `$cf_config`、`$spaceship_config` 等；配置路径通过命令行参数或 `DESKTOP`、`DEPLOY_CONFIGS`、`SP_CONFIG_PATH`、`WP_TEAM_JSON` 环境变量指定。详细参数、默认值与阶段说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
+直接调用 Python 时不读取 PowerShell 会话变量 `$cf_config`、`$spaceship_config` 等；配置路径通过命令行参数、`deploy_defaults.json` 的 `paths`/`registrars`，或 `DESKTOP`、`DEPLOY_CONFIGS`、`SP_CONFIG_PATH`、`WP_TEAM_JSON` 环境变量指定。详细参数、默认值与优先级见 [wp_site_deploy/README.md](wp_site_deploy/README.md) 的“统一部署默认参数 deploy_defaults.json”。
 
 ### 依赖与代码准备
 
@@ -108,7 +113,7 @@ setx PsModulePath C:/repos/scripts/PS
 
 ### 统一中文建站主表
 
-建站主表必须通过 `--table` 显式传入，不再使用桌面固定文件名或缺省默认表；新工作流只接受统一中文表头主表，旧无表头 `table.conf`（如桌面 `table-old.conf`）与旧英文表头 CSV 会被拒绝。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符、表头别名与换行；规范与字段说明见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
+建站主表通过 `--table` 显式传入，或在统一部署默认参数 `deploy_configs/deploy_defaults.json` 的 `table` 字段配置默认主表；代码不再内置桌面固定文件名。新工作流只接受统一中文表头主表，旧无表头 `table.conf`（如桌面 `table-old.conf`）与旧英文表头 CSV 会被拒绝。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符、表头别名与换行；规范与字段说明见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
 
 示例：
 
@@ -161,7 +166,9 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20,
 
 为了支持多服务器、多 Cloudflare 账号，需要在配置文件中填写必要信息（账号名、密钥、API Key 等），务必存放在本地且不要提交到仓库。默认查找位置、环境变量覆盖规则和 `server_config.json` 字段示例见 [wp_site_deploy/README.md](wp_site_deploy/README.md)。
 
-API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。自动发现但缺少密钥或格式无效的配置会警告并跳过，显式指定的配置仍直接报错；Ultahost 直连被 Cloudflare 挑战时可只在当前命令环境设置 `ULTAHOST_PROXY=http://127.0.0.1:<port>`，不要在仓库或文档中保存本机代理地址与凭据。
+API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。自动发现但缺少密钥或格式无效的配置会警告并跳过，显式指定的配置仍直接报错。
+
+常用参数可写入统一部署默认参数 `deploy_configs/deploy_defaults.json`（模板见 [deploy_configs_templates/deploy_defaults.json](deploy_configs_templates/deploy_defaults.json)）：默认表路径、CF 账号、并发/等待、Cloudflare provision 默认值、域名商配置路径与代理、结果/日志目录。优先级为命令行显式参数 > 环境变量 > 部署默认参数 > `cf_config.json`/内置默认值。例如 Ultahost 代理可写在 `registrars.ultahost.proxy`，命令行用 `--ultahost-proxy URL` 或 `--registrar-proxy ultahost=URL` 覆盖，环境变量 `ULTAHOST_PROXY` 仍兼容；完整部署与 `wp_site_stage.py` 各阶段共享同一份配置。`--no-defaults` 可忽略自动发现的默认参数；`deploy_wpsitesonline.py --show-effective-config` 可查看最终生效配置（代理凭据打码）。不要在仓库或文档中保存真实代理地址与凭据。
 
 Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组合：
 
@@ -374,7 +381,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。
 - **旧格式表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一中文表头主表（参考 [sites_template.csv](deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或旧英文表头 CSV 不再处理。
-- **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 不暴露 `--skip-*`、`--trigger-check`、`--workers`、`--ssl-mode` 等完整 Python 选项；需要这些能力时直接调用 `python $pys/deploy_wpsitesonline.py`。
+- **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 只透传显式参数并读取统一部署默认参数，不暴露 `--skip-*`、`--workers`、`--ssl-mode` 等全部 Python 选项；已提供 `-Defaults`/`-NoDefaults`、`-UltahostProxy`、`-RegistrarProxy`、`-ResultCsv`、`-LogFile`、`-ForceStages`、`-TriggerCheck`、`-NoWait`、`-ShowEffectiveConfig`。需要其他选项时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑并加 `--trigger-check` 触发 CF 激活检查（只是进入优先检查队列，不代表立即 `active`），或调整 `--retry-gap`、`--max-retries`。重跑前先确认注册商侧 NS 已保存并传播。
 - **Cloudflare 添加 zone 报 `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）**：账号可能被大量 `moved` 旧 zone 占用名额。先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone，再重跑部署；该动作只处理 `moved`，不会动 `active`/`pending`。个别 `moved` zone 删除被上游拒绝时记录在结果 CSV 的 `errors`，不代表其它 zone 也失败。
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import sys
 from pathlib import Path
 
-from . import config
+from . import config, defaults
 from . import ledger as ledger_module
 from .errors import ConfigError, DeployError
 from .exit_codes import EXIT_FAILED, EXIT_INTERRUPTED
@@ -20,10 +22,6 @@ from .paths import (
     default_routes_map_path,
 )
 from .pipeline import Deployment
-from .registrars.options import (
-    parse_registrar_account_args,
-    parse_registrar_config_args,
-)
 from .site_table import resolve_table_config_path
 
 
@@ -81,9 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--table /path/to/table.csv --offset 5 --limit 5 --progress-interval 5\n\n"
             "  # 强制重跑指定阶段（其他已记录阶段仍按部署记录跳过）\n"
             "  python deploy_wpsitesonline.py --cf-account account2 "
-            "--table /path/to/table.csv --force-stages provision,nginx\n"
+            "--table /path/to/table.csv --force-stages provision,nginx\n\n"
+            "  # 使用部署默认参数 JSON；命令行显式参数仍优先\n"
+            "  python deploy_wpsitesonline.py --defaults /path/to/deploy_defaults.json\n"
         ),
     )
+    defaults.add_defaults_arguments(parser)
     parser.add_argument(
         "--server",
         "--host",
@@ -112,8 +113,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="table",
         required=True,
         help=(
-            "统一中文建站主表路径（CSV/TSV，显式必填）；支持可选「反代服务器」列"
-            "按行指定入口目标（留空沿用服务器配置 ip_reverse）；旧格式建站表会被拒绝。"
+            "统一中文建站主表路径（CSV/TSV）；未指定时可使用部署默认参数的 table 字段；"
+            "支持可选「反代服务器」列按行指定入口目标（留空沿用服务器配置 ip_reverse）；"
+            "旧格式建站表会被拒绝。"
         ),
     )
     parser.add_argument(
@@ -189,6 +191,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="指定域名商使用的单个账号，可重复；不指定时多账号配置依次尝试全部账号。",
     )
     parser.add_argument(
+        "--registrar-proxy",
+        action="append",
+        default=[],
+        metavar="NAME=URL",
+        help=(
+            "指定域名商使用的显式代理，可重复；如 --registrar-proxy "
+            "ultahost=http://127.0.0.1:7897。优先级：命令行 > 环境变量 > "
+            "deploy_defaults.json。"
+        ),
+    )
+    parser.add_argument(
+        "--ultahost-proxy",
+        default="",
+        metavar="URL",
+        help="等价于 --registrar-proxy ultahost=URL，供 Ultahost 常用代理快速覆盖。",
+    )
+    parser.add_argument(
         "--team-json",
         default="",
         help="人员到目录名的映射 JSON；默认尝试 C:/sites/wp_sites/SpiderTeam.json。",
@@ -249,11 +268,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="DNS 记录类型：auto/A/AAAA；默认按每个域名的入口目标 IP 自动选择。",
     )
-    parser.add_argument(
+    proxied_group = parser.add_mutually_exclusive_group()
+    proxied_group.add_argument(
+        "--proxied",
+        dest="proxied",
+        action="store_true",
+        default=True,
+        help="DNS 记录开启 Cloudflare 代理（默认开启）。",
+    )
+    proxied_group.add_argument(
         "--no-proxied",
         dest="proxied",
         action="store_false",
-        default=True,
         help="DNS 记录不开启 Cloudflare 代理（默认开启）。",
     )
     parser.add_argument(
@@ -262,11 +288,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="DNS TTL；1 表示 Auto，默认 1。",
     )
-    parser.add_argument(
+    wildcard_group = parser.add_mutually_exclusive_group()
+    wildcard_group.add_argument(
         "--include-wildcard",
+        dest="include_wildcard",
         action="store_true",
         default=False,
         help="同时写入泛解析 *.域名 的 A/AAAA 记录（默认只写 @ 与 www）。",
+    )
+    wildcard_group.add_argument(
+        "--no-include-wildcard",
+        dest="include_wildcard",
+        action="store_false",
+        help="不写入泛解析 *.域名 记录（覆盖默认参数中的开启配置）。",
     )
     parser.add_argument(
         "--ssl-mode",
@@ -379,15 +413,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=10.0,
         help="激活等待心跳输出间隔（秒），默认 10.0；0 表示关闭中间心跳。",
     )
-    parser.add_argument(
+    trigger_group = parser.add_mutually_exclusive_group()
+    trigger_group.add_argument(
         "--trigger-check",
+        dest="trigger_check",
         action="store_true",
+        default=False,
         help="等待激活时对 pending zone 触发一次激活检查。",
+    )
+    trigger_group.add_argument(
+        "--no-trigger-check",
+        dest="trigger_check",
+        action="store_false",
+        help="等待激活时不触发 activation_check（覆盖默认参数中的开启配置）。",
     )
     parser.add_argument(
         "--local-debug",
         action="store_true",
         help="只做本地解析与 routes.map 生成，不联网、不写入远端。",
+    )
+    parser.add_argument(
+        "--show-effective-config",
+        action="store_true",
+        help="解析并输出最终生效的部署配置（JSON，代理凭据打码）后退出，不执行部署。",
     )
     parser.add_argument(
         "--no-preflight",
@@ -572,25 +620,31 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         accounts_path=cf_config,
     )
 
-    registrar_configs = parse_registrar_config_args(args.registrar_config)
-    registrar_accounts = parse_registrar_account_args(args.registrar_account)
+    registrar_configs, registrar_accounts, registrar_proxies = (
+        defaults.effective_registrar_options(args)
+    )
     if args.spaceship_config:
         spaceship_config: Path | None = config.resolve_spaceship_config_path(
             args.spaceship_config
         )
     elif not args.local_debug and not args.skip_ns and not args.skip_cf:
-        try:
-            spaceship_config = config.resolve_spaceship_config_path(None)
-        except ConfigError:
-            # 未找到 Spaceship 默认配置时，允许使用其他已注册域名商适配器的默认配置；
-            # 若最终没有任何可用域名商，预检阶段会统一报错。
+        if "spaceship" in registrar_configs:
             spaceship_config = None
+        else:
+            try:
+                spaceship_config = config.resolve_spaceship_config_path(None)
+            except ConfigError:
+                # 未找到 Spaceship 默认配置时，允许使用其他已注册域名商适配器的默认配置；
+                # 若最终没有任何可用域名商，预检阶段会统一报错。
+                spaceship_config = None
     else:
         spaceship_config = None
-    if spaceship_config is not None:
+    if args.spaceship_config and spaceship_config is not None:
+        registrar_configs["spaceship"] = spaceship_config
+    elif spaceship_config is not None:
         registrar_configs.setdefault("spaceship", spaceship_config)
     if args.ss_account:
-        registrar_accounts.setdefault("spaceship", args.ss_account)
+        registrar_accounts["spaceship"] = args.ss_account
     for name, path in registrar_configs.items():
         if not Path(path).exists():
             raise ConfigError(f"域名商 {name} 配置文件不存在：{path}")
@@ -603,7 +657,9 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
     elif args.result_csv:
         result_csv = Path(args.result_csv).expanduser()
     else:
-        result_csv = default_result_csv(table)
+        result_csv = default_result_csv(
+            table, getattr(args, "_defaults_results_dir", "") or None
+        )
 
     if args.no_deploy_ledger and args.ledger:
         raise ConfigError("--no-deploy-ledger 不能与 --deploy-ledger/--ledger 同时使用。")
@@ -633,6 +689,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         spaceship_config=spaceship_config,
         registrar_configs={key: str(value) for key, value in registrar_configs.items()},
         registrar_accounts=registrar_accounts,
+        registrar_proxies=registrar_proxies,
         team_json=team_json,
         sites_home=args.sites_home,
         remote_site_table=args.remote_site_table,
@@ -687,13 +744,36 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        parser = build_parser()
+        args, profile = defaults.parse_args_with_defaults(
+            parser, argv, program="deploy_wpsitesonline"
+        )
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    if bool(getattr(args, "show_effective_config", False)):
+        try:
+            options = build_options(args)
+        except DeployError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return EXIT_FAILED
+        payload = {
+            "defaults": {
+                "path": str(profile.path) if profile.path else "",
+                "source": profile.source,
+            },
+            "options": defaults.options_summary(options),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
     logger = setup_logging(
         verbose=bool(args.verbose),
         quiet=bool(args.quiet),
         log_file=str(args.log_file or ""),
     )
+    if profile.loaded:
+        logger.info("部署默认参数：%s", defaults.defaults_log_target(profile))
     try:
         options = build_options(args)
         return Deployment(options, logger).run()

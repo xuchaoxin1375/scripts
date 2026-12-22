@@ -26,6 +26,7 @@ from ..base import (
     RegistrarRateLimitError,
     RegistrarUpdateResult,
     normalize_nameservers,
+    proxy_mapping_from_url,
     validate_nameservers,
 )
 from ._common import (
@@ -119,6 +120,7 @@ class HostingerProvider(RegistrarProvider):
         transport: HttpSender | None = None,
         request_interval: float = DEFAULT_REQUEST_INTERVAL,
         base_url: str | None = None,
+        proxy: str = "",
     ) -> None:
         if not accounts:
             raise RegistrarConfigError("Hostinger 配置中没有可用账号")
@@ -130,7 +132,9 @@ class HostingerProvider(RegistrarProvider):
         self._active = select_accounts(
             self._runtimes, requested_account, label="Hostinger"
         )
-        self._transport: HttpSender = transport or HttpTransport()
+        self._transport: HttpSender = transport or HttpTransport(
+            proxies=proxy_mapping_from_url(proxy, label="Hostinger 代理")
+        )
         self._cache = DomainCache()
         self._request_interval = max(0.0, float(request_interval))
         self._base_url = (
@@ -378,10 +382,12 @@ class HostingerProvider(RegistrarProvider):
 
 
 def create_provider(
-    config_path: Path | None, account: str
+    config_path: Path | None, account: str, *, proxy: str = ""
 ) -> HostingerProvider:
     if config_path is None:
         raise RegistrarConfigError("Hostinger 适配器缺少配置文件路径")
     records = load_config_records(config_path, label="Hostinger")
     accounts = _parse_accounts(records, config_path)
-    return HostingerProvider(accounts, requested_account=account)
+    return HostingerProvider(
+        accounts, requested_account=account, proxy=proxy
+    )

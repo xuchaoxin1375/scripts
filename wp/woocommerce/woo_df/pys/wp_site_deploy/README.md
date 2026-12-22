@@ -65,7 +65,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv --local-debug
 ```
 
-统一中文主表路径必须通过 `--table` 显式传入；后端服务器由主表 `服务器` 列映射到 `server_config.json`，`--server` 可省略，显式提供时必须与主表推导结果一致；可选的 `反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”。
+统一中文主表路径通过 `--table` 显式传入，或在统一部署默认参数 `deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `服务器` 列映射到 `server_config.json`，`--server` 可省略，显式提供时必须与主表推导结果一致；可选的 `反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”。
 
 只重跑某个环节时，使用同一目录下的独立阶段入口：
 
@@ -111,12 +111,13 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 | 配置 | 默认解析 |
 | --- | --- |
+| 部署默认参数 | 显式 `--defaults PATH` 优先；否则自动查找 `DEPLOY_CONFIGS/deploy_defaults.json`（默认 `DESKTOP/deploy_configs/deploy_defaults.json`）；`--no-defaults` 可关闭自动发现 |
 | 服务器配置 | `DESKTOP/deploy_configs/server_config.json`；`DEPLOY_CONFIGS` 可覆盖目录 |
 | Cloudflare 账号配置 | 同目录下的 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json`（含 `accounts` 时才可用作账号配置）；也可用 `--cf-config` 指定 |
 | Cloudflare 默认参数配置 | 显式 `--cf-defaults` 优先；否则账号配置为 CSV/Excel 时查找同目录 `cf_config.json`，账号配置为旧版 JSON 时读取其自身顶层字段 |
 | API 域名商配置 | 显式 `--registrar-config NAME=PATH` 优先；未指定时按已注册适配器的 `default_config_candidates()` 自动发现，默认先 Spaceship 再按名称排序。内置域名商优先复用 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 JSON 与 `registrars/<name>_config.*`；Spaceship 兼容 `SP_CONFIG_PATH` 与 CSV 优先顺序：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` |
 | 人员映射 | `WP_TEAM_JSON`；否则 `C:/sites/wp_sites/SpiderTeam.json`、`~/sites/wp_sites/SpiderTeam.json` |
-| 域名表 | 必须用 `--table` 显式指定中文主表路径，不设默认文件；可选 `CF账号` 与 `反代服务器` 列逐行指定账号与入口目标 |
+| 域名表 | 通过 `--table` 指定中文主表路径，或使用部署默认参数的 `table` 字段；代码内置不设固定默认文件；可选 `CF账号` 与 `反代服务器` 列逐行指定账号与入口目标 |
 | 部署记录 | 桌面 `deploy_results/<主表名>.deploy-ledger.json`；`DEPLOY_RESULTS_DIR` 可覆盖根目录，`--deploy-ledger`/`--ledger`/`-L` 可指定完整路径 |
 | 建站表别名配置 | 可选；`--table-config` 优先，否则查找 `deploy_configs/site_table.json` |
 | NS 结果表 | 桌面 `domains_nameservers.csv` |
@@ -139,6 +140,65 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
   "default_forward_email": "inbox@example.com"
 }
 ```
+
+### 统一部署默认参数 deploy_defaults.json
+
+`deploy_defaults.json` 用于收拢日常高频、非敏感的部署默认值，避免每次重复填写表路径、默认 CF 账号、重试参数与域名商代理；账号密钥仍保留在账号配置文件中，不写入该文件。模板见 [deploy_configs_templates/deploy_defaults.json](../deploy_configs_templates/deploy_defaults.json)，真实文件只放在本机 `deploy_configs/`（已在 `.gitignore` 中忽略）。
+
+加载与优先级（高到低）：
+
+1. 命令行显式参数，例如 `--cf-account`、`--workers`、`--ssl-mode`、`--ultahost-proxy`，以及反向开关 `--no-proxied`、`--no-include-wildcard`、`--no-trigger-check`、`--no-security`、`--no-optimize`；
+2. 环境变量，包括 `ULTAHOST_PROXY`、`SP_CONFIG_PATH`、`SERVER_ADMIN_ID`、`WP_TEAM_JSON`、`DEPLOY_CONFIGS`、`DEPLOY_RESULTS_DIR` 等既有入口；
+3. 部署默认参数 JSON（`--defaults PATH`，或自动发现的 `deploy_configs/deploy_defaults.json`）；
+4. 现有 `cf_config.json`、别名配置与内置默认值。
+
+`deploy_wpsitesonline.py` 与 `wp_site_stage.py` 各子命令共享同一份部署默认参数；相对路径按部署默认参数文件所在目录解析。`--no-defaults` 可忽略自动发现的文件（命令行与环境变量仍生效）；`--defaults PATH` 必须指向存在的 JSON 文件，且不能与 `--no-defaults` 同时使用。`deploy_wpsitesonline.py` 额外支持 `--show-effective-config`，输出最终生效配置（JSON，代理凭据打码）后退出，不执行部署。
+
+支持的配置分组：
+
+| 分组 | 字段 | 对应行为 |
+| --- | --- | --- |
+| 顶层 | `version`、`table` | `version` 当前为 `1`；`table` 为默认统一中文主表路径，省略 `--table` 时使用 |
+| `paths` | `table_config`、`ns_table`、`routes_map`、`server_config`、`cf_config`、`cf_defaults`、`spaceship_config`、`team_json`、`ledger` | 各配置文件与部署记录路径；未配置的项继续按原规则自动发现 |
+| `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值、并发与等待、建站目录与反代参数 |
+| `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；存在时覆盖 `cf_config.json` 中同名字段 |
+| `registrars.<name>` | `config`、`account`、`proxy` | 指定域名商配置路径、账号与显式代理 URL；当前支持显式代理的内置适配器为 Ultahost、Hostinger、NameSilo、OpenProvider；Spaceship 仍使用系统/环境代理 |
+| `output` | `results_dir`、`log_dir` | 未显式指定 `--result-csv`/`--log-file` 时，结果 CSV 写入 `results_dir`；设置 `log_dir` 且未指定 `--log-file` 时按运行时间戳生成日志文件 |
+
+示例（路径与代理按本机修改）：
+
+```json
+{
+  "version": 1,
+  "table": "/path/to/table.csv",
+  "deploy": {
+    "cf_account": "cf10",
+    "workers": 5,
+    "max_retries": 20,
+    "retry_gap": 30,
+    "trigger_check": true
+  },
+  "cloudflare": {
+    "ssl_mode": "flexible",
+    "security_mode": 1,
+    "default_forward_email": "inbox@example.com",
+    "record_type": "auto",
+    "ttl": 1
+  },
+  "registrars": {
+    "ultahost": {
+      "config": "/path/to/deploy_configs/domain_accounts/ultahost.csv",
+      "proxy": "http://127.0.0.1:<port>"
+    }
+  },
+  "output": {
+    "results_dir": "/path/to/deploy_results",
+    "log_dir": "/path/to/deploy_results/logs"
+  }
+}
+```
+
+代理优先级为 `--registrar-proxy NAME=URL` / `--ultahost-proxy URL` > 环境变量（Ultahost 为 `ULTAHOST_PROXY`）> `registrars.<name>.proxy` > 系统代理。未在任何位置配置代理时，Ultahost 直连被 Cloudflare 挑战仍会报错并给出配置提示；不在仓库或文档中保存真实代理地址与凭据。
 
 ### 服务器配置 server_config.json 结构
 
@@ -235,7 +295,7 @@ flowchart TD
 
 ### 域名表格式与 IP 语义
 
-`--table` 必须显式传入统一中文表头主表；新工作流只接受这一种格式，检测到旧无表头 `table.conf`、旧 `table-old.conf` 或旧英文表头 CSV 时会直接报错并给出提示。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符与表头别名；规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
+`--table`（或部署默认参数 `table`）必须提供统一中文表头主表；新工作流只接受这一种格式，检测到旧无表头 `table.conf`、旧 `table-old.conf` 或旧英文表头 CSV 时会直接报错并给出提示。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符与表头别名；规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
 
 ```csv
 域名,注册商,CF账号,数据采集员,模板,网站标题,限制品类等级,服务器,反代服务器
@@ -279,8 +339,8 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--server` | 由主表服务器列推导 | `server_config.json` 中的服务器名称，例如 `server2`；显式提供时必须与主表推导结果一致 |
-| `--cf-account` | `account1` | 主表 `CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `CF账号` 非空的行按表列账号执行 |
-| `--table` | 必填，无默认 | 统一中文表头主表路径（CSV/TSV）；旧格式表会被拒绝 |
+| `--cf-account` | `account1`，可被部署默认参数覆盖 | 主表 `CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `CF账号` 非空的行按表列账号执行 |
+| `--table` | 必填，可在部署默认参数中配置 `table` | 统一中文表头主表路径（CSV/TSV）；旧格式表会被拒绝 |
 | `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON；默认查找 `deploy_configs/site_table.json` |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |
 | `--routes-map` | 桌面 `routes.map.conf` | 本地生成的 map 文件；单独立反代目标沿用该路径，多目标在同目录派生 `<基名>.<反代IP>.conf`，基础方案行不生成路由 |
@@ -291,6 +351,10 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--ss-account` | 配置默认账号 | Spaceship 账号名（兼容选项，等价于 `--registrar-account spaceship=ACCOUNT`） |
 | `--registrar-config` | 自动发现 | API 域名商配置，`NAME=PATH`，可重复；内置 `spaceship`、`hostinger`、`namesilo`、`openprovider`、`ultahost`；示例 `--registrar-config hostinger=/path/to/hostiginer.csv`；适配器约定见 [域名商适配器开发约定](registrars/README.md) |
 | `--registrar-account` | 尝试配置中全部账号 | 指定域名商单个账号，`NAME=ACCOUNT`，可重复；不指定时多账号配置会依次尝试 |
+| `--registrar-proxy` | 无 | 指定域名商显式代理，`NAME=URL`，可重复；优先级高于环境变量与部署默认参数 |
+| `--ultahost-proxy` | 无 | 等价于 `--registrar-proxy ultahost=URL`，便于覆盖 Ultahost 常用代理 |
+| `--defaults` / `--no-defaults` | 自动发现 | 指定统一部署默认参数 JSON 或关闭自动发现；完整说明见“统一部署默认参数” |
+| `--show-effective-config` | 关闭 | 输出最终生效配置 JSON（代理凭据打码）后退出，不执行部署 |
 | `--allow-dnssec-risk` | 关闭 | 显式放行 DNSSEC 状态为 `enabled` / `unknown` 的域名继续更新 NS（当前仅 OpenProvider 门禁；不推荐，可能导致解析中断） |
 | `--team-json` | 自动发现 | 人员到目录名的映射 JSON |
 | `--offset` | `0` | 跳过解析后的前 N 个域名，用于分批执行 |
@@ -313,9 +377,9 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--record-type` | `auto` | DNS 记录类型：`auto`、`A`、`AAAA`；`auto` 按每个域名的入口目标 IP 独立判定 |
-| `--no-proxied` | 关闭 | 记录不开启 Cloudflare 代理；默认开启 |
+| `--proxied` / `--no-proxied` | 开启 | 开启或关闭 Cloudflare 代理记录；可覆盖部署默认参数 |
 | `--ttl` | `1` | DNS TTL，`1` 表示 Auto |
-| `--include-wildcard` | 关闭 | 同时写入泛解析 `*.域名` 的 A/AAAA 记录；默认只写 `@` 与 `www` |
+| `--include-wildcard` / `--no-include-wildcard` | 关闭 | 同时写入或不写入泛解析 `*.域名` 的 A/AAAA 记录；默认只写 `@` 与 `www` |
 | `--ssl-mode` | 空 | Cloudflare SSL 模式；`flexible`、`full`、`strict`、`off`；默认读取 JSON 配置 `ssl_mode` |
 | `--forward-email` | 空 | 网站域名邮箱转发目标；默认读取 JSON 配置 `default_forward_email` |
 | `--security` / `--no-security` | 未指定 | 开启或关闭基础安全设置；默认读取 JSON 配置 `security_mode` |
@@ -324,7 +388,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--retry-gap` | `30` | 激活轮询间隔（秒） |
 | `--max-retries` | `20` | 激活轮询最大轮数；首轮检查之外最多再等待 20 轮 |
 | `--wait-basic` | `0` | 首轮检查前的基础等待（秒） |
-| `--trigger-check` | 关闭 | 等待期间对 pending zone 触发一次激活检查 |
+| `--trigger-check` / `--no-trigger-check` | 关闭 | 等待期间对 pending zone 触发一次激活检查；反向开关可覆盖部署默认参数 |
 
 ### 并发
 
@@ -622,15 +686,19 @@ PowerShell 包装对退出码 `3` 输出警告并返回 `$false`；对其它非�
 
 ## PowerShell 包装
 
-`PS/WpOnline/WpOnline.psm1` 中的 `Deploy-WpSitesOnline` 保留原参数名与常用默认值：
+`PS/WpOnline/WpOnline.psm1` 中的 `Deploy-WpSitesOnline` 保留原参数名，并改为只透传调用方显式指定的参数；未指定的参数由统一部署默认参数与 Python 内置默认值解析，不再用旧 PowerShell 会话变量或旧默认值覆盖配置文件：
 
 ```powershell
 Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2
-Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2 -LocalDebug
-Deploy-WpSitesOnline -FromTable /path/to/table.csv -HostName server2 -CfAccount account2
+Deploy-WpSitesOnline -Defaults /path/to/deploy_defaults.json
+Deploy-WpSitesOnline -FromTable /path/to/table.csv -UltahostProxy http://127.0.0.1:<port>
+Deploy-WpSitesOnline -ShowEffectiveConfig
 ```
 
-`-FromTable` 必须显式传入；`-HostName` 可省略并由主表服务器列推导，显式提供时由 Python 入口校验与主表一致；可用 `-TableConfig` 指定别名配置。包装通过环境变量 `PYS`（PowerShell 中为 `$env:PYS`）定位本包目录，未设置时按模块位置回退到仓库路径；Python 解释器默认使用 `python`，可用 `PYTHON` 环境变量覆盖。这里的 `PYS` 与命令行示例中用于简化路径的 shell 变量 `$pys` 不是同一个机制。包装只暴露原命令的既有参数和 `-TableConfig`，不提供 `--skip-*`、`--trigger-check`、`--workers` 等 Python CLI 选项；需要完整能力时直接调用 Python 入口。
+- `-FromTable` 可省略，此时必须存在部署默认参数 JSON 且其中的 `table` 已配置；`-HostName` 仍可由主表服务器列推导。
+- 常用透传参数包括 `-Defaults`、`-NoDefaults`、`-UltahostProxy`、`-RegistrarProxy`、`-ResultCsv`、`-LogFile`、`-ForceStages`、`-TriggerCheck`、`-NoWait`、`-ShowEffectiveConfig`；其余原有参数仅在显式调用时传给 Python。
+- 包装通过环境变量 `PYS`（PowerShell 中为 `$env:PYS`）定位本包目录，未设置时按模块位置回退到仓库路径；Python 解释器默认使用 `python`，可用 `PYTHON` 环境变量覆盖。这里的 `PYS` 与命令行示例中用于简化路径的 shell 变量 `$pys` 不是同一个机制。
+- 不暴露 `--skip-*`、`--workers`、`--ssl-mode` 等全部 Python 选项；需要完整能力时直接调用 Python 入口。
 
 ## 目录结构
 
@@ -642,7 +710,7 @@ Deploy-WpSitesOnline -FromTable /path/to/table.csv -HostName server2 -CfAccount 
 | `wp_site_stage.py`、`wp_site_deploy/stage_cli.py` | 独立阶段入口与各阶段子命令实现 |
 | `wp_site_table.py`、`wp_site_deploy/site_table.py` | 统一中文主表预检、规范化导出、表头与注册商别名解析 |
 | `wp_site_deploy/__main__.py`、`cli.py`、`options.py` | `python -m wp_site_deploy` 入口、参数解析与选项模型 |
-| `wp_site_deploy/pipeline.py`、`stage_cli.py`、`paths.py`、`config.py` | 阶段编排、独立阶段入口、默认路径发现、配置解析 |
+| `wp_site_deploy/pipeline.py`、`stage_cli.py`、`paths.py`、`config.py`、`defaults.py` | 阶段编排、独立阶段入口、默认路径发现、配置解析、统一部署默认参数加载与优先级合并 |
 | `wp_site_deploy/ledger.py`、`ledger_import.py` | 部署记录读写/参数指纹/跳过规则、历史结果 CSV 导入与进度汇总 |
 | `wp_site_deploy/tables.py`、`models.py`、`report.py` | 域名表/NS 表解析、运行时状态模型、结果 CSV 与汇总 |
 | `wp_site_deploy/remote.py`、`logging_utils.py`、`deps.py` | SSH/SCP 封装、日志与进度、复用现有工具库 |

@@ -10,20 +10,24 @@ function Deploy-WpSitesOnline
     .SYNOPSIS
     部署空网站到宝塔面板服务器线上环境（Python 主实现的 PowerShell 包装）。
     .DESCRIPTION
-    实际部署逻辑由 Python 包 wp_site_deploy 执行；本函数只把原有参数映射为
-    deploy_wpsitesonline.py 的命令行参数。需要并发、跳过阶段、日志文件或结果 CSV
-    等更完整的选项时，请直接运行 Python 入口。
+    实际部署逻辑由 Python 包 wp_site_deploy 执行；本函数把显式指定的参数映射为
+    deploy_wpsitesonline.py 的命令行参数。未显式指定的参数由统一部署默认参数
+    （deploy_configs/deploy_defaults.json，可用 -Defaults 指定）与 Python 内置默认值
+    解析，命令行显式参数优先。需要执行其他 Python 独立阶段命令时，请直接运行
+    wp_site_stage.py。
 
     退出码：0=完成；1=存在失败项；3=激活等待超时；130=用户中断。
     .PARAMETER HostName
     可选；服务器名称，例如 server1、server2（对应 server_config.json 的 servers）。
     省略时由主表服务器列推导，显式提供时必须与主表一致。
     .PARAMETER CfAccount
-    Cloudflare 账号名称或序号，默认 account1。
+    Cloudflare 账号名称或序号；未指定时读取部署默认参数中的 deploy.cf_account，
+    再回退 account1。
     .PARAMETER SitesHome
-    宝塔站点总目录，默认 /www/wwwroot。
+    宝塔站点总目录；未指定时读取部署默认参数，再回退 /www/wwwroot。
     .PARAMETER FromTable
-    本批次建站主表路径，必须显式传入；支持统一中文表头 CSV/TSV。
+    本批次建站主表路径；支持统一中文表头 CSV/TSV。可省略，此时必须存在
+    部署默认参数 JSON 且其中的 table 字段配置了默认主表。
     .PARAMETER TableConfig
     可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。
     .PARAMETER RemoteSiteTable
@@ -56,6 +60,27 @@ function Deploy-WpSitesOnline
     各阶段串行执行（等价于 Python 的 --one-by-one）。
     .PARAMETER LocalDebug
     只做本地解析与 routes.map 生成，不联网、不写入远端。
+    .PARAMETER Defaults
+    统一部署默认参数 JSON 路径；省略时自动查找
+    deploy_configs/deploy_defaults.json。显式路径必须存在。
+    .PARAMETER NoDefaults
+    忽略自动发现的部署默认参数 JSON；命令行显式参数与环境变量仍生效。
+    .PARAMETER UltahostProxy
+    Ultahost 显式代理 URL；优先级高于环境变量 ULTAHOST_PROXY 与部署默认参数。
+    .PARAMETER RegistrarProxy
+    域名商显式代理，格式 NAME=URL，可传入多个值；优先级高于环境变量与部署默认参数。
+    .PARAMETER ResultCsv
+    结果 CSV 路径；未指定时读取部署默认参数的 output.results_dir 或 Python 默认值。
+    .PARAMETER LogFile
+    日志文件路径；未指定时读取部署默认参数的 output.log_dir 或保持不写日志文件。
+    .PARAMETER ForceStages
+    强制重跑指定阶段，逗号分隔；可用 cf、ns、provision、bt、activation、routes、nginx 或 all。
+    .PARAMETER TriggerCheck
+    等待激活时对 pending zone 触发一次 Cloudflare activation_check。
+    .PARAMETER NoWait
+    不等待 Cloudflare 激活，创建或更新完成后立即结束。
+    .PARAMETER ShowEffectiveConfig
+    输出最终生效的部署配置 JSON（代理凭据打码）后退出，不执行部署。
     .NOTES
     使用前请配置目标服务器与反代服务器的 SSH 免密登录。Python 解释器默认使用
     python，可用环境变量 PYTHON 覆盖；包目录默认取环境变量 PYS，未设置时按
@@ -66,6 +91,10 @@ function Deploy-WpSitesOnline
     Deploy-WpSitesOnline -FromTable /path/to/table.csv -CfAccount account2 -LocalDebug
     .EXAMPLE
     Deploy-WpSitesOnline -FromTable /path/to/table.csv -HostName server2 -CfAccount account2
+    .EXAMPLE
+    Deploy-WpSitesOnline -Defaults /path/to/deploy_defaults.json
+    .EXAMPLE
+    Deploy-WpSitesOnline -FromTable /path/to/table.csv -UltahostProxy http://127.0.0.1:7897
     #>
     [CmdletBinding()]
     param(
@@ -78,7 +107,7 @@ function Deploy-WpSitesOnline
         # 要部署的网站在宝塔中的总目录
         [alias('wwwroot')]
         $SitesHome = "/www/wwwroot",
-        # 本批次要部署的建站主表（必须显式传入）
+        # 本批次要部署的建站主表（可省略，此时读取部署默认参数的 table）
         [alias('Table')]$FromTable,
         # 可选建站表别名配置 JSON
         $TableConfig = "",
@@ -112,18 +141,70 @@ function Deploy-WpSitesOnline
         $RetryGap = 30,
         [switch]$Onebyone,
         # 本地调试：跳过所有联网操作，只跑本地逻辑并列出计划
-        [switch]$LocalDebug
+        [switch]$LocalDebug,
+        # 统一部署默认参数 JSON 路径
+        $Defaults = "",
+        # 忽略自动发现的部署默认参数 JSON
+        [switch]$NoDefaults,
+        # Ultahost 显式代理 URL
+        $UltahostProxy = "",
+        # 域名商显式代理，格式 NAME=URL，可传入多个值
+        [string[]]$RegistrarProxy = @(),
+        # 结果 CSV 路径
+        $ResultCsv = "",
+        # 日志文件路径
+        $LogFile = "",
+        # 强制重跑阶段列表，逗号分隔
+        $ForceStages = "",
+        # 等待激活时触发一次 activation_check
+        [switch]$TriggerCheck,
+        # 不等待 Cloudflare 激活
+        [switch]$NoWait,
+        # 输出最终生效配置后退出
+        [switch]$ShowEffectiveConfig
     )
-
-    if ([string]::IsNullOrWhiteSpace($FromTable))
-    {
-        throw '请通过 -FromTable 显式指定建站主表路径（统一中文表头 CSV/TSV）。'
-    }
 
     # 统一编码，避免中文路径与日志在管道或重定向中乱码。
     $env:PYTHONUTF8 = 1
     $OutputEncoding = [System.Text.Encoding]::UTF8
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+    # 原有默认路径依赖 $Desktop；未加载 init 时退回系统桌面目录。
+    $desktopDir = if ($Desktop)
+    {
+        $Desktop
+    }
+    else
+    {
+        [Environment]::GetFolderPath('Desktop')
+    }
+    if ($NoDefaults -and $Defaults)
+    {
+        throw '-Defaults 不能与 -NoDefaults 同时使用。'
+    }
+    $configsDir = if ($env:DEPLOY_CONFIGS)
+    {
+        $env:DEPLOY_CONFIGS
+    }
+    else
+    {
+        Join-Path $desktopDir 'deploy_configs'
+    }
+    $profileCandidate = if ($Defaults)
+    {
+        $Defaults
+    }
+    else
+    {
+        Join-Path $configsDir 'deploy_defaults.json'
+    }
+    $profileAvailable = (-not $NoDefaults) -and
+        (-not ([string]::IsNullOrWhiteSpace($profileCandidate))) -and
+        (Test-Path -LiteralPath $profileCandidate)
+    if ([string]::IsNullOrWhiteSpace($FromTable) -and -not $profileAvailable)
+    {
+        throw '请通过 -FromTable 指定建站主表路径，或在部署默认参数 JSON 的 table 字段配置默认主表。'
+    }
 
     $pysDir = if ($env:PYS)
     {
@@ -156,79 +237,90 @@ function Deploy-WpSitesOnline
         throw "找不到 Python 解释器：$pythonExe；请安装 Python 或设置环境变量 PYTHON。"
     }
 
-    # 原有默认路径依赖 $Desktop；未加载 init 时退回系统桌面目录。
-    $desktopDir = if ($Desktop)
-    {
-        $Desktop
-    }
-    else
-    {
-        [Environment]::GetFolderPath('Desktop')
-    }
-    $tablePath = $FromTable
-    $nsTablePath = if ($ToTable)
-    {
-        $ToTable
-    }
-    else
-    {
-        Join-Path $desktopDir 'domains_nameservers.csv'
-    }
-    $routesMapPath = if ($RoutesMap)
-    {
-        $RoutesMap
-    }
-    else
-    {
-        Join-Path $desktopDir 'routes.map.conf'
-    }
-
+    # 只透传调用方显式指定的参数，未指定项交给统一部署默认参数与 Python 默认值解析。
     # 数字参数按不变文化格式化，避免区域设置使用逗号小数点时 Python 解析失败。
     $invariant = [System.Globalization.CultureInfo]::InvariantCulture
-    $waitBasicArg = ([double]$WaitTimeBasic).ToString($invariant)
-    $retryGapArg = ([double]$RetryGap).ToString($invariant)
-
-    $arguments = @(
-        $cli,
-        '--cf-account', $CfAccount,
-        '--sites-home', $SitesHome,
-        '--table', $tablePath,
-        '--ns-table', $nsTablePath,
-        '--routes-map', $routesMapPath,
-        '--remote-site-table', $RemoteSiteTable,
-        '--reverse-mode', $ReverseMode,
-        '--scheme', $(if ($Scheme) { $Scheme } else { 'none' }),
-        '--wait-basic', $waitBasicArg,
-        '--max-retries', $MaxRetryTimes,
-        '--retry-gap', $retryGapArg
-    )
-    if ($HostName)
+    $arguments = @($cli)
+    if ($Defaults)
+    {
+        $arguments += @('--defaults', $Defaults)
+    }
+    if ($NoDefaults)
+    {
+        $arguments += '--no-defaults'
+    }
+    if ($PSBoundParameters.ContainsKey('FromTable') -and $FromTable)
+    {
+        $arguments += @('--table', $FromTable)
+    }
+    if ($PSBoundParameters.ContainsKey('HostName') -and $HostName)
     {
         $arguments += @('--server', $HostName)
     }
-    if ($TableConfig)
+    if ($PSBoundParameters.ContainsKey('CfAccount') -and $CfAccount)
+    {
+        $arguments += @('--cf-account', $CfAccount)
+    }
+    if ($PSBoundParameters.ContainsKey('SitesHome') -and $SitesHome)
+    {
+        $arguments += @('--sites-home', $SitesHome)
+    }
+    if ($PSBoundParameters.ContainsKey('TableConfig') -and $TableConfig)
     {
         $arguments += @('--table-config', $TableConfig)
     }
-    if ($AdminId)
+    if ($PSBoundParameters.ContainsKey('RemoteSiteTable') -and $RemoteSiteTable)
+    {
+        $arguments += @('--remote-site-table', $RemoteSiteTable)
+    }
+    if ($PSBoundParameters.ContainsKey('ToTable') -and $ToTable)
+    {
+        $arguments += @('--ns-table', $ToTable)
+    }
+    if ($PSBoundParameters.ContainsKey('Scheme'))
+    {
+        $schemeValue = if ($Scheme) { $Scheme } else { 'none' }
+        $arguments += @('--scheme', $schemeValue)
+    }
+    if ($PSBoundParameters.ContainsKey('ReverseMode') -and $ReverseMode)
+    {
+        $arguments += @('--reverse-mode', $ReverseMode)
+    }
+    if ($PSBoundParameters.ContainsKey('AdminId') -and $AdminId)
     {
         $arguments += @('--admin-id', $AdminId)
     }
-    if ($ReverseNginxConfDir)
+    if ($PSBoundParameters.ContainsKey('RoutesMap') -and $RoutesMap)
+    {
+        $arguments += @('--routes-map', $RoutesMap)
+    }
+    if ($PSBoundParameters.ContainsKey('ReverseNginxConfDir') -and $ReverseNginxConfDir)
     {
         $arguments += @('--reverse-nginx-conf-dir', $ReverseNginxConfDir)
     }
-    if ($SpaceshipConfig)
+    if ($PSBoundParameters.ContainsKey('SpaceshipConfig') -and $SpaceshipConfig)
     {
         $arguments += @('--spaceship-config', $SpaceshipConfig)
     }
-    if ($CfConfig)
+    if ($PSBoundParameters.ContainsKey('CfConfig') -and $CfConfig)
     {
         $arguments += @('--cf-config', $CfConfig)
     }
-    if ($ServerConfig)
+    if ($PSBoundParameters.ContainsKey('ServerConfig') -and $ServerConfig)
     {
         $arguments += @('--server-config', $ServerConfig)
+    }
+    if ($PSBoundParameters.ContainsKey('WaitTimeBasic'))
+    {
+        $arguments += @('--wait-basic', ([double]$WaitTimeBasic).ToString($invariant))
+    }
+    if ($PSBoundParameters.ContainsKey('MaxRetryTimes'))
+    {
+        $arguments += @('--max-retries', $MaxRetryTimes)
+    }
+    if ($PSBoundParameters.ContainsKey('RetryGap'))
+    {
+        $arguments += @('--retry-gap', ([double]$RetryGap).ToString($invariant))
     }
     if ($Onebyone)
     {
@@ -237,6 +329,44 @@ function Deploy-WpSitesOnline
     if ($LocalDebug)
     {
         $arguments += '--local-debug'
+    }
+    if ($PSBoundParameters.ContainsKey('UltahostProxy') -and $UltahostProxy)
+    {
+        $arguments += @('--ultahost-proxy', $UltahostProxy)
+    }
+    if ($RegistrarProxy)
+    {
+        foreach ($item in $RegistrarProxy)
+        {
+            if (-not ([string]::IsNullOrWhiteSpace($item)))
+            {
+                $arguments += @('--registrar-proxy', $item)
+            }
+        }
+    }
+    if ($PSBoundParameters.ContainsKey('ResultCsv') -and $ResultCsv)
+    {
+        $arguments += @('--result-csv', $ResultCsv)
+    }
+    if ($PSBoundParameters.ContainsKey('LogFile') -and $LogFile)
+    {
+        $arguments += @('--log-file', $LogFile)
+    }
+    if ($PSBoundParameters.ContainsKey('ForceStages') -and $ForceStages)
+    {
+        $arguments += @('--force-stages', $ForceStages)
+    }
+    if ($TriggerCheck)
+    {
+        $arguments += '--trigger-check'
+    }
+    if ($NoWait)
+    {
+        $arguments += '--no-wait'
+    }
+    if ($ShowEffectiveConfig)
+    {
+        $arguments += '--show-effective-config'
     }
     if ($PSBoundParameters.ContainsKey('Verbose') -or $VerbosePreference -eq 'Continue')
     {
@@ -250,6 +380,10 @@ function Deploy-WpSitesOnline
     if ($LocalDebug -and $exitCode -eq 0)
     {
         return 'LocalDebugDone'
+    }
+    if ($ShowEffectiveConfig -and $exitCode -eq 0)
+    {
+        return $true
     }
     if ($exitCode -eq 3)
     {

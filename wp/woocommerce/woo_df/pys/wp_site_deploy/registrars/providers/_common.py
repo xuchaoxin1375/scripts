@@ -21,7 +21,6 @@ from datetime import UTC
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 import requests
 
@@ -33,6 +32,7 @@ from ..base import (
     RegistrarDomain,
     RegistrarError,
     RegistrarRateLimitError,
+    validate_proxy_url,
 )
 
 DEFAULT_TIMEOUT = 20.0
@@ -550,8 +550,14 @@ class HttpSender(Protocol):
 class HttpTransport:
     """按线程复用 requests.Session 的轻量 JSON HTTP 客户端。"""
 
-    def __init__(self, *, timeout: float = DEFAULT_TIMEOUT) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        proxies: Mapping[str, str] | None = None,
+    ) -> None:
         self.timeout = timeout
+        self._default_proxies = dict(proxies) if proxies else None
         self._local = threading.local()
         self._sessions: list[requests.Session] = []
         self._lock = threading.Lock()
@@ -578,6 +584,9 @@ class HttpTransport:
         request_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         if headers:
             request_headers.update({str(k): str(v) for k, v in headers.items()})
+        effective_proxies = (
+            proxies if proxies is not None else self._default_proxies
+        )
         try:
             response = self._session().request(
                 method,
@@ -586,7 +595,7 @@ class HttpTransport:
                 params=dict(params) if params else None,
                 json=json_body,
                 timeout=self.timeout,
-                proxies=dict(proxies) if proxies else None,
+                proxies=dict(effective_proxies) if effective_proxies else None,
             )
         except requests.Timeout as exc:
             raise RegistrarConnectionError(
@@ -654,10 +663,10 @@ def proxy_from_env(name: str = "ULTAHOST_PROXY") -> Mapping[str, str] | None:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return None
-    parsed = urlsplit(raw)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise RegistrarConnectionError(
-            f"{name} 配置无效：需要 http:// 或 https:// 代理 URL。",
-            retryable=False,
+    try:
+        text = validate_proxy_url(
+            raw, label=name, error_type=RegistrarConnectionError
         )
-    return {"http": raw, "https": raw}
+    except RegistrarConnectionError as exc:
+        raise RegistrarConnectionError(str(exc), retryable=False) from exc
+    return {"http": text, "https": text}

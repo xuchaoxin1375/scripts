@@ -112,10 +112,21 @@ def default_team_json_candidates() -> list[Path]:
     return candidates
 
 
-def default_result_csv(table_path: Path) -> Path:
-    return table_path.with_name(
-        f"deploy_wpsitesonline-{table_path.stem}-{run_stamp()}.csv"
-    )
+def default_result_csv(
+    table_path: Path, results_dir: str | Path | None = None
+) -> Path:
+    base = Path(results_dir) if results_dir else table_path.parent
+    return base / f"deploy_wpsitesonline-{table_path.stem}-{run_stamp()}.csv"
+
+
+def default_stage_result_csv(
+    source_path: Path,
+    stage: str,
+    results_dir: str | Path | None = None,
+) -> Path:
+    source = Path(source_path)
+    base = Path(results_dir) if results_dir else source.parent
+    return base / f"stage_{stage}-{source.stem}-{run_stamp()}.csv"
 
 
 def deploy_results_dir() -> Path:
