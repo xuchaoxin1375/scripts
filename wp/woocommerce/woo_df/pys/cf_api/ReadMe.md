@@ -832,7 +832,7 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 - 默认参数从 JSON 读取（`--cf-defaults` 显式指定、CSV/Excel 同目录 `cf_config.json` 自动配对，或旧版内联账号 JSON 自身）；只有账号 CSV/Excel 且没有 `cf_config.json` 时需用命令行参数显式提供 `--forward-email`、`--ssl-mode`、`--security` 等。
 - 建站流程中的“网站域名邮箱转发”与“Cloudflare 投诉通知邮件发往 CF 账号注册邮箱”的区别见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 
-库层面对应 `ZoneProvisionOptions` + `provision_zone(updater, zone_id, zone_name, domain, options)`，供 `../domain_fix/domain_fix.py` 与 PS 模块复用；结果 CSV 列见 `PROVISION_CSV_FIELDNAMES`。`ZoneProvisionOptions.verbose=True` 时会逐条打印 DNS 记录（名/类型/内容/状态与原因）与邮箱所需记录/结果，便于审计（默认关闭，不影响 CLI/PS 复用）。
+库层面对应 `ZoneProvisionOptions` + `provision_zone(updater, zone_id, zone_name, domain, options)`，供 `../domain_fix/domain_fix.py` 与 PS 模块复用；结果 CSV 列见 `PROVISION_CSV_FIELDNAMES`。DNS 记录默认逐条打印（名/类型/内容/状态与原因）；`ZoneProvisionOptions.verbose=True` 时额外打印邮箱所需记录与结果，便于审计（默认关闭，不影响 CLI/PS 复用）。
 
 ---
 

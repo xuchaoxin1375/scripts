@@ -507,16 +507,15 @@ def _ensure_dns(
             message = str(exc)
             state.add_error(f"dns {name}: {exc}")
         statuses.append(f"{name}:{status}")
-        if config.verbose or status == "error":
-            logger.info(
-                "%s DNS %s %s -> %s [%s]%s",
-                state.domain,
-                record_type,
-                name,
-                ip,
-                status,
-                f"（{message}）" if message else "",
-            )
+        logger.info(
+            "%s DNS %s %s -> %s [%s]%s",
+            state.domain,
+            record_type,
+            name,
+            ip,
+            status,
+            f"（{message}）" if message else "",
+        )
     state.dns_status = ";".join(statuses)
 
 

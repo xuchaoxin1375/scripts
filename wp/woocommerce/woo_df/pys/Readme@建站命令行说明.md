@@ -361,7 +361,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
-- **控制日志与进度输出**：控制台级别由 `--verbose`、默认 `INFO`、`--quiet` 控制；`--progress-interval` 控制批量进度间隔，`--wait-log-interval` 控制激活等待心跳间隔，设为 `0` 可关闭对应周期性输出；`--log-file` 始终记录 DEBUG 级别与线程名，适合后台运行或排查并发问题，建议与其他运行记录一起放入 `deploy_results/logs/` 等专门目录，避免与输入表和源码混放。
+- **控制日志与进度输出**：写入 DNS 时默认逐条输出每条记录与操作结果（如 `example.com DNS A @ -> 192.0.2.10 [added]（已新增记录）`），`--quiet` 可隐藏这类 INFO 行；控制台级别由 `--verbose`、默认 `INFO`、`--quiet` 控制；`--progress-interval` 控制批量进度间隔，`--wait-log-interval` 控制激活等待心跳间隔，设为 `0` 可关闭对应周期性输出；`--log-file` 始终记录 DEBUG 级别与线程名，适合后台运行或排查并发问题，建议与其他运行记录一起放入 `deploy_results/logs/` 等专门目录，避免与输入表和源码混放。
 - **手动改 NS 时形成闭环**：以自动生成的 `<结果名>-manual-ns.csv` 或结果 CSV 中 `ns_action=manual` 的行作为待办，在注册商控制台保存后用公共解析器核对，再运行 `activation --trigger-check` 与 `cf-provision`；不要把 `manual` 当作失败，也不要重复创建 zone。使用 `--no-wait` 时仍有 manual/pending 也可能退出码为 0，请同时核对汇总和结果 CSV。
 - **区分两套邮件链路**：网站域名邮箱转发交给 Cloudflare Email Routing；Cloudflare 投诉通知由 CF 账号注册邮箱接收，需要在邮箱侧单独监控或归档。
 - **证书延迟以等待为主**：`flexible` 模式下边缘证书签发需要时间，激活完成不等于 HTTPS 立即可用；更换 CF 账号会伴随 zone 重建、NS 重新修改与再次等待，应在确认极端延迟后再手动执行。

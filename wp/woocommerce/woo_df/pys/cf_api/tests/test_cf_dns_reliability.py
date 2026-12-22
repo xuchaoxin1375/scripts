@@ -1157,6 +1157,21 @@ class ProvisionActivationOrderTest(unittest.TestCase):
             activation_interval=0,
         )
 
+    def test_dns_records_are_printed_without_verbose(self):
+        updater = self.RecordingUpdater(status="pending")
+        with mock.patch.object(tool, "log_print") as printed:
+            tool.provision_zone(
+                updater, "z1", "example.com", "example.com", self.make_options()
+            )
+        messages = [str(call.args[0]) for call in printed.call_args_list]
+        self.assertTrue(
+            any(
+                "[DNS] example.com A @ -> 192.0.2.10 [added]" in message
+                for message in messages
+            ),
+            messages,
+        )
+
     def test_pending_zone_writes_dns_ssl_settings_before_activation_wait(self):
         updater = self.RecordingUpdater(
             status="pending", wait_result=(False, "pending")

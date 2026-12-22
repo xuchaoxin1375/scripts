@@ -235,6 +235,43 @@ def test_cloudflare_apply_creates_and_reuses() -> None:
     assert all(call[3] == "198.51.100.30" for call in updater.dns_calls)
 
 
+def test_cloudflare_apply_logs_each_dns_record_by_default(caplog) -> None:
+    existing = {
+        "id": "id-example.com",
+        "name": "example.com",
+        "status": "pending",
+        "name_servers": ["ns1.example.net", "ns2.example.net"],
+    }
+    updater = FakeCloudflareUpdater({"example.com": existing})
+    states = [
+        ZoneState(
+            domain="example.com",
+            zone_id="id-example.com",
+            zone_action="reused",
+            nameservers=("ns1.example.net", "ns2.example.net"),
+        )
+    ]
+    context = cloudflare.CloudflareContext(
+        updater=updater, account={"name": "account1"}, states=states
+    )
+    with caplog.at_level(logging.INFO, logger="wp_site_deploy.tests"):
+        cloudflare.apply(
+            context,
+            reverse_ip="198.51.100.30",
+            config=_cf_config(),
+            logger=_logger("CF"),
+        )
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "example.com DNS A @ -> 198.51.100.30 [added]" in message
+        for message in messages
+    )
+    assert any(
+        "example.com DNS A www -> 198.51.100.30 [added]" in message
+        for message in messages
+    )
+
+
 def test_cloudflare_apply_include_wildcard_is_opt_in() -> None:
     updater = FakeCloudflareUpdater(
         {

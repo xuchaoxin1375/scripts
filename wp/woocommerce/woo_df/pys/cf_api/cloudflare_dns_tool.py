@@ -6754,7 +6754,7 @@ class ZoneProvisionOptions:
     activation_interval: float = 5.0
     on_tick: Optional[Callable[[str, float], None]] = None
     allow_multi_value: bool = False
-    # 详情日志：逐条打印 DNS 记录（名/类型/内容/状态）与邮箱各步骤/所需记录。
+    # 详情日志：逐条打印邮箱各步骤/所需记录（DNS 记录默认逐条打印）。
     verbose: bool = False
 
 
@@ -6817,12 +6817,11 @@ def provision_zone(
                     _records_cache=records_cache,
                 )
                 statuses.append(f"{name}:{status}")
-                if options.verbose:
-                    detail = f"（{msg}）" if msg else ""
-                    log_print(
-                        f"      [DNS] {zone_name} {record_type} {name} -> {content} "
-                        f"[{status}]{detail}"
-                    )
+                detail = f"（{msg}）" if msg else ""
+                log_print(
+                    f"      [DNS] {zone_name} {record_type} {name} -> {content} "
+                    f"[{status}]{detail}"
+                )
             result["record_status"] = ";".join(statuses)
         else:
             result["record_status"] = "no-records"

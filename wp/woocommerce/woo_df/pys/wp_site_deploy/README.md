@@ -436,7 +436,7 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--verbose` | 关闭 | 控制台输出逐域名、逐记录的详细 DEBUG 日志 |
+| `--verbose` | 关闭 | 控制台输出详细 DEBUG 日志与库 INFO；DNS 记录逐条操作默认以 INFO 输出 |
 | `--quiet` | 关闭 | 控制台只输出警告与错误；不影响日志文件级别 |
 | `--log-file` | 空 | 同时写 UTF-8 日志文件：固定记录 DEBUG 级别、线程名与第三方库详细日志；建议放入 `deploy_results/logs/` 等专门目录，不与输入表混放 |
 | `--progress-interval` | `2.0` | 批量进度输出最小间隔（秒）；`0` 表示关闭周期性进度 |
@@ -445,7 +445,7 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 | `--no-result-csv` | 关闭 | 不写结果 CSV |
 | `--local-debug` | 关闭 | 只做本地解析与各反代目标的 `routes.map` 生成，不联网、不写远端 |
 
-`--local-debug` 适合在接入新机器或修改域名表后先确认：服务器与逐行反代目标解析、人员映射、反代路径、各反代 `routes.map` 内容与并发设置是否符合预期。`--progress-interval` 与 `--wait-log-interval` 只控制周期性进度输出，不影响每阶段完成汇总与最终结果汇总；`--log-file` 与 `--verbose`、`--quiet` 的控制台级别相互独立。
+`--local-debug` 适合在接入新机器或修改域名表后先确认：服务器与逐行反代目标解析、人员映射、反代路径、各反代 `routes.map` 内容与并发设置是否符合预期。`--progress-interval` 与 `--wait-log-interval` 只控制周期性进度输出，不影响每阶段完成汇总与最终结果汇总；`--log-file` 与 `--verbose`、`--quiet` 的控制台级别相互独立。DNS 写入（`cf-zone-dns`、`cf-provision` 与完整部署）默认逐条输出记录与操作结果，例如 `example.com DNS A @ -> 192.0.2.10 [added]（已新增记录）`；`--quiet` 可隐藏这类 INFO 行。
 
 ## 独立阶段执行
 
@@ -594,7 +594,7 @@ flowchart LR
 [09:15:31] [BT] 宝塔建站 5/12（42%）成功=5 失败=0 速率=1.2/s 预计剩余=6s
 ```
 
-长任务按 `--progress-interval` 节流输出完成数、失败数、速率与预计剩余时间；激活等待按 `--wait-log-interval` 输出心跳；并发阶段用 `[CF]`、`[NS]`、`[BT]`、`[ACTIVATE]` 等前缀区分来源，并在每个并行阶段结束时输出耗时。NS/DNSSEC 阶段启动日志会显示各域名商账号数与节流间隔，结束汇总会显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；默认控制台只显示第三方库 WARNING 及以上，`--verbose` 才显示库 INFO。`--log-file` 写出的文件固定记录 DEBUG 级别、完整时间戳、级别与阶段线程名（如 `cf-zone`、`ns-update`、`bt-site`）并保留第三方库日志，控制台级别仍由 `--verbose`、默认 `INFO`、`--quiet` 控制。`--quiet` 适合在后台批处理时减少终端输出，同时通过日志文件和结果 CSV 保留完整明细。
+长任务按 `--progress-interval` 节流输出完成数、失败数、速率与预计剩余时间；激活等待按 `--wait-log-interval` 输出心跳；并发阶段用 `[CF]`、`[NS]`、`[BT]`、`[ACTIVATE]` 等前缀区分来源，并在每个并行阶段结束时输出耗时。NS/DNSSEC 阶段启动日志会显示各域名商账号数与节流间隔，结束汇总会显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；DNS 写入默认逐条输出每条记录及其操作结果（类型、名称、内容、状态与说明）；默认控制台只显示第三方库 WARNING 及以上，`--verbose` 才显示库 INFO。`--log-file` 写出的文件固定记录 DEBUG 级别、完整时间戳、级别与阶段线程名（如 `cf-zone`、`ns-update`、`bt-site`）并保留第三方库日志，控制台级别仍由 `--verbose`、默认 `INFO`、`--quiet` 控制。`--quiet` 适合在后台批处理时减少终端输出，同时通过日志文件和结果 CSV 保留完整明细。
 
 结果 CSV 默认写在域名表同目录，字段包括域名、人员、注册商、CF账号、zone 动作与状态、NS、DNS、NS 动作、手动原因、provision 各子项、宝塔、激活与错误列表：
 
