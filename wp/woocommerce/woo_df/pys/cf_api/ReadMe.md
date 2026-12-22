@@ -165,7 +165,7 @@ account-b,name@example.com,,global_api_key_xxx,true,
 - `--provision` 可通过 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 覆盖或补齐；未传时取默认参数 JSON 顶层字段。
 - `wp_site_deploy` 同样支持这组命令行参数；若只有账号 CSV/Excel、同目录没有 `cf_config.json` 且未传对应参数，SSL 设置跳过、邮箱转发不配置、基础安全不开启，启动时会输出缺失项警告。
 - 显式 `--cf-defaults` 文件缺失、不是 JSON 或 JSON 格式错误时会直接报错，不再静默忽略。
-- 邮箱转发、SSL 生效延迟、更换 CF 账号及投诉邮箱区别的完整说明见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
+- 邮箱转发、SSL 生效延迟、更换 CF 账号及投诉邮箱区别的完整说明见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)；域名邮箱的使用场景、限制、API 与工具支持现状见 [`../ReadMe@Cloudflare域名邮箱@EmailRouting.md`](../ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 - Bot Fight Mode、WAF 自定义规则配合 Managed Challenge、AI Crawler and Agent access policies、AI Labyrinth 等免费套餐安全功能由 Cloudflare 控制台按 zone 手动配置，不在 `--provision` 自动写入范围；推荐组合与限制见同一文档的「免费套餐安全与爬虫防护建议」。
 
 ---

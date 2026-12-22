@@ -42,6 +42,7 @@
 | 目标机器只有 Windows PowerShell 5.1 | [PS/Deploy/readme.md](PS/Deploy/readme.md)(轻量部署) |
 | nginx 与反向代理配置 | [nginx_conf/Readme.md](wp/woocommerce/woo_df/sh/nginx_conf/Readme.md) |
 | 批量建站（总览：线上部署、域名商 NS、独立阶段执行） | [批量建站总览](wp/woocommerce/woo_df/pys/Readme@批量建站总览.md) |
+| Cloudflare 域名邮箱（Email Routing、验证码转发、风险、API 与工具支持） | [Cloudflare 域名邮箱说明](wp/woocommerce/woo_df/pys/ReadMe@Cloudflare域名邮箱@EmailRouting.md) |
 | 故障定位 | powershell内先执行 `doctor`，再按 [PS/docs/README.md](PS/docs/README.md) 分流 |
 | 查找功能归属的模块 | [PS/docs/Module-Map.md](PS/docs/Module-Map.md) |
 | 查看功能依赖与安装状态 | [PS/docs/Feature-Dependencies.md](PS/docs/Feature-Dependencies.md) |
