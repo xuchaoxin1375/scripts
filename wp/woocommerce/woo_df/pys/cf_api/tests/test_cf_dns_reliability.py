@@ -15,7 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock
 from unittest import mock
 
@@ -1217,6 +1217,29 @@ class ProvisionActivationOrderTest(unittest.TestCase):
         self.assertEqual(result["activation"], "skipped")
         self.assertEqual(result["ssl_status"], "flexible")
         self.assertEqual(result["email_status"], "deferred:requires-active-zone")
+
+
+class AccountIdConcurrencyTest(unittest.TestCase):
+    def test_concurrent_get_account_id_loads_once(self):
+        updater = make_updater()
+        started = Event()
+        release = Event()
+        calls = []
+
+        def fake_request(method, endpoint, **kwargs):
+            calls.append(endpoint)
+            started.set()
+            release.wait(2)
+            return {"success": True, "result": [{"id": "acc-1"}]}
+
+        updater._request = fake_request
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(updater.get_account_id) for _ in range(8)]
+            self.assertTrue(started.wait(1))
+            release.set()
+            results = [future.result(timeout=2) for future in futures]
+        self.assertEqual(results, ["acc-1"] * 8)
+        self.assertEqual(calls, ["/accounts"])
 
 
 if __name__ == "__main__":

@@ -1660,8 +1660,11 @@ class CloudflareDNSUpdater:
         self._api_retry_base_delay = max(0.1, float(api_retry_base_delay))
         self._api_retry_max_sleep = max(1.0, float(api_retry_max_sleep))
         # 账号 ID 缓存:zone 创建、邮箱转发等接口需要,按凭证解析一次即可。
+        # 多线程会并发调用 get_account_id(),加载过程必须加锁，避免其他线程在
+        # 请求完成前看到 _account_id_loaded=True 但 _account_id 仍为 None。
         self._account_id: Optional[str] = None
         self._account_id_loaded = False
+        self._account_id_lock = Lock()
         # 请求异常历史：请求出现失败尝试（含重试后成功）就记一条，
         # 供账号结束后输出“请求异常汇总/清单”。zone id→name 缓存用于定位。
         self._anomalies: list[RequestAnomaly] = []
@@ -2267,25 +2270,35 @@ class CloudflareDNSUpdater:
 
         部分接口(创建 zone、邮箱转发)需要 account id。若凭证无权访问
         /accounts(例如仅 zone 级权限),返回 None 而不是抛错,由调用方决定降级行为。
+        加载过程由锁保护，多线程并发调用只会发出一次请求。
         """
         if self._account_id_loaded:
             return self._account_id
-        self._account_id_loaded = True
-        try:
-            data = self._request("GET", "/accounts", params={"page": 1, "per_page": 50})
-        except Exception as exc:  # noqa: BLE001 - 无权限时降级为 None
-            self._safe_print(f"  [WARN] 获取账号 ID 失败,将不带 account 继续: {exc}")
+        with self._account_id_lock:
+            if self._account_id_loaded:
+                return self._account_id
+            try:
+                data = self._request(
+                    "GET", "/accounts", params={"page": 1, "per_page": 50}
+                )
+            except Exception as exc:  # noqa: BLE001 - 无权限时降级为 None
+                self._safe_print(
+                    f"  [WARN] 获取账号 ID 失败,将不带 account 继续: {exc}"
+                )
+                self._account_id = None
+                self._account_id_loaded = True
+                return None
+            for account in data.get("result", []):
+                if not isinstance(account, dict):
+                    continue
+                account_id = account.get("id")
+                if account_id:
+                    self._account_id = account_id
+                    self._account_id_loaded = True
+                    return account_id
             self._account_id = None
+            self._account_id_loaded = True
             return None
-        for account in data.get("result", []):
-            if not isinstance(account, dict):
-                continue
-            account_id = account.get("id")
-            if account_id:
-                self._account_id = account_id
-                return account_id
-        self._account_id = None
-        return None
 
     def create_zone(
         self, domain: str, account_id: Optional[str] = None, zone_type: str = "full"
