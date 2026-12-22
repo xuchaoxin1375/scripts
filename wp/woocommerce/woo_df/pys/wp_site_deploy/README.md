@@ -117,6 +117,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | API 域名商配置 | 显式 `--registrar-config NAME=PATH` 优先；未指定时按已注册适配器的 `default_config_candidates()` 自动发现，默认先 Spaceship 再按名称排序。内置域名商优先复用 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 JSON 与 `registrars/<name>_config.*`；Spaceship 兼容 `SP_CONFIG_PATH` 与 CSV 优先顺序：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` |
 | 人员映射 | `WP_TEAM_JSON`；否则 `C:/sites/wp_sites/SpiderTeam.json`、`~/sites/wp_sites/SpiderTeam.json` |
 | 域名表 | 必须用 `--table` 显式指定中文主表路径，不设默认文件；可选 `CF账号` 与 `反代服务器` 列逐行指定账号与入口目标 |
+| 部署记录 | 桌面 `deploy_results/<主表名>.deploy-ledger.json`；`DEPLOY_RESULTS_DIR` 可覆盖根目录，`--deploy-ledger`/`--ledger`/`-L` 可指定完整路径 |
 | 建站表别名配置 | 可选；`--table-config` 优先，否则查找 `deploy_configs/site_table.json` |
 | NS 结果表 | 桌面 `domains_nameservers.csv` |
 | 本地 routes.map | 桌面 `routes.map.conf` |
@@ -357,13 +358,23 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 
 所有阶段都被跳过时会直接报错，避免一次“什么都没做”的运行被误认为成功。注意 `--skip-cf` 会自动打开 `--skip-ns`、`--skip-provision`、`--skip-activation`；只想跳过自动改 NS 时使用 `--skip-ns`，不要使用 `--skip-cf`。只需要执行单个环节时优先使用 `wp_site_stage.py`，不要靠组合多个 `--skip-*` 模拟。
 
+### 部署记录
+
+完整部署与 `ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx` 默认读写部署记录：按域名与阶段保存成功状态和当前生效参数指纹，参数一致时再次执行自动跳过已成功部分。部署记录默认位于桌面 `deploy_results/<主表名>.deploy-ledger.json`（`DEPLOY_RESULTS_DIR` 可覆盖根目录），目录由工具按需创建，不保存账号密钥。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--deploy-ledger PATH` / `--ledger PATH` / `-L PATH` | 指定部署记录 JSON 路径；默认桌面 `deploy_results/<主表名>.deploy-ledger.json` |
+| `--no-deploy-ledger` | 禁用部署记录读取与写入；不能与 `--deploy-ledger` 或 `--force-stages` 同时使用 |
+| `--force-stages STAGES` / `-F STAGES` | 强制重跑指定阶段，逗号分隔；可用 `cf`、`ns`、`provision`、`bt`、`activation`、`routes`、`nginx` 或 `all`；被强制阶段忽略旧记录并重跑 |
+
 ### 输出与调试
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--verbose` | 关闭 | 控制台输出逐域名、逐记录的详细 DEBUG 日志 |
 | `--quiet` | 关闭 | 控制台只输出警告与错误；不影响日志文件级别 |
-| `--log-file` | 空 | 同时写 UTF-8 日志文件：固定记录 DEBUG 级别、线程名与第三方库详细日志 |
+| `--log-file` | 空 | 同时写 UTF-8 日志文件：固定记录 DEBUG 级别、线程名与第三方库详细日志；建议放入 `deploy_results/logs/` 等专门目录，不与输入表混放 |
 | `--progress-interval` | `2.0` | 批量进度输出最小间隔（秒）；`0` 表示关闭周期性进度 |
 | `--wait-log-interval` | `10.0` | 激活等待心跳输出间隔（秒）；`0` 表示关闭中间心跳 |
 | `--result-csv` | 域名表同目录、带时间戳 | 逐域名结构化结果 |
@@ -388,8 +399,9 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 | `bt` | 只在宝塔创建空站并写 WordPress 伪静态 | `--table`、人员映射、服务器（由主表推导） | 宝塔站点、结果 CSV | 预查现有站点；受 `--bt-interval` 与并发控制 |
 | `routes` | 按独立反代目标生成并推送 `routes.map`，合并后 reload 各反代 nginx | `--table`、`--admin-id`（tenants 模式）、服务器与反代目标（由主表推导） | 各反代配置、本地分组 map、结果 CSV | 基础方案行不参与；全表基础方案时跳过；多目标按 `<基名>.<反代IP>.conf` 生成本地文件 |
 | `nginx` | 上传站点表并维护目标机 nginx vhost | `--table`、服务器（由主表推导） | 远端站点表与 nginx、结果 CSV | 同完整部署的 nginx 阶段 |
+| `ledger` | 查看部署记录各阶段覆盖数量，或从历史结果 CSV 导入成功记录 | `--table`；导入时需可解析 CF 配置、服务器配置、反代目标与 provision 生效参数；`--import-result`（可重复）、`--dry-run` | 部署记录 JSON | 不带 `--import-result` 时只读；导入只写入参数一致的成功状态；失败状态不会写入或覆盖已有成功记录 |
 
-所有子命令支持 `--result-csv` / `--no-result-csv`、`--verbose`/`--quiet`/`--log-file`、`--offset`/`--limit` 与 `--progress-interval`（按阶段适用）。默认结果 CSV 位于输入表同目录，命名为 `stage_<阶段>-<输入表名>-<时间戳>.csv`；退出码约定与完整部署一致。`cf-zone-dns`、`cf-provision`、`activation`、`cf-status` 与完整部署均支持主表可选 `CF账号` 列：表列非空时按行使用对应配置账号，空白行使用 `--cf-account` 默认账号（`cf-status` 还支持环境变量凭据）；账号名在联网前统一校验，结果 CSV 的 `cf_account` 列记录实际使用的账号。`cf-zone-dns`、`cf-provision`、`routes` 与完整部署共用行级反代拓扑解析：`反代服务器` 列与 `server_config.json` 的 `vps.vps_set` 校验及错误提示与完整部署一致；`--reverse-ip` 只在全表入口目标一致时用于核对，多目标批次请使用 `反代服务器` 列。
+所有子命令支持 `--result-csv` / `--no-result-csv`、`--verbose`/`--quiet`/`--log-file`、`--offset`/`--limit` 与 `--progress-interval`（按阶段适用）。`ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx` 同时支持部署记录选项 `--deploy-ledger`/`--ledger`/`-L`、`--no-deploy-ledger`、`--force-stages`/`-F`；`dnssec`、`cf-status`、`cf-remove-moved` 不参与部署记录。默认结果 CSV 位于输入表同目录，命名为 `stage_<阶段>-<输入表名>-<时间戳>.csv`；退出码约定与完整部署一致。`cf-zone-dns`、`cf-provision`、`activation`、`cf-status` 与完整部署均支持主表可选 `CF账号` 列：表列非空时按行使用对应配置账号，空白行使用 `--cf-account` 默认账号（`cf-status` 还支持环境变量凭据）；账号名在联网前统一校验，结果 CSV 的 `cf_account` 列记录实际使用的账号。`cf-zone-dns`、`cf-provision`、`routes` 与完整部署共用行级反代拓扑解析：`反代服务器` 列与 `server_config.json` 的 `vps.vps_set` 校验及错误提示与完整部署一致；`--reverse-ip` 只在全表入口目标一致时用于核对，多目标批次请使用 `反代服务器` 列。
 
 ```powershell
 # 仅检查 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider 支持），不修改
@@ -476,11 +488,11 @@ flowchart LR
 4. 凭据通过后，后台依次上传并合并各独立反代服务器的 `routes.map`；全表基础方案时跳过。
 5. 并发创建缺失 zone、补齐 `@`/`www` 的 DNS 记录（默认不写泛解析 `*`；加 `--include-wildcard` 时同时写入 `*`），每个域名指向该行解析出的入口 IP（基础方案为后端 IP，增强反代为反代 IP）；记录默认开启代理。
 6. 写 `domains_nameservers.csv` 结果表。
-7. 并行执行 API 域名商 NS 更新、Cloudflare provision、宝塔建站。
-8. 等待 routes 后台任务结束，上传由解析结果生成的兼容站点表并维护目标机 nginx（不直接上传 CSV 原文）。
-9. 轮询未激活 zone，按 `--retry-gap` 与 `--max-retries` 等待；默认约 10 分钟窗口（首轮检查 + 最多 20 轮，每轮间隔 30 秒）。
-10. 对激活后仍为 `deferred:requires-active-zone` 的域名自动补配一次邮箱转发。
-11. 写结果 CSV，输出汇总与失败明细。
+7. 并行执行 API 域名商 NS 更新、Cloudflare provision、宝塔建站；各阶段开始前先检查部署记录，参数一致的成功域名跳过。
+8. 等待 routes 后台任务结束，上传由解析结果生成的兼容站点表并维护目标机 nginx（不直接上传 CSV 原文）；routes 按独立反代目标、nginx 按整批参数检查部署记录。
+9. 轮询未激活 zone，按 `--retry-gap` 与 `--max-retries` 等待；默认约 10 分钟窗口（首轮检查 + 最多 20 轮，每轮间隔 30 秒）；部署记录已确认 active 的域名不再轮询。
+10. 对激活后仍为 `deferred:requires-active-zone` 的域名自动补配一次邮箱转发，成功后更新部署记录中的 provision 状态。
+11. 写结果 CSV，输出汇总与失败明细；结果 CSV 的 `ledger_skipped` 列记录由部署记录跳过而免于执行的阶段。
 
 关键行为与限制：
 
@@ -540,9 +552,61 @@ flowchart LR
 - `activation`：激活等待结果，例如 `active` 或 `pending:pending`
 - `errors`：域名级错误汇总（分号分隔）
 
-存在 `ns_action=manual` 时，同目录还会生成 `<结果名>-manual-ns.csv` 手动待办文件；终端汇总按“手动原因 + 注册商”分组，列出待办文件路径与后续 `activation --trigger-check`、`cf-provision` 命令。未启用结果 CSV（`--no-result-csv`）时不生成待办文件。
+存在 `ns_action=manual` 时，同目录还会生成 `<结果名>-manual-ns.csv` 手动待办文件；终端汇总按“手动原因 + 注册商”分组，列出待办文件路径与后续 `activation --trigger-check`、`cf-provision` 命令。未启用结果 CSV（`--no-result-csv`）时不生成待办文件。`ledger_skipped` 列记录本次由部署记录跳过的阶段（分号分隔，如 `cf;ns;provision;bt;activation;nginx`），其余字段保留记录中的状态证据。
 
 失败汇总在控制台只预览前若干条，完整信息以 CSV 为准。
+
+## 部署记录与二次执行
+
+部署记录是本地成功状态缓存，不替代结果 CSV，也不替代对远端状态的核对。完整部署与独立阶段共用同一个记录文件，因此可以用独立阶段补跑一部分后再用完整部署收口；所有成功状态按阶段增量原子写回，中断时已完成的域名仍会保留记录。
+
+```mermaid
+flowchart TB
+    T["主表 + 当前生效参数"] --> F["按域名×阶段计算参数指纹"]
+    L["deploy_results/主表名.deploy-ledger.json"] -.-> C{"记录成功且指纹一致?"}
+    F --> C
+    C -->|"是"| S["跳过该阶段<br>结果 CSV 标记 ledger_skipped"]
+    C -->|"否 / 无记录"| R["正常执行阶段"]
+    R -->|"成功"| W["原子写回部署记录"]
+    R -->|"失败 / 中断"| N["不记为成功"]
+```
+
+各阶段的跳过条件和参数指纹：
+
+- `cf`（zone 与 DNS）：需要记录中的 `zone_id`、两条 nameserver 与有效 `dns_status`，且 CF账号、后端 IP、入口 IP、期望记录名（`@`/`www`，开启 `--include-wildcard` 时为 `@`/`www`/`*`）、记录类型、代理开关与 TTL 全部一致；旧记录包含额外 `*` 时仍覆盖当前期望记录即可复用。
+- `ns`：需要目标 NS 对一致，且记录状态为 `updated` 或 `unchanged`；`manual`、`unverified`、`blocked`、`error` 不记为成功，不跳过。
+- `provision`：需要 zone_id、入口 IP、DNS 记录参数与生效的 `ssl_mode`、`forward_email`、`security`、`optimize` 一致，且结果无 error、SSL/安全/DNS 状态有效；邮箱转发为 `deferred:requires-active-zone` 时记录核心 provision 已成功，激活后补配为 `ok` 时更新记录；`pending_verification` 不记为成功。完整部署在激活后自动补配；独立 `cf-provision` 阶段遇到激活记录为 `active` 且邮箱为 deferred 的域名时只补配邮箱，若尚无激活记录则照常执行 provision 由 CF 当前状态判断。
+- `bt`：需要服务器名称/IP、`sites_home` 与人员映射后的用户目录一致，结果为 `created` 或 `exists` 且伪静态写入成功。
+- `activation`：需要 CF账号与 zone_id 一致，结果为 `active`。
+- `routes`：按独立反代目标记录指纹，包含目标 IP、远端 map 路径、scheme/reverse-mode/admin-id 与 map 行内容；基础方案行不参与。
+- `nginx`：按整批记录指纹，包含服务器名称/IP、远端站点表路径与排序后的域名列表；`--force-nginx` 总是重跑且不跳过。
+
+记录行为与边界：
+
+- 参数变化、无记录、强制重跑或记录格式异常时不跳过；真正执行前会清除该阶段旧记录，失败或中断不会留下成功记录。记录文件损坏时先备份为 `<文件名>.corrupt-<时间戳>` 再忽略旧内容。
+- `--force-stages` 可用短选项 `-F`，阶段名可写 `cf`、`ns`、`provision`、`bt`、`activation`、`routes`、`nginx` 或 `all`；记录路径可用 `--deploy-ledger` / `--ledger` / `-L`。
+- `ledger` 子命令不带 `--import-result` 时只读显示各阶段覆盖数量；带一个或多个 `--import-result` 时按当前主表、CF账号、服务器、反代目标与 provision 生效参数计算指纹并导入历史结果 CSV 中的成功状态，`--dry-run` 只预览。导入只接受含 `domain` 列的结果文件，空值、`manual`、`unverified`、`blocked`、`error`、`pending_verification` 等状态不会导入；已有记录会被同阶段的新成功结果覆盖。
+- 部署记录只是“本机记录过的成功”，不会发现远端被手工改动、zone 被删除或域名转到其它账号等外部变化；需要重新核对时删除对应记录、使用 `--force-stages`，或运行 `cf-status` 只读检查。
+- `--log-file` 未指定时不写日志文件；建议与其他运行记录一起放入专门的目录（例如 `deploy_results/logs/`），避免与源码、输入表和配置混放。
+
+```powershell
+# 查看当前部署记录进度
+python $pys/wp_site_stage.py ledger --table /path/to/table.csv
+
+# 预览并导入历史结果（导入前只读预览）
+python $pys/wp_site_stage.py ledger --table /path/to/table.csv `
+  --import-result /path/to/result.csv --dry-run
+python $pys/wp_site_stage.py ledger --table /path/to/table.csv `
+  --import-result /path/to/result-1.csv --import-result /path/to/result-2.csv
+
+# 强制重跑 provision 与 nginx；其他已记录阶段仍按记录跳过
+python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account account2 `
+  --force-stages provision,nginx
+
+# 禁用部署记录（回到每次实际检查/写入的行为）
+python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account account2 `
+  --no-deploy-ledger
+```
 
 ## 退出码
 
@@ -578,7 +642,8 @@ Deploy-WpSitesOnline -FromTable /path/to/table.csv -HostName server2 -CfAccount 
 | `wp_site_stage.py`、`wp_site_deploy/stage_cli.py` | 独立阶段入口与各阶段子命令实现 |
 | `wp_site_table.py`、`wp_site_deploy/site_table.py` | 统一中文主表预检、规范化导出、表头与注册商别名解析 |
 | `wp_site_deploy/__main__.py`、`cli.py`、`options.py` | `python -m wp_site_deploy` 入口、参数解析与选项模型 |
-| `wp_site_deploy/pipeline.py`、`paths.py`、`config.py` | 阶段编排、默认路径发现、配置解析 |
+| `wp_site_deploy/pipeline.py`、`stage_cli.py`、`paths.py`、`config.py` | 阶段编排、独立阶段入口、默认路径发现、配置解析 |
+| `wp_site_deploy/ledger.py`、`ledger_import.py` | 部署记录读写/参数指纹/跳过规则、历史结果 CSV 导入与进度汇总 |
 | `wp_site_deploy/tables.py`、`models.py`、`report.py` | 域名表/NS 表解析、运行时状态模型、结果 CSV 与汇总 |
 | `wp_site_deploy/remote.py`、`logging_utils.py`、`deps.py` | SSH/SCP 封装、日志与进度、复用现有工具库 |
 | `wp_site_deploy/stages/cloudflare.py`、`spaceship.py`、`bt.py`、`nginx.py`、`routes.py`、`activation.py`、`cf_status.py` | 各阶段实现（`spaceship.py` 现为兼容包装；`cf_status.py` 为只读批量状态检查） |
@@ -602,7 +667,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器解析、CF账号预检与导出）、行级反代目标解析（留空继承 `ip_reverse`、显式与后端同值的基础方案、独立反代与 `vps.vps_set` 校验、按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
+现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器解析、CF账号预检与导出）、行级反代目标解析（留空继承 `ip_reverse`、显式与后端同值的基础方案、独立反代与 `vps.vps_set` 校验、按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁、部署记录参数指纹/原子写回/损坏备份/强制阶段、历史结果导入与完整流程跳过，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
 
 ## 相关文档
 

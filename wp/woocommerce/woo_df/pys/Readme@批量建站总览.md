@@ -59,6 +59,7 @@ flowchart TB
 | 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、`server_config.json` | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
 | 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置 | 结果 CSV（`activation`、`cf_account`） | `wp_site_stage.py activation` |
 | CF 只读状态检查 | 按建站表只读核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关；不修改任何远端配置 | 域名表、CF 凭据（配置或环境变量）、可选域名商配置 | 结果 CSV（`result`、`zone_status`、`cf_ns`、`public_ns*`、`registrar_ns*`、DNS/邮箱/功能字段）与汇总 | `wp_site_stage.py cf-status` |
+| 部署记录与导入 | 按域名×阶段保存成功状态与参数指纹；完整部署与独立阶段二次执行时自动跳过参数一致的成功部分；支持导入历史结果 CSV | 域名表；导入时还需可解析 CF 配置、服务器配置、反代目标与 provision 参数；`--import-result`（可重复）、`--dry-run` | 桌面 `deploy_results/<主表名>.deploy-ledger.json`、终端汇总 | `wp_site_stage.py ledger` |
 | 邮箱转发补配 | 激活后补配首次因 pending 延期的邮箱转发 | 完整流程内的 CF 上下文与状态 | `provision_email` 字段 | 完整部署自动执行；或对已激活 zone 运行 `cf-provision` |
 
 ### 并行与串行依赖
@@ -101,6 +102,7 @@ flowchart LR
 - **DNSSEC 阶段与 NS 阶段分离**：`dnssec` 默认只读检查，`--disable` 才关闭 OpenProvider 状态为 `enabled` / `unknown` 的域名并回读确认，原本已关闭的域名不发出写请求；关闭后等待 DS 缓存过期（常见 24–48 小时）再改 NS。`ns` 阶段遇到 OpenProvider DNSSEC 为 `enabled` / `unknown` 时记为 `ns_action=blocked` 并阻止改 NS，显式 `--allow-dnssec-risk` 才放行；其他域名商保持原行为。
 - **`dnssec` 默认只读，`ns --dry-run` 只读**：`dnssec` 不传 `--disable` 时只输出 `would-disable` / `unchanged` / `manual` / `error`；`ns --dry-run` 只读取当前 NS 与 DNSSEC 风险并写出 `unchanged` / `would-update` / `blocked` / `manual` / `error`，均不提交修改。
 - **失败互不阻断**：单域名或单阶段失败写入结果 CSV 与汇总；退出码 `0` 表示无失败，`1` 表示存在失败或配置/预检错误，`3` 表示激活等待超时，`130` 表示用户中断。
+- **部署记录与二次执行**：完整部署与 `ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx` 默认读写部署记录，路径为桌面 `deploy_results/<主表名>.deploy-ledger.json`（`DEPLOY_RESULTS_DIR` 可覆盖），参数一致的成功阶段再次执行时跳过并在结果 CSV 的 `ledger_skipped` 列标记。可用 `--deploy-ledger`/`--ledger`/`-L PATH` 指定路径、`--no-deploy-ledger` 关闭、`--force-stages`/`-F` 强制重跑指定阶段（`cf`、`ns`、`provision`、`bt`、`activation`、`routes`、`nginx` 或 `all`）。`wp_site_stage.py ledger --table ...` 查看进度，`--import-result` 可从历史结果 CSV 导入成功状态（先加 `--dry-run` 预览）；详细指纹与边界见 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
 - **数据部署不在本流程内**：站点数据上传、解压、数据库导入由 SFTP 与服务器侧脚本另行处理；参考 [本地建站环境与流程说明](Readme@本地建站环境依赖和流程说明.md) 与 [服务器环境配置流程和迁移指南](../sh/Readme@服务器环境配置流程和迁移指南.md)。
 
 独立阶段命令示例（假设 `$pys` 指向仓库的 `wp/woocommerce/woo_df/pys` 目录）：
@@ -278,7 +280,7 @@ flowchart TD
 | NS 阶段输入输出 | 只能消费 CF 内存状态；手动任务与自动更新混在一起 | `ns` 子命令支持 NS 表与结果 CSV 回灌、`--dry-run`、`--offset/--limit`；结果新增 `registrar`、`ns_provider`、`ns_manual_reason`；自动生成 `<结果名>-manual-ns.csv` 并在汇总输出原因分组与后续命令；区分 `updated`/`unchanged`/`would-update`/`blocked`/`unverified`/`manual`/`error` | 旧 `spaceship_api/update_nameservers.py` 未修改，仍不跳过一致 NS；Wix、Truehost、西部数码暂未接入 API，仅按 manual 处理 |
 | DNSSEC 处理 | 仅文档提示人工先关闭 DNSSEC，无 API 操作 | 新增 `dnssec` 独立阶段与 OpenProvider 读取/幂等关闭/回读；`ns` 阶段门禁阻止未知或启用状态，支持 `--allow-dnssec-risk` 显式放行；结果 CSV 新增 `dnssec_*` 字段 | 仅 OpenProvider 支持；不重新开启或编辑 DNSKEY；关闭后等待 DS 缓存过期需人工/另行安排；真实写入未实测 |
 | 幂等与失败处理 | CF zone/DNS 与宝塔已做复用/预查；单域名失败不阻断批次 | 适配器查询错误不再被当成“未归属”从而误标手动；只读能力与错误分别处理 | 证书签发状态仍需人工等待；跨 CF 账号迁移未自动化 |
-| 日志、并发、结果 | 完整部署支持分阶段线程池、日志文件与结果 CSV | 独立阶段复用同一日志、进度、结果 CSV 与退出码约定；NS 更新可单独 `--dry-run` 预览 | 不同阶段独立运行时不会自动串联结果，需要按文档用 NS 表/结果 CSV 交接 |
+| 日志、并发、结果 | 完整部署支持分阶段线程池、日志文件与结果 CSV | 独立阶段复用同一日志、进度、结果 CSV 与退出码约定；NS 更新可单独 `--dry-run` 预览；部署记录可在完整部署与独立阶段间共享成功状态 | 阶段之间仍以 NS 表/结果 CSV 交接输入输出；部署记录只缓存本机成功状态与参数指纹，不替代远端状态核对；日志文件建议放 `deploy_results/logs/` 等专门目录 |
 | 文档组织 | 文档分散在多份 README，域名商接入与阶段独立执行缺少统一入口 | 新增本总览与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)，并更新相关 README 的交叉链接 | 旧文档中的示例仍以完整部署为主，后续可按需补充独立阶段示例 |
 
 后续可按收益排序考虑的改进：

@@ -794,7 +794,14 @@ def test_stage_cf_zone_dns_passes_per_row_reverse_ips(
             updaters={},
         )
 
-    def fake_apply(context: Any, *, reverse_ips: Any, config: Any, logger: Any) -> None:
+    def fake_apply(
+        context: Any,
+        *,
+        reverse_ips: Any,
+        config: Any,
+        logger: Any,
+        on_done: Any = None,
+    ) -> None:
         captured["reverse_ips"] = reverse_ips
 
     monkeypatch.setattr(stage_cli, "_cf_config_from_args", lambda args: object())

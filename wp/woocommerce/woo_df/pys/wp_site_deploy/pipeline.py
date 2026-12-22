@@ -28,12 +28,14 @@ from pathlib import Path
 from typing import Any
 
 from . import config as config_loader
+from . import ledger as ledger_module
 from . import report, tables
 from .errors import ConfigError, DeployError, PreflightError
 from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
 from .logging_utils import StageLogger
 from .models import DomainRow, ReverseTarget, ServerInfo, ZoneState
 from .options import DeployOptions
+from .paths import default_ledger_path
 from .registrars import engine as registrar_engine
 from .registrars.base import RegistrarConfigError
 from .registrars.labels import registrar_display_name
@@ -67,29 +69,51 @@ class Deployment:
         self.result_csv: Path | None = None
         self.manual_ns_csv: Path | None = None
         self.reported = False
+        self.ledger: ledger_module.DeployLedger | None = None
+        self.cf_config_obj: cloudflare.CloudflareConfig | None = None
+        self.provision_settings: cloudflare.ProvisionSettings | None = None
+        self.cf_account_names: dict[str, str] = {}
+        self.cf_prefilled: dict[str, ZoneState] = {}
+        self.prefill_provision_evidence: dict[str, dict[str, Any]] = {}
+        self.prefill_activation_evidence: dict[str, dict[str, Any]] = {}
+        self.ns_skip_evidence: dict[str, dict[str, Any]] = {}
+        self.bt_skip_evidence: dict[str, dict[str, Any]] = {}
+        self.routes_skip_keys: set[str] = set()
+        self.routes_params_map: dict[str, dict[str, Any]] = {}
+        self.nginx_skip = False
+        self.nginx_key = ""
+        self.nginx_params: dict[str, Any] = {}
+        self.ledger_skip_counts: Counter[str] = Counter()
+        self.rows_by_domain: dict[str, DomainRow] = {}
 
     # ------------------------------------------------------------------ 入口
     def run(self) -> int:
         try:
-            return self._run()
-        except KeyboardInterrupt:
-            self.stop_event.set()
-            self.main.warning("收到 Ctrl+C，已停止；已完成的远端写入保留")
-            self._finish_report()
-            return EXIT_INTERRUPTED
-        except DeployError as exc:
-            self.main.error("%s", exc)
-            self._finish_report()
-            return EXIT_FAILED
-        except Exception as exc:  # noqa: BLE001 - CLI 顶层统一兜底
-            self.main.exception("部署失败：%s", exc)
-            self._finish_report()
-            return EXIT_FAILED
+            try:
+                return self._run()
+            except KeyboardInterrupt:
+                self.stop_event.set()
+                self.main.warning("收到 Ctrl+C，已停止；已完成的远端写入保留")
+                self._finish_report()
+                return EXIT_INTERRUPTED
+            except DeployError as exc:
+                self.main.error("%s", exc)
+                self._finish_report()
+                return EXIT_FAILED
+            except Exception as exc:  # noqa: BLE001 - CLI 顶层统一兜底
+                self.main.exception("部署失败：%s", exc)
+                self._finish_report()
+                return EXIT_FAILED
+        finally:
+            if self.ledger is not None:
+                self.ledger.flush()
 
     def _run(self) -> int:
         self.main.info("Deploy-WpSitesOnline Python 开始")
         self._load_local()
         self._prepare_local_map()
+        self._init_ledger()
+        self._plan_ledger_skips()
 
         if self.options.local_debug:
             self._print_plan()
@@ -152,6 +176,7 @@ class Deployment:
         self.reverse_targets = config_loader.resolve_reverse_targets(
             self.rows, self.server, self.server_config
         )
+        self.rows_by_domain = {row.domain: row for row in self.rows}
         self.team_mapping = config_loader.load_team_mapping(self.options.team_json)
         self.main.info(
             "服务器=%s，部署 IP=%s，默认反代 IP=%s",
@@ -290,6 +315,11 @@ class Deployment:
             self.options.progress_interval,
             self.options.wait_log_interval,
         )
+        if self.ledger is None:
+            self.main.info("部署记录：已禁用")
+        else:
+            self.main.info("部署记录：%s", self.ledger.path)
+            self.main.info("部署记录本地预判跳过：%s", self._ledger_skip_text())
         for local_map in self.local_maps:
             for line in local_map.lines[:5]:
                 self.main.info(
@@ -338,9 +368,13 @@ class Deployment:
         )
 
     def _preflight(self) -> None:
-        independent_targets = self._independent_targets()
-        need_routes = not self.options.skip_routes and bool(independent_targets)
-        need_nginx = not self.options.skip_nginx
+        pending_route_targets = [
+            local_map.target
+            for local_map in self.local_maps
+            if f"routes:{local_map.target.ip}" not in self.routes_skip_keys
+        ]
+        need_routes = not self.options.skip_routes and bool(pending_route_targets)
+        need_nginx = not self.options.skip_nginx and not self.nginx_skip
         if need_routes or need_nginx:
             require_command("ssh")
             require_command("scp")
@@ -352,7 +386,7 @@ class Deployment:
                 self.main.info("SSH 预检：%s", target.label)
                 check_ssh(target, StageLogger(self.logger, "PREFLIGHT"))
             if need_routes:
-                for target in independent_targets:
+                for target in pending_route_targets:
                     reverse_target = self._routes_ssh_target(target)
                     self.main.info(
                         "SSH 预检（反代 %s）：%s",
@@ -364,7 +398,13 @@ class Deployment:
                     )
 
         # 宝塔和 API 域名商客户端只做只读连接/配置检查，尽量在写入前暴露配置问题。
-        if not self.options.skip_bt and self.server is not None:
+        need_bt = (
+            not self.options.skip_bt
+            and self.server is not None
+            and len(self.bt_skip_evidence) < len(self.rows)
+        )
+        if need_bt:
+            assert self.server is not None
             bt_config = bt.BtConfig(
                 server=self.server,
                 sites_home=self.options.sites_home,
@@ -382,7 +422,11 @@ class Deployment:
                 raise PreflightError(
                     f"宝塔预检失败（{self.server.name}）：{exc}"
                 ) from exc
-        if not self.options.skip_ns:
+        need_ns = (
+            not self.options.skip_ns
+            and len(self.ns_skip_evidence) < len(self.rows)
+        )
+        if need_ns:
             try:
                 self.registrar_providers = self._build_registrar_providers()
             except Exception as exc:
@@ -407,6 +451,400 @@ class Deployment:
                     "生成带手动原因与待办清单的 manual 结果。"
                 )
 
+    # ------------------------------------------------------------ 部署记录
+    def _init_ledger(self) -> None:
+        if not self.options.deploy_ledger:
+            self.main.info("部署记录：已禁用（--no-deploy-ledger）")
+            return
+        path = self.options.ledger_path or default_ledger_path(self.options.table)
+        self.ledger = ledger_module.DeployLedger(
+            path,
+            enabled=True,
+            force_stages=self.options.force_stages,
+            logger=StageLogger(self.logger, "LEDGER"),
+        )
+        self.main.info("部署记录：%s", path)
+        if self.options.force_stages:
+            self.main.info(
+                "强制重跑阶段：%s",
+                "、".join(sorted(self.options.force_stages)),
+            )
+
+    def _cf_params_for_row(
+        self, row: DomainRow, cf_account: str | None = None
+    ) -> dict[str, Any]:
+        account = (
+            cf_account
+            or self.cf_account_names.get(row.domain)
+            or row.cf_account
+            or self.options.cf_account
+        )
+        return ledger_module.cf_params(
+            cf_account=account,
+            backend_ip=self.server.ip if self.server else row.ip,
+            reverse_ip=row.reverse_ip or (
+                self.server.reverse_ip if self.server else row.ip
+            ),
+            record_type=self.options.record_type,
+            include_wildcard=self.options.include_wildcard,
+            proxied=self.options.proxied,
+            ttl=self.options.ttl,
+        )
+
+    def _load_cf_account_names(self) -> None:
+        if self.options.skip_cf or self.options.cf_config is None:
+            return
+        try:
+            cf_config = cloudflare.provision_config_from_options(self.options)
+            self.cf_config_obj = cf_config
+            self.provision_settings = cloudflare.resolve_provision_settings(cf_config)
+            accounts = cloudflare.load_accounts(cf_config.config_path)
+            plan = cloudflare.plan_row_accounts(
+                self.rows, accounts, cf_config.account_selector
+            )
+            self.cf_account_names = {
+                domain: cloudflare.account_display_name(account)
+                for domain, account in plan.accounts_by_domain.items()
+            }
+        except ConfigError as exc:
+            if self.options.local_debug:
+                self.main.warning("部署记录预解析 CF 账号失败：%s", exc)
+                self.cf_account_names = {}
+            else:
+                raise
+
+    def _routes_identity(
+        self, local_map: routes.LocalRouteMap
+    ) -> tuple[str, dict[str, Any]] | None:
+        routes_config = self._routes_config(skip_upload=False)
+        try:
+            remote_map = routes.resolve_remote_map_path(
+                target=local_map.target, config=routes_config
+            )
+        except ConfigError:
+            return None
+        params = ledger_module.routes_params(
+            target_ip=local_map.target.ip,
+            lines=local_map.lines,
+            scheme=self.options.scheme,
+            reverse_mode=self.options.reverse_mode,
+            admin_id=self.options.admin_id,
+            remote_map=remote_map,
+        )
+        return f"routes:{local_map.target.ip}", params
+
+    def _plan_ledger_skips(self) -> None:
+        if self.ledger is None:
+            return
+        domains = [row.domain for row in self.rows]
+        if self.ledger.has_any_entry(domains, "cf"):
+            self._load_cf_account_names()
+
+        if self.cf_account_names:
+            for row in self.rows:
+                params = self._cf_params_for_row(row)
+                evidence = self.ledger.get_success(row.domain, "cf", params)
+                if evidence is None or not ledger_module.cf_evidence_ok(
+                    evidence, params
+                ):
+                    continue
+                state = ZoneState(
+                    domain=row.domain,
+                    user=row.user,
+                    registrar_hint=row.registrar,
+                    cf_account=self.cf_account_names[row.domain],
+                )
+                if ledger_module.hydrate_cf_state(state, evidence):
+                    self.cf_prefilled[row.domain] = state
+                    self.ledger_skip_counts["cf"] += 1
+
+        for row in self.rows:
+            prefilled = self.cf_prefilled.get(row.domain)
+            if prefilled is None or not prefilled.zone_id:
+                continue
+            if (
+                not self.options.skip_provision
+                and self.provision_settings is not None
+            ):
+                prov_params = self._provision_params_for_state(prefilled)
+                if prov_params is not None:
+                    prov_evidence = self.ledger.get_success(
+                        row.domain, "provision", prov_params
+                    )
+                    if (
+                        prov_evidence is not None
+                        and ledger_module.provision_evidence_ok(
+                            prov_evidence, prov_params
+                        )
+                    ):
+                        self.prefill_provision_evidence[row.domain] = prov_evidence
+                        self.ledger_skip_counts["provision"] += 1
+            if not self.options.skip_activation:
+                activation_params = ledger_module.activation_params(
+                    cf_account=prefilled.cf_account
+                    or self.fallback_cf_account(row.domain),
+                    zone_id=prefilled.zone_id,
+                )
+                act_evidence = self.ledger.get_success(
+                    row.domain, "activation", activation_params
+                )
+                if (
+                    act_evidence is not None
+                    and ledger_module.activation_evidence_ok(act_evidence)
+                ):
+                    self.prefill_activation_evidence[row.domain] = act_evidence
+                    self.ledger_skip_counts["activation"] += 1
+
+        if not self.options.skip_ns:
+            for row in self.rows:
+                prefilled = self.cf_prefilled.get(row.domain)
+                if prefilled is None or not prefilled.nameservers_ready:
+                    continue
+                params = ledger_module.ns_params(prefilled.nameservers)
+                evidence = self.ledger.get_success(row.domain, "ns", params)
+                if evidence is not None and ledger_module.ns_evidence_ok(evidence):
+                    self.ns_skip_evidence[row.domain] = evidence
+                    self.ledger_skip_counts["ns"] += 1
+
+        if not self.options.skip_bt:
+            for row in self.rows:
+                params = ledger_module.bt_params(
+                    server_name=self.server.name if self.server else "",
+                    server_ip=self.server.ip if self.server else "",
+                    sites_home=self.options.sites_home,
+                    user=row.user,
+                    team_mapping=self.team_mapping,
+                )
+                evidence = self.ledger.get_success(row.domain, "bt", params)
+                if evidence is not None and ledger_module.bt_evidence_ok(evidence):
+                    self.bt_skip_evidence[row.domain] = evidence
+                    self.ledger_skip_counts["bt"] += 1
+
+        if not self.options.skip_nginx and self.server is not None:
+            self.nginx_key = (
+                f"nginx:{self.server.name}:{self.options.remote_site_table}"
+            )
+            self.nginx_params = ledger_module.nginx_params(
+                server_name=self.server.name,
+                server_ip=self.server.ip,
+                remote_site_table=self.options.remote_site_table,
+                domains=[row.domain for row in self.rows],
+            )
+            if not self.options.force_nginx:
+                evidence = self.ledger.batch_get_success(
+                    self.nginx_key, self.nginx_params
+                )
+                if evidence is not None:
+                    self.nginx_skip = True
+
+        if not self.options.skip_routes:
+            for local_map in self.local_maps:
+                identity = self._routes_identity(local_map)
+                if identity is None:
+                    continue
+                key, params = identity
+                self.routes_params_map[key] = params
+                evidence = self.ledger.batch_get_success(key, params)
+                if evidence is not None:
+                    self.routes_skip_keys.add(key)
+                    self.ledger_skip_counts["routes"] += len(
+                        local_map.target.rows
+                    )
+
+    def _ledger_skip_text(self) -> str:
+        parts: list[str] = []
+        for stage in ("cf", "ns", "provision", "bt", "activation"):
+            count = self.ledger_skip_counts.get(stage, 0)
+            if count:
+                parts.append(f"{stage}={count}")
+        if self.routes_skip_keys:
+            parts.append(f"routes={self.ledger_skip_counts.get('routes', 0)}行")
+        if self.nginx_skip:
+            parts.append("nginx=整批")
+        return "、".join(parts) or "无"
+
+    def _provision_params_for_state(
+        self, state: ZoneState
+    ) -> dict[str, Any] | None:
+        row = self.rows_by_domain.get(state.domain)
+        if row is None or self.provision_settings is None:
+            return None
+        settings = self.provision_settings
+        return ledger_module.provision_params(
+            cf_account=state.cf_account or row.cf_account or self.options.cf_account,
+            zone_id=state.zone_id,
+            reverse_ip=row.reverse_ip or (
+                self.server.reverse_ip if self.server else row.ip
+            ),
+            record_type=self.options.record_type,
+            include_wildcard=self.options.include_wildcard,
+            proxied=self.options.proxied,
+            ttl=self.options.ttl,
+            ssl_mode=settings.ssl_mode,
+            forward_email=settings.forward_email,
+            security=settings.security,
+            optimize=settings.optimize,
+        )
+
+    def _apply_state_ledger_skips(self) -> None:
+        if self.ledger is None:
+            return
+        states_by_domain = {state.domain: state for state in self.states}
+        for state in self.states:
+            evidence = self.ns_skip_evidence.get(state.domain)
+            if evidence is not None:
+                ledger_module.hydrate_ns_state(state, evidence)
+            evidence = self.bt_skip_evidence.get(state.domain)
+            if evidence is not None:
+                ledger_module.hydrate_bt_state(state, evidence)
+            if (
+                not self.options.skip_provision
+                and state.zone_id
+                and self.provision_settings is not None
+            ):
+                prefilled_evidence = self.prefill_provision_evidence.get(
+                    state.domain
+                )
+                if prefilled_evidence is not None:
+                    ledger_module.hydrate_provision_state(
+                        state, prefilled_evidence
+                    )
+                else:
+                    params = self._provision_params_for_state(state)
+                    if params is not None:
+                        evidence = self.ledger.get_success(
+                            state.domain, "provision", params
+                        )
+                        if (
+                            evidence is not None
+                            and ledger_module.provision_evidence_ok(
+                                evidence, params
+                            )
+                        ):
+                            if ledger_module.hydrate_provision_state(
+                                state, evidence
+                            ):
+                                self.ledger_skip_counts["provision"] += 1
+            if not self.options.skip_activation and state.zone_id:
+                prefilled_evidence = self.prefill_activation_evidence.get(
+                    state.domain
+                )
+                if prefilled_evidence is not None:
+                    ledger_module.hydrate_activation_state(
+                        state, prefilled_evidence
+                    )
+                else:
+                    params = ledger_module.activation_params(
+                        cf_account=state.cf_account
+                        or self.fallback_cf_account(state.domain),
+                        zone_id=state.zone_id,
+                    )
+                    evidence = self.ledger.get_success(
+                        state.domain, "activation", params
+                    )
+                    if (
+                        evidence is not None
+                        and ledger_module.activation_evidence_ok(evidence)
+                    ):
+                        if ledger_module.hydrate_activation_state(state, evidence):
+                            self.ledger_skip_counts["activation"] += 1
+        for local_map in self.local_maps:
+            key = f"routes:{local_map.target.ip}"
+            if key not in self.routes_skip_keys:
+                continue
+            for row in local_map.target.rows:
+                state = states_by_domain.get(row.domain)
+                if state is not None:
+                    state.mark_ledger_skipped("routes")
+        if self.nginx_skip:
+            for state in self.states:
+                state.mark_ledger_skipped("nginx")
+        self.main.info("部署记录跳过：%s", self._ledger_skip_text())
+
+    def fallback_cf_account(self, domain: str) -> str:
+        row = self.rows_by_domain.get(domain)
+        return (
+            self.cf_account_names.get(domain)
+            or (row.cf_account if row else "")
+            or self.options.cf_account
+        )
+
+    def _record_cf_success(self, state: ZoneState, ok: bool) -> None:
+        if self.ledger is None or not ok:
+            return
+        row = self.rows_by_domain.get(state.domain)
+        if row is None:
+            return
+        params = self._cf_params_for_row(
+            row, state.cf_account or self.fallback_cf_account(state.domain)
+        )
+        evidence = ledger_module.cf_evidence_from_state(state)
+        if ledger_module.cf_evidence_ok(evidence, params):
+            self.ledger.record_success(state.domain, "cf", params, evidence)
+
+    def _record_ns_success(self, state: ZoneState, ok: bool) -> None:
+        if self.ledger is None or not state.nameservers_ready:
+            return
+        evidence = ledger_module.ns_evidence_from_state(state)
+        if not ledger_module.ns_evidence_ok(evidence):
+            return
+        params = ledger_module.ns_params(state.nameservers)
+        self.ledger.record_success(state.domain, "ns", params, evidence)
+
+    def _record_provision_success(self, state: ZoneState, ok: bool) -> None:
+        if self.ledger is None or not state.zone_id:
+            return
+        params = self._provision_params_for_state(state)
+        if params is None:
+            return
+        evidence = ledger_module.provision_evidence_from_state(state)
+        if ledger_module.provision_evidence_ok(evidence, params):
+            self.ledger.record_success(
+                state.domain, "provision", params, evidence
+            )
+
+    def _record_provision_after_backfill(
+        self, state: ZoneState, ok: bool
+    ) -> None:
+        if ok:
+            self._record_provision_success(state, True)
+
+    def _record_bt_success(self, state: ZoneState, ok: bool) -> None:
+        if self.ledger is None or not ok:
+            return
+        evidence = ledger_module.bt_evidence_from_state(state)
+        if not ledger_module.bt_evidence_ok(evidence):
+            return
+        row = self.rows_by_domain.get(state.domain)
+        if row is None:
+            return
+        params = ledger_module.bt_params(
+            server_name=self.server.name if self.server else "",
+            server_ip=self.server.ip if self.server else "",
+            sites_home=self.options.sites_home,
+            user=row.user,
+            team_mapping=self.team_mapping,
+        )
+        self.ledger.record_success(state.domain, "bt", params, evidence)
+
+    def _record_activation_success(self, state: ZoneState, ok: bool) -> None:
+        if self.ledger is None or state.activation != "active" or not state.zone_id:
+            return
+        params = ledger_module.activation_params(
+            cf_account=state.cf_account or self.fallback_cf_account(state.domain),
+            zone_id=state.zone_id,
+        )
+        if not ledger_module.activation_evidence_ok(
+            ledger_module.activation_evidence_from_state(state)
+        ):
+            return
+        self.ledger.record_success(
+            state.domain,
+            "activation",
+            params,
+            ledger_module.activation_evidence_from_state(state),
+        )
+
     # --------------------------------------------------------------- CF 阶段
     def _run_cloudflare(self) -> None:
         if self.options.skip_cf:
@@ -420,10 +858,20 @@ class Deployment:
                 )
                 for row in self.rows
             ]
+            self._apply_state_ledger_skips()
             return
 
         assert self.options.cf_config is not None
-        cf_config = cloudflare.provision_config_from_options(self.options)
+        cf_config = (
+            self.cf_config_obj
+            or cloudflare.provision_config_from_options(self.options)
+        )
+        if self.cf_config_obj is None:
+            self.cf_config_obj = cf_config
+        if self.provision_settings is None:
+            self.provision_settings = cloudflare.resolve_provision_settings(
+                cf_config
+            )
         cf_logger = StageLogger(self.logger, "CF")
         if not self.options.skip_provision:
             missing = cloudflare.missing_provision_settings(cf_config)
@@ -435,9 +883,18 @@ class Deployment:
                     "、".join(missing),
                 )
         try:
-            self.cf_context = cloudflare.prepare(
-                self.rows, cf_config, self.stop_event, cf_logger
-            )
+            if self.cf_prefilled:
+                self.cf_context = cloudflare.prepare(
+                    self.rows,
+                    cf_config,
+                    self.stop_event,
+                    cf_logger,
+                    prefilled=self.cf_prefilled,
+                )
+            else:
+                self.cf_context = cloudflare.prepare(
+                    self.rows, cf_config, self.stop_event, cf_logger
+                )
         except Exception as exc:  # noqa: BLE001 - 凭据/网络失败直接中止后续写入
             self._record_stage_error("CF", exc)
             self.states = [
@@ -452,14 +909,20 @@ class Deployment:
             return
 
         self.states = self.cf_context.states
+        self._apply_state_ledger_skips()
         # 认证通过后再开始 routes 上传，避免凭据错误时先改反代配置。
         self._start_routes_thread()
+        if self.ledger is not None:
+            for state in self.states:
+                if not state.is_ledger_skipped("cf"):
+                    self.ledger.clear(state.domain, "cf")
         try:
             cloudflare.apply(
                 self.cf_context,
                 reverse_ips=self._reverse_ips(),
                 config=cf_config,
                 logger=cf_logger,
+                on_done=self._record_cf_success,
             )
         except Exception as exc:  # noqa: BLE001
             self._record_stage_error("CF", exc)
@@ -472,11 +935,26 @@ class Deployment:
         if not self.local_maps:
             self.main.info("全部域名为基础方案，无需上传 routes.map")
             return
+        pending_maps = [
+            local_map
+            for local_map in self.local_maps
+            if f"routes:{local_map.target.ip}" not in self.routes_skip_keys
+        ]
+        if not pending_maps:
+            self.main.info("routes.map 全部由部署记录跳过，无需上传或 reload")
+            return
         routes_config = self._routes_config(skip_upload=False)
 
         def _worker() -> None:
-            for local_map in self.local_maps:
+            for local_map in pending_maps:
                 label = routes.target_label(local_map.target)
+                key = f"routes:{local_map.target.ip}"
+                params = self.routes_params_map.get(key)
+                if params is None:
+                    identity = self._routes_identity(local_map)
+                    params = identity[1] if identity is not None else None
+                if self.ledger is not None:
+                    self.ledger.batch_clear(key)
                 try:
                     routes.push_map(
                         map_path=local_map.path,
@@ -488,6 +966,15 @@ class Deployment:
                 except Exception as exc:  # noqa: BLE001 - 单台反代失败不阻断其他阶段
                     self._record_stage_error("ROUTES", f"反代 {label}：{exc}")
                     continue
+                if (
+                    self.ledger is not None
+                    and params is not None
+                ):
+                    self.ledger.batch_record_success(
+                        key,
+                        params,
+                        {"target": label, "lines": len(local_map.lines)},
+                    )
 
         self.routes_thread = threading.Thread(
             target=_worker,
@@ -496,7 +983,9 @@ class Deployment:
         )
         self.routes_thread.start()
         self.main.info(
-            "routes.map 上传/合并已在后台启动（%d 台反代）", len(self.local_maps)
+            "routes.map 上传/合并已在后台启动（%d 台反代，部署记录跳过=%d）",
+            len(pending_maps),
+            len(self.local_maps) - len(pending_maps),
         )
 
     def _join_routes(self) -> None:
@@ -533,7 +1022,12 @@ class Deployment:
             max_workers=3,
             thread_name_prefix="stage",
         ) as pool:
-            if not self.options.skip_ns and self.cf_context is not None:
+            ns_pending = [
+                state
+                for state in self.states
+                if state.nameservers_ready and not state.is_ledger_skipped("ns")
+            ]
+            if not self.options.skip_ns and self.cf_context is not None and ns_pending:
                 providers = self.registrar_providers
                 if providers is None:
                     try:
@@ -543,6 +1037,9 @@ class Deployment:
                         self._record_stage_error("NS", exc)
                         providers = None
                 if providers is not None:
+                    if self.ledger is not None:
+                        for state in ns_pending:
+                            self.ledger.clear(state.domain, "ns")
                     tasks["NS"] = pool.submit(
                         registrar_engine.update_nameservers,
                         providers=providers,
@@ -551,17 +1048,32 @@ class Deployment:
                         progress_interval=self.options.progress_interval,
                         allow_dnssec_risk=self.options.allow_dnssec_risk,
                         logger=StageLogger(self.logger, "NS"),
+                        on_done=self._record_ns_success,
                     )
                     task_started["NS"] = time.monotonic()
+            elif not self.options.skip_ns and self.cf_context is not None:
+                self.main.info("部署记录跳过 NS 更新：全部域名")
             elif not self.options.skip_ns:
                 self.main.warning("没有 CF zone 上下文，跳过 NS 更新")
 
+            prov_pending = [
+                state
+                for state in self.states
+                if state.zone_id and not state.is_ledger_skipped("provision")
+            ]
             if (
                 not self.options.skip_provision
                 and self.cf_context is not None
                 and self.options.cf_config is not None
+                and prov_pending
             ):
-                cf_config = cloudflare.provision_config_from_options(self.options)
+                cf_config = (
+                    self.cf_config_obj
+                    or cloudflare.provision_config_from_options(self.options)
+                )
+                if self.ledger is not None:
+                    for state in prov_pending:
+                        self.ledger.clear(state.domain, "provision")
                 tasks["PROVISION"] = pool.submit(
                     cloudflare.provision_with_updater,
                     updater=self.cf_context.updater,
@@ -570,10 +1082,18 @@ class Deployment:
                     reverse_ips=self._reverse_ips(),
                     logger=StageLogger(self.logger, "PROVISION"),
                     updaters=self.cf_context.updaters,
+                    on_done=self._record_provision_success,
                 )
                 task_started["PROVISION"] = time.monotonic()
+            elif not self.options.skip_provision and not prov_pending:
+                self.main.info("部署记录跳过 CF provision：全部域名")
 
-            if not self.options.skip_bt and self.server is not None:
+            bt_pending = [
+                state
+                for state in self.states
+                if state.user and not state.is_ledger_skipped("bt")
+            ]
+            if not self.options.skip_bt and self.server is not None and bt_pending:
                 bt_config = bt.BtConfig(
                     server=self.server,
                     sites_home=self.options.sites_home,
@@ -588,14 +1108,20 @@ class Deployment:
                     except Exception as exc:  # noqa: BLE001
                         self._record_stage_error("BT", exc)
                 if self.bt_client is not None:
+                    if self.ledger is not None:
+                        for state in bt_pending:
+                            self.ledger.clear(state.domain, "bt")
                     tasks["BT"] = pool.submit(
                         bt.create_sites,
                         client=self.bt_client,
                         states=self.states,
                         config=bt_config,
                         logger=StageLogger(self.logger, "BT"),
+                        on_done=self._record_bt_success,
                     )
                     task_started["BT"] = time.monotonic()
+            elif not self.options.skip_bt and not bt_pending:
+                self.main.info("部署记录跳过宝塔建站：全部域名")
 
             if not tasks:
                 stage_logger.warning("没有可执行的并行阶段")
@@ -626,6 +1152,13 @@ class Deployment:
             return
         if self.server is None:
             return
+        if self.nginx_skip:
+            self.main.info(
+                "部署记录跳过 nginx vhost 维护：%s", self.nginx_key
+            )
+            return
+        if self.ledger is not None and self.nginx_key:
+            self.ledger.batch_clear(self.nginx_key)
         nginx_config = nginx.NginxConfig(
             server=self.server,
             remote_site_table=self.options.remote_site_table,
@@ -643,6 +1176,19 @@ class Deployment:
                     local_table=site_table,
                     config=nginx_config,
                     logger=StageLogger(self.logger, "NGINX"),
+                )
+            if (
+                self.ledger is not None
+                and self.nginx_key
+                and self.nginx_params
+            ):
+                self.ledger.batch_record_success(
+                    self.nginx_key,
+                    self.nginx_params,
+                    {
+                        "server": self.server.name,
+                        "domains": len(self.rows),
+                    },
                 )
         except KeyboardInterrupt:
             self.stop_event.set()
@@ -666,6 +1212,10 @@ class Deployment:
             trigger_check=self.options.trigger_check,
             workers=self.options.activation_workers,
         )
+        if self.ledger is not None:
+            for state in self.states:
+                if state.zone_id and not state.is_ledger_skipped("activation"):
+                    self.ledger.clear(state.domain, "activation")
         try:
             ok = activation.wait_for_activation(
                 updater=self.cf_context.updater,
@@ -674,6 +1224,7 @@ class Deployment:
                 logger=StageLogger(self.logger, "ACTIVATE"),
                 stop_event=self.stop_event,
                 updaters=self.cf_context.updaters,
+                on_done=self._record_activation_success,
             )
             self.activation_timeout = not ok
         except KeyboardInterrupt:
@@ -697,6 +1248,7 @@ class Deployment:
                 config=cf_config,
                 logger=StageLogger(self.logger, "PROVISION"),
                 updaters=self.cf_context.updaters,
+                on_done=self._record_provision_after_backfill,
             )
         except KeyboardInterrupt:
             self.stop_event.set()
@@ -730,6 +1282,13 @@ class Deployment:
         if self.reported:
             return
         self.reported = True
+        if self.ledger is not None:
+            self.ledger.flush()
+            self.main.info(
+                "部署记录：%s（本次跳过：%s）",
+                self.ledger.path,
+                self._ledger_skip_text(),
+            )
         if self.options.result_csv is not None:
             try:
                 output = report.write_report(

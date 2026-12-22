@@ -15,16 +15,20 @@ import os
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from . import config, report, tables
+from . import ledger as ledger_module
 from .errors import ConfigError, DeployError, PreflightError, StageError
 from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
+from .ledger_import import LedgerImportContext, import_result_files
 from .logging_utils import StageLogger, setup_logging
 from .models import DomainRow, ReverseTarget, ServerInfo, ZoneState
 from .paths import (
+    default_ledger_path,
     default_ns_table_path,
     default_routes_map_path,
     run_stamp,
@@ -45,12 +49,49 @@ def _add_logging_options(parser: argparse.ArgumentParser) -> None:
     verbosity = parser.add_mutually_exclusive_group()
     verbosity.add_argument("--verbose", action="store_true", help="输出 DEBUG 详细日志。")
     verbosity.add_argument("--quiet", action="store_true", help="只输出警告与错误。")
-    parser.add_argument("--log-file", default="", help="同时写 UTF-8 DEBUG 日志文件。")
+    parser.add_argument(
+        "--log-file",
+        default="",
+        help="同时写 UTF-8 DEBUG 日志文件；建议放入 deploy_results/logs/ 等专门目录。",
+    )
 
 
 def _add_output_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--result-csv", default="", help="结果 CSV 路径；默认按阶段名与输入表名生成。")
     parser.add_argument("--no-result-csv", action="store_true", help="不写结果 CSV。")
+
+
+def _add_ledger_options(
+    parser: argparse.ArgumentParser, *, force_stage: str | None = None
+) -> None:
+    parser.add_argument(
+        "--deploy-ledger",
+        "--ledger",
+        "-L",
+        dest="ledger",
+        default="",
+        metavar="PATH",
+        help=(
+            "部署记录 JSON 路径；默认桌面 deploy_results/<主表名>.deploy-ledger.json。"
+            "参数一致的成功阶段会跳过并在结果 CSV 标记 ledger_skipped。"
+        ),
+    )
+    parser.add_argument(
+        "--no-deploy-ledger",
+        action="store_true",
+        help="禁用部署记录：不跳过已记录阶段，也不写回本次成功记录。",
+    )
+    if force_stage:
+        parser.add_argument(
+            "--force-stages",
+            "-F",
+            default="",
+            metavar="STAGES",
+            help=(
+                f"强制重跑指定阶段，逗号分隔；当前命令可用 {force_stage} 或 all。"
+                "被强制阶段忽略部署记录并重新执行。"
+            ),
+        )
 
 
 def _add_table_options(parser: argparse.ArgumentParser) -> None:
@@ -174,6 +215,76 @@ def _apply_slice(
 
 def _logger_for(logger: logging.Logger, stage: str) -> StageLogger:
     return StageLogger(logger, stage)
+
+
+def _resolve_stage_ledger(
+    args: argparse.Namespace,
+    source_path: str | Path,
+    logger: StageLogger,
+    *,
+    stage: str,
+) -> ledger_module.DeployLedger | None:
+    if bool(getattr(args, "no_deploy_ledger", False)):
+        if str(getattr(args, "ledger", "") or "").strip():
+            raise ConfigError(
+                "--no-deploy-ledger 不能与 --deploy-ledger/--ledger 同时使用。"
+            )
+        force = ledger_module.parse_force_stages(
+            getattr(args, "force_stages", "")
+        )
+        if force:
+            raise ConfigError("--no-deploy-ledger 不能与 --force-stages 同时使用。")
+        logger.info("部署记录：已禁用（--no-deploy-ledger）")
+        return None
+    force = ledger_module.parse_force_stages(getattr(args, "force_stages", ""))
+    explicit = str(getattr(args, "ledger", "") or "").strip()
+    path = (
+        Path(explicit).expanduser()
+        if explicit
+        else default_ledger_path(Path(source_path))
+    )
+    booked = ledger_module.DeployLedger(
+        path,
+        enabled=True,
+        force_stages=force,
+        logger=logger,
+    )
+    logger.info("部署记录：%s", path)
+    if force:
+        logger.info("强制重跑阶段：%s", "、".join(sorted(force)))
+    return booked
+
+
+def _resolve_cf_account_names(
+    rows: Sequence[DomainRow],
+    cf_config: cloudflare.CloudflareConfig,
+) -> dict[str, str]:
+    accounts = cloudflare.load_accounts(cf_config.config_path)
+    plan = cloudflare.plan_row_accounts(
+        rows, accounts, cf_config.account_selector
+    )
+    return {
+        domain: cloudflare.account_display_name(account)
+        for domain, account in plan.accounts_by_domain.items()
+    }
+
+
+def _cf_params_for_row(
+    args: argparse.Namespace,
+    row: DomainRow,
+    *,
+    cf_account: str,
+    backend_ip: str,
+) -> dict[str, Any]:
+    return ledger_module.cf_params(
+        cf_account=cf_account,
+        backend_ip=backend_ip,
+        reverse_ip=row.reverse_ip or row.ip or backend_ip,
+        record_type=str(getattr(args, "record_type", "auto") or "auto"),
+        include_wildcard=bool(getattr(args, "include_wildcard", False)),
+        proxied=bool(getattr(args, "proxied", True)),
+        ttl=int(getattr(args, "ttl", 1) or 1),
+    )
 
 
 def _load_rows(
@@ -407,33 +518,81 @@ def _run_ns(args: argparse.Namespace, logger: logging.Logger) -> int:
     stage_log = _logger_for(logger, "NS")
     states = _load_ns_states(args, stage_log)
     _apply_registrar_hints(args, states, stage_log)
-
-    providers = _build_stage_registrar_providers(args, stage_log)
-    if not providers:
-        stage_log.warning(
-            "未发现可用的 API 域名商配置，全部域名将标记为 manual；"
-            "请按 NS 表到注册商控制台修改"
-        )
+    source = (
+        Path(args.table)
+        if str(getattr(args, "table", "") or "").strip()
+        else Path(args.ns_table)
+    )
+    ledger = _resolve_stage_ledger(args, source, stage_log, stage="ns")
+    dry_run = bool(getattr(args, "dry_run", False))
     try:
-        registrar_engine.update_nameservers(
-            providers=providers,
+        if ledger is not None:
+            for state in states:
+                if not state.nameservers_ready:
+                    continue
+                params = ledger_module.ns_params(state.nameservers)
+                evidence = ledger.get_success(state.domain, "ns", params)
+                if evidence is not None and ledger_module.ns_evidence_ok(evidence):
+                    ledger_module.hydrate_ns_state(state, evidence)
+            skipped = sum(1 for state in states if state.is_ledger_skipped("ns"))
+            if skipped:
+                stage_log.info("部署记录跳过 NS 更新：%d 个域名", skipped)
+
+        pending = [
+            state
+            for state in states
+            if state.nameservers_ready and not state.is_ledger_skipped("ns")
+        ]
+        providers: list[RegistrarProvider] = []
+        if pending:
+            providers = _build_stage_registrar_providers(args, stage_log)
+            if not providers:
+                stage_log.warning(
+                    "未发现可用的 API 域名商配置，全部域名将标记为 manual；"
+                    "请按 NS 表到注册商控制台修改"
+                )
+        else:
+            stage_log.info("部署记录覆盖全部待处理域名，跳过 NS 更新")
+
+        def _on_ns_done(state: ZoneState, ok: bool) -> None:
+            if ledger is None or dry_run or not state.nameservers_ready:
+                return
+            evidence = ledger_module.ns_evidence_from_state(state)
+            if ledger_module.ns_evidence_ok(evidence):
+                ledger.record_success(
+                    state.domain,
+                    "ns",
+                    ledger_module.ns_params(state.nameservers),
+                    evidence,
+                )
+
+        if ledger is not None and not dry_run:
+            for state in pending:
+                ledger.clear(state.domain, "ns")
+        try:
+            registrar_engine.update_nameservers(
+                providers=providers,
+                states=states,
+                workers=args.workers,
+                progress_interval=args.progress_interval,
+                dry_run=dry_run,
+                allow_dnssec_risk=bool(args.allow_dnssec_risk),
+                logger=stage_log,
+                on_done=_on_ns_done if ledger is not None and not dry_run else None,
+            )
+        finally:
+            close_providers(providers)
+        return _finish_stage(
+            stage="ns",
             states=states,
-            workers=args.workers,
-            progress_interval=args.progress_interval,
-            dry_run=bool(args.dry_run),
-            allow_dnssec_risk=bool(args.allow_dnssec_risk),
-            logger=stage_log,
+            args=args,
+            source=Path(args.ns_table),
+            logger=logger,
+            started=started,
         )
     finally:
-        close_providers(providers)
-    return _finish_stage(
-        stage="ns",
-        states=states,
-        args=args,
-        source=Path(args.ns_table),
-        logger=logger,
-        started=started,
-    )
+        if ledger is not None:
+            ledger.flush()
 
 
 def _run_dnssec(args: argparse.Namespace, logger: logging.Logger) -> int:
@@ -486,72 +645,116 @@ def _run_activation(args: argparse.Namespace, logger: logging.Logger) -> int:
 
     stage_log = _logger_for(logger, "ACTIVATE")
     rows = _load_rows(args, stage_log)
-    cf_path = config.resolve_cf_config_path(args.cf_config or None)
-    cf_config = cloudflare.CloudflareConfig(
-        config_path=cf_path,
-        account_selector=args.cf_account,
-        workers=args.workers,
-        rate_interval=args.cf_rate_interval,
-        progress_interval=args.progress_interval,
-        verbose=bool(args.verbose),
+    ledger = _resolve_stage_ledger(
+        args, Path(args.table), stage_log, stage="activation"
     )
-    stop_event = threading.Event()
     try:
-        context = cloudflare.prepare(
-            rows,
-            cf_config,
-            stop_event,
-            StageLogger(logger, "CF"),
-        )
-    except Exception as exc:
-        raise StageError(f"Cloudflare 准备失败：{exc}") from exc
-    states = context.states
-    missing = [state for state in states if not state.zone_id]
-    for state in missing:
-        state.activation = "missing-zone"
-        state.add_error("activation: zone not found in Cloudflare account")
-    if missing:
-        stage_log.warning(
-            "%d 个域名在 CF 账号 %s 中不存在 zone，无法检查激活：%s",
-            len(missing),
-            args.cf_account,
-            "、".join(state.domain for state in missing[:10]),
-        )
-
-    activation_timeout = False
-    if any(state.zone_id for state in states):
-        ac = activation.ActivationConfig(
-            retry_gap=args.retry_gap,
-            max_retries=args.max_retries,
-            wait_basic=args.wait_basic,
-            wait_log_interval=args.wait_log_interval,
-            trigger_check=bool(args.trigger_check),
+        cf_path = config.resolve_cf_config_path(args.cf_config or None)
+        cf_config = cloudflare.CloudflareConfig(
+            config_path=cf_path,
+            account_selector=args.cf_account,
             workers=args.workers,
+            rate_interval=args.cf_rate_interval,
+            progress_interval=args.progress_interval,
+            verbose=bool(args.verbose),
         )
+        stop_event = threading.Event()
         try:
-            ok = activation.wait_for_activation(
-                updater=context.updater,
-                states=states,
-                config=ac,
-                logger=stage_log,
-                stop_event=stop_event,
-                updaters=context.updaters,
+            context = cloudflare.prepare(
+                rows,
+                cf_config,
+                stop_event,
+                StageLogger(logger, "CF"),
             )
-            activation_timeout = not ok
-        except KeyboardInterrupt:
-            stop_event.set()
-            raise
         except Exception as exc:
-            raise StageError(f"激活等待失败：{exc}") from exc
-    return _finish_stage(
-        stage="activation",
-        states=states,
-        args=args,
-        source=Path(args.table),
-        logger=logger,
-        started=started,
-        activation_timeout=activation_timeout,
-    )
+            raise StageError(f"Cloudflare 准备失败：{exc}") from exc
+        states = context.states
+        if ledger is not None:
+            for state in states:
+                if not state.zone_id:
+                    continue
+                params = ledger_module.activation_params(
+                    cf_account=state.cf_account or args.cf_account,
+                    zone_id=state.zone_id,
+                )
+                evidence = ledger.get_success(state.domain, "activation", params)
+                if evidence is not None and ledger_module.activation_evidence_ok(
+                    evidence
+                ):
+                    ledger_module.hydrate_activation_state(state, evidence)
+            skipped = sum(
+                1 for state in states if state.is_ledger_skipped("activation")
+            )
+            if skipped:
+                stage_log.info("部署记录跳过激活等待：%d 个域名", skipped)
+
+        missing = [state for state in states if not state.zone_id]
+        for state in missing:
+            state.activation = "missing-zone"
+            state.add_error("activation: zone not found in Cloudflare account")
+        if missing:
+            stage_log.warning(
+                "%d 个域名在 CF 账号 %s 中不存在 zone，无法检查激活：%s",
+                len(missing),
+                args.cf_account,
+                "、".join(state.domain for state in missing[:10]),
+            )
+
+        def _on_activation_done(state: ZoneState, ok: bool) -> None:
+            if ledger is None or state.activation != "active" or not state.zone_id:
+                return
+            params = ledger_module.activation_params(
+                cf_account=state.cf_account or args.cf_account,
+                zone_id=state.zone_id,
+            )
+            evidence = ledger_module.activation_evidence_from_state(state)
+            if ledger_module.activation_evidence_ok(evidence):
+                ledger.record_success(
+                    state.domain, "activation", params, evidence
+                )
+
+        activation_timeout = False
+        if any(state.zone_id for state in states):
+            if ledger is not None:
+                for state in states:
+                    if state.zone_id and not state.is_ledger_skipped("activation"):
+                        ledger.clear(state.domain, "activation")
+            ac = activation.ActivationConfig(
+                retry_gap=args.retry_gap,
+                max_retries=args.max_retries,
+                wait_basic=args.wait_basic,
+                wait_log_interval=args.wait_log_interval,
+                trigger_check=bool(args.trigger_check),
+                workers=args.workers,
+            )
+            try:
+                ok = activation.wait_for_activation(
+                    updater=context.updater,
+                    states=states,
+                    config=ac,
+                    logger=stage_log,
+                    stop_event=stop_event,
+                    updaters=context.updaters,
+                    on_done=_on_activation_done if ledger is not None else None,
+                )
+                activation_timeout = not ok
+            except KeyboardInterrupt:
+                stop_event.set()
+                raise
+            except Exception as exc:
+                raise StageError(f"激活等待失败：{exc}") from exc
+        return _finish_stage(
+            stage="activation",
+            states=states,
+            args=args,
+            source=Path(args.table),
+            logger=logger,
+            started=started,
+            activation_timeout=activation_timeout,
+        )
+    finally:
+        if ledger is not None:
+            ledger.flush()
 
 
 def _cf_config_from_args(
@@ -590,54 +793,124 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "CF")
     rows = _load_rows(args, stage_log)
-    _server, targets = _resolve_reverse_plan(args, rows)
+    server, targets = _resolve_reverse_plan(args, rows)
     stage_log.info("反代目标：%s", config.format_reverse_targets(targets))
     reverse_ips = {row.domain: row.reverse_ip for row in rows}
     cf_config = _cf_config_from_args(args)
-    stop_event = threading.Event()
+    ledger = _resolve_stage_ledger(args, Path(args.table), stage_log, stage="cf")
+    rows_by_domain = {row.domain: row for row in rows}
     try:
-        context = cloudflare.prepare(
-            rows, cf_config, stop_event, StageLogger(logger, "CF")
-        )
-    except Exception as exc:
-        raise StageError(f"Cloudflare 准备失败：{exc}") from exc
-    states = context.states
-    try:
-        cloudflare.apply(
-            context,
-            reverse_ips=reverse_ips,
-            config=cf_config,
-            logger=stage_log,
-        )
-    except Exception as exc:
-        raise StageError(f"Cloudflare zone/DNS 阶段失败：{exc}") from exc
+        cf_account_names: dict[str, str] = {}
+        prefilled: dict[str, ZoneState] = {}
+        if ledger is not None and ledger.has_any_entry(
+            [row.domain for row in rows], "cf"
+        ):
+            cf_account_names = _resolve_cf_account_names(rows, cf_config)
+            for row in rows:
+                account = cf_account_names.get(row.domain) or args.cf_account
+                params = _cf_params_for_row(
+                    args,
+                    row,
+                    cf_account=account,
+                    backend_ip=server.ip,
+                )
+                evidence = ledger.get_success(row.domain, "cf", params)
+                if evidence is None or not ledger_module.cf_evidence_ok(
+                    evidence, params
+                ):
+                    continue
+                state = ZoneState(
+                    domain=row.domain,
+                    user=row.user,
+                    registrar_hint=row.registrar,
+                    cf_account=account,
+                )
+                if ledger_module.hydrate_cf_state(state, evidence):
+                    prefilled[row.domain] = state
+            skipped = len(prefilled)
+            if skipped:
+                stage_log.info("部署记录跳过 CF zone/DNS：%d 个域名", skipped)
 
-    ns_table = Path(args.ns_table).expanduser()
-    ns_written: Path | None = None
-    try:
-        count, missing = tables.write_nameservers_csv(ns_table, states)
-        ns_written = ns_table
-        logger.info("NS 表已写入：%s（%d 行）", ns_table, count)
-        if missing:
-            logger.warning(
-                "%d 个域名缺少完整 NS，未写入 NS 表：%s",
-                len(missing),
-                "、".join(missing[:10]),
+        stop_event = threading.Event()
+        try:
+            if prefilled:
+                context = cloudflare.prepare(
+                    rows,
+                    cf_config,
+                    stop_event,
+                    StageLogger(logger, "CF"),
+                    prefilled=prefilled,
+                )
+            else:
+                context = cloudflare.prepare(
+                    rows, cf_config, stop_event, StageLogger(logger, "CF")
+                )
+        except Exception as exc:
+            raise StageError(f"Cloudflare 准备失败：{exc}") from exc
+        states = context.states
+
+        def _on_cf_done(state: ZoneState, ok: bool) -> None:
+            if ledger is None or not ok:
+                return
+            row = rows_by_domain.get(state.domain)
+            if row is None:
+                return
+            account = (
+                state.cf_account
+                or cf_account_names.get(row.domain)
+                or args.cf_account
             )
-    except OSError as exc:
-        logger.error("写 NS 表失败：%s", exc)
-        for state in states:
-            if not state.errors:
-                state.add_error(f"ns_table: {exc}")
-    return _finish_stage(
-        stage="cf-zone-dns",
-        states=states,
-        args=args,
-        source=Path(args.table),
-        logger=logger,
-        started=started,
-        ns_table=ns_written,
-    )
+            params = _cf_params_for_row(
+                args, row, cf_account=account, backend_ip=server.ip
+            )
+            evidence = ledger_module.cf_evidence_from_state(state)
+            if ledger_module.cf_evidence_ok(evidence, params):
+                ledger.record_success(state.domain, "cf", params, evidence)
+
+        if ledger is not None:
+            for state in states:
+                if not state.is_ledger_skipped("cf"):
+                    ledger.clear(state.domain, "cf")
+        try:
+            cloudflare.apply(
+                context,
+                reverse_ips=reverse_ips,
+                config=cf_config,
+                logger=stage_log,
+                on_done=_on_cf_done if ledger is not None else None,
+            )
+        except Exception as exc:
+            raise StageError(f"Cloudflare zone/DNS 阶段失败：{exc}") from exc
+
+        ns_table = Path(args.ns_table).expanduser()
+        ns_written: Path | None = None
+        try:
+            count, missing = tables.write_nameservers_csv(ns_table, states)
+            ns_written = ns_table
+            logger.info("NS 表已写入：%s（%d 行）", ns_table, count)
+            if missing:
+                logger.warning(
+                    "%d 个域名缺少完整 NS，未写入 NS 表：%s",
+                    len(missing),
+                    "、".join(missing[:10]),
+                )
+        except OSError as exc:
+            logger.error("写 NS 表失败：%s", exc)
+            for state in states:
+                if not state.errors:
+                    state.add_error(f"ns_table: {exc}")
+        return _finish_stage(
+            stage="cf-zone-dns",
+            states=states,
+            args=args,
+            source=Path(args.table),
+            logger=logger,
+            started=started,
+            ns_table=ns_written,
+        )
+    finally:
+        if ledger is not None:
+            ledger.flush()
 
 
 def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
@@ -649,10 +922,15 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "PROVISION")
     rows = _load_rows(args, stage_log)
-    _server, targets = _resolve_reverse_plan(args, rows)
+    server, targets = _resolve_reverse_plan(args, rows)
     stage_log.info("反代目标：%s", config.format_reverse_targets(targets))
     reverse_ips = {row.domain: row.reverse_ip for row in rows}
     cf_config = _cf_config_from_args(args)
+    settings = cloudflare.resolve_provision_settings(cf_config)
+    ledger = _resolve_stage_ledger(
+        args, Path(args.table), stage_log, stage="provision"
+    )
+    rows_by_domain = {row.domain: row for row in rows}
     missing_settings = cloudflare.missing_provision_settings(cf_config)
     if missing_settings:
         stage_log.warning(
@@ -661,46 +939,237 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
             "同目录放置 cf_config.json，也可传入对应命令行参数。",
             "、".join(missing_settings),
         )
-    stop_event = threading.Event()
+
+    def _provision_params_for(
+        row: DomainRow, state: ZoneState
+    ) -> dict[str, Any]:
+        return ledger_module.provision_params(
+            cf_account=state.cf_account or row.cf_account or args.cf_account,
+            zone_id=state.zone_id,
+            reverse_ip=row.reverse_ip or row.ip or server.ip,
+            record_type=str(getattr(args, "record_type", "auto") or "auto"),
+            include_wildcard=bool(getattr(args, "include_wildcard", False)),
+            proxied=bool(getattr(args, "proxied", True)),
+            ttl=int(getattr(args, "ttl", 1) or 1),
+            ssl_mode=settings.ssl_mode,
+            forward_email=settings.forward_email,
+            security=settings.security,
+            optimize=settings.optimize,
+        )
+
     try:
-        context = cloudflare.prepare(
-            rows, cf_config, stop_event, StageLogger(logger, "CF")
-        )
-    except Exception as exc:
-        raise StageError(f"Cloudflare 准备失败：{exc}") from exc
-    states = context.states
-    missing = [state for state in states if not state.zone_id]
-    for state in missing:
-        state.zone_action = "missing"
-        state.add_error(
-            "provision: zone not found in Cloudflare account；请先运行 cf-zone-dns 阶段"
-        )
-    if missing:
-        stage_log.warning(
-            "%d 个域名在 CF 账号 %s 中不存在 zone，已跳过 provision：%s",
-            len(missing),
-            args.cf_account,
-            "、".join(state.domain for state in missing[:10]),
-        )
-    try:
-        cloudflare.provision_with_updater(
-            updater=context.updater,
+        prefilled: dict[str, ZoneState] = {}
+        if ledger is not None and ledger.has_any_entry(
+            [row.domain for row in rows], "cf"
+        ):
+            account_names = _resolve_cf_account_names(rows, cf_config)
+            for row in rows:
+                account = account_names.get(row.domain) or args.cf_account
+                cf_params = _cf_params_for_row(
+                    args, row, cf_account=account, backend_ip=server.ip
+                )
+                cf_evidence = ledger.get_success(row.domain, "cf", cf_params)
+                if cf_evidence is None or not ledger_module.cf_evidence_ok(
+                    cf_evidence, cf_params
+                ):
+                    continue
+                state = ZoneState(
+                    domain=row.domain,
+                    user=row.user,
+                    registrar_hint=row.registrar,
+                    cf_account=account,
+                )
+                if not ledger_module.hydrate_cf_state(state, cf_evidence):
+                    continue
+                if state.zone_id:
+                    prov_params = _provision_params_for(row, state)
+                    prov_evidence = ledger.get_success(
+                        row.domain, "provision", prov_params
+                    )
+                    if (
+                        prov_evidence is not None
+                        and ledger_module.provision_evidence_ok(
+                            prov_evidence, prov_params
+                        )
+                    ):
+                        provision_result = prov_evidence.get("provision") or {}
+                        email_status = str(
+                            provision_result.get("email_status") or ""
+                        )
+                        if email_status == "deferred:requires-active-zone":
+                            act_params = ledger_module.activation_params(
+                                cf_account=account,
+                                zone_id=state.zone_id,
+                            )
+                            act_evidence = ledger.get_success(
+                                row.domain, "activation", act_params
+                            )
+                            if (
+                                act_evidence is not None
+                                and ledger_module.activation_evidence_ok(
+                                    act_evidence
+                                )
+                            ):
+                                ledger_module.hydrate_provision_state(
+                                    state, prov_evidence
+                                )
+                                ledger_module.hydrate_activation_state(
+                                    state, act_evidence
+                                )
+                        else:
+                            ledger_module.hydrate_provision_state(
+                                state, prov_evidence
+                            )
+                prefilled[row.domain] = state
+
+        stop_event = threading.Event()
+        try:
+            if prefilled:
+                context = cloudflare.prepare(
+                    rows,
+                    cf_config,
+                    stop_event,
+                    StageLogger(logger, "CF"),
+                    prefilled=prefilled,
+                )
+            else:
+                context = cloudflare.prepare(
+                    rows, cf_config, stop_event, StageLogger(logger, "CF")
+                )
+        except Exception as exc:
+            raise StageError(f"Cloudflare 准备失败：{exc}") from exc
+        states = context.states
+        if ledger is not None:
+            for state in states:
+                if not state.zone_id or state.is_ledger_skipped("provision"):
+                    continue
+                row = rows_by_domain.get(state.domain)
+                if row is None:
+                    continue
+                params = _provision_params_for(row, state)
+                evidence = ledger.get_success(state.domain, "provision", params)
+                if evidence is not None and ledger_module.provision_evidence_ok(
+                    evidence, params
+                ):
+                    provision_result = evidence.get("provision") or {}
+                    email_status = str(
+                        provision_result.get("email_status") or ""
+                    )
+                    if email_status == "deferred:requires-active-zone":
+                        act_params = ledger_module.activation_params(
+                            cf_account=state.cf_account
+                            or row.cf_account
+                            or args.cf_account,
+                            zone_id=state.zone_id,
+                        )
+                        act_evidence = ledger.get_success(
+                            state.domain, "activation", act_params
+                        )
+                        if (
+                            act_evidence is not None
+                            and ledger_module.activation_evidence_ok(
+                                act_evidence
+                            )
+                        ):
+                            ledger_module.hydrate_provision_state(
+                                state, evidence
+                            )
+                            ledger_module.hydrate_activation_state(
+                                state, act_evidence
+                            )
+                    else:
+                        ledger_module.hydrate_provision_state(state, evidence)
+            skipped = sum(
+                1
+                for state in states
+                if state.zone_id and state.is_ledger_skipped("provision")
+            )
+            if skipped:
+                stage_log.info("部署记录跳过 CF provision：%d 个域名", skipped)
+
+        missing = [state for state in states if not state.zone_id]
+        for state in missing:
+            state.zone_action = "missing"
+            state.add_error(
+                "provision: zone not found in Cloudflare account；请先运行 cf-zone-dns 阶段"
+            )
+        if missing:
+            stage_log.warning(
+                "%d 个域名在 CF 账号 %s 中不存在 zone，已跳过 provision：%s",
+                len(missing),
+                args.cf_account,
+                "、".join(state.domain for state in missing[:10]),
+            )
+
+        pending = [
+            state
+            for state in states
+            if state.zone_id and not state.is_ledger_skipped("provision")
+        ]
+
+        def _on_provision_done(state: ZoneState, ok: bool) -> None:
+            if ledger is None or not state.zone_id:
+                return
+            row = rows_by_domain.get(state.domain)
+            if row is None:
+                return
+            params = _provision_params_for(row, state)
+            evidence = ledger_module.provision_evidence_from_state(state)
+            if ledger_module.provision_evidence_ok(evidence, params):
+                ledger.record_success(
+                    state.domain, "provision", params, evidence
+                )
+
+        if ledger is not None and pending:
+            for state in pending:
+                ledger.clear(state.domain, "provision")
+        if pending:
+            try:
+                cloudflare.provision_with_updater(
+                    updater=context.updater,
+                    states=states,
+                    config=cf_config,
+                    reverse_ips=reverse_ips,
+                    logger=stage_log,
+                    updaters=context.updaters,
+                    on_done=_on_provision_done if ledger is not None else None,
+                )
+            except Exception as exc:
+                raise StageError(f"Cloudflare provision 阶段失败：{exc}") from exc
+        else:
+            stage_log.info("部署记录覆盖全部待处理域名，跳过 CF provision")
+
+        deferred_active = [
+            state
+            for state in states
+            if state.zone_id
+            and state.activation == "active"
+            and state.provision.get("email_status")
+            == "deferred:requires-active-zone"
+        ]
+        if deferred_active:
+            try:
+                cloudflare.backfill_deferred_email(
+                    updater=context.updater,
+                    states=states,
+                    config=cf_config,
+                    logger=stage_log,
+                    updaters=context.updaters,
+                    on_done=_on_provision_done if ledger is not None else None,
+                )
+            except Exception as exc:
+                raise StageError(f"Cloudflare 邮箱补配阶段失败：{exc}") from exc
+        return _finish_stage(
+            stage="cf-provision",
             states=states,
-            config=cf_config,
-            reverse_ips=reverse_ips,
-            logger=stage_log,
-            updaters=context.updaters,
+            args=args,
+            source=Path(args.table),
+            logger=logger,
+            started=started,
         )
-    except Exception as exc:
-        raise StageError(f"Cloudflare provision 阶段失败：{exc}") from exc
-    return _finish_stage(
-        stage="cf-provision",
-        states=states,
-        args=args,
-        source=Path(args.table),
-        logger=logger,
-        started=started,
-    )
+    finally:
+        if ledger is not None:
+            ledger.flush()
 
 
 def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
@@ -892,6 +1361,8 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
     rows = _load_rows(args, stage_log)
     server, _ = _load_server_context(args, rows)
     team_mapping = _load_team_mapping(args)
+    ledger = _resolve_stage_ledger(args, Path(args.table), stage_log, stage="bt")
+    rows_by_domain = {row.domain: row for row in rows}
     states = [
         ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
         for row in rows
@@ -905,23 +1376,86 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
         team_mapping=team_mapping,
     )
     try:
-        client = bt.make_client(bt_config)
-        check_connection = getattr(client, "check_connection", None)
-        if callable(check_connection):
-            check_connection()
-    except Exception as exc:
-        raise PreflightError(
-            f"宝塔预检失败（{server.name}）：{exc}"
-        ) from exc
-    bt.create_sites(client=client, states=states, config=bt_config, logger=stage_log)
-    return _finish_stage(
-        stage="bt",
-        states=states,
-        args=args,
-        source=Path(args.table),
-        logger=logger,
-        started=started,
-    )
+        if ledger is not None:
+            for state in states:
+                row = rows_by_domain[state.domain]
+                params = ledger_module.bt_params(
+                    server_name=server.name,
+                    server_ip=server.ip,
+                    sites_home=args.sites_home,
+                    user=row.user,
+                    team_mapping=team_mapping,
+                )
+                evidence = ledger.get_success(state.domain, "bt", params)
+                if evidence is not None and ledger_module.bt_evidence_ok(evidence):
+                    ledger_module.hydrate_bt_state(state, evidence)
+            skipped = sum(
+                1 for state in states if state.is_ledger_skipped("bt")
+            )
+            if skipped:
+                stage_log.info("部署记录跳过宝塔建站：%d 个域名", skipped)
+        pending = [
+            state for state in states if not state.is_ledger_skipped("bt")
+        ]
+        if not pending:
+            stage_log.info("部署记录覆盖全部待处理域名，跳过宝塔建站")
+            return _finish_stage(
+                stage="bt",
+                states=states,
+                args=args,
+                source=Path(args.table),
+                logger=logger,
+                started=started,
+            )
+        try:
+            client = bt.make_client(bt_config)
+            check_connection = getattr(client, "check_connection", None)
+            if callable(check_connection):
+                check_connection()
+        except Exception as exc:
+            raise PreflightError(
+                f"宝塔预检失败（{server.name}）：{exc}"
+            ) from exc
+
+        def _on_bt_done(state: ZoneState, ok: bool) -> None:
+            if ledger is None or not ok:
+                return
+            evidence = ledger_module.bt_evidence_from_state(state)
+            if not ledger_module.bt_evidence_ok(evidence):
+                return
+            row = rows_by_domain.get(state.domain)
+            if row is None:
+                return
+            params = ledger_module.bt_params(
+                server_name=server.name,
+                server_ip=server.ip,
+                sites_home=args.sites_home,
+                user=row.user,
+                team_mapping=team_mapping,
+            )
+            ledger.record_success(state.domain, "bt", params, evidence)
+
+        if ledger is not None:
+            for state in pending:
+                ledger.clear(state.domain, "bt")
+        bt.create_sites(
+            client=client,
+            states=states,
+            config=bt_config,
+            logger=stage_log,
+            on_done=_on_bt_done if ledger is not None else None,
+        )
+        return _finish_stage(
+            stage="bt",
+            states=states,
+            args=args,
+            source=Path(args.table),
+            logger=logger,
+            started=started,
+        )
+    finally:
+        if ledger is not None:
+            ledger.flush()
 
 
 def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
@@ -943,31 +1477,99 @@ def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
         reverse_nginx_conf_dir=args.reverse_nginx_conf_dir,
     )
     routes.validate_route_targets(targets=targets, config=routes_config)
-    local_maps = routes.write_local_maps(
-        targets=targets,
-        config=routes_config,
-        logger=stage_log,
+    ledger = _resolve_stage_ledger(
+        args, Path(args.table), stage_log, stage="routes"
     )
-    if local_maps:
-        routes.push_maps(
-            local_maps=local_maps,
-            config=routes_config,
-            logger=stage_log,
-        )
-    else:
-        stage_log.info("全部域名为基础方案，无需生成或上传 routes.map")
     states = [
         ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
         for row in rows
     ]
-    return _finish_stage(
-        stage="routes",
-        states=states,
-        args=args,
-        source=Path(args.table),
-        logger=logger,
-        started=started,
-    )
+    states_by_domain = {state.domain: state for state in states}
+    try:
+        local_maps = routes.write_local_maps(
+            targets=targets,
+            config=routes_config,
+            logger=stage_log,
+        )
+        pending_maps: list[routes.LocalRouteMap] = []
+        pending_params: dict[str, dict[str, Any]] = {}
+        for local_map in local_maps:
+            try:
+                remote_map = routes.resolve_remote_map_path(
+                    target=local_map.target, config=routes_config
+                )
+            except ConfigError:
+                remote_map = ""
+            params = (
+                ledger_module.routes_params(
+                    target_ip=local_map.target.ip,
+                    lines=local_map.lines,
+                    scheme=routes_config.scheme,
+                    reverse_mode=routes_config.reverse_mode,
+                    admin_id=routes_config.admin_id,
+                    remote_map=remote_map,
+                )
+                if remote_map
+                else None
+            )
+            key = f"routes:{local_map.target.ip}"
+            if (
+                ledger is not None
+                and params is not None
+                and ledger.batch_get_success(key, params) is not None
+            ):
+                for row in local_map.target.rows:
+                    state = states_by_domain.get(row.domain)
+                    if state is not None:
+                        state.mark_ledger_skipped("routes")
+                continue
+            pending_maps.append(local_map)
+            if params is not None:
+                pending_params[key] = params
+        skipped = len(local_maps) - len(pending_maps)
+        if skipped:
+            stage_log.info("部署记录跳过 routes 目标：%d 个", skipped)
+        if pending_maps:
+            if ledger is not None:
+                for local_map in pending_maps:
+                    ledger.batch_clear(f"routes:{local_map.target.ip}")
+
+            def _on_route_done(local_map: routes.LocalRouteMap) -> None:
+                if ledger is None:
+                    return
+                key = f"routes:{local_map.target.ip}"
+                params = pending_params.get(key)
+                if params is not None:
+                    ledger.batch_record_success(
+                        key,
+                        params,
+                        {
+                            "target": routes.target_label(local_map.target),
+                            "lines": len(local_map.lines),
+                        },
+                    )
+
+            routes.push_maps(
+                local_maps=pending_maps,
+                config=routes_config,
+                logger=stage_log,
+                on_done=_on_route_done if ledger is not None else None,
+            )
+        elif local_maps:
+            stage_log.info("部署记录跳过全部 routes.map 上传与 reload")
+        else:
+            stage_log.info("全部域名为基础方案，无需生成或上传 routes.map")
+        return _finish_stage(
+            stage="routes",
+            states=states,
+            args=args,
+            source=Path(args.table),
+            logger=logger,
+            started=started,
+        )
+    finally:
+        if ledger is not None:
+            ledger.flush()
 
 
 def _run_nginx(args: argparse.Namespace, logger: logging.Logger) -> int:
@@ -976,32 +1578,217 @@ def _run_nginx(args: argparse.Namespace, logger: logging.Logger) -> int:
     stage_log = _logger_for(logger, "NGINX")
     rows = _load_rows(args, stage_log)
     server, _ = _load_server_context(args, rows)
-    nginx_config = nginx.NginxConfig(
-        server=server,
-        remote_site_table=args.remote_site_table,
-        force=bool(args.force_nginx),
-    )
-    with tempfile.TemporaryDirectory(prefix="wp_stage_nginx_") as temp_dir:
-        site_table = tables.write_legacy_site_table(
-            Path(temp_dir) / "site_table.conf", rows
-        )
-        nginx.update_nginx_vhosts(
-            local_table=site_table,
-            config=nginx_config,
-            logger=stage_log,
-        )
+    ledger = _resolve_stage_ledger(args, Path(args.table), stage_log, stage="nginx")
     states = [
         ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
         for row in rows
     ]
-    return _finish_stage(
-        stage="nginx",
-        states=states,
-        args=args,
-        source=Path(args.table),
-        logger=logger,
-        started=started,
+    nginx_key = f"nginx:{server.name}:{args.remote_site_table}"
+    nginx_params = ledger_module.nginx_params(
+        server_name=server.name,
+        server_ip=server.ip,
+        remote_site_table=args.remote_site_table,
+        domains=[row.domain for row in rows],
     )
+    try:
+        if (
+            ledger is not None
+            and not bool(args.force_nginx)
+            and ledger.batch_get_success(nginx_key, nginx_params) is not None
+        ):
+            for state in states:
+                state.mark_ledger_skipped("nginx")
+            stage_log.info("部署记录跳过 nginx vhost 维护：%s", nginx_key)
+            return _finish_stage(
+                stage="nginx",
+                states=states,
+                args=args,
+                source=Path(args.table),
+                logger=logger,
+                started=started,
+            )
+        if ledger is not None:
+            ledger.batch_clear(nginx_key)
+        nginx_config = nginx.NginxConfig(
+            server=server,
+            remote_site_table=args.remote_site_table,
+            force=bool(args.force_nginx),
+        )
+        with tempfile.TemporaryDirectory(prefix="wp_stage_nginx_") as temp_dir:
+            site_table = tables.write_legacy_site_table(
+                Path(temp_dir) / "site_table.conf", rows
+            )
+            nginx.update_nginx_vhosts(
+                local_table=site_table,
+                config=nginx_config,
+                logger=stage_log,
+            )
+        if ledger is not None:
+            ledger.batch_record_success(
+                nginx_key,
+                nginx_params,
+                {"server": server.name, "domains": len(rows)},
+            )
+        return _finish_stage(
+            stage="nginx",
+            states=states,
+            args=args,
+            source=Path(args.table),
+            logger=logger,
+            started=started,
+        )
+    finally:
+        if ledger is not None:
+            ledger.flush()
+
+
+def _build_ledger_import_context(
+    args: argparse.Namespace,
+    rows: Sequence[DomainRow],
+    logger: StageLogger,
+) -> LedgerImportContext:
+    raw = config.load_json(
+        config.resolve_server_config_path(args.server_config or ""),
+        label="服务器配置文件",
+    )
+    server = config.resolve_site_server(rows, raw, args.server or "")
+    config.resolve_reverse_targets(rows, server, raw)
+    cf_path = config.resolve_cf_config_path(args.cf_config or None)
+    cf_defaults = config.resolve_cf_defaults_path(
+        args.cf_defaults or None, accounts_path=cf_path
+    )
+    cf_config = cloudflare.CloudflareConfig(
+        config_path=cf_path,
+        account_selector=args.cf_account,
+        defaults_path=cf_defaults,
+        record_type=args.record_type,
+        proxied=args.proxied,
+        ttl=args.ttl,
+        include_wildcard=args.include_wildcard,
+        ssl_mode=args.ssl_mode,
+        forward_email=args.forward_email,
+        security=args.security,
+        optimize=args.optimize,
+    )
+    settings = cloudflare.resolve_provision_settings(cf_config)
+    cf_accounts = _resolve_cf_account_names(rows, cf_config)
+    team_mapping = config.load_team_mapping(
+        config.resolve_team_json_path(args.team_json or "")
+    )
+    logger.info(
+        "导入上下文：服务器=%s，CF账号=%s，SSL=%s，安全=%s，优化=%s，邮箱转发=%s",
+        server.name,
+        "、".join(
+            f"{name}={count}"
+            for name, count in sorted(
+                Counter(cf_accounts.values()).items()
+            )
+        ),
+        settings.ssl_mode or "(空)",
+        settings.security,
+        settings.optimize,
+        settings.forward_email or "(空)",
+    )
+    return LedgerImportContext(
+        rows_by_domain={row.domain: row for row in rows},
+        cf_accounts=cf_accounts,
+        backend_ip=server.ip,
+        record_type=args.record_type,
+        include_wildcard=args.include_wildcard,
+        proxied=args.proxied,
+        ttl=args.ttl,
+        ssl_mode=settings.ssl_mode,
+        forward_email=settings.forward_email,
+        security=settings.security,
+        optimize=settings.optimize,
+        server_name=server.name,
+        server_ip=server.ip,
+        sites_home=args.sites_home,
+        team_mapping=team_mapping,
+    )
+
+
+def _run_ledger(args: argparse.Namespace, logger: logging.Logger) -> int:
+    _validate_common_numbers(args)
+    stage_log = _logger_for(logger, "LEDGER")
+    rows, warnings = tables.parse_domain_table(
+        args.table, table_config=args.table_config or None
+    )
+    for message in warnings:
+        stage_log.warning(message)
+    table_path = Path(args.table).expanduser()
+    ledger_path = (
+        Path(args.ledger).expanduser()
+        if str(args.ledger or "").strip()
+        else default_ledger_path(table_path)
+    )
+    import_paths = list(args.import_result or [])
+    dry_run = bool(getattr(args, "dry_run", False))
+    if import_paths:
+        context = _build_ledger_import_context(args, rows, stage_log)
+        ledger = ledger_module.DeployLedger(
+            ledger_path,
+            enabled=True,
+            logger=stage_log,
+            dry_run=dry_run,
+        )
+        summary = import_result_files(
+            import_paths,
+            context=context,
+            ledger=ledger,
+            logger=stage_log,
+        )
+        if not dry_run:
+            ledger.flush()
+        counts = ledger.stage_counts([row.domain for row in rows])
+        stage_log.info(
+            "部署记录：%s%s",
+            ledger_path,
+            "（预览，未写入）" if dry_run else "",
+        )
+        stage_log.info(
+            "导入汇总：文件=%d，匹配行=%d，跳过行=%d；写入阶段次数=%s",
+            summary.files,
+            summary.matched_rows,
+            summary.skipped_rows,
+            "、".join(
+                f"{stage}={count}"
+                for stage, count in sorted(summary.stage_counts.items())
+            )
+            or "无",
+        )
+        stage_log.info(
+            "阶段覆盖（按主表域名）：cf=%d，ns=%d，provision=%d，bt=%d，activation=%d",
+            counts["cf"],
+            counts["ns"],
+            counts["provision"],
+            counts["bt"],
+            counts["activation"],
+        )
+        return 0
+
+    ledger = ledger_module.DeployLedger(
+        ledger_path, enabled=True, logger=stage_log
+    )
+    counts = ledger.stage_counts([row.domain for row in rows])
+    stage_log.info("部署记录：%s", ledger_path)
+    if not ledger_path.exists() and ledger.domain_count() == 0:
+        stage_log.info("尚无部署记录（文件不存在）")
+    stage_log.info(
+        "主表域名=%d；已记录域名=%d（含表外）；阶段覆盖：cf=%d，ns=%d，"
+        "provision=%d，bt=%d，activation=%d",
+        len(rows),
+        ledger.domain_count(),
+        counts["cf"],
+        counts["ns"],
+        counts["provision"],
+        counts["bt"],
+        counts["activation"],
+    )
+    batch_keys = ledger.batch_keys()
+    if batch_keys:
+        stage_log.info("批次记录：%s", "、".join(batch_keys))
+    return 0
 
 
 # ---------------------------------------------------------------- 参数解析
@@ -1042,7 +1829,11 @@ def build_parser() -> argparse.ArgumentParser:
             "  python wp_site_stage.py cf-provision --cf-config /path/to/cf_config.csv "
             "--cf-defaults /path/to/defaults.json --table /path/to/table.csv\n\n"
             "  # 只在宝塔建站（服务器由主表推导）\n"
-            "  python wp_site_stage.py bt --table /path/to/table.csv\n"
+            "  python wp_site_stage.py bt --table /path/to/table.csv\n\n"
+            "  # 查看部署记录，或从历史结果 CSV 预览导入成功状态\n"
+            "  python wp_site_stage.py ledger --table /path/to/table.csv\n"
+            "  python wp_site_stage.py ledger --table /path/to/table.csv "
+            "--import-result /path/to/result.csv --dry-run\n"
         ),
     )
     sub = parser.add_subparsers(dest="stage", required=True, metavar="STAGE")
@@ -1074,6 +1865,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ns.add_argument("--offset", type=int, default=0, help="跳过 NS 表前 N 条记录；默认 0。")
     ns.add_argument("--limit", type=int, default=0, help="最多处理 N 条 NS 记录；0 为不限。")
+    _add_ledger_options(ns, force_stage="ns")
     _add_output_options(ns)
     _add_logging_options(ns)
     ns.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
@@ -1126,6 +1918,7 @@ def build_parser() -> argparse.ArgumentParser:
     act.add_argument("--wait-basic", type=float, default=0.0, help="首轮检查前基础等待秒数，默认 0。")
     act.add_argument("--wait-log-interval", type=float, default=10.0, help="等待心跳输出间隔（秒），默认 10。")
     act.add_argument("--trigger-check", action="store_true", help="等待期间对 pending zone 触发一次激活检查。")
+    _add_ledger_options(act, force_stage="activation")
     _add_output_options(act)
     _add_logging_options(act)
     act.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
@@ -1166,6 +1959,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     zone.add_argument("--workers", type=int, default=5, help="CF zone/DNS 并发（1-20），默认 5。")
     zone.add_argument("--cf-rate-interval", type=float, default=0.5, help="CF API 最小请求间隔（秒），默认 0.5。")
+    _add_ledger_options(zone, force_stage="cf")
     _add_output_options(zone)
     _add_logging_options(zone)
     zone.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
@@ -1221,6 +2015,7 @@ def build_parser() -> argparse.ArgumentParser:
     optimize_group.add_argument("--no-optimize", dest="optimize", action="store_false", help="关闭免费加速。")
     prov.add_argument("--workers", type=int, default=5, help="provision 并发（1-20），默认 5。")
     prov.add_argument("--cf-rate-interval", type=float, default=0.5, help="CF API 最小请求间隔（秒），默认 0.5。")
+    _add_ledger_options(prov, force_stage="provision")
     _add_output_options(prov)
     _add_logging_options(prov)
     prov.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
@@ -1336,6 +2131,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser.add_argument("--sites-home", default="/www/wwwroot", help="宝塔站点总目录；默认 /www/wwwroot。")
     bt_parser.add_argument("--workers", type=int, default=5, help="宝塔建站并发（1-20），默认 5。")
     bt_parser.add_argument("--bt-interval", type=float, default=0.5, help="宝塔 API 最小调用间隔（秒），默认 0.5。")
+    _add_ledger_options(bt_parser, force_stage="bt")
     _add_output_options(bt_parser)
     _add_logging_options(bt_parser)
     bt_parser.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
@@ -1370,6 +2166,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="tenants 模式管理员 ID；默认读 SERVER_ADMIN_ID。",
     )
     routes_parser.add_argument("--reverse-nginx-conf-dir", default="", help="反代 nginx 配置前缀；默认取 vps 配置。")
+    _add_ledger_options(routes_parser, force_stage="routes")
     _add_output_options(routes_parser)
     _add_logging_options(routes_parser)
     routes_parser.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
@@ -1386,10 +2183,77 @@ def build_parser() -> argparse.ArgumentParser:
     _add_table_options(nginx_parser)
     nginx_parser.add_argument("--remote-site-table", default="/www/site_table.conf", help="远端站点表路径；默认 /www/site_table.conf。")
     nginx_parser.add_argument("--force-nginx", action="store_true", help="reload 前先 pkill -9 nginx 再启动。")
+    _add_ledger_options(nginx_parser, force_stage="nginx")
     _add_output_options(nginx_parser)
     _add_logging_options(nginx_parser)
     nginx_parser.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
     nginx_parser.set_defaults(handler=_run_nginx)
+
+    # ledger
+    ledger_parser = sub.add_parser(
+        "ledger",
+        help="查看部署记录进度，或从历史结果 CSV 导入成功记录",
+        description=(
+            "不带 --import-result 时只读显示部署记录各阶段覆盖数量；"
+            "带 --import-result 时读取历史结果 CSV，把当前主表域名中仍满足"
+            "参数指纹的成功阶段写入部署记录。导入前基于当前服务器、CF 账号、"
+            "反代目标和 provision 生效参数计算指纹；默认写回，--dry-run 仅预览。"
+        ),
+    )
+    ledger_parser.add_argument(
+        "--table", required=True, help="统一中文建站主表路径（CSV/TSV，显式必填）。"
+    )
+    ledger_parser.add_argument(
+        "--table-config", default="", help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。"
+    )
+    ledger_parser.add_argument(
+        "--deploy-ledger",
+        "--ledger",
+        "-L",
+        dest="ledger",
+        default="",
+        metavar="PATH",
+        help="部署记录 JSON 路径；默认桌面 deploy_results/<主表名>.deploy-ledger.json。",
+    )
+    ledger_parser.add_argument(
+        "--import-result",
+        action="append",
+        default=[],
+        metavar="CSV",
+        help=(
+            "历史结果 CSV 路径，可重复传入；按传入顺序导入，支持旧版 result.csv、"
+            "final-*-summary.csv、zone-dns-result.csv、provision-*.csv 等含 domain 列的结果文件。"
+        ),
+    )
+    ledger_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只预览导入结果与阶段计数，不写入部署记录。",
+    )
+    _add_cf_identity_options(ledger_parser)
+    ledger_parser.add_argument(
+        "--cf-defaults",
+        default="",
+        help="Cloudflare 默认参数 JSON 路径；省略时若账号配置为 CSV/Excel 则读取同目录 cf_config.json。",
+    )
+    ledger_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
+    ledger_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    ledger_parser.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
+    ledger_parser.add_argument("--no-proxied", dest="proxied", action="store_false", default=True, help="DNS 记录未开启 Cloudflare 代理。")
+    ledger_parser.add_argument("--ttl", type=int, default=1, help="DNS TTL；默认 1。")
+    ledger_parser.add_argument("--include-wildcard", action="store_true", default=False, help="当前期望包含泛解析 * 记录。")
+    ledger_parser.add_argument("--ssl-mode", choices=("flexible", "full", "strict", "off"), default="", help="CF SSL 模式；默认读取默认参数 JSON。")
+    ledger_parser.add_argument("--forward-email", default="", help="域名邮箱转发目标；默认读取默认参数 JSON。")
+    security_group = ledger_parser.add_mutually_exclusive_group()
+    security_group.add_argument("--security", dest="security", action="store_true", default=None, help="开启基础安全设置。")
+    security_group.add_argument("--no-security", dest="security", action="store_false", help="关闭基础安全设置。")
+    optimize_group = ledger_parser.add_mutually_exclusive_group()
+    optimize_group.add_argument("--optimize", dest="optimize", action="store_true", default=None, help="开启免费加速。")
+    optimize_group.add_argument("--no-optimize", dest="optimize", action="store_false", help="关闭免费加速。")
+    ledger_parser.add_argument("--team-json", default="", help="人员到目录名映射 JSON；默认自动发现。")
+    ledger_parser.add_argument("--sites-home", default="/www/wwwroot", help="宝塔站点总目录；默认 /www/wwwroot。")
+    _add_logging_options(ledger_parser)
+    ledger_parser.set_defaults(handler=_run_ledger)
 
     return parser
 

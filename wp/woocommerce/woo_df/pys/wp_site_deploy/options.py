@@ -66,5 +66,8 @@ class DeployOptions:
     quiet: bool = False
     log_file: str = ""
     result_csv: Path | None = None
+    deploy_ledger: bool = True
+    ledger_path: Path | None = None
+    force_stages: set[str] = field(default_factory=set)
     metadata: dict[str, str] = field(default_factory=dict)
     table_config: Path | None = None

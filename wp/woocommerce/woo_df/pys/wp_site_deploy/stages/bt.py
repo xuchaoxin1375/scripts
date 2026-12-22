@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
@@ -115,6 +115,7 @@ def create_sites(
     states: Sequence[ZoneState],
     config: BtConfig,
     logger: StageLogger,
+    on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> None:
     mapping = dict(config.team_mapping or {})
     sites_home = config.sites_home.rstrip("/") or "/www/wwwroot"
@@ -123,7 +124,11 @@ def create_sites(
     pacer = _RequestPacer(config.interval)
 
     targets: list[ZoneState] = []
+    skipped_by_ledger = 0
     for state in states:
+        if state.is_ledger_skipped("bt"):
+            skipped_by_ledger += 1
+            continue
         if not state.user:
             missing_user.append(state.domain)
             continue
@@ -138,6 +143,8 @@ def create_sites(
     )
     if not targets:
         reporter.finish()
+        if skipped_by_ledger:
+            logger.info("部署记录跳过宝塔建站：%d 个域名", skipped_by_ledger)
         if missing_user:
             logger.warning(
                 "%d 个域名缺少人员列，已跳过宝塔建站：%s",
@@ -152,13 +159,14 @@ def create_sites(
     else:
         existing_hint = f"现有站点={len(existing_domains)}"
     logger.info(
-        "宝塔目标=%s，站点总目录=%s，并发=%d，调用间隔=%.2fs，待建站=%d，%s",
+        "宝塔目标=%s，站点总目录=%s，并发=%d，调用间隔=%.2fs，待建站=%d，%s%s",
         config.server.name,
         sites_home,
         config.workers,
         max(0.0, config.interval),
         len(targets),
         existing_hint,
+        f"，部署记录跳过={skipped_by_ledger}" if skipped_by_ledger else "",
     )
 
     def _run(state: ZoneState) -> bool:
@@ -241,6 +249,11 @@ def create_sites(
                 state.bt_status = "error"
                 state.add_error(f"bt: {exc}")
                 ok = False
+            if on_done is not None:
+                try:
+                    on_done(state, ok)
+                except Exception:  # noqa: BLE001 - 记录回调失败不阻断阶段
+                    logger.exception("部署记录回调失败：%s", state.domain)
             reporter.advance(ok=ok)
     reporter.finish()
 

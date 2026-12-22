@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -248,6 +248,7 @@ def push_maps(
     local_maps: Sequence[LocalRouteMap],
     config: RoutesConfig,
     logger: StageLogger,
+    on_done: Callable[[LocalRouteMap], None] | None = None,
 ) -> None:
     """依次把每个反代目标的本地 map 上传到对应反代。"""
     for local_map in local_maps:
@@ -258,3 +259,5 @@ def push_maps(
             config=config,
             logger=logger,
         )
+        if on_done is not None:
+            on_done(local_map)

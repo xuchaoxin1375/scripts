@@ -116,3 +116,16 @@ def default_result_csv(table_path: Path) -> Path:
     return table_path.with_name(
         f"deploy_wpsitesonline-{table_path.stem}-{run_stamp()}.csv"
     )
+
+
+def deploy_results_dir() -> Path:
+    """部署记录等专属产物的默认目录；``DEPLOY_RESULTS_DIR`` 可覆盖。"""
+    explicit = os.environ.get("DEPLOY_RESULTS_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return desktop_dir() / "deploy_results"
+
+
+def default_ledger_path(table_path: Path) -> Path:
+    """部署记录默认路径：桌面 deploy_results/<主表名>.deploy-ledger.json。"""
+    return deploy_results_dir() / f"{Path(table_path).stem}.deploy-ledger.json"

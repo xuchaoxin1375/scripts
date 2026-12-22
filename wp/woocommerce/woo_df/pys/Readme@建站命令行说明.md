@@ -15,7 +15,7 @@
 
 当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
 
-只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-status`、`cf-zone-dns`、`cf-remove-moved`、`cf-provision`、`bt`、`routes`、`nginx`）。
+只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-status`、`cf-zone-dns`、`cf-remove-moved`、`cf-provision`、`bt`、`routes`、`nginx`、`ledger`）。完整部署与独立阶段默认读写桌面 `deploy_results/<主表名>.deploy-ledger.json` 部署记录，参数一致的成功阶段再次执行时跳过；可用 `--no-deploy-ledger` 关闭或 `-F/--force-stages` 强制重跑，详见下文“部署记录与二次执行”。
 
 本流程不包含：网站数据上传、解压与部署（通常通过 SFTP 传输到服务器合适位置，再由服务器侧脚本定时或手动解压部署），以及 Cloudflare 证书签发状态查询和跨账号迁移自动化。
 
@@ -192,6 +192,41 @@ Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组
 }
 ```
 
+## 部署记录与二次执行
+
+完整部署与 `ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx` 默认读写部署记录；部署记录只保存成功终态和当前生效参数指纹，不含账号密钥，不替代结果 CSV 或远端状态核对。参数一致时再次执行会跳过对应阶段，结果 CSV 的 `ledger_skipped` 列记录被跳过的阶段。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--deploy-ledger PATH` / `--ledger PATH` / `-L PATH` | 指定部署记录 JSON 路径；默认桌面 `deploy_results/<主表名>.deploy-ledger.json`（`DEPLOY_RESULTS_DIR` 可覆盖根目录） |
+| `--no-deploy-ledger` | 禁用部署记录读取与写入；不能与 `--deploy-ledger` 或 `--force-stages` 同用 |
+| `--force-stages STAGES` / `-F STAGES` | 强制重跑指定阶段，逗号分隔；可用 `cf`、`ns`、`provision`、`bt`、`activation`、`routes`、`nginx` 或 `all` |
+
+部署记录的命令示例：
+
+```powershell
+# 查看各阶段已记录覆盖数量
+python $pys/wp_site_stage.py ledger --table /path/to/table.csv
+
+# 预览并导入历史结果 CSV（可重复 --import-result；--dry-run 不写文件）
+python $pys/wp_site_stage.py ledger --table /path/to/table.csv `
+  --cf-config /path/to/cf_config.csv `
+  --import-result /path/to/result.csv --dry-run
+python $pys/wp_site_stage.py ledger --table /path/to/table.csv `
+  --cf-config /path/to/cf_config.csv `
+  --import-result /path/to/result-1.csv --import-result /path/to/result-2.csv
+
+# 强制重跑 provision 与 nginx
+python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account account2 `
+  --force-stages provision,nginx
+
+# 禁用部署记录
+python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account account2 `
+  --no-deploy-ledger
+```
+
+导入只接受含 `domain` 列的历史结果 CSV，按当前主表、CF账号、服务器、反代目标与 provision 生效参数计算指纹，只写入成功状态；空值、`manual`、`unverified`、`blocked`、`error`、`pending_verification` 不会导入。各阶段指纹、跳过条件、损坏记录备份与边界见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 的 **部署记录与二次执行**。
+
 ## Cloudflare 域名添加、NS 修改与激活
 
 如果要把一批域名加入指定 Cloudflare 账号，并取回 CF 分配的 NS、在注册商侧改 NS、等待与核对激活，完整流程与边界见 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。独立批量脚本 `cf_batch_activate.py` 与 PowerShell 入口 `Invoke-CFBatchActivate` 只处理 zone、NS 与激活，默认真实写入，`--what-if`/`-WhatIf` 只预览；用法见该文档。
@@ -319,7 +354,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
-- **控制日志与进度输出**：控制台级别由 `--verbose`、默认 `INFO`、`--quiet` 控制；`--progress-interval` 控制批量进度间隔，`--wait-log-interval` 控制激活等待心跳间隔，设为 `0` 可关闭对应周期性输出；`--log-file` 始终记录 DEBUG 级别与线程名，适合后台运行或排查并发问题。
+- **控制日志与进度输出**：控制台级别由 `--verbose`、默认 `INFO`、`--quiet` 控制；`--progress-interval` 控制批量进度间隔，`--wait-log-interval` 控制激活等待心跳间隔，设为 `0` 可关闭对应周期性输出；`--log-file` 始终记录 DEBUG 级别与线程名，适合后台运行或排查并发问题，建议与其他运行记录一起放入 `deploy_results/logs/` 等专门目录，避免与输入表和源码混放。
 - **手动改 NS 时形成闭环**：以自动生成的 `<结果名>-manual-ns.csv` 或结果 CSV 中 `ns_action=manual` 的行作为待办，在注册商控制台保存后用公共解析器核对，再运行 `activation --trigger-check` 与 `cf-provision`；不要把 `manual` 当作失败，也不要重复创建 zone。使用 `--no-wait` 时仍有 manual/pending 也可能退出码为 0，请同时核对汇总和结果 CSV。
 - **区分两套邮件链路**：网站域名邮箱转发交给 Cloudflare Email Routing；Cloudflare 投诉通知由 CF 账号注册邮箱接收，需要在邮箱侧单独监控或归档。
 - **证书延迟以等待为主**：`flexible` 模式下边缘证书签发需要时间，激活完成不等于 HTTPS 立即可用；更换 CF 账号会伴随 zone 重建、NS 重新修改与再次等待，应在确认极端延迟后再手动执行。
@@ -333,6 +368,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **服务器列解析失败或与 `--server` 冲突**：确认 `server_config.json` 中存在该 IP 或服务器名，且整张表的 `服务器` 列一致；显式 `--server` 必须与主表推导结果相同，否则在写入前报错。
 - **反代服务器列报错**：显式填写的独立反代必须能在 `vps.vps_set` 按 IP 或条目名匹配到 SSH 与 nginx 配置；填 `vps.vps_set` 条目名时其 `ips` 必须唯一，含多个 IP 时改为填写具体 IP。若只是想直连后端，在 `反代服务器` 列填与 `服务器` 相同的服务器名/IP（或整列留空并将该服务器 `ip_reverse` 设为自身或留空）。基础方案全表时自动跳过 routes，不必再传 `--skip-routes`。
 - **切换模式后旧反代仍残留域名映射**：从增强反代切回基础方案或换到另一台反代后，旧反代远端 `routes.map` 中的对应域名行不会自动删除；Cloudflare DNS 已指向新目标，解析不受影响，如需清理请在旧反代 map 文件中删除对应行并执行 `nginx -t && nginx -s reload`。
+- **重跑时某些阶段被跳过**：这是部署记录生效。先用 `wp_site_stage.py ledger --table /path/to/table.csv` 查看各阶段记录；修改了服务器、入口 IP、SSL/邮箱/安全/加速参数或域名列表后对应阶段会因指纹变化自动重跑；需要强制核对或重做时可加 `-F/--force-stages`（如 `-F cf,provision` 或 `-F all`），或用 `--no-deploy-ledger` 禁用记录。部署记录只是本机缓存，远端被手工改动或 zone 被删除时不会自动感知。
 - **`--reverse-ip` 在独立阶段报多目标不适用**：`cf-zone-dns` / `cf-provision` 的 `--reverse-ip` 只在全表入口目标一致时用于核对；表中存在多个反代目标时删除该参数，由 `反代服务器` 列逐行决定。
 - **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，先看结果 CSV 的 `ns_manual_reason`、自动生成的 `<结果名>-manual-ns.csv` 与汇总中的下一步命令，按待办到注册商控制台修改 NS，再用 `wp_site_stage.py activation --trigger-check` 复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。`registrar-not-integrated` 表示注册商未接入（如西部数码），`provider-not-configured` 表示已有适配器但未加载到配置，`account-not-covered` 表示已接入 API 但当前配置账号未覆盖该域名；如果本应自动处理的域名显示 `manual`，按原因检查配置与账号归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入结果不明或确认不一致，请到注册商控制台核对，不要当作已确认成功；Ultahost 无回读接口，但请求成功且响应回显与目标一致时按成功处理并记 `updated`。
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。

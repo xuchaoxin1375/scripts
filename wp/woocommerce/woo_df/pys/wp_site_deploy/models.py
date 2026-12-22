@@ -97,11 +97,20 @@ class ZoneState:
     errors: list[str] = field(default_factory=list)
     registrar_hint: str = ""
     cf_account: str = ""
+    ledger_skipped: list[str] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
     def nameservers_ready(self) -> bool:
         return bool(self.nameservers[0] and self.nameservers[1])
+
+    def mark_ledger_skipped(self, stage: str) -> None:
+        """标记该阶段由部署记录跳过（结果 CSV 的 ledger_skipped 列）。"""
+        if stage and stage not in self.ledger_skipped:
+            self.ledger_skipped.append(stage)
+
+    def is_ledger_skipped(self, stage: str) -> bool:
+        return stage in self.ledger_skipped
 
     def add_error(self, message: str) -> None:
         """线程安全地追加一条去重错误。"""
@@ -144,4 +153,5 @@ class ZoneState:
             "bt_status": self.bt_status,
             "activation": self.activation,
             "errors": self.error_text(),
+            "ledger_skipped": ";".join(self.ledger_skipped),
         }

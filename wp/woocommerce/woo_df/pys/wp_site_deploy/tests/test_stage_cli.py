@@ -455,6 +455,7 @@ def test_activation_stage_uses_existing_zones_without_server_config(
         logger: Any,
         stop_event: Any,
         updaters: Any = None,
+        on_done: Any = None,
     ) -> bool:
         captured["updaters"] = updaters
         states[0].activation = "active"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,11 +38,37 @@ def wait_for_activation(
     logger: StageLogger,
     stop_event: threading.Event,
     updaters: Mapping[str, Any] | None = None,
+    on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> bool:
-    targets = [state for state in states if state.zone_id]
+    targets = [
+        state
+        for state in states
+        if state.zone_id and not state.is_ledger_skipped("activation")
+    ]
+    skipped_by_ledger = sum(
+        1 for state in states if state.is_ledger_skipped("activation")
+    )
     if not targets:
+        if skipped_by_ledger:
+            logger.info("部署记录跳过激活等待：%d 个域名", skipped_by_ledger)
+            return True
         logger.warning("没有可检查的 zone，跳过激活等待")
         return False
+    if skipped_by_ledger:
+        logger.info("部署记录跳过激活等待：%d 个域名", skipped_by_ledger)
+    reported_active: set[str] = set()
+
+    def _report_active() -> None:
+        if on_done is None:
+            return
+        for state in targets:
+            if state.activation != "active" or state.domain in reported_active:
+                continue
+            reported_active.add(state.domain)
+            try:
+                on_done(state, True)
+            except Exception:  # noqa: BLE001 - 记录回调失败不阻断阶段
+                logger.exception("部署记录回调失败：%s", state.domain)
 
     if config.wait_basic > 0:
         sleep_with_progress(
@@ -72,6 +98,7 @@ def wait_for_activation(
             pending,
             errors,
         )
+        _report_active()
         if pending == 0:
             logger.info("全部 %d 个域名已激活", len(targets))
             return True

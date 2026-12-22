@@ -302,6 +302,7 @@ RESULT_FIELDS = [
     "bt_status",
     "activation",
     "errors",
+    "ledger_skipped",
 ]
 
 MANUAL_NS_FIELDS = [

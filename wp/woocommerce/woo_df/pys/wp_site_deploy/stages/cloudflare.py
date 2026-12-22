@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -324,11 +324,14 @@ def prepare(
     config: CloudflareConfig,
     stop_event: threading.Event,
     logger: StageLogger,
+    *,
+    prefilled: Mapping[str, ZoneState] | None = None,
 ) -> CloudflareContext:
     """读取账号与现有 zone；不创建任何资源。
 
     支持按主表 ``CF账号`` 列逐行分配账号；空白行使用 ``--cf-account`` 指定的
-    默认账号。所有账号名在读取 zone 前完成校验。
+    默认账号。所有账号名在读取 zone 前完成校验。``prefilled`` 提供已由部署
+    记录确认的域名状态；这些域名不再查询所属账号的 zone 列表。
     """
     accounts = load_accounts(config.config_path)
     plan = plan_row_accounts(rows, accounts, config.account_selector)
@@ -361,6 +364,12 @@ def prepare(
             "、".join(f"{name}={count}" for name, count in assignment_counts.items()),
         )
 
+    prefilled_map = dict(prefilled or {})
+    pending_accounts = {
+        account_display_name(plan.accounts_by_domain[row.domain])
+        for row in rows
+        if row.domain not in prefilled_map
+    }
     updaters: dict[str, Any] = {}
     account_map: dict[str, dict[str, Any]] = {}
     zones_by_account: dict[str, dict[str, dict[str, Any]]] = {}
@@ -369,6 +378,10 @@ def prepare(
         updater = make_updater(account, config, stop_event)
         updaters[name] = updater
         account_map[name] = account
+        if name not in pending_accounts:
+            zones_by_account[name] = {}
+            logger.info("账号 %s：全部域名由部署记录覆盖，跳过读取 zone 列表", name)
+            continue
         logger.info("账号 %s：读取现有 zone ...", name)
         try:
             zones = updater.get_all_zones()
@@ -401,9 +414,22 @@ def prepare(
     states: list[ZoneState] = []
     reused = 0
     missing = 0
+    skipped_by_ledger = 0
     for row in rows:
         assigned = plan.accounts_by_domain[row.domain]
         assigned_name = account_display_name(assigned)
+        prefilled_state = prefilled_map.get(row.domain)
+        if prefilled_state is not None:
+            prefilled_state.cf_account = assigned_name
+            if not prefilled_state.user:
+                prefilled_state.user = row.user
+            if not prefilled_state.registrar_hint:
+                prefilled_state.registrar_hint = row.registrar
+            if not prefilled_state.is_ledger_skipped("cf"):
+                prefilled_state.mark_ledger_skipped("cf")
+            states.append(prefilled_state)
+            skipped_by_ledger += 1
+            continue
         state = ZoneState(
             domain=row.domain,
             user=row.user,
@@ -418,7 +444,13 @@ def prepare(
             state.zone_action = "would-create"
             missing += 1
         states.append(state)
-    logger.info("现有 zone=%d，待创建=%d，目标域名=%d", reused, missing, len(rows))
+    logger.info(
+        "现有 zone=%d，待创建=%d，目标域名=%d（部署记录跳过=%d）",
+        reused,
+        missing,
+        len(rows),
+        skipped_by_ledger,
+    )
     return CloudflareContext(
         updater=primary_updater,
         account=primary_account,
@@ -428,7 +460,7 @@ def prepare(
     )
 
 
-def _resolve_record_type(ip: str, requested: str) -> str:
+def resolve_record_type(ip: str, requested: str) -> str:
     value = str(requested or "auto").strip().upper()
     if value in {"A", "AAAA"}:
         return value
@@ -455,7 +487,7 @@ def _ensure_dns(
 ) -> None:
     if not state.zone_id:
         return
-    record_type = _resolve_record_type(ip, config.record_type)
+    record_type = resolve_record_type(ip, config.record_type)
     statuses: list[str] = []
     cache: dict[str, Any] = {}
     for name in dns_record_names(config):
@@ -550,6 +582,7 @@ def apply(
     reverse_ips: Mapping[str, str] | None = None,
     config: CloudflareConfig,
     logger: StageLogger,
+    on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> None:
     """并发创建缺失 zone，并为目标域名补齐 DNS 记录。
 
@@ -573,14 +606,19 @@ def apply(
         raise StageError("Cloudflare DNS 记录需要反代服务器 IP，但当前为空。")
 
     states = context.states
+    targets = [state for state in states if not state.is_ledger_skipped("cf")]
+    skipped = len(states) - len(targets)
+    if skipped:
+        logger.info("部署记录跳过 CF zone/DNS：%d 个域名", skipped)
     reporter = ProgressReporter(
         logger,
-        len(states),
+        len(targets),
         label="zone/DNS 处理",
         min_interval=config.progress_interval,
     )
-    if not states:
+    if not targets:
         reporter.finish()
+        logger.info("zone/DNS 全部由部署记录跳过")
         return
 
     with ThreadPoolExecutor(
@@ -600,7 +638,7 @@ def apply(
                 config=config,
                 logger=logger,
             ): state
-            for state in states
+            for state in targets
         }
         for future in as_completed(futures):
             state = futures[future]
@@ -611,13 +649,24 @@ def apply(
                 ok = False
             if not ok:
                 logger.warning("%s 处理失败：%s", state.domain, state.error_text())
+            if on_done is not None:
+                try:
+                    on_done(state, ok)
+                except Exception:  # noqa: BLE001 - 记录回调失败不阻断阶段
+                    logger.exception("部署记录回调失败：%s", state.domain)
             reporter.advance(ok=ok)
     reporter.finish()
 
-    created = sum(1 for state in states if state.zone_action == "created")
-    reused = sum(1 for state in states if state.zone_action == "reused")
-    failed = sum(1 for state in states if state.zone_action == "error")
-    logger.info("zone 汇总：创建=%d，复用=%d，失败=%d", created, reused, failed)
+    created = sum(1 for state in targets if state.zone_action == "created")
+    reused = sum(1 for state in targets if state.zone_action == "reused")
+    failed = sum(1 for state in targets if state.zone_action == "error")
+    logger.info(
+        "zone 汇总：创建=%d，复用=%d，失败=%d，部署记录跳过=%d",
+        created,
+        reused,
+        failed,
+        skipped,
+    )
 
 
 def _zone_status_text(zone: dict[str, Any]) -> str:
@@ -893,6 +942,7 @@ def provision_with_updater(
     reverse_ips: Mapping[str, str] | None = None,
     logger: StageLogger,
     updaters: Mapping[str, Any] | None = None,
+    on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> None:
     """``provision`` 的实际实现；单独暴露 updater 便于 pipeline 复用连接。
 
@@ -919,7 +969,18 @@ def provision_with_updater(
             )
     elif not reverse_ip:
         raise StageError("Cloudflare provision 需要反代服务器 IP，但当前为空。")
-    targets = [state for state in states if state.zone_id]
+    targets = [
+        state
+        for state in states
+        if state.zone_id and not state.is_ledger_skipped("provision")
+    ]
+    skipped = sum(
+        1
+        for state in states
+        if state.zone_id and state.is_ledger_skipped("provision")
+    )
+    if skipped:
+        logger.info("部署记录跳过 CF provision：%d 个域名", skipped)
     reporter = ProgressReporter(
         logger,
         len(targets),
@@ -937,7 +998,7 @@ def provision_with_updater(
                 if reverse_ips is not None
                 else reverse_ip
             )
-            record_type = _resolve_record_type(ip, config.record_type)
+            record_type = resolve_record_type(ip, config.record_type)
             records = [
                 {
                     "name": name,
@@ -987,6 +1048,11 @@ def provision_with_updater(
                 ok = False
             if not ok:
                 logger.warning("%s provision 失败：%s", state.domain, state.error_text())
+            if on_done is not None:
+                try:
+                    on_done(state, ok)
+                except Exception:  # noqa: BLE001 - 记录回调失败不阻断阶段
+                    logger.exception("部署记录回调失败：%s", state.domain)
             reporter.advance(ok=ok)
     reporter.finish()
 
@@ -998,6 +1064,7 @@ def backfill_deferred_email(
     config: CloudflareConfig,
     logger: StageLogger,
     updaters: Mapping[str, Any] | None = None,
+    on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> int:
     """在 zone 激活后补配此前因 pending 被延期的邮箱转发。
 
@@ -1051,9 +1118,18 @@ def backfill_deferred_email(
         max_workers=max(1, config.workers),
         thread_name_prefix="cf-email",
     ) as pool:
-        futures = [pool.submit(_run, state) for state in targets]
+        futures = {pool.submit(_run, state): state for state in targets}
         for future in as_completed(futures):
+            state = futures[future]
             future.result()
+            if on_done is not None:
+                try:
+                    on_done(
+                        state,
+                        state.provision.get("email_status") == "ok",
+                    )
+                except Exception:  # noqa: BLE001 - 记录回调失败不阻断阶段
+                    logger.exception("部署记录回调失败：%s", state.domain)
     return len(targets)
 
 

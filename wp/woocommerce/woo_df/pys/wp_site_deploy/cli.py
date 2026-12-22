@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 
 from . import config
+from . import ledger as ledger_module
 from .errors import ConfigError, DeployError
 from .exit_codes import EXIT_FAILED, EXIT_INTERRUPTED
 from .logging_utils import setup_logging
 from .options import DeployOptions
 from .paths import (
+    default_ledger_path,
     default_ns_table_path,
     default_result_csv,
     default_routes_map_path,
@@ -76,7 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--table /path/to/table.csv --one-by-one --limit 5\n\n"
             "  # 分批执行并降低进度输出频率\n"
             "  python deploy_wpsitesonline.py --cf-account account2 "
-            "--table /path/to/table.csv --offset 5 --limit 5 --progress-interval 5\n"
+            "--table /path/to/table.csv --offset 5 --limit 5 --progress-interval 5\n\n"
+            "  # 强制重跑指定阶段（其他已记录阶段仍按部署记录跳过）\n"
+            "  python deploy_wpsitesonline.py --cf-account account2 "
+            "--table /path/to/table.csv --force-stages provision,nginx\n"
         ),
     )
     parser.add_argument(
@@ -443,7 +448,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-file",
         default="",
-        help="同时写 UTF-8 日志文件（DEBUG 级别，含线程名与第三方库详细日志）。",
+        help=(
+            "同时写 UTF-8 日志文件（DEBUG 级别，含线程名与第三方库详细日志）；"
+            "建议放入 deploy_results/logs/ 等专门目录。"
+        ),
     )
     parser.add_argument(
         "--result-csv",
@@ -454,6 +462,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-result-csv",
         action="store_true",
         help="不写结果 CSV。",
+    )
+    parser.add_argument(
+        "--deploy-ledger",
+        "--ledger",
+        "-L",
+        dest="ledger",
+        default="",
+        metavar="PATH",
+        help=(
+            "部署记录 JSON 路径；默认桌面 deploy_results/<主表名>.deploy-ledger.json。"
+            "记录按域名×阶段保存成功状态与参数指纹，参数一致时再次执行自动跳过。"
+        ),
+    )
+    parser.add_argument(
+        "--no-deploy-ledger",
+        action="store_true",
+        help="禁用部署记录：不读取已有跳过规则，也不写回本次成功记录。",
+    )
+    parser.add_argument(
+        "--force-stages",
+        "-F",
+        default="",
+        metavar="STAGES",
+        help=(
+            "强制重跑指定阶段，逗号分隔；可选 cf、ns、provision、bt、activation、"
+            "routes、nginx 或 all。被强制阶段忽略部署记录并重跑。"
+        ),
     )
     return parser
 
@@ -570,6 +605,19 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
     else:
         result_csv = default_result_csv(table)
 
+    if args.no_deploy_ledger and args.ledger:
+        raise ConfigError("--no-deploy-ledger 不能与 --deploy-ledger/--ledger 同时使用。")
+    force_stages = ledger_module.parse_force_stages(args.force_stages)
+    if args.no_deploy_ledger and force_stages:
+        raise ConfigError("--no-deploy-ledger 不能与 --force-stages 同时使用。")
+    ledger_path: Path | None = None
+    if not args.no_deploy_ledger:
+        ledger_path = (
+            Path(args.ledger).expanduser()
+            if args.ledger
+            else default_ledger_path(table)
+        )
+
     metadata = {"ss_account": args.ss_account}
     return DeployOptions(
         server_name=args.server,
@@ -630,6 +678,9 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         quiet=args.quiet,
         log_file=args.log_file,
         result_csv=result_csv,
+        deploy_ledger=not args.no_deploy_ledger,
+        ledger_path=ledger_path,
+        force_stages=force_stages,
         metadata=metadata,
         table_config=table_config,
     )

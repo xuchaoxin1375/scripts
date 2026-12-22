@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
@@ -281,6 +281,7 @@ def update_nameservers(
     allow_dnssec_risk: bool = False,
     logger: StageLogger,
     label: str = "NS 更新",
+    on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> NsUpdateSummary:
     """并发更新 ``states`` 中已有目标 NS 的域名。
 
@@ -297,7 +298,14 @@ def update_nameservers(
       会写入 ``state.errors``；
     - ``skipped``：目标 NS 不完整，未处理。
     """
-    targets = [state for state in states if state.nameservers_ready]
+    skipped_by_ledger = sum(
+        1 for state in states if state.is_ledger_skipped("ns")
+    )
+    targets = [
+        state
+        for state in states
+        if state.nameservers_ready and not state.is_ledger_skipped("ns")
+    ]
     reporter = ProgressReporter(
         logger,
         len(targets),
@@ -306,14 +314,20 @@ def update_nameservers(
     )
     if not targets:
         reporter.finish()
+        if skipped_by_ledger:
+            logger.info("部署记录跳过 NS 更新：%d 个域名", skipped_by_ledger)
+        for state in states:
+            if state.is_ledger_skipped("ns"):
+                state.ns_action = state.ns_action or "skipped"
         return NsUpdateSummary(dry_run=dry_run)
 
     logger.info(
-        "API 域名商=%s，并发=%d，待检查域名=%d%s",
+        "API 域名商=%s，并发=%d，待检查域名=%d%s%s",
         _describe_providers(providers),
         max(1, workers),
         len(targets),
         "，dry-run" if dry_run else "",
+        f"，部署记录跳过={skipped_by_ledger}" if skipped_by_ledger else "",
     )
     configured_names = {
         str(getattr(provider, "name", "")).strip().lower()
@@ -472,6 +486,11 @@ def update_nameservers(
                 state.ns_action = "error"
                 state.add_error(f"ns: {exc}")
                 ok = False
+            if on_done is not None:
+                try:
+                    on_done(state, ok)
+                except Exception:  # noqa: BLE001 - 记录回调失败不阻断阶段
+                    logger.exception("部署记录回调失败：%s", state.domain)
             reporter.advance(ok=ok)
     reporter.finish()
 
