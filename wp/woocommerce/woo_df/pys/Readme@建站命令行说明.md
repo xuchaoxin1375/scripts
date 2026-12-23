@@ -234,6 +234,48 @@ python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account acco
 
 导入只接受含 `domain` 列的历史结果 CSV，按当前主表、CF账号、服务器、反代目标与 provision 生效参数计算指纹，只写入成功状态；空值、`manual`、`unverified`、`blocked`、`error`、`pending_verification` 不会导入。各阶段指纹、跳过条件、损坏记录备份与边界见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 的 **部署记录与二次执行**。
 
+### 更新主表后补跑新增网站
+
+主表新增网站行或个别域名上次未配置完成后，不需要另拆子表，直接重跑完整部署即可。部署记录按“域名×阶段”判断跳过：无记录或参数指纹不一致的域名正常执行，已成功且参数一致的阶段自动跳过。
+
+1. 先预检主表，确认新增行能正常解析：
+
+   ```powershell
+   python $pys/wp_site_table.py validate --table /path/to/table.csv
+   ```
+
+   表头使用非规范列名时，在 `deploy_configs/site_table.json` 的 `columns` 中补充别名（例如把 `反代ip` 映射到 `reverse_server`），或在表中改用规范列名；未知列会在联网前报错。
+
+2. 查看部署记录覆盖数量：
+
+   ```powershell
+   python $pys/wp_site_stage.py ledger --table /path/to/table.csv
+   ```
+
+   该命令只输出主表域名数、已记录域名数与各阶段覆盖数量，不列出具体缺失域名名单；需要具体名单时读取部署记录 JSON，或查看运行后结果 CSV 的 `ledger_skipped` 列与各阶段结果字段。
+
+3. 本地调试新增行的服务器、反代目标与人员映射（不联网）：
+
+   ```powershell
+   python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --local-debug
+   ```
+
+   未显式传 `--cf-config` 时，`--local-debug` 不自动发现 CF 账号配置，其“部署记录本地预判跳过”只包含宝塔、nginx 等不依赖 CF 的预判项；完整的跳过情况以正式运行的预判日志与结果 CSV 为准。
+
+4. 运行完整部署；已在 `deploy_configs/deploy_defaults.json` 配置 `table` 与 `cf_account` 时可省略对应参数：
+
+   ```powershell
+   python $pys/deploy_wpsitesonline.py
+   ```
+
+预期行为与边界：
+
+- **按域名的阶段**（`cf`、`ns`、`provision`、`bt`、`activation`）：只对当前表中无记录或指纹不一致的域名执行；已有成功记录的域名跳过，并在结果 CSV 的 `ledger_skipped` 列标记。主表新增或删减其它行不会改变这些域名的记录命中；只有该行对应的 CF账号、服务器、入口目标、DNS/provision 参数或人员映射变化时才会重跑。`manual`、`unverified`、`blocked`、`pending_verification`、`error` 等非成功状态不会写入部署记录，下次运行会重新处理。
+- **批次阶段**：`nginx` 按整批域名列表记录，主表域名增删后会整批重跑一次（幂等）；远端站点表由当前主表解析结果重新生成，维护脚本只处理表内域名的 nginx 配置，不会自动删除表外旧站点。`routes` 按独立反代目标分组记录，仅当该组 map 行内容或反代参数变化时重跑对应反代；全表基础方案自动跳过。
+- **删减主表行之后**：部署记录中不在当前主表的旧域名记录不会自动清理，不影响当前表运行；同一域名日后加回且参数一致时仍可能命中旧记录，需要重做时用 `-F/--force-stages` 强制重跑或手动删除对应记录。
+- **中断与失败**：命令中断、激活等待超时或部分域名失败后，直接重跑同一条命令即可；成功并已写入记录的部分会跳过，失败或未确认部分会重新执行。
+- **远端状态核对**：部署记录是本机成功缓存，不感知远端被手工改动、zone 被删除或域名转到其它账号；需要重新核对时使用 `wp_site_stage.py cf-status` 只读检查，或配合 `-F/--force-stages` 重跑对应阶段。
+
 ## Cloudflare 域名添加、NS 修改与激活
 
 如果要把一批域名加入指定 Cloudflare 账号，并取回 CF 分配的 NS、在注册商侧改 NS、等待与核对激活，完整流程与边界见 [ReadMe@CF账号添加域名@获取NS与激活.md](ReadMe@CF账号添加域名@获取NS与激活.md)。独立批量脚本 `cf_batch_activate.py` 与 PowerShell 入口 `Invoke-CFBatchActivate` 只处理 zone、NS 与激活，默认真实写入，`--what-if`/`-WhatIf` 只预览；用法见该文档。
@@ -375,7 +417,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **服务器列解析失败或与 `--server` 冲突**：确认 `server_config.json` 中存在该 IP 或服务器名，且整张表的 `服务器` 列一致；显式 `--server` 必须与主表推导结果相同，否则在写入前报错。
 - **反代服务器列报错**：显式填写的独立反代必须能在 `vps.vps_set` 按 IP 或条目名匹配到 SSH 与 nginx 配置；填 `vps.vps_set` 条目名时其 `ips` 必须唯一，含多个 IP 时改为填写具体 IP。若只是想直连后端，在 `反代服务器` 列填与 `服务器` 相同的服务器名/IP（或整列留空并将该服务器 `ip_reverse` 设为自身或留空）。基础方案全表时自动跳过 routes，不必再传 `--skip-routes`。
 - **切换模式后旧反代仍残留域名映射**：从增强反代切回基础方案或换到另一台反代后，旧反代远端 `routes.map` 中的对应域名行不会自动删除；Cloudflare DNS 已指向新目标，解析不受影响，如需清理请在旧反代 map 文件中删除对应行并执行 `nginx -t && nginx -s reload`。
-- **重跑时某些阶段被跳过**：这是部署记录生效。先用 `wp_site_stage.py ledger --table /path/to/table.csv` 查看各阶段记录；修改了服务器、入口 IP、SSL/邮箱/安全/加速参数或域名列表后对应阶段会因指纹变化自动重跑；需要强制核对或重做时可加 `-F/--force-stages`（如 `-F cf,provision` 或 `-F all`），或用 `--no-deploy-ledger` 禁用记录。部署记录只是本机缓存，远端被手工改动或 zone 被删除时不会自动感知。
+- **重跑时某些阶段被跳过**：这是部署记录生效。先用 `wp_site_stage.py ledger --table /path/to/table.csv` 查看各阶段记录；修改了服务器、入口 IP、CF账号、DNS/provision 参数或独立反代该组的 routes 内容后，对应域名的阶段会因指纹变化自动重跑；主表新增或删减其它域名行时，已有域名的按域名阶段仍跳过，`nginx` 按整批域名列表重跑、`routes` 按对应反代分组重跑，详见 **更新主表后补跑新增网站**。需要强制核对或重做时可加 `-F/--force-stages`（如 `-F cf,provision` 或 `-F all`），或用 `--no-deploy-ledger` 禁用记录。部署记录只是本机缓存，远端被手工改动或 zone 被删除时不会自动感知。
 - **`--reverse-ip` 在独立阶段报多目标不适用**：`cf-zone-dns` / `cf-provision` 的 `--reverse-ip` 只在全表入口目标一致时用于核对；表中存在多个反代目标时删除该参数，由 `反代服务器` 列逐行决定。
 - **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，先看结果 CSV 的 `ns_manual_reason`、自动生成的 `<结果名>-manual-ns.csv` 与汇总中的下一步命令，按待办到注册商控制台修改 NS，再用 `wp_site_stage.py activation --trigger-check` 复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。`registrar-not-integrated` 表示注册商未接入（如西部数码），`provider-not-configured` 表示已有适配器但未加载到配置，`account-not-covered` 表示已接入 API 但当前配置账号未覆盖该域名；如果本应自动处理的域名显示 `manual`，按原因检查配置与账号归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入结果不明或确认不一致，请到注册商控制台核对，不要当作已确认成功；Ultahost 无回读接口，但请求成功且响应回显与目标一致时按成功处理并记 `updated`。
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。
