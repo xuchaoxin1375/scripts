@@ -1757,14 +1757,28 @@ merge_dir -u yxj ./s4 ./s1 deployed
 
   如果旧地址还包含 `https://old.example.com`、`http://www.old.example.com` 或 `https://www.old.example.com`，对每个变体各执行一次 `replace-urls`。修复的核心是替换 `wp_postmeta._elementor_data` 中的旧域名、删除 Elementor 缓存元数据，并清理 `wp-content/uploads/elementor/css/*.css`；部署脚本已自动化这些步骤。WP-CLI 继承的 PHP 内存限制较低时可能报 `Allowed memory size exhausted`，通过 `php -d memory_limit=768M` 调用即可。
 - **验收**：使用无痕窗口或强制刷新打开首页，确认 `wp-content/uploads/elementor/css/post-<ID>.css` 与首页引用的资源均返回 200，计算样式和布局恢复，背景广告图可见；再检查服务器错误日志没有新的 404。站点启用自定义 JS 挑战或反爬规则时，`curl` 可能返回 302/403/444，应使用真实浏览器或白名单 UA 打开页面，并以浏览器 Network 与渲染结果为准，不要只根据 `curl` 状态码判断。
-- **残留项**：Elementor 数据之外，Yoast 结构化数据、表单提交记录或缓存 transient 可能仍保留旧域名；它们通常不影响首页渲染，但 Yoast 的 canonical、Open Graph、JSON-LD 与 Sitemap 会指向旧域名。Yoast 索引需按下一节重建或按需清理；表单提交记录与缓存 transient 可在备份后按需处理，避免无范围替换改动历史提交内容。
+- **残留项**：Elementor 数据之外，Yoast 结构化数据、表单提交记录或缓存 transient 可能仍保留旧域名；它们通常不影响首页渲染，但 Yoast 的 canonical、Open Graph、JSON-LD 会指向旧域名（Sitemap 通过 `home_url()`/`get_permalink()` 自动跟随主域名）。Yoast 索引按下一节定向更新；表单提交记录与缓存 transient 可在备份后按需处理，避免无范围替换改动历史提交内容。
 
-#### Yoast SEO 旧域名残留与重建
+#### Yoast SEO 旧域名残留与定向修复
 
-- **影响**：`wp_yoast_indexable` 保存页面/商品/分类等的 `permalink`、`canonical`、`twitter_image`、`open_graph_image` 与 JSON-LD 相关数据；只改数据库 `home`/`siteurl` 不会自动刷新这些索引。旧域名残留会让 canonical、`og:url`、社交图片、结构化数据和 Sitemap 指向旧地址，影响新域名收录、权重归并与分享预览，但不阻塞页面渲染。
-- **是否值得**：正式对外站点且存在旧域名残留时值得重建；测试/禁止索引站点可跳过。多轮迁移或模板导入可能同时存在多个旧域名，应按当前站点地址整体重建。
-- **先检查再决定**：统计 `wp_yoast_indexable` 总行数及包含旧域名的记录数；没有命中且站点地址已正确时可跳过。不要直接 SQL `REPLACE` `permalink`，因为 `permalink_hash` 按 `<长度>:<md5>` 计算，单改 URL 会导致索引查找不一致；重建前先备份 Yoast 表，更多命令见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) 的 Yoast 章节。
-- **执行重建**：
+- **影响**：`wp_yoast_indexable` 保存页面/商品/分类等的 `permalink`、`canonical`、`twitter_image`、`open_graph_image` 与 JSON-LD 相关数据；只改数据库 `home`/`siteurl` 不会自动刷新这些已存绝对 URL。旧域名残留会让 canonical、`og:url`、社交图片与结构化数据指向旧地址，影响新域名收录、权重归并与分享预览，但不阻塞页面渲染。
+- **Sitemap 会自动更新**：Yoast Sitemap provider 在请求时使用 `get_permalink()` 与 `home_url()` 生成 `<loc>`，不读取 `wp_yoast_indexable.permalink`；确认 `home`/`siteurl` 与固定链接正确即可，不需要为了 Sitemap 重建 indexable。
+- **为什么商品数据没变也要处理**：改动的是 Yoast 反规范化索引中保存的绝对 URL，不是商品内容本身。对正式对外站点且存在旧域名残留时值得处理；测试/禁止索引站点可跳过。
+- **优先定向修复，不必全量重建**：使用 [repair_wp_yoast_migration.py](repair_wp_yoast_migration.py) 只替换 `wp_yoast_indexable` URL 字段中识别到的旧主机、同步更新 `wp_yoast_seo_links.url`，并按 `LENGTH(permalink):MD5(permalink)` 重算 `permalink_hash`。修改前完整备份 Yoast 表，更新在事务中执行并验证无旧域名残留、无哈希不一致，失败回滚。实测 20,570 行 indexable 的站点含备份约 10 秒；同样数据用 `wp yoast index --reindex` 约 16 分钟。多轮迁移可能存在多个旧域名，脚本会从 `permalink` 主机自动检测不同旧域名，图片字段单独含旧域名时用 `--domain-map` 补充：
+
+  ```bash
+  # 先在只读预览中确认旧域名、影响行数与备份位置
+  MYSQL_PWD='<mysql-password>' python3 /www/sh/repair_wp_yoast_migration.py \
+    --site <domain> --report /path/to/yoast_preview.tsv
+
+  # 确认后执行定向修复
+  MYSQL_PWD='<mysql-password>' python3 /www/sh/repair_wp_yoast_migration.py \
+    --site <domain> --apply --backup-dir /www/backup/yoast_repair_<时间> \
+    --report /path/to/yoast_result.tsv
+  ```
+
+- **不要只改 URL 不改哈希**：`permalink_hash` 是 Yoast 查找索引记录的键，直接 SQL `REPLACE(permalink, ...)` 会造成索引查找不一致；优先使用上述定向修复脚本，需要整体刷新时再使用 `wp yoast index --reindex`。
+- **何时使用全量重建**：定向脚本只处理域名相关字段，不重建标题、描述、链接计数或其它派生 SEO 数据。需要整体刷新派生数据、索引结构与当前 Yoast 版本不一致或怀疑索引损坏时，才执行：
 
   ```bash
   sudo -u www php -d memory_limit=768M /usr/local/bin/wp \
@@ -1772,8 +1786,8 @@ merge_dir -u yxj ./s4 ./s1 deployed
     yoast index --reindex --skip-confirmation --interval=0
   ```
 
-  `--reindex` 会清空并重建 `wp_yoast_indexable` 与 `wp_yoast_indexable_hierarchy`；`--interval=0` 去掉批间 0.5 秒等待但不会减少单条索引的 PHP/数据库开销。耗时随 indexable 数量与插件复杂度增长，WooCommerce 站可能有数万条记录（含商品、变体、分类与归档）：实测约 2.1 万条 indexable 耗时约 16 分钟，5 万~7 万条站点应预留更长时间，在低峰期后台执行并避免多个大站并发；`wp yoast index` 不带 `--reindex` 只处理未索引对象，不会刷新已有旧记录。
-- **验收**：首页和商品页源码中的 canonical、`og:url`、`og:image`、JSON-LD URL 应为最终域名；`wp_yoast_indexable` 与 `wp_yoast_seo_links` 中旧域名命中数应为 0（链接表如残留孤儿记录可运行 `wp yoast cleanup`）；访问 `sitemap_index.xml` 及各子 Sitemap 确认均为最终域名，并清理页面/CDN 缓存后无痕复查。
+  `--reindex` 会清空并重建 `wp_yoast_indexable` 与 `wp_yoast_indexable_hierarchy`；`--interval=0` 只去掉批间 0.5 秒等待，不减少逐条索引开销。WooCommerce 站可能有数万条 indexable，实测 2.1 万条约 16 分钟，5 万~7 万条应低峰后台执行并严格错峰；`wp yoast index` 不带 `--reindex` 只处理未索引对象，不会刷新已有旧记录。初次安装 Yoast 也会为对象建立索引，但通常分批在后台进行，因此不像一次性同步重建那样集中阻塞。
+- **验收**：首页和商品页源码中的 canonical、`og:url`、`og:image`、JSON-LD URL 应为最终域名；`wp_yoast_indexable` 与 `wp_yoast_seo_links` 中旧域名命中数应为 0，且 `permalink_hash` 校验无不一致；`sitemap_index.xml` 及各子 Sitemap 使用最终域名；清理页面/CDN 缓存后无痕复查。
 
 ### 清理备份包
 
