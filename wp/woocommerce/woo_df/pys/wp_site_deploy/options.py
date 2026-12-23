@@ -35,6 +35,7 @@ class DeployOptions:
     include_wildcard: bool = False
     ssl_mode: str = ""
     forward_email: str = ""
+    forward_email_fallback: str = ""
     security: bool | None = None
     optimize: bool | None = None
     workers: int = 5

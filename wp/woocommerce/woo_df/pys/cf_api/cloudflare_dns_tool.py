@@ -3091,8 +3091,8 @@ class CloudflareDNSUpdater:
         if not verified:
             return (
                 "pending_verification",
-                f"目标邮箱 {forward_email} 未验证({addr_status});"
-                "未修改 DNS、MX 或路由；请先完成邮箱验证后重跑",
+                f"目标邮箱 {forward_email} 在当前 CF 账号未验证({addr_status});"
+                "未修改 DNS、MX 或路由；请先在该账号完成邮箱验证后重跑",
                 records_status,
             )
         try:
@@ -5645,6 +5645,12 @@ def _load_accounts_table(config_path: str, ext: str) -> dict:
                 value = normalize_config_text(val)
                 if value:
                     acc["default_server_ip"] = value
+        if "forward_email" in df.columns:
+            val = row.get("forward_email")
+            if bool(pd.notna(val)):
+                forward_email = normalize_config_text(val)
+                if forward_email:
+                    acc["forward_email"] = forward_email
 
         accounts_dict[name] = acc
 
@@ -5655,7 +5661,8 @@ def load_config(config_path: str) -> dict:
     """读取账号配置，支持 JSON、CSV、Excel（.xlsx/.xls）格式。
 
     表格格式要求（表头）：
-        account, cf_api_email, password, cf_api_key, email_routing_verified
+        account, cf_api_email, password, cf_api_key, email_routing_verified, forward_email
+        （其中 forward_email 为可选列，省略或留空时由使用方按账号注册邮箱解析转发目标）
 
     JSON 账号配置可以是 ``{"accounts": {...}}``，也兼容直接以账号名为键的
     旧写法；只包含 ``ssl_mode``/``security_mode``/``default_forward_email``
@@ -5751,7 +5758,7 @@ def get_cf_accounts(config_path: str) -> list[dict]:
     表格表头（必需）：
         cf_api_email, cf_api_key
     可选列：
-        account, password, email_routing_verified, default_server_ip
+        account, password, email_routing_verified, default_server_ip, forward_email
 
     返回的账号对象统一为：
       {
@@ -5788,6 +5795,9 @@ def get_cf_accounts(config_path: str) -> list[dict]:
         server_ip = normalize_config_text(acc_obj.get("default_server_ip"))
         if server_ip:
             extras["default_server_ip"] = server_ip
+        forward_email = normalize_config_text(acc_obj.get("forward_email"))
+        if forward_email:
+            extras["forward_email"] = forward_email
         if "email_routing_verified" in acc_obj:
             extras["email_routing_verified"] = bool(
                 acc_obj.get("email_routing_verified")
@@ -6367,7 +6377,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--forward-email",
         default="",
-        help="--provision 默认邮箱转发目标地址（缺省取配置 default_forward_email）。",
+        help=(
+            "--provision 整批显式邮箱转发目标；缺省按域名所属账号解析："
+            "账号 forward_email 列 > 账号注册邮箱 > 旧全局 default_forward_email 兜底。"
+        ),
     )
     parser.add_argument(
         "--ssl-mode",
@@ -7085,9 +7098,21 @@ def run_provision_mode(
             not args.no_proxied,
             args.ttl,
         )
+        explicit_forward = str(
+            row_cfg.get("forward") or args.forward_email or ""
+        ).strip()
+        if explicit_forward:
+            target_forward = explicit_forward
+        else:
+            target_forward = str(
+                owner_account.get("forward_email")
+                or owner_account.get("email")
+                or forward_default
+                or ""
+            ).strip()
         options = ZoneProvisionOptions(
             records=records,
-            forward_email=row_cfg.get("forward") or forward_default,
+            forward_email=target_forward,
             ssl_mode=row_cfg.get("ssl") or ssl_default,
             do_dns=not args.no_dns,
             do_activation=not args.no_activation,

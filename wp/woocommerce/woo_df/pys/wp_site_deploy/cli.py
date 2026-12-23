@@ -158,8 +158,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=(
             "Cloudflare 默认参数 JSON 路径（顶层 ssl_mode、security_mode、"
-            "default_forward_email），与账号配置独立；省略时若账号配置为 "
-            "CSV/Excel 则读取同目录 cf_config.json，旧版 JSON 账号配置则读取自身。"
+            "default_forward_email；其中 default_forward_email 仅在账号无注册邮箱时兜底），"
+            "与账号配置独立；省略时若账号配置为 CSV/Excel 则读取同目录 cf_config.json，"
+            "旧版 JSON 账号配置则读取自身。"
         ),
     )
     parser.add_argument(
@@ -311,7 +312,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--forward-email",
         default="",
-        help="网站域名邮箱转发目标地址；默认读取 --cf-defaults 或同目录 cf_config.json 顶层 default_forward_email。",
+        help=(
+            "整批显式指定网站域名邮箱转发目标；省略时按当前行 CF 账号解析："
+            "账号配置 forward_email 列 > 账号注册邮箱 cf_api_email > "
+            "默认参数 JSON 顶层 default_forward_email（仅账号无注册邮箱时兜底）。"
+        ),
     )
     security_group = parser.add_mutually_exclusive_group()
     security_group.add_argument(
@@ -598,7 +603,9 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
     if args.bt_interval < 0:
         raise ConfigError("--bt-interval 不能为负数。")
     ssl_mode = str(args.ssl_mode or "").strip()
-    forward_email = str(args.forward_email or "").strip()
+    forward_email, forward_email_fallback = defaults.effective_forward_email(
+        args
+    )
 
     table = Path(args.table).expanduser()
     if not table.exists():
@@ -703,6 +710,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         include_wildcard=args.include_wildcard,
         ssl_mode=ssl_mode,
         forward_email=forward_email,
+        forward_email_fallback=forward_email_fallback,
         security=args.security,
         optimize=args.optimize,
         workers=workers,

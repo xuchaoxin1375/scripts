@@ -31,6 +31,7 @@ class LedgerImportContext:
     ttl: int = 1
     ssl_mode: str = ""
     forward_email: str = ""
+    account_forward_emails: Mapping[str, str] = field(default_factory=dict)
     security: bool = False
     optimize: bool = True
     server_name: str = ""
@@ -171,7 +172,9 @@ def _import_row(
         proxied=context.proxied,
         ttl=context.ttl,
         ssl_mode=context.ssl_mode,
-        forward_email=context.forward_email,
+        forward_email=context.account_forward_emails.get(
+            cf_account, context.forward_email
+        ),
         security=context.security,
         optimize=context.optimize,
     )

@@ -154,6 +154,24 @@ def test_cloudflare_loader_separates_accounts_and_defaults(
         cloudflare_tool.load_cf_globals(str(bad))
 
 
+def test_cf_account_loader_passes_through_forward_email(
+    tmp_path: Path,
+) -> None:
+    accounts_csv = tmp_path / "cf_config.csv"
+    accounts_csv.write_text(
+        "account,cf_api_email,cf_api_key,forward_email\n"
+        "account1,user1@example.com,key-1,extra@example.org\n"
+        "account2,user2@example.com,key-2,\n",
+        encoding="utf-8",
+    )
+    accounts = deps.cloudflare().get_cf_accounts(str(accounts_csv))
+    by_name = {account["name"]: account for account in accounts}
+    assert by_name["account1"]["email"] == "user1@example.com"
+    assert by_name["account1"]["forward_email"] == "extra@example.org"
+    assert by_name["account2"]["email"] == "user2@example.com"
+    assert "forward_email" not in by_name["account2"]
+
+
 def test_provision_settings_use_independent_defaults_and_cli_override(
     tmp_path: Path,
 ) -> None:
@@ -168,7 +186,14 @@ def test_provision_settings_use_independent_defaults_and_cli_override(
     settings = cloudflare.resolve_provision_settings(config_obj)
     assert settings.ssl_mode == "strict"
     assert settings.security is True
-    assert settings.forward_email == "inbox@example.com"
+    assert settings.forward_email == ""
+    assert settings.fallback_forward_email == "inbox@example.com"
+    assert (
+        settings.forward_email_for(
+            {"name": "account1", "email": "user1@example.com"}
+        )
+        == "user1@example.com"
+    )
     assert settings.optimize is True
 
     override = cloudflare.CloudflareConfig(

@@ -690,8 +690,11 @@ def test_stage_cf_provision_deferred_email_backfills_only_when_activation_record
     )
     monkeypatch.setattr(
         stage_cli,
-        "_resolve_cf_account_names",
-        lambda rows, cfg: {"a.example.com": "cf10"},
+        "_resolve_cf_account_maps",
+        lambda rows, cfg: (
+            {"a.example.com": "cf10"},
+            {"cf10": {"name": "cf10", "email": "forward@example.com"}},
+        ),
     )
     monkeypatch.setattr(
         cloudflare, "resolve_provision_settings", lambda cfg: settings

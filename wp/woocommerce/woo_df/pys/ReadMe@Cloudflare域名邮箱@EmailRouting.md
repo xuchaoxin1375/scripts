@@ -92,7 +92,7 @@ Cloudflare 侧不创建独立邮箱账号；多个同域名后缀地址通过以
 - 至少准备一个可接收验证邮件的真实邮箱作为目标地址。目标地址属于 Cloudflare 账号，可被该账号下的多个域名复用；验证状态不跨 Cloudflare 账号共享。
 - API 操作应使用最小权限 API Token，不要使用全局 API Key 或提交真实凭据到仓库。
 
-**多账号与目标邮箱的限制**：若目标地址就是当前 Cloudflare 账号的注册邮箱，通常会被自动视为已验证，无需点击验证邮件；其它个人邮箱（如 Gmail）在当前账号下仍需点击 Cloudflare 验证邮件后才能用作转发目标。`wp_site_deploy` 当前的 `default_forward_email` 与 `--forward-email` 是整批全局配置，同一张表内多个 CF 账号会共用同一个目标地址，无法在单次运行中按账号分别指定；需要为不同账号使用各自注册邮箱或不同目标时，按账号拆表并分别传 `--forward-email`，或在各账号中验证共同的目标邮箱。
+**多账号与目标邮箱的解析规则**：若目标地址就是当前 Cloudflare 账号的注册邮箱，通常会被自动视为已验证，无需点击验证邮件；其它个人邮箱（如 Gmail）在当前账号下仍需点击 Cloudflare 验证邮件后才能用作转发目标。批量部署默认按域名行所属 CF 账号自动使用其注册邮箱 `cf_api_email`，不需要再手工填写全局目标邮箱；如需手动指定，优先级为：命令行 `--forward-email`（整批覆盖）> 账号配置 `forward_email` 列（按账号覆盖）> 账号注册邮箱 > 旧全局 `default_forward_email`（仅账号无注册邮箱时兜底）。额外指定的目标邮箱若未在当前 CF 账号验证，邮箱转发会返回 `pending_verification`，不修改 DNS/MX/路由，不会自动回退到注册邮箱；需先在该账号完成验证后重跑。
 
 ### 控制台配置步骤
 
@@ -163,7 +163,7 @@ python $pys/cf_api/cloudflare_dns_tool.py --provision `
 
 说明：
 
-- `default_forward_email` 可写在独立的默认参数 JSON(如 `cf_config.json`)中，也可用 `--forward-email` 覆盖；只提供账号 CSV/Excel 时不会自动得到目标邮箱。
+- 批量部署默认使用域名所属 CF 账号的注册邮箱作为目标，无需额外填写；手动指定时可用 `--forward-email`（整批覆盖）或账号配置 `forward_email` 列（按账号覆盖）。独立默认参数 JSON(如 `cf_config.json`) 中的 `default_forward_email` 只作账号无注册邮箱时的旧全局兜底；额外目标必须在当前 CF 账号中先完成验证。
 - 目标邮箱未验证时，结果为 `pending_verification`，工具不会修改 DNS、MX 或路由；需到目标邮箱点击验证后重跑。
 - zone 未激活时，邮箱步骤记为 `deferred:requires-active-zone`，待激活后重跑或由完整部署在激活等待后自动补配。
 - 只读核对状态可使用 `wp_site_stage.py cf-status`(不修改远端配置)，例如：
@@ -317,7 +317,7 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 | `update_email_routing_rule()` | 更新规则启停或转发目标 | 先读取当前规则合并 actions/matchers 后 PUT |
 | `delete_email_routing_rule()` | 删除命名路由规则 | 对应 `DELETE /zones/{zone_id}/email/routing/rules/{rule_id}` |
 | `configure_email_routing()` | 完整配置流程 | 先确保目标邮箱已验证；未验证时不改 DNS/MX/路由；验证通过后补齐所需记录、启用路由并设置 catch-all |
-| `--provision` / `wp_site_deploy` / `Add-CFZoneConfig` | 建站流程中的自动配置 | 通过 `default_forward_email` 或 `--forward-email` 配置 catch-all；未激活记 `deferred:requires-active-zone`，目标未验证记 `pending_verification` |
+| `--provision` / `wp_site_deploy` / `Add-CFZoneConfig` | 建站流程中的自动配置 | 默认使用所属 CF 账号注册邮箱，可按 `--forward-email`/账号 `forward_email` 列/旧全局 `default_forward_email` 兜底配置 catch-all；未激活记 `deferred:requires-active-zone`，目标未验证记 `pending_verification` |
 | `cf-status` | 只读状态核对 | 输出 `email_routing_enabled`、`email_routing_status`、`email_catch_all_enabled`、`email_catch_all_targets`、`email_target_verified`、`email_required_dns` 等字段 |
 | `cloudflare_email_routing_tool.py` | 独立邮箱路由 CLI | 封装目标邮箱列表/添加/删除、命名规则管理、catch-all 设置、子地址开关、仅邮箱路由 setup 与只读 status；使用 `-s` 指定账号，支持 `--json`、`--quiet`、`--dry-run` |
 
@@ -355,7 +355,7 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 | 查询目标邮箱验证状态 | 库方法、`--provision`、`cf-status` 与 `status` 支持 | WebUI 支持 | 控制台与 API 支持 |
 | 删除目标地址 | `addresses delete [--dry-run]` | 未接入(按项目说明到控制台处理) | 控制台与 API 支持 |
 | 启用 zone 的 Email Routing 并补齐 DNS | `setup`(仅邮箱路由)、`cloudflare_dns_tool.py --provision`、`wp_site_deploy`、`Add-CFZoneConfig` | WebUI 支持 | 控制台与 API 支持 |
-| 设置 catch-all 转发/丢弃/禁用 | `catch-all set`、`setup`、`--provision`(`default_forward_email` / `--forward-email`) | WebUI 支持转发 | 控制台与 API 支持 |
+| 设置 catch-all 转发/丢弃/禁用 | `catch-all set`、`setup`、`--provision`(账号注册邮箱 / `forward_email` / `--forward-email`) | WebUI 支持转发 | 控制台与 API 支持 |
 | 创建/修改/启停/删除命名路由规则 | `rules add/update/delete/list` 支持 forward/drop；Worker 动作未接入 CLI | 未接入(按项目说明到控制台维护) | 控制台与 API 支持 |
 | 开启/关闭 `+` 子地址匹配 | `subaddress DOMAIN on/off` | 未接入 | 控制台与 API 支持 |
 | 修改目标地址验证状态、重发验证 | 未接入 | 未接入 | 控制台支持重发；API 支持状态更新(需管理员权限) |

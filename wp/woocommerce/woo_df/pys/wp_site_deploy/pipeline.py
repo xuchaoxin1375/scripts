@@ -73,6 +73,7 @@ class Deployment:
         self.cf_config_obj: cloudflare.CloudflareConfig | None = None
         self.provision_settings: cloudflare.ProvisionSettings | None = None
         self.cf_account_names: dict[str, str] = {}
+        self.cf_accounts: dict[str, dict[str, Any]] = {}
         self.cf_prefilled: dict[str, ZoneState] = {}
         self.prefill_provision_evidence: dict[str, dict[str, Any]] = {}
         self.prefill_activation_evidence: dict[str, dict[str, Any]] = {}
@@ -307,7 +308,11 @@ class Deployment:
             "CF provision 显式参数：ssl_mode=%s，forward_email=%s，security=%s，optimize=%s；"
             "DNS 记录名=%s；宝塔间隔=%.2fs；批量进度=%.1fs；等待心跳=%.1fs",
             self.options.ssl_mode or "(取配置)",
-            self.options.forward_email or "(取配置)",
+            self.options.forward_email
+            or (
+                self.options.forward_email_fallback
+                or "按账号注册邮箱/账号配置"
+            ),
             self.options.security,
             self.options.optimize,
             "@,www,*" if self.options.include_wildcard else "@,www",
@@ -506,6 +511,10 @@ class Deployment:
                 domain: cloudflare.account_display_name(account)
                 for domain, account in plan.accounts_by_domain.items()
             }
+            self.cf_accounts = {
+                cloudflare.account_display_name(account): account
+                for account in accounts
+            }
         except ConfigError as exc:
             if self.options.local_debug:
                 self.main.warning("部署记录预解析 CF 账号失败：%s", exc)
@@ -663,6 +672,16 @@ class Deployment:
             parts.append("nginx=整批")
         return "、".join(parts) or "无"
 
+    def _account_config_for_name(
+        self, account_name: str
+    ) -> dict[str, Any] | None:
+        name = str(account_name or "").strip()
+        if not name:
+            return None
+        if self.cf_context is not None and name in self.cf_context.accounts:
+            return self.cf_context.accounts[name]
+        return self.cf_accounts.get(name)
+
     def _provision_params_for_state(
         self, state: ZoneState
     ) -> dict[str, Any] | None:
@@ -670,8 +689,12 @@ class Deployment:
         if row is None or self.provision_settings is None:
             return None
         settings = self.provision_settings
+        account_name = (
+            state.cf_account or row.cf_account or self.options.cf_account
+        )
+        account = self._account_config_for_name(account_name)
         return ledger_module.provision_params(
-            cf_account=state.cf_account or row.cf_account or self.options.cf_account,
+            cf_account=account_name,
             zone_id=state.zone_id,
             reverse_ip=row.reverse_ip or (
                 self.server.reverse_ip if self.server else row.ip
@@ -681,7 +704,7 @@ class Deployment:
             proxied=self.options.proxied,
             ttl=self.options.ttl,
             ssl_mode=settings.ssl_mode,
-            forward_email=settings.forward_email,
+            forward_email=settings.forward_email_for(account),
             security=settings.security,
             optimize=settings.optimize,
         )
@@ -908,6 +931,7 @@ class Deployment:
             ]
             return
 
+        self.cf_accounts.update(self.cf_context.accounts)
         self.states = self.cf_context.states
         self._apply_state_ledger_skips()
         # 认证通过后再开始 routes 上传，避免凭据错误时先改反代配置。
@@ -1082,6 +1106,7 @@ class Deployment:
                     reverse_ips=self._reverse_ips(),
                     logger=StageLogger(self.logger, "PROVISION"),
                     updaters=self.cf_context.updaters,
+                    accounts=self.cf_context.accounts,
                     on_done=self._record_provision_success,
                 )
                 task_started["PROVISION"] = time.monotonic()
@@ -1248,6 +1273,7 @@ class Deployment:
                 config=cf_config,
                 logger=StageLogger(self.logger, "PROVISION"),
                 updaters=self.cf_context.updaters,
+                accounts=self.cf_context.accounts,
                 on_done=self._record_provision_after_backfill,
             )
         except KeyboardInterrupt:

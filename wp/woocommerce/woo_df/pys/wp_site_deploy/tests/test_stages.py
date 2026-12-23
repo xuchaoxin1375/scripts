@@ -708,7 +708,8 @@ def test_provision_settings_precedence(tmp_path: Path) -> None:
     assert settings.ssl_mode == "strict"
     assert settings.security is True
     assert settings.optimize is True
-    assert settings.forward_email == "config@example.com"
+    assert settings.forward_email == ""
+    assert settings.fallback_forward_email == "config@example.com"
 
     override = cloudflare.CloudflareConfig(
         config_path=json_config,
@@ -730,9 +731,107 @@ def test_provision_settings_precedence(tmp_path: Path) -> None:
     csv_settings = cloudflare.resolve_provision_settings(csv_config)
     assert csv_settings.ssl_mode == ""
     assert csv_settings.forward_email == ""
+    assert csv_settings.fallback_forward_email == ""
     assert csv_settings.security is False
     assert csv_settings.optimize is True
     assert cloudflare.missing_provision_settings(csv_config)
+
+
+def test_provision_settings_resolve_per_account_forward_email() -> None:
+    settings = cloudflare.ProvisionSettings(
+        fallback_forward_email="legacy@example.com"
+    )
+    assert (
+        settings.forward_email_for({"email": "User@Example.com"})
+        == "user@example.com"
+    )
+    assert (
+        settings.forward_email_for(
+            {
+                "email": "user@example.com",
+                "forward_email": "Extra@Example.com",
+            }
+        )
+        == "extra@example.com"
+    )
+    assert settings.forward_email_for(None) == "legacy@example.com"
+
+    override = cloudflare.ProvisionSettings(
+        forward_email="CLI@Example.com",
+        fallback_forward_email="legacy@example.com",
+    )
+    assert (
+        override.forward_email_for(
+            {"email": "user@example.com", "forward_email": "extra@example.com"}
+        )
+        == "cli@example.com"
+    )
+    assert cloudflare.ProvisionSettings().forward_email_for(None) == ""
+
+
+def test_provision_with_updater_uses_per_account_forward_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, str]] = []
+
+    class FakeCloudflareModule:
+        class ZoneProvisionOptions:
+            def __init__(self, **kwargs: Any) -> None:
+                self.records = kwargs["records"]
+                self.forward_email = kwargs["forward_email"]
+
+        @staticmethod
+        def load_cf_globals(path: str) -> dict[str, Any]:
+            return {}
+
+        @staticmethod
+        def provision_zone(
+            updater: Any,
+            zone_id: str,
+            zone_name: str,
+            domain: str,
+            options: Any,
+        ) -> dict[str, str]:
+            seen.append((domain, options.forward_email))
+            return {
+                "activation": "skipped",
+                "record_status": "ok",
+                "email_status": "skipped",
+                "ssl_status": "skipped",
+                "security_status": "skipped",
+                "error": "",
+            }
+
+    monkeypatch.setattr(cloudflare.deps, "cloudflare", lambda: FakeCloudflareModule)
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="cf10",
+        workers=1,
+        rate_interval=0.0,
+    )
+    states = [
+        ZoneState(domain="a.example.com", zone_id="zone-a", cf_account="cf10"),
+        ZoneState(domain="b.example.com", zone_id="zone-b", cf_account="ndf00"),
+    ]
+    cloudflare.provision_with_updater(
+        updater=object(),
+        accounts={
+            "cf10": {"name": "cf10", "email": "Owner@Example.com"},
+            "ndf00": {
+                "name": "ndf00",
+                "email": "other@example.com",
+                "forward_email": "Extra@Example.com",
+            },
+        },
+        states=states,
+        config=config,
+        reverse_ip="198.51.100.30",
+        logger=_logger("PROVISION"),
+    )
+    assert sorted(seen) == [
+        ("a.example.com", "owner@example.com"),
+        ("b.example.com", "extra@example.com"),
+    ]
 
 
 class FakeEmailUpdater:
@@ -823,6 +922,47 @@ def test_backfill_deferred_email_uses_per_account_updaters() -> None:
     assert count == 2
     assert updater_a.calls == [("id-a", "a.example.com", "owner@example.com")]
     assert updater_b.calls == [("id-b", "b.example.com", "owner@example.com")]
+
+
+def test_backfill_deferred_email_uses_account_registered_email() -> None:
+    updater = FakeEmailUpdater()
+    states = [
+        ZoneState(
+            domain="a.example.com",
+            zone_id="id-a",
+            cf_account="cf10",
+            activation="active",
+            provision={"email_status": "deferred:requires-active-zone"},
+        ),
+        ZoneState(
+            domain="b.example.com",
+            zone_id="id-b",
+            cf_account="ndf00",
+            activation="active",
+            provision={"email_status": "deferred:requires-active-zone"},
+        ),
+    ]
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="cf10",
+        workers=1,
+    )
+    count = cloudflare.backfill_deferred_email(
+        updater=object(),
+        updaters={"cf10": updater, "ndf00": updater},
+        accounts={
+            "cf10": {"name": "cf10", "email": "cf10@example.com"},
+            "ndf00": {"name": "ndf00", "email": "ndf00@example.com"},
+        },
+        states=states,
+        config=config,
+        logger=_logger("PROVISION"),
+    )
+    assert count == 2
+    assert updater.calls == [
+        ("id-a", "a.example.com", "cf10@example.com"),
+        ("id-b", "b.example.com", "ndf00@example.com"),
+    ]
 
 
 def test_cloudflare_create_zone_error_reconciles_existing_zone() -> None:

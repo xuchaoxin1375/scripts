@@ -56,18 +56,43 @@ class CloudflareConfig:
     include_wildcard: bool = False
     ssl_mode: str = ""
     forward_email: str = ""
+    fallback_forward_email: str = ""
     security: bool | None = None
     optimize: bool | None = None
     progress_interval: float = 2.0
     verbose: bool = False
 
 
+def normalize_forward_email(value: Any) -> str:
+    """规范化用于比对与接口调用的目标邮箱（去空白并小写）。"""
+    return str(value or "").strip().lower()
+
+
 @dataclass
 class ProvisionSettings:
     ssl_mode: str = ""
     forward_email: str = ""
+    fallback_forward_email: str = ""
     security: bool = False
     optimize: bool = True
+
+    def forward_email_for(self, account: Mapping[str, Any] | None = None) -> str:
+        """按优先级解析单个 CF 账号的转发目标。
+
+        优先级：命令行显式覆盖 > 账号配置 ``forward_email`` 列 >
+        账号注册邮箱 ``email`` > 旧全局默认兜底。
+        """
+        override = normalize_forward_email(self.forward_email)
+        if override:
+            return override
+        if account:
+            configured = normalize_forward_email(account.get("forward_email"))
+            if configured:
+                return configured
+            registered = normalize_forward_email(account.get("email"))
+            if registered:
+                return registered
+        return normalize_forward_email(self.fallback_forward_email)
 
 
 @dataclass
@@ -943,9 +968,11 @@ def resolve_provision_settings(config: CloudflareConfig) -> ProvisionSettings:
     """
     globals_ = load_globals(config.config_path, config.defaults_path)
     ssl_mode = str(config.ssl_mode or globals_.get("ssl_mode") or "").strip()
-    forward_email = str(
-        config.forward_email or globals_.get("default_forward_email") or ""
-    ).strip()
+    forward_email = normalize_forward_email(config.forward_email)
+    fallback_forward_email = normalize_forward_email(
+        getattr(config, "fallback_forward_email", "")
+        or globals_.get("default_forward_email")
+    )
     security = (
         bool(config.security)
         if config.security is not None
@@ -955,6 +982,7 @@ def resolve_provision_settings(config: CloudflareConfig) -> ProvisionSettings:
     return ProvisionSettings(
         ssl_mode=ssl_mode,
         forward_email=forward_email,
+        fallback_forward_email=fallback_forward_email,
         security=security,
         optimize=optimize,
     )
@@ -966,8 +994,21 @@ def missing_provision_settings(config: CloudflareConfig) -> list[str]:
     missing: list[str] = []
     if not settings.ssl_mode:
         missing.append("ssl_mode（可用 --ssl-mode 指定）")
-    if not settings.forward_email:
-        missing.append("default_forward_email（可用 --forward-email 指定）")
+    if not settings.forward_email and not settings.fallback_forward_email:
+        has_account_email = False
+        if config.config_path.exists():
+            try:
+                accounts = load_accounts(config.config_path)
+            except Exception:  # noqa: BLE001 - 配置错误由后续预检拦截
+                accounts = []
+            has_account_email = any(
+                settings.forward_email_for(account) for account in accounts
+            )
+        if not has_account_email:
+            missing.append(
+                "账号注册邮箱/forward_email 或 default_forward_email"
+                "（可用 --forward-email 指定）"
+            )
     if config.security is None and not settings.security:
         missing.append("security_mode（可用 --security 开启）")
     return missing
@@ -987,6 +1028,7 @@ def provision_config_from_options(options: Any) -> CloudflareConfig:
         include_wildcard=bool(getattr(options, "include_wildcard", False)),
         ssl_mode=options.ssl_mode,
         forward_email=options.forward_email,
+        fallback_forward_email=getattr(options, "forward_email_fallback", ""),
         security=options.security,
         optimize=options.optimize,
         progress_interval=options.progress_interval,
@@ -1023,18 +1065,20 @@ def provision_with_updater(
     reverse_ips: Mapping[str, str] | None = None,
     logger: StageLogger,
     updaters: Mapping[str, Any] | None = None,
+    accounts: Mapping[str, Mapping[str, Any]] | None = None,
     on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> None:
     """``provision`` 的实际实现；单独暴露 updater 便于 pipeline 复用连接。
 
     ``reverse_ips`` 按域名提供各自的入口 IP；未提供时回退到全表统一的
     ``reverse_ip``。每条 DNS 记录的类型按所属域名的目标 IP 单独判定。
+    ``accounts`` 按 CF 账号显示名提供账号配置，用于按账号解析默认转发邮箱。
     """
     cloudflare = deps.cloudflare()
     settings = resolve_provision_settings(config)
-    forward_email = settings.forward_email
     ssl_mode = settings.ssl_mode
     security = settings.security
+    account_map = dict(accounts or {})
     if reverse_ips is not None:
         missing = [
             state.domain
@@ -1091,9 +1135,14 @@ def provision_with_updater(
                 }
                 for name in dns_record_names(config)
             ]
+            account = (
+                account_map.get(state.cf_account)
+                if state.cf_account
+                else None
+            )
             options = cloudflare.ZoneProvisionOptions(
                 records=records,
-                forward_email=forward_email,
+                forward_email=settings.forward_email_for(account),
                 ssl_mode=ssl_mode,
                 do_dns=True,
                 do_activation=False,
@@ -1145,23 +1194,31 @@ def backfill_deferred_email(
     config: CloudflareConfig,
     logger: StageLogger,
     updaters: Mapping[str, Any] | None = None,
+    accounts: Mapping[str, Mapping[str, Any]] | None = None,
     on_done: Callable[[ZoneState, bool], None] | None = None,
 ) -> int:
     """在 zone 激活后补配此前因 pending 被延期的邮箱转发。
 
     只处理 ``email_status == deferred:requires-active-zone`` 且当前 zone 已激活的条目；
     目标邮箱未验证时会被 Cloudflare 记为 ``pending_verification``，需要人工验证后重跑。
+    ``accounts`` 按 CF 账号显示名提供账号配置，用于按账号解析默认转发邮箱。
     """
     settings = resolve_provision_settings(config)
-    forward_email = settings.forward_email
-    if not forward_email:
-        return 0
+    account_map = dict(accounts or {})
+
+    def _forward_email_for(state: ZoneState) -> str:
+        account = (
+            account_map.get(state.cf_account) if state.cf_account else None
+        )
+        return settings.forward_email_for(account)
+
     targets = [
         state
         for state in states
         if state.zone_id
         and state.activation == "active"
         and state.provision.get("email_status") == "deferred:requires-active-zone"
+        and _forward_email_for(state)
     ]
     if not targets:
         return 0
@@ -1170,6 +1227,7 @@ def backfill_deferred_email(
 
     def _run(state: ZoneState) -> None:
         state_updater = _state_updater(state, updater, updaters)
+        forward_email = _forward_email_for(state)
         try:
             status, message, records = state_updater.configure_email_routing(
                 state.zone_id, state.domain, forward_email
@@ -1183,9 +1241,10 @@ def backfill_deferred_email(
                         logger.info("%s 邮箱记录：%s", state.domain, item)
             elif status == "pending_verification":
                 logger.warning(
-                    "%s 邮箱转发等待目标邮箱验证：%s；完成验证后重跑部署",
+                    "%s 邮箱转发等待目标邮箱验证：%s；请先在 CF 账号 %s 完成该目标邮箱验证后重跑部署",
                     state.domain,
                     value,
+                    state.cf_account or "(未指定)",
                 )
             else:
                 state.add_error(f"provision email: {value}")
@@ -1294,6 +1353,7 @@ def provision_states(
     reverse_ip: str,
     logger: StageLogger,
     updaters: Mapping[str, Any] | None = None,
+    accounts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     provision_with_updater(
         updater=updater,
@@ -1302,4 +1362,5 @@ def provision_states(
         reverse_ip=reverse_ip,
         logger=logger,
         updaters=updaters,
+        accounts=accounts,
     )

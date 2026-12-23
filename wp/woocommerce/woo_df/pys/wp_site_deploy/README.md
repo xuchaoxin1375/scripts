@@ -126,9 +126,9 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 **Cloudflare 账号配置与默认参数配置**：
 
 - 账号配置推荐使用 CSV/Excel（`cf_config.csv`/`.xlsx`/`.xls`），只提供账号凭证；旧版包含 `accounts` 的 `cf_config.json` 仍兼容。
-- 默认参数使用独立的 JSON 文件（`cf_config.json`），只包含顶层 `ssl_mode`、`security_mode`、`default_forward_email`，不含账号密码；它和账号配置可分开保存，也可用 `--cf-config` 与 `--cf-defaults` 分别指定不同路径。
+- 默认参数使用独立的 JSON 文件（`cf_config.json`），只包含顶层 `ssl_mode`、`security_mode`、`default_forward_email`，不含账号密码；它和账号配置可分开保存，也可用 `--cf-config` 与 `--cf-defaults` 分别指定不同路径。其中 `default_forward_email` 仅作无注册邮箱账号的旧全局兜底；邮箱转发默认使用域名行所属 CF 账号的注册邮箱，也可在账号配置 CSV/Excel 用可选列 `forward_email` 按账号指定，或用 `--forward-email` 整批覆盖。
 - 未显式指定 `--cf-defaults` 时：账号配置为 CSV/Excel 且同目录存在 `cf_config.json` 则自动读取它；账号配置本身是旧版 JSON 则读取该 JSON 自身顶层字段。命令行 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 始终优先。
-- 只有账号 CSV/Excel、没有同目录 `cf_config.json` 且未传对应命令行参数时：`provision_ssl=skipped`、`provision_email=no-forward-email`，基础安全不开启，免费加速默认开启；启动时输出缺失项警告。
+- 只有账号 CSV/Excel、没有同目录 `cf_config.json` 且未传对应命令行参数时：`provision_ssl=skipped`，基础安全不开启，免费加速默认开启；邮箱转发使用账号注册邮箱或账号 `forward_email` 列，二者都没有时 `provision_email=no-forward-email`；启动时输出缺失项警告。
 - 显式 `--cf-defaults` 文件不存在或不是合法 JSON 对象会直接报错。详细字段、默认值与行为见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 
 默认参数 JSON 示例（不包含账号）：
@@ -161,7 +161,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | 顶层 | `version`、`table` | `version` 当前为 `1`；`table` 为默认统一中文主表路径，省略 `--table` 时使用 |
 | `paths` | `table_config`、`ns_table`、`routes_map`、`server_config`、`cf_config`、`cf_defaults`、`spaceship_config`、`team_json`、`ledger` | 各配置文件与部署记录路径；未配置的项继续按原规则自动发现 |
 | `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值、并发与等待、建站目录与反代参数 |
-| `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；存在时覆盖 `cf_config.json` 中同名字段 |
+| `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；存在时覆盖 `cf_config.json` 中同名字段；`default_forward_email` 仅作账号无注册邮箱时的旧全局兜底 |
 | `registrars.<name>` | `config`、`account`、`proxy` | 指定域名商配置路径、账号与显式代理 URL；当前支持显式代理的内置适配器为 Ultahost、Hostinger、NameSilo、OpenProvider；Spaceship 仍使用系统/环境代理 |
 | `output` | `results_dir`、`log_dir` | 未显式指定 `--result-csv`/`--log-file` 时，结果 CSV 写入 `results_dir`；设置 `log_dir` 且未指定 `--log-file` 时按运行时间戳生成日志文件 |
 
@@ -346,7 +346,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--routes-map` | 桌面 `routes.map.conf` | 本地生成的 map 文件；单独立反代目标沿用该路径，多目标在同目录派生 `<基名>.<反代IP>.conf`，基础方案行不生成路由 |
 | `--server-config` | 自动发现 | 服务器配置路径 |
 | `--cf-config` | 自动发现 | Cloudflare 账号配置路径（CSV/Excel，或含 `accounts` 的旧版 JSON） |
-| `--cf-defaults` | 同目录 `cf_config.json` 或旧版 JSON 自身 | Cloudflare 默认参数 JSON 路径（顶层 `ssl_mode`、`security_mode`、`default_forward_email`），与账号配置独立；显式指定优先 |
+| `--cf-defaults` | 同目录 `cf_config.json` 或旧版 JSON 自身 | Cloudflare 默认参数 JSON 路径（顶层 `ssl_mode`、`security_mode`、`default_forward_email`；其中 `default_forward_email` 仅在账号无注册邮箱且未配置 `forward_email` 列时兜底），与账号配置独立；显式指定优先 |
 | `--spaceship-config` | 自动发现 | Spaceship 配置路径（兼容选项，等价于 `--registrar-config spaceship=PATH`） |
 | `--ss-account` | 配置默认账号 | Spaceship 账号名（兼容选项，等价于 `--registrar-account spaceship=ACCOUNT`） |
 | `--registrar-config` | 自动发现 | API 域名商配置，`NAME=PATH`，可重复；内置 `spaceship`、`hostinger`、`namesilo`、`openprovider`、`ultahost`；示例 `--registrar-config hostinger=/path/to/hostiginer.csv`；适配器约定见 [域名商适配器开发约定](registrars/README.md) |
@@ -381,7 +381,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--ttl` | `1` | DNS TTL，`1` 表示 Auto |
 | `--include-wildcard` / `--no-include-wildcard` | 关闭 | 同时写入或不写入泛解析 `*.域名` 的 A/AAAA 记录；默认只写 `@` 与 `www` |
 | `--ssl-mode` | 空 | Cloudflare SSL 模式；`flexible`、`full`、`strict`、`off`；默认读取 JSON 配置 `ssl_mode` |
-| `--forward-email` | 空 | 网站域名邮箱转发目标；默认读取 JSON 配置 `default_forward_email` |
+| `--forward-email` | 空 | 整批显式指定网站域名邮箱转发目标；省略时按行所属 CF 账号解析：账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > JSON `default_forward_email`（仅无注册邮箱账号兜底） |
 | `--security` / `--no-security` | 未指定 | 开启或关闭基础安全设置；默认读取 JSON 配置 `security_mode` |
 | `--optimize` / `--no-optimize` | 开启 | 开启或关闭免费加速设置；默认开启 |
 | `--cf-rate-interval` | `0.5` | Cloudflare API 最小请求间隔（秒） |
@@ -561,7 +561,8 @@ flowchart LR
 关键行为与限制：
 
 - **Cloudflare provision 在激活等待之前执行**：DNS、SSL 模式、基础安全与免费加速在 provision 阶段直接写入，不要求 zone 已激活；Email Routing 要求 zone 为 `active`，新 zone 此时通常为 `pending`，因此邮箱转发在首次运行中通常先记为 `deferred:requires-active-zone`；激活等待结束后，流程会对此前延期且已激活的域名自动补配一次邮箱转发，无需手工重跑整条命令。目标邮箱在当前 CF 账号未验证时会停在 `pending_verification`，普通目标邮箱需人工点击验证邮件后重跑（目标是该账号注册邮箱时通常自动验证；验证状态不跨 CF 账号共享）；详见 [Cloudflare 域名配置说明](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
-- **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`default_forward_email`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、邮箱转发为 `no-forward-email`、基础安全不开启；免费加速默认开启。使用 `--ssl-mode`、`--forward-email`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
+- **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、基础安全不开启；免费加速默认开启。邮箱转发默认使用行所属 CF 账号的注册邮箱（`cf_api_email`），也可用账号配置 `forward_email` 列按账号覆盖，或用 `--forward-email` 整批覆盖；只有账号无注册邮箱且无 `forward_email`/旧全局兜底时才是 `no-forward-email`。使用 `--ssl-mode`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
+- **邮箱转发目标解析优先级**：`--forward-email`（整批显式覆盖）> 账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > 默认参数 JSON `default_forward_email`（仅账号无注册邮箱时兜底）。目标地址必须在当前 CF 账号已验证；额外指定的个人邮箱未在该账号验证时返回 `pending_verification`，不修改 DNS/MX/路由、不自动回退，验证后重跑才会成功。
 - **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
 - **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），主表 `注册商` 列对应适配器优先；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在结果 CSV 的 `ns_manual_reason` 区分具体阻碍：`registrar-not-integrated`（注册商未接入适配器，如西部数码）、`provider-not-configured`（已注册适配器但本次未加载可用配置）、`account-not-covered`（已接入 API 但当前配置账号未找到该域名）、`no-api-provider`（未配置任何 API 域名商）、`unmatched-provider`（无注册商提示且未命中任何适配器）、`read-only-provider`（适配器只读）。主表内置 `西部数码`/`west.cn`（规范为 `westcn`）、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入 API 的常见注册商别名，未知名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识；这些别名只用于主表解析与 manual 待办，不代表已接入 API。汇总按“手动原因 + 注册商”分组并输出待办文件与后续命令；结果 CSV 记录 `registrar`（主表规范化标识）与 `ns_manual_reason`，存在 `manual` 行时自动生成同目录的 `<结果名>-manual-ns.csv`（含 `domain`、`nameserver1`、`nameserver2`、`registrar`、`registrar_name`、`user`、`ns_manual_reason`、`ns_manual_reason_text`、`next_step`）。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求结果不明、无法确认成功或回读/回显不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`。`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
 - **API 幂等与恢复**：NS 阶段当前 NS 与目标一致时记 `unchanged` 且不发写请求；写请求响应异常但回读已确认时按 `updated` 处理，回读不一致/不可用记 `unverified` 而不是重复写入；Cloudflare 创建 zone 或写 DNS 记录返回异常时会回查已存在资源，POST 不自动重发；DNSSEC 关闭先读后写，原本已关闭不发写请求；宝塔已有站点保留现有跳过策略，不覆盖伪静态。
@@ -639,7 +640,7 @@ flowchart TB
 
 - `cf`（zone 与 DNS）：需要记录中的 `zone_id`、两条 nameserver 与有效 `dns_status`，且 CF账号、后端 IP、入口 IP、期望记录名（`@`/`www`，开启 `--include-wildcard` 时为 `@`/`www`/`*`）、记录类型、代理开关与 TTL 全部一致；旧记录包含额外 `*` 时仍覆盖当前期望记录即可复用。
 - `ns`：需要目标 NS 对一致，且记录状态为 `updated` 或 `unchanged`；`manual`、`unverified`、`blocked`、`error` 不记为成功，不跳过。
-- `provision`：需要 zone_id、入口 IP、DNS 记录参数与生效的 `ssl_mode`、`forward_email`、`security`、`optimize` 一致，且结果无 error、SSL/安全/DNS 状态有效；邮箱转发为 `deferred:requires-active-zone` 时记录核心 provision 已成功，激活后补配为 `ok` 时更新记录；`pending_verification` 不记为成功。完整部署在激活后自动补配；独立 `cf-provision` 阶段遇到激活记录为 `active` 且邮箱为 deferred 的域名时只补配邮箱，若尚无激活记录则照常执行 provision 由 CF 当前状态判断。
+- `provision`：需要 zone_id、入口 IP、DNS 记录参数与生效的 `ssl_mode`、按账号解析出的 `forward_email`、`security`、`optimize` 一致，且结果无 error、SSL/安全/DNS 状态有效；邮箱转发为 `deferred:requires-active-zone` 时记录核心 provision 已成功，激活后补配为 `ok` 时更新记录；`pending_verification` 不记为成功。完整部署在激活后自动补配；独立 `cf-provision` 阶段遇到激活记录为 `active` 且邮箱为 deferred 的域名时只补配邮箱，若尚无激活记录则照常执行 provision 由 CF 当前状态判断。
 - `bt`：需要服务器名称/IP、`sites_home` 与人员映射后的用户目录一致，结果为 `created` 或 `exists` 且伪静态写入成功。
 - `activation`：需要 CF账号与 zone_id 一致，结果为 `active`。
 - `routes`：按独立反代目标记录指纹，包含目标 IP、远端 map 路径、scheme/reverse-mode/admin-id 与 map 行内容；基础方案行不参与。

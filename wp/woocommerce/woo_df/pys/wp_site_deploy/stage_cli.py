@@ -269,18 +269,31 @@ def _resolve_stage_ledger(
     return booked
 
 
-def _resolve_cf_account_names(
+def _resolve_cf_account_maps(
     rows: Sequence[DomainRow],
     cf_config: cloudflare.CloudflareConfig,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     accounts = cloudflare.load_accounts(cf_config.config_path)
     plan = cloudflare.plan_row_accounts(
         rows, accounts, cf_config.account_selector
     )
-    return {
+    names = {
         domain: cloudflare.account_display_name(account)
         for domain, account in plan.accounts_by_domain.items()
     }
+    account_map = {
+        cloudflare.account_display_name(account): account
+        for account in accounts
+    }
+    return names, account_map
+
+
+def _resolve_cf_account_names(
+    rows: Sequence[DomainRow],
+    cf_config: cloudflare.CloudflareConfig,
+) -> dict[str, str]:
+    names, _ = _resolve_cf_account_maps(rows, cf_config)
+    return names
 
 
 def _cf_params_for_row(
@@ -779,6 +792,9 @@ def _cf_config_from_args(
         getattr(args, "cf_defaults", "") or None,
         accounts_path=cf_path,
     )
+    forward_email, forward_email_fallback = defaults.effective_forward_email(
+        args
+    )
     return cloudflare.CloudflareConfig(
         config_path=cf_path,
         account_selector=args.cf_account,
@@ -790,7 +806,8 @@ def _cf_config_from_args(
         ttl=int(getattr(args, "ttl", 1)),
         include_wildcard=bool(getattr(args, "include_wildcard", False)),
         ssl_mode=getattr(args, "ssl_mode", ""),
-        forward_email=getattr(args, "forward_email", ""),
+        forward_email=forward_email,
+        fallback_forward_email=forward_email_fallback,
         security=getattr(args, "security", None),
         optimize=getattr(args, "optimize", None),
         progress_interval=args.progress_interval,
@@ -954,11 +971,15 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
             "、".join(missing_settings),
         )
 
+    account_map: dict[str, dict[str, Any]] = {}
+
     def _provision_params_for(
         row: DomainRow, state: ZoneState
     ) -> dict[str, Any]:
+        account_name = state.cf_account or row.cf_account or args.cf_account
+        account = account_map.get(account_name)
         return ledger_module.provision_params(
-            cf_account=state.cf_account or row.cf_account or args.cf_account,
+            cf_account=account_name,
             zone_id=state.zone_id,
             reverse_ip=row.reverse_ip or row.ip or server.ip,
             record_type=str(getattr(args, "record_type", "auto") or "auto"),
@@ -966,7 +987,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
             proxied=bool(getattr(args, "proxied", True)),
             ttl=int(getattr(args, "ttl", 1) or 1),
             ssl_mode=settings.ssl_mode,
-            forward_email=settings.forward_email,
+            forward_email=settings.forward_email_for(account),
             security=settings.security,
             optimize=settings.optimize,
         )
@@ -976,7 +997,9 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
         if ledger is not None and ledger.has_any_entry(
             [row.domain for row in rows], "cf"
         ):
-            account_names = _resolve_cf_account_names(rows, cf_config)
+            account_names, account_map = _resolve_cf_account_maps(
+                rows, cf_config
+            )
             for row in rows:
                 account = account_names.get(row.domain) or args.cf_account
                 cf_params = _cf_params_for_row(
@@ -1052,6 +1075,8 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
                 )
         except Exception as exc:
             raise StageError(f"Cloudflare 准备失败：{exc}") from exc
+        context_accounts = dict(getattr(context, "accounts", {}) or {})
+        account_map = dict(context_accounts)
         states = context.states
         if ledger is not None:
             for state in states:
@@ -1146,6 +1171,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
                     reverse_ips=reverse_ips,
                     logger=stage_log,
                     updaters=context.updaters,
+                    accounts=context_accounts,
                     on_done=_on_provision_done if ledger is not None else None,
                 )
             except Exception as exc:
@@ -1169,6 +1195,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
                     config=cf_config,
                     logger=stage_log,
                     updaters=context.updaters,
+                    accounts=context_accounts,
                     on_done=_on_provision_done if ledger is not None else None,
                 )
             except Exception as exc:
@@ -1672,6 +1699,9 @@ def _build_ledger_import_context(
     cf_defaults = config.resolve_cf_defaults_path(
         args.cf_defaults or None, accounts_path=cf_path
     )
+    forward_email, forward_email_fallback = defaults.effective_forward_email(
+        args
+    )
     cf_config = cloudflare.CloudflareConfig(
         config_path=cf_path,
         account_selector=args.cf_account,
@@ -1681,12 +1711,17 @@ def _build_ledger_import_context(
         ttl=args.ttl,
         include_wildcard=args.include_wildcard,
         ssl_mode=args.ssl_mode,
-        forward_email=args.forward_email,
+        forward_email=forward_email,
+        fallback_forward_email=forward_email_fallback,
         security=args.security,
         optimize=args.optimize,
     )
     settings = cloudflare.resolve_provision_settings(cf_config)
-    cf_accounts = _resolve_cf_account_names(rows, cf_config)
+    cf_accounts, account_map = _resolve_cf_account_maps(rows, cf_config)
+    account_forward_emails = {
+        name: settings.forward_email_for(account)
+        for name, account in account_map.items()
+    }
     team_mapping = config.load_team_mapping(
         config.resolve_team_json_path(args.team_json or "")
     )
@@ -1702,7 +1737,7 @@ def _build_ledger_import_context(
         settings.ssl_mode or "(空)",
         settings.security,
         settings.optimize,
-        settings.forward_email or "(空)",
+        settings.forward_email or "按账号注册邮箱/账号配置",
     )
     return LedgerImportContext(
         rows_by_domain={row.domain: row for row in rows},
@@ -1713,7 +1748,8 @@ def _build_ledger_import_context(
         proxied=args.proxied,
         ttl=args.ttl,
         ssl_mode=settings.ssl_mode,
-        forward_email=settings.forward_email,
+        forward_email=settings.forward_email_for(None),
+        account_forward_emails=account_forward_emails,
         security=settings.security,
         optimize=settings.optimize,
         server_name=server.name,
@@ -2038,12 +2074,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=(
             "Cloudflare 默认参数 JSON 路径（顶层 ssl_mode、security_mode、"
-            "default_forward_email），与账号配置独立；省略时若账号配置为 "
-            "CSV/Excel 则读取同目录 cf_config.json，旧版 JSON 账号配置则读取自身。"
+            "default_forward_email；其中 default_forward_email 仅在账号无注册邮箱时兜底），"
+            "与账号配置独立；省略时若账号配置为 CSV/Excel 则读取同目录 cf_config.json，"
+            "旧版 JSON 账号配置则读取自身。"
         ),
     )
     prov.add_argument("--ssl-mode", choices=("flexible", "full", "strict", "off"), default="", help="CF SSL 模式；默认读取 --cf-defaults 或同目录 cf_config.json 顶层 ssl_mode。")
-    prov.add_argument("--forward-email", default="", help="域名邮箱转发目标；默认读取 --cf-defaults 或同目录 cf_config.json 顶层 default_forward_email。")
+    prov.add_argument("--forward-email", default="", help="整批显式指定域名邮箱转发目标；省略时按行所属 CF 账号解析：账号配置 forward_email 列 > 账号注册邮箱 cf_api_email > 旧全局 default_forward_email 兜底。")
     security_group = prov.add_mutually_exclusive_group()
     security_group.add_argument("--security", dest="security", action="store_true", default=None, help="开启基础安全设置。")
     security_group.add_argument("--no-security", dest="security", action="store_false", help="关闭基础安全设置。")

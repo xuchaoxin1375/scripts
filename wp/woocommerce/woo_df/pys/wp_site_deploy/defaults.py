@@ -605,6 +605,13 @@ def extract_defaults_arguments(
     return remaining, explicit, disabled
 
 
+def _argv_has_forward_email_option(argv: Sequence[str]) -> bool:
+    return any(
+        token == "--forward-email" or token.startswith("--forward-email=")
+        for token in argv
+    )
+
+
 def parse_args_with_defaults(
     parser: argparse.ArgumentParser,
     argv: Sequence[str] | None = None,
@@ -617,7 +624,30 @@ def parse_args_with_defaults(
     apply_parser_defaults(parser, profile)
     args = parser.parse_args(remaining)
     attach_to_args(args, profile, program=program)
+    args._cli_forward_email_explicit = _argv_has_forward_email_option(
+        remaining
+    )
     return args, profile
+
+
+def effective_forward_email(args: argparse.Namespace) -> tuple[str, str]:
+    """返回 (命令行显式覆盖, 旧全局默认兜底)。
+
+    命令行 ``--forward-email`` 是整批显式覆盖；部署默认参数
+    ``cloudflare.default_forward_email`` 只作为账号无注册邮箱时的旧全局兜底。
+    """
+    value = str(getattr(args, "forward_email", "") or "").strip()
+    if not value:
+        return "", ""
+    profile = getattr(args, "_deploy_defaults", None)
+    profile_value = ""
+    if profile is not None:
+        profile_value = str(profile.scalar.get("forward_email", "") or "").strip()
+    if getattr(args, "_cli_forward_email_explicit", False):
+        return value, ""
+    if profile_value and value == profile_value:
+        return "", value
+    return value, ""
 
 
 def effective_registrar_options(

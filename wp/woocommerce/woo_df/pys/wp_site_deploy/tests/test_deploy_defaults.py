@@ -281,7 +281,8 @@ def test_full_cli_profile_defaults_and_overrides(
     assert options.table == (profile_dir / "table.csv").resolve()
     assert options.cf_account == "cf10"
     assert options.ssl_mode == "flexible"
-    assert options.forward_email == "profile@example.com"
+    assert options.forward_email == ""
+    assert options.forward_email_fallback == "profile@example.com"
     assert options.security is True
     assert options.optimize is True
     assert options.proxied is False
@@ -337,6 +338,7 @@ def test_full_cli_profile_defaults_and_overrides(
     assert cli_options.workers == 3
     assert cli_options.ssl_mode == "strict"
     assert cli_options.forward_email == "cli@example.com"
+    assert cli_options.forward_email_fallback == ""
     assert cli_options.security is False
     assert cli_options.optimize is False
     assert cli_options.proxied is True

@@ -17,7 +17,7 @@
 | 配置项 | `wp_site_deploy` 来源 | `--provision` 来源 | 模板默认值 | 为空或关闭时的结果 |
 | --- | --- | --- | --- | --- |
 | `ssl_mode` | `--ssl-mode` 优先；否则读取默认参数 JSON 顶层 `ssl_mode` | `--ssl-mode` 优先；否则读取默认参数 JSON 顶层 `ssl_mode` | `flexible` | 不调用 SSL 设置，`provision_ssl` 为 `skipped`，`--provision` 结果 CSV 为 `no-ssl-mode` |
-| `default_forward_email` | `--forward-email` 优先；否则读取默认参数 JSON 顶层 `default_forward_email` | `--forward-email` 优先；否则读取默认参数 JSON 顶层 `default_forward_email` | 空 | 不配置邮箱转发，`provision_email` 为 `no-forward-email` |
+| 邮箱转发目标 | 按行所属 CF 账号解析：`--forward-email`（整批覆盖）> 账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > 默认参数 JSON 顶层 `default_forward_email`（仅无注册邮箱账号兜底） | `--provision` 表格 `forward` 列 / `--forward-email` > 账号配置 `forward_email` 列 > 账号注册邮箱 > 默认参数 JSON `default_forward_email`（仅无注册邮箱账号兜底） | 空（默认走账号注册邮箱） | 无可解析目标时跳过邮箱转发，`provision_email` 为 `no-forward-email` |
 | `security_mode` | `--security` / `--no-security` 优先；否则读取默认参数 JSON 顶层 `security_mode` | `--security` / `--no-security` 优先；否则读取默认参数 JSON 顶层 `security_mode` | `1` | 不修改基础安全设置；未配置时按关闭处理 |
 | 免费加速开关 | `--optimize`（默认）/ `--no-optimize` | `--optimize`（默认）/ `--no-optimize` | 开启 | 不修改加速设置 |
 | DNS 记录类型 | `--record-type`，默认 `auto` 按每个域名的入口目标 IP 独立选择 `A` 或 `AAAA`（同一批可混用 IPv4/IPv6） | 按域名表格 `ip` 或 `--server-ip` 自动选择 | `auto` | 无可用 IP 时不生成记录 |
@@ -30,8 +30,8 @@
 
 Cloudflare 配置拆成两个相互独立的来源，可分别保存、分别指定，也兼容旧版单文件 JSON：
 
-- **账号配置**（`--cf-config` / `--config`）：推荐使用 CSV/Excel（如 `cf_config.csv`），便于用表格批量维护账号；旧版包含 `accounts` 对象的 `cf_config.json` 仍可继续作为账号配置使用。账号配置默认按 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json` 顺序查找。
-- **默认参数配置**（`--cf-defaults`）：使用 JSON 文件（通常命名为 `cf_config.json`），只放顶层默认参数 `ssl_mode`、`security_mode`、`default_forward_email`，不放账号密码。模板见 [deploy_configs_templates/cf_config.json](deploy_configs_templates/cf_config.json)，账号表示例见 [deploy_configs_templates/cf_config_accounts.csv](deploy_configs_templates/cf_config_accounts.csv)。
+- **账号配置**（`--cf-config` / `--config`）：推荐使用 CSV/Excel（如 `cf_config.csv`），便于用表格批量维护账号；除 `account`、`cf_api_email`、`cf_api_key` 等列外，可用可选列 `forward_email` 为该账号手动指定额外转发目标（留空即可，默认使用该账号注册邮箱 `cf_api_email`）。旧版包含 `accounts` 对象的 `cf_config.json` 仍可继续作为账号配置使用。账号配置默认按 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json` 顺序查找。
+- **默认参数配置**（`--cf-defaults`）：使用 JSON 文件（通常命名为 `cf_config.json`），只放顶层默认参数 `ssl_mode`、`security_mode`、`default_forward_email`，不放账号密码；其中 `default_forward_email` 仅作无注册邮箱账号的旧全局兜底，不再覆盖各账号注册邮箱默认目标。模板见 [deploy_configs_templates/cf_config.json](deploy_configs_templates/cf_config.json)，账号表示例见 [deploy_configs_templates/cf_config_accounts.csv](deploy_configs_templates/cf_config_accounts.csv)。
 - 未显式传 `--cf-defaults` 时的自动配对规则：账号配置为 CSV/Excel 时，读取其同目录下的 `cf_config.json`（存在才使用）；账号配置为旧版 JSON 时，读取该 JSON 自身的顶层字段。显式 `--cf-defaults` 始终优先。
 - 项目内其他入口（`wp_site_stage.py` 的 `cf-provision`、`cloudflare_dns_tool.py --provision`、`domain_fix/domain_fix.py`）采用相同的独立配置规则。
 
@@ -48,13 +48,14 @@ Cloudflare 配置拆成两个相互独立的来源，可分别保存、分别指
 账号表（CSV）示例（表头列名）：
 
 ```csv
-account,cf_api_email,password,cf_api_key,email_routing_verified,notes
-account1,your_account@example.com,,your_global_api_key,true,可选备注
+account,cf_api_email,password,cf_api_key,email_routing_verified,forward_email,notes
+account1,your_account@example.com,,your_global_api_key,true,,可选备注
 ```
 
 注意事项：
 
-- 没有可用的默认参数来源（例如只有账号 CSV 且同目录没有 `cf_config.json`、也没有传 `--cf-defaults` 或对应命令行参数）时：`provision_ssl` 为 `skipped`，SSL 模式不会被设置；`provision_email` 为 `no-forward-email`，网站域名邮箱转发不会配置；`provision_security` 只包含免费加速的设置结果，基础安全开关不会开启；免费加速仍然默认开启，启动时会输出缺失项警告。
+- 邮箱转发目标按行所属 CF 账号解析：`--forward-email`（整批显式覆盖）> 账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > 默认参数 JSON `default_forward_email`（仅无注册邮箱账号兜底）。账号 CSV 提供 `cf_api_email` 时通常不需要再填写 `forward_email`，会自动使用该账号注册邮箱。
+- 没有可用的 SSL/安全默认参数来源（例如只有账号 CSV 且同目录没有 `cf_config.json`、也没有传 `--cf-defaults` 或对应命令行参数）时：`provision_ssl` 为 `skipped`，SSL 模式不会被设置；`provision_security` 只包含免费加速的设置结果，基础安全开关不会开启；免费加速仍然默认开启，启动时会输出缺失项警告。邮箱转发仍会按账号注册邮箱解析，只有账号无注册邮箱且无 `forward_email`/旧全局兜底时才为 `no-forward-email`。
 - 命令行参数 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 始终优先于默认参数 JSON；只跑单个阶段或临时覆盖时可直接传参。
 - 显式指定的 `--cf-defaults` 文件必须存在且为合法 JSON 对象；文件缺失或 JSON 格式错误会直接报错，而不是静默跳过默认参数。
 - 旧版把 `accounts` 与顶层默认字段放在同一个 `cf_config.json` 的写法仍兼容；新版建议把账号分离到 CSV/Excel，把默认参数放在独立的 `cf_config.json`，两者通过同目录自动配对或分别用 `--cf-config` 与 `--cf-defaults` 指定。
@@ -192,7 +193,7 @@ DNS 记录、SSL 模式、基础安全与免费加速在 `pending` zone 上即�
 
 ## 网站域名邮箱转发
 
-Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按规则转发到目标邮箱。当前实现设置的是 catch-all 规则：把所有收件地址转发到 `default_forward_email`。域名邮箱的常见用法、风险与限制、Cloudflare API 支持以及本仓库配套工具的覆盖范围见 [Cloudflare 域名邮箱(Email Routing)：用法、限制、API 与工具支持](ReadMe@Cloudflare域名邮箱@EmailRouting.md)；需要单独管理目标邮箱、命名规则、catch-all、子地址或只配置邮箱路由时，可使用配套 [cloudflare_email_routing_tool.py](cf_api/cloudflare_email_routing_tool.py)，用法见 [cf_api/ReadMe.md](cf_api/ReadMe.md)。
+Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按规则转发到目标邮箱。当前实现设置的是 catch-all 规则：把所有收件地址转发到按行所属 CF 账号解析出的目标邮箱（默认该账号注册邮箱；可用 `--forward-email` 或账号配置 `forward_email` 列覆盖）。域名邮箱的常见用法、风险与限制、Cloudflare API 支持以及本仓库配套工具的覆盖范围见 [Cloudflare 域名邮箱(Email Routing)：用法、限制、API 与工具支持](ReadMe@Cloudflare域名邮箱@EmailRouting.md)；需要单独管理目标邮箱、命名规则、catch-all、子地址或只配置邮箱路由时，可使用配套 [cloudflare_email_routing_tool.py](cf_api/cloudflare_email_routing_tool.py)，用法见 [cf_api/ReadMe.md](cf_api/ReadMe.md)。
 
 需要注意它的边界：
 
@@ -202,10 +203,10 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 ### 前置条件与配置步骤
 
-1. 在 Cloudflare 配置中填写目标邮箱 `default_forward_email`；`--provision` 可用 `--forward-email` 指定。当前这两个配置项都是整批全局值，同一张表内多个 CF 账号会共用同一个目标地址；需要按账号使用不同目标邮箱（例如各账号自己的注册邮箱）时，按账号拆表并分别运行。
+1. 转发目标默认使用该行所属 CF 账号的注册邮箱（`cf_api_email`），无需手工填写；需要手动指定时可用 `--forward-email`（整批覆盖）或账号配置 `forward_email` 列（按账号覆盖）；只有账号没有注册邮箱时才回退到默认参数 JSON 的 `default_forward_email`。额外指定的个人邮箱（如 Gmail）必须在当前 CF 账号中完成验证，否则不能作为该账号的转发目标。
 2. 确保 zone 已激活。Email Routing 要求 zone 为 `active`，未激活时 Cloudflare 返回 403/code 2009；当前实现会先把状态记为 `deferred:requires-active-zone`，不修改 DNS、MX 或路由。
 3. 完成目标邮箱验证。`configure_email_routing` 会先检查目标邮箱是否已在当前 Cloudflare Email Routing 地址列表中验证；目标地址是账号级资源，在一个账号已验证不适用于其它账号：
-   - 未验证时会创建或保留该地址，返回 `pending_verification`，不会修改 MX/SPF/DKIM、不会启用路由、不会设置 catch-all；
+   - 未验证时会创建或保留该地址，返回 `pending_verification`，不会修改 MX/SPF/DKIM、不会启用路由、不会设置 catch-all，转发配置保持无效/待验证；
    - 普通目标邮箱会收到验证邮件，需要人工点击验证链接后重新运行配置；若目标就是当前 CF 账号的注册邮箱，Cloudflare 通常会自动视为已验证而无需点击验证邮件，实际以目标地址 API 状态为准。
 4. 目标邮箱验证通过后，脚本会查询 Cloudflare 要求的 MX/SPF/DKIM 记录并逐条幂等写入，启用 Email Routing，再把 catch-all 转发规则指向目标邮箱。各账号目标验证差异与多账号限制详见 [Cloudflare 域名邮箱说明](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 
@@ -226,7 +227,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 | `ok` | 邮箱转发已启用并设置 catch-all | 用目标邮箱发送测试邮件确认收信 |
 | `pending_verification:<信息>` | 目标邮箱尚未验证，未修改 DNS/MX/路由 | 在目标邮箱点击验证邮件后重跑 |
 | `deferred:requires-active-zone` | zone 尚未激活，整步延期 | 等待 zone 变为 `active`；完整部署会在激活等待结束后自动补配一次 |
-| `no-forward-email` | 未提供 `default_forward_email`；单独的账号 CSV/Excel 不提供该字段 | 在默认参数 JSON 中配置目标邮箱、使用 `--cf-defaults` 或使用 `--forward-email` |
+| `no-forward-email` | 账号无注册邮箱，且未配置 `forward_email` 列、`--forward-email` 或 `default_forward_email` | 在账号配置中填 `cf_api_email`/`forward_email`，或使用 `--forward-email`/默认参数 JSON |
 | `error:<信息>` | 调用接口或设置 catch-all 失败 | 根据错误信息排查后重跑 |
 
 已知限制：邮箱路由需要的 MX/SPF/DKIM 记录在 `configure_email_routing` 中逐条 upsert，某一条写入失败时只在 `--verbose` 的详细日志或 `--provision` 的详情中体现，不会改变 `email_status`/`provision_email` 的 `ok` 结果。收信异常时请使用 `--verbose` 重跑，或直接检查该 zone 的 DNS 记录。
@@ -246,7 +247,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 1. 确认当前账号的 zone 已经是 `active`，并且 DNS 记录、SSL 模式等配置没有未修复的 API 错误，再判断是否为证书异常延迟。
 2. 在旧 Cloudflare 账号中处理该 zone：使用 Cloudflare 的转移流程，或在确认可以重建的前提下删除旧 zone。同一域名同一时间只能存在于一个 Cloudflare 账号；删除 zone 会一起移除该账号中的 DNS 记录与 zone 设置。
-3. 在账号配置中准备目标 CF 账号，重新执行部署并指定新的 `--cf-account`。部署会创建新 zone、写入 DNS、执行 provision；SSL 与邮箱转发可通过默认参数 JSON（`--cf-defaults` 或同目录 `cf_config.json`）或 `--ssl-mode`、`--forward-email` 等命令行参数提供。
+3. 在账号配置中准备目标 CF 账号，重新执行部署并指定新的 `--cf-account`。部署会创建新 zone、写入 DNS、执行 provision；邮箱转发默认使用新账号注册邮箱（或该账号的 `forward_email` 列 / `--forward-email`），SSL 与安全参数可通过默认参数 JSON（`--cf-defaults` 或同目录 `cf_config.json`）或 `--ssl-mode`、`--security` 等命令行参数提供。
 4. 新账号中的 zone 会分配新的两条 nameservers；NS 是按 zone 分配的，不能沿用旧账号的 NS。需要重新在注册商处改为新 NS，Spaceship 可用脚本提交，其他注册商需要在控制台手动修改。
 5. 等待 NS 传播和 zone 激活，再检查 HTTPS 和邮箱转发。新账号若仍出现证书长时间未生效，只能继续等待或再次评估账号/域名状态。
 
@@ -256,13 +257,13 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 | 邮件类型 | 目的地 | 路由方式 | 由谁配置 | 备注 |
 | --- | --- | --- | --- | --- |
-| 网站用户发来的邮件 | 发往网站域名下的地址（例如 `support@example.com`） | 网站域名 MX → Cloudflare Email Routing → catch-all 转发到 `default_forward_email` | 本流程的邮箱转发配置（`configure_email_routing`） | 需要 zone `active` 且目标邮箱已验证 |
-| 邮箱转发目标验证邮件 | 发往 `default_forward_email` 目标邮箱 | Cloudflare Email Routing 向目标地址发送验证邮件 | 首次创建目标地址时由 Cloudflare 发出 | 需要人工点击验证链接 |
+| 网站用户发来的邮件 | 发往网站域名下的地址（例如 `support@example.com`） | 网站域名 MX → Cloudflare Email Routing → catch-all 转发到按账号解析出的目标邮箱 | 本流程的邮箱转发配置（`configure_email_routing`） | 需要 zone `active` 且目标邮箱在当前账号已验证 |
+| 邮箱转发目标验证邮件 | 发往按账号解析出的目标邮箱（普通额外邮箱） | Cloudflare Email Routing 向目标地址发送验证邮件 | 首次创建目标地址时由 Cloudflare 发出 | 需要人工点击验证链接；账号注册邮箱通常自动验证 |
 | Cloudflare 投诉/滥用通知 | 发往 Cloudflare 账号注册邮箱 | Cloudflare Trust & Safety 向账号邮箱发送通知，不经过网站域名的 Email Routing / catch-all | 账号级邮箱自身管理 | 现有投诉邮件处理脚本记录的来源为 `abuse@notify.cloudflare.com` |
 
 结论：
 
-- **网站域名邮箱转发**配置的是 `default_forward_email`，只影响发往网站域名的邮件。
+- **网站域名邮箱转发**配置的是按行所属 CF 账号解析出的目标邮箱（默认该账号注册邮箱），只影响发往网站域名的邮件。
 - **Cloudflare 投诉通知**走 Cloudflare 账号本身的注册邮箱，和网站域名的 catch-all 无关；即使关闭网站域名邮箱转发，投诉通知仍会发送到该账号邮箱；反过来，把网站域名邮件转发到某邮箱也不会把投诉通知自动转过去。
 - 如果希望集中处理投诉邮件，需要在 Cloudflare 账号注册邮箱对应的邮箱侧设置转发或规则，再把导出的 `.eml` 文件交给 [get_cf_complaint_emails_summary.py](get_cf_complaint_emails_summary.py) 解析。
 
