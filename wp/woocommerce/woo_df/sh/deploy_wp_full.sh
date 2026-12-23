@@ -77,8 +77,9 @@ declare -A PID_TASK_MAP PID_TASK_MAP_FAILED PID_TASK_MAP_SUCCESSED
 APPEND_MARKER='Add any custom values between this line and the "stop editing" line'
 # 部分精简模板移除了注释,找不到 APPEND_MARKER 时匹配 WordPress 加载语句作为兜底
 WP_SETTINGS_ANCHOR_REGEX="^[[:space:]]*require(_once)?[[:space:]]*[(]?[[:space:]]*ABSPATH[[:space:]]*[.][[:space:]]*['\"]wp-settings[.]php['\"][[:space:]]*[)]?[[:space:]]*;[[:space:]]*$"
-# 插入 HTTPS 配置行前通过 grep 精确检查该行是否已存在,已存在则跳过插入以避免重复
-HTTPS_CONFIG_LINE="\$_SERVER['HTTPS'] = 'on'; define('FORCE_SSL_LOGIN', true); define('FORCE_SSL_ADMIN', true);"
+# 部署脚本托管的 HTTPS 配置块:整段移除旧写法后重建,保证多次部署语义幂等
+WP_CONFIG_HTTPS_START_MARKER='/* >>> deploy-managed:https:start >>> */'
+WP_CONFIG_HTTPS_END_MARKER='/* <<< deploy-managed:https:end <<< */'
 SH=/www/sh # linux 软连接短路径风格
 
 # 计算可用SH目录,通过变量引用来更改参数
@@ -440,6 +441,196 @@ check_commands() {
     fi
 }
 export -f check_commands
+# === 函数：生成 wp-config.php 的 HTTPS 托管配置块 ===
+build_wp_config_https_block() {
+    printf '%s\n' \
+        "$WP_CONFIG_HTTPS_START_MARKER" \
+        '/* 由 deploy_wp_full.sh 整段重写：强制后台使用 HTTPS，并根据反代头识别原始协议，请勿手改本段 */' \
+        "define( 'FORCE_SSL_ADMIN', true );" \
+        "if ( isset( \$_SERVER['HTTP_X_FORWARDED_PROTO'] )" \
+        "    && 'https' === strtolower( (string) \$_SERVER['HTTP_X_FORWARDED_PROTO'] ) ) {" \
+        "    \$_SERVER['HTTPS'] = 'on';" \
+        '}' \
+        "$WP_CONFIG_HTTPS_END_MARKER"
+}
+export -f build_wp_config_https_block
+
+# === 函数：规范化 wp-config.php 的 HTTPS 配置(语义幂等) ===
+# 先移除历史单行写法、独立 define、旧 if 判断块与既有托管块，再按锚点写入唯一一份托管块。
+# 写入前做 php -l 校验（命令存在时）并通过同目录临时文件原子替换。
+normalize_wp_config_https_block() {
+    local wp_config_path="$1"
+    local managed_block tmp_file lint_output anchor_mode awk_program
+
+    if [ ! -f "$wp_config_path" ]; then
+        log "Error❌ 错误：找不到 wp-config.php 文件：$wp_config_path"
+        return 1
+    fi
+
+    if ! managed_block=$(build_wp_config_https_block); then
+        log "Error❌ 生成 wp-config.php HTTPS 托管配置块失败"
+        return 1
+    fi
+
+    if grep -Fq -- "$APPEND_MARKER" "$wp_config_path"; then
+        anchor_mode="after_marker"
+    elif grep -Eq -- "$WP_SETTINGS_ANCHOR_REGEX" "$wp_config_path"; then
+        anchor_mode="before_wp_settings"
+    else
+        log "⚠️ 未找到 'stop editing' 注释行或 wp-settings.php 加载语句，无法写入 HTTPS 配置。请手动检查 wp-config.php: $wp_config_path"
+        return 1
+    fi
+
+    tmp_file=$(mktemp "${wp_config_path}.tmp.XXXXXX") || {
+        log "Error❌ 创建 wp-config.php 临时文件失败: $wp_config_path"
+        return 1
+    }
+
+    awk_program=$(cat <<'AWK'
+function ltrim(s) { sub(/^[ \t]+/, "", s); return s }
+function rtrim(s) { sub(/[ \t]+$/, "", s); return s }
+function trim(s) { return rtrim(ltrim(s)) }
+function fail(message) {
+    if (error == "") error = message
+    exit 1
+}
+BEGIN {
+    start_marker = ENVIRON["WP_CONFIG_HTTPS_START_MARKER"]
+    end_marker = ENVIRON["WP_CONFIG_HTTPS_END_MARKER"]
+    append_marker = ENVIRON["APPEND_MARKER"]
+    settings_regex = ENVIRON["WP_SETTINGS_ANCHOR_REGEX"]
+    managed_block = ENVIRON["HTTPS_MANAGED_BLOCK"]
+    anchor_mode = ENVIRON["ANCHOR_MODE"]
+
+    sq = "\047"
+    dq = "\""
+    qchars = "[" sq dq "]"
+    https_assign_re = "^\\$_SERVER\\[" qchars "HTTPS" qchars "\\][[:space:]]*=[[:space:]]*" qchars "(on|1)" qchars "[[:space:]]*;?[[:space:]]*$"
+    force_admin_re = "^define[[:space:]]*\\([[:space:]]*" qchars "FORCE_SSL_ADMIN" qchars "[[:space:]]*,[^)]*\\)[[:space:]]*;?[[:space:]]*$"
+    force_login_re = "^define[[:space:]]*\\([[:space:]]*" qchars "FORCE_SSL_LOGIN" qchars "[[:space:]]*,[^)]*\\)[[:space:]]*;?[[:space:]]*$"
+    legacy_if_re = "^if[[:space:]]*\\([[:space:]]*\\$_SERVER\\[" qchars "HTTP_X_FORWARDED_PROTO" qchars "\\][[:space:]]*===?[[:space:]]*" qchars "https" qchars "[[:space:]]*\\)[[:space:]]*\\{[[:space:]]*$"
+    combined_re = "^\\$_SERVER\\[" qchars "HTTPS" qchars "\\][[:space:]]*=[[:space:]]*" qchars "on" qchars ";[[:space:]]*define[[:space:]]*\\([[:space:]]*" qchars "FORCE_SSL_LOGIN" qchars ",[^)]*\\);[[:space:]]*define[[:space:]]*\\([[:space:]]*" qchars "FORCE_SSL_ADMIN" qchars ",[^)]*\\);[[:space:]]*$"
+    in_managed = 0
+    inserted = 0
+}
+{
+    raw = $0
+    clean = raw
+    sub(/\r$/, "", clean)
+    line = trim(clean)
+
+    if (in_managed) {
+        if (line == end_marker) in_managed = 0
+        next
+    }
+    if (line == start_marker) {
+        in_managed = 1
+        next
+    }
+
+    active_line = (line != "" && line !~ /^\/\// && line !~ /^#/ && line !~ /^\*/ && line !~ /^\/\*/)
+    if (active_line) {
+        # 旧版 if 反代判断块(条件 + HTTPS 赋值 + 闭合花括号)整体移除，结构不符合时保持原样
+        if (line ~ legacy_if_re) {
+            if ((getline next_line) > 0) {
+                next_clean = next_line
+                sub(/\r$/, "", next_clean)
+                if (trim(next_clean) ~ https_assign_re) {
+                    if ((getline close_line) > 0) {
+                        close_clean = close_line
+                        sub(/\r$/, "", close_clean)
+                        close_trim = trim(close_clean)
+                        if (close_trim == "}" || close_trim == "};") {
+                            next
+                        }
+                        print raw
+                        print next_line
+                        print close_line
+                        next
+                    }
+                    fail("旧版 HTTPS 判断块在文件末尾不完整: " FILENAME)
+                }
+                print raw
+                print next_line
+                next
+            }
+            fail("旧版 HTTPS 判断块不完整: " FILENAME)
+        }
+        if (line ~ combined_re || line ~ force_admin_re || line ~ force_login_re || line ~ https_assign_re) {
+            next
+        }
+    }
+
+    if (anchor_mode == "after_marker" && index(clean, append_marker) > 0) {
+        print raw
+        printf "%s\n", managed_block
+        inserted = 1
+        next
+    }
+    if (anchor_mode == "before_wp_settings" && clean ~ settings_regex) {
+        printf "%s\n", managed_block
+        inserted = 1
+        print raw
+        next
+    }
+    print raw
+}
+END {
+    if (error != "") {
+        print error > "/dev/stderr"
+        exit 1
+    }
+    if (in_managed) {
+        print "wp-config.php 中 deploy-managed HTTPS 配置块缺少结束标记: " FILENAME > "/dev/stderr"
+        exit 1
+    }
+    if (!inserted) {
+        print "wp-config.php 中未找到 HTTPS 配置插入锚点: " FILENAME > "/dev/stderr"
+        exit 1
+    }
+}
+AWK
+)
+
+    if ! HTTPS_MANAGED_BLOCK="$managed_block" \
+        ANCHOR_MODE="$anchor_mode" \
+        WP_CONFIG_HTTPS_START_MARKER="$WP_CONFIG_HTTPS_START_MARKER" \
+        WP_CONFIG_HTTPS_END_MARKER="$WP_CONFIG_HTTPS_END_MARKER" \
+        APPEND_MARKER="$APPEND_MARKER" \
+        WP_SETTINGS_ANCHOR_REGEX="$WP_SETTINGS_ANCHOR_REGEX" \
+        awk "$awk_program" "$wp_config_path" > "$tmp_file"; then
+        log "Error❌ 规范化 wp-config.php HTTPS 配置失败: $wp_config_path"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+
+    if cmp -s -- "$wp_config_path" "$tmp_file"; then
+        rm -f -- "$tmp_file"
+        log "ℹ️ wp-config.php HTTPS 托管配置块已是最新，跳过写入。"
+        return 0
+    fi
+
+    if command -v php >/dev/null 2>&1; then
+        if ! lint_output=$(php -l "$tmp_file" 2>&1); then
+            log "Error❌ wp-config.php 语法检查失败，未写入: $wp_config_path"
+            log "$lint_output"
+            rm -f -- "$tmp_file"
+            return 1
+        fi
+    fi
+
+    chmod --reference="$wp_config_path" "$tmp_file" 2>/dev/null || chmod 644 "$tmp_file"
+    chown --reference="$wp_config_path" "$tmp_file" 2>/dev/null || true
+    if ! mv -f -- "$tmp_file" "$wp_config_path"; then
+        log "Error❌ 替换 wp-config.php 失败: $wp_config_path"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+    log "✅ wp-config.php HTTPS 托管配置块已写入。"
+    return 0
+}
+export -f normalize_wp_config_https_block
+
 # === 函数：修改wp-config.php ===
 update_wp_config() {
     local wp_config_path="$1"
@@ -457,36 +648,8 @@ update_wp_config() {
     sed -ri "s/(define\(\s*'DB_USER',)(.*)\)/\1'${DB_USER}')/" "$wp_config_path"
     sed -ri "s/(define\(\s*'DB_PASSWORD',)(.*)\)/\1'${DB_PASSWORD}')/" "$wp_config_path"
 
-    # 已有相同的 HTTPS 配置行则跳过插入,避免重复
-    if grep -Fqx -- "$HTTPS_CONFIG_LINE" "$wp_config_path"; then
-        log "ℹ️ HTTPS 配置行已存在，跳过插入。"
-        return 0
-    fi
-
-    # 使用 awk 查找包含 "stop editing" 的那一行号(第一次出现)
-
-    local STOP_LINE
-    STOP_LINE=$(awk -v search="$APPEND_MARKER" '$0 ~ search {print NR}' "$wp_config_path" | head -n 1)
-    if [ -n "$STOP_LINE" ]; then
-        # 插入用于启用https的代码片段
-        sed -i "${STOP_LINE}a$HTTPS_CONFIG_LINE" "$wp_config_path"
-        log "✅ wp-config.php 配置已插入。"
-        return 0
-    fi
-
-    # 精简模板可能移除了 stop editing 注释,兜底在加载 WordPress 前插入
-    local WP_SETTINGS_LINE
-    WP_SETTINGS_LINE=$(WP_SETTINGS_ANCHOR_REGEX="$WP_SETTINGS_ANCHOR_REGEX" awk '
-        $0 ~ ENVIRON["WP_SETTINGS_ANCHOR_REGEX"] { print NR; exit }
-    ' "$wp_config_path")
-    if [ -n "$WP_SETTINGS_LINE" ]; then
-        sed -i "${WP_SETTINGS_LINE}i$HTTPS_CONFIG_LINE" "$wp_config_path"
-        log "✅ 未找到 stop editing 注释锚点，已在加载 wp-settings.php 前插入 HTTPS 配置。"
-        return 0
-    fi
-
-    log "⚠️ 未找到 'stop editing' 注释行或 wp-settings.php 加载语句，无法插入配置。请手动检查 wp-config.php。"
-    return 1
+    # 规范化 HTTPS 托管配置块(替代旧版按精确行去重后追加插入的方式)
+    normalize_wp_config_https_block "$wp_config_path"
 }
 export -f update_wp_config
 

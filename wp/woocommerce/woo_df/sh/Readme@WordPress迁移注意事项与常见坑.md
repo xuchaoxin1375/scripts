@@ -19,6 +19,7 @@
 ## 域名、数据库与固定链接
 
 - **站点地址统一**：迁移后更新 `wp_options` 的 `home` 和 `siteurl`，统一为 `https://www.<domain>`；注意 `http`/`https`、带不带 `www`、大小写和端口。
+- **wp-config 常量不要与数据库脱节**：`WP_HOME`/`WP_SITEURL` 会覆盖数据库 `home`/`siteurl`，但插件直接读取 `wp_options`、WP-CLI `wp option get` 与正文绝对 URL 不会跟随变化；不要只改常量或只改数据库其中一处。部署脚本会自动更新数据库两项并维护 HTTPS 托管块，自定义常量存在时须与新域名和数据库值一致（托管块不修改这两个自定义常量）。
 - **不要只用简单文本替换**：WordPress 数据包含 PHP 序列化数组和 JSON 字符串，简单 SQL `REPLACE` 可能破坏长度字段或漏掉转义斜杠；优先使用 `wp search-replace` 处理常规表，针对 Elementor 使用 `wp elementor replace-urls`。
 - **序列化与转义数据**：Elementor 的 `_elementor_data` 是 JSON，URL 常写成 `http:\/\/old.example.com\/...`；主题自定义器、小工具、菜单、表单动作和缓存 transient 也可能包含旧域名。
 - **数据库兼容**：确认 MySQL 版本、字符集 `utf8mb4`、SQL mode、用户权限、表前缀与导入完整性；导入失败不要继续切换流量。

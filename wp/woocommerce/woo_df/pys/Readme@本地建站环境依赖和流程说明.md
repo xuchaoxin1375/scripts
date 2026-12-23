@@ -200,6 +200,10 @@ python $pys/wp_site_local.py preflight --table /path/to/table.csv
 
 准备本地模板站时，将 [robots.txt](../sh/robots.txt) 复制到模板站根目录作为 `robots.txt`。该模板仅含 ASCII 英文规则且不包含 `Sitemap` 行；本地 Python 建站阶段复制模板后，在目标站点目录存在 `wp-config.php` 时重写 robots，移除已有的 `Sitemap:` 行并按当前域名生成三条 `https://www.<域名>/sitemap_*.xml`，重复执行结果一致。模板仍保持不含 `Sitemap`，作为标准规则来源。服务端解压部署时会按最终域名执行同样的 Sitemap 重写，爬虫策略、修改环节与配置边界见 [robots.txt 模板与 Sitemap 更新](../sh/Readme@deploy_wp_full.md)；站点改用新域名重新部署时的旧域名清理见同文档的 **域名更换部署与旧域名清理**。
 
+#### 模板站 wp-config.php 与本地 HTTP
+
+本地模板站与本地站点使用 HTTP 访问，`wp-config.php` 不写入 `FORCE_SSL_ADMIN`、`FORCE_SSL_LOGIN` 或 `$_SERVER['HTTPS']`，也不要写入服务器的 HTTPS 判断代码；建站时数据库 `home`/`siteurl` 保持 `http://<域名>`，后台登录与预览才不会被重定向到 HTTPS。服务器部署时由 `deploy_wp_full.sh` 自动把数据库 `home`/`siteurl` 改为 `https://www.<最终域名>`，并在解压后的 `wp-config.php` 写入唯一 HTTPS 托管块；本地包无需提前写入或清理服务器配置，托管块规则、旧写法清理与数据库地址取舍见 [wp-config.php 的 HTTPS 配置与数据库站点地址](../sh/Readme@deploy_wp_full.md)。
+
 #### 输出目录my_wp_sites
 
 执行完本地建站命令后,最重要的本地模板站根目录集中存放在`my_wp_sites`目录下(默认位于桌面)

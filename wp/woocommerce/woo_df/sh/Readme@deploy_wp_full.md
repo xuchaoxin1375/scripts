@@ -16,6 +16,49 @@
   - 我们考虑将提供完整路径情况下,解析其中的所属人员,域名等信息,并生成一个统一表示,再根据这个统一表示进行部署操作;
 为了代码逻辑更加统一,减少代码嵌套深度,即便将内部循环搬出来,在外部遍历任务列表
 
+## wp-config.php 的 HTTPS 配置与数据库站点地址
+
+### 本地建站与服务器部署的职责
+
+- 本地建站使用 HTTP 访问：本地站点数据库 `home`/`siteurl` 由 `wp_site_deploy/local` 写为 `http://<域名>`，本地模板与站点包不写入 `FORCE_SSL_ADMIN`、`FORCE_SSL_LOGIN` 或 `$_SERVER['HTTPS']`，避免本地后台被重定向到 HTTPS。
+- 服务器解压部署时由 `deploy_wp_full.sh` 的 `update_wp_config` 接管：先改写 `DB_HOST`、`DB_NAME`、`DB_USER`、`DB_PASSWORD`，再调用 `normalize_wp_config_https_block` 维护唯一一份 HTTPS 托管配置块。
+- 浏览器到 Cloudflare 的 HTTP→HTTPS 跳转由 Cloudflare（Always Use HTTPS/HSTS）负责；源站 nginx 当前只监听 80、Cloudflare 以 HTTP 回源时，WordPress 通过托管块读取 `HTTP_X_FORWARDED_PROTO` 判断原始请求是否为 HTTPS。
+- 如果后续源站改为监听 443 并使用 Cloudflare Full (strict)，PHP-FPM 会通过 nginx 的 FastCGI 参数直接得到 `HTTPS=on`，托管块中的 `X-Forwarded-Proto` 赋值不再是必需；若要彻底移除则需要同步调整部署脚本，否则下次部署仍会重新写入托管块。
+
+### 托管配置块
+
+`normalize_wp_config_https_block` 只维护以下唯一块（标记为 `/* >>> deploy-managed:https:start >>> */` 与 `/* <<< deploy-managed:https:end <<< */`）：
+
+```php
+/* >>> deploy-managed:https:start >>> */
+/* 由 deploy_wp_full.sh 整段重写：强制后台使用 HTTPS，并根据反代头识别原始协议，请勿手改本段 */
+define( 'FORCE_SSL_ADMIN', true );
+if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] )
+    && 'https' === strtolower( (string) $_SERVER['HTTP_X_FORWARDED_PROTO'] ) ) {
+    $_SERVER['HTTPS'] = 'on';
+}
+/* <<< deploy-managed:https:end <<< */
+```
+
+- 锚点：优先插在包含 `APPEND_MARKER`（`Add any custom values between this line and the "stop editing" line`）的行之后；精简模板没有该注释时，回退插在匹配 `WP_SETTINGS_ANCHOR_REGEX` 的 `require_once ABSPATH . 'wp-settings.php';` 行之前；两者都缺失时记录警告并返回失败，不写入任何 HTTPS 改动。
+- 去重与清理：整段移除已有的托管块；移除历史活跃写法（旧版单行组合 `$_SERVER['HTTPS'] = 'on'; define('FORCE_SSL_LOGIN', ...); define('FORCE_SSL_ADMIN', ...);`、独立单行 `FORCE_SSL_ADMIN`/`FORCE_SSL_LOGIN` 常量定义、独立无条件 `$_SERVER['HTTPS'] = 'on';` 赋值，以及旧的三行 `if ($_SERVER['HTTP_X_FORWARDED_PROTO'] == 'https') { ... }` 判断块）；以 `//`、`#`、`*`、`/*` 开头的注释行保持原样。只识别单行历史写法，复杂的自定义条件块或多行定义不会被自动清理，需要人工核对。
+- 语义幂等：每次部署先清理旧写法再写入唯一托管块；内容未变化时跳过写入，重复执行结果一致且不产生临时文件残留。已有历史写法或重复定义的站点在下次覆盖部署时自动收敛，无需手工编辑；批量处理前先备份原 `wp-config.php` 并复核 `php -l`。
+- 安全写入：生成同目录临时文件，内容变化时在 `php` 命令可用时先执行 `php -l` 校验，校验失败保留原文件并记录错误；通过后按原文件权限/属主设置临时文件并原子替换。php 不可用时跳过语法检查直接原子替换。
+- 常量说明：`FORCE_SSL_ADMIN` 只强制后台与登录页使用 HTTPS；WordPress 在 `siteurl` 为 HTTPS 时本就会默认启用它，托管块显式定义用于固定意图。`FORCE_SSL_LOGIN` 自 WP 4.0 起已废弃，不再写入。`$_SERVER['HTTPS']` 仅在 Cloudflare 传入 `X-Forwarded-Proto: https` 时赋值，避免本地 HTTP 或绕过 Cloudflare 直连源站 HTTP 时被误判。
+
+### 数据库站点地址 `siteurl`/`home`
+
+- 部署脚本 `process_db` 导入 SQL 后仍执行 SQL 把 `wp_options` 的 `home`/`siteurl` 写为 `https://www.<最终域名>`，普通部署与 `-N` 改名部署都依赖这一步；当前 SQL 固定表名 `wp_options`，适用于现有 `wp_` 前缀，出现自定义表前缀时需同步修改。
+- 不用 `WP_HOME`/`WP_SITEURL` 常量替代数据库更新：常量只覆盖 WordPress 核心的 `home_url()`/`site_url()`，插件或主题直接读取 `get_option('home')`/`get_option('siteurl')`、`wp option get`、后台“设置→常规”和部分缓存/SEO/邮件代码仍会看到数据库旧值；同时正文、`postmeta`、菜单与小工具中的绝对 URL 仍需迁移替换。核心地址与数据库选项保持一致，排障与验收才可复核。
+- 自定义 `WP_HOME`/`WP_SITEURL` 常量若存在会优先于数据库，容易与新域名或数据库值冲突；托管块不写入也不修改这两个常量。确有需要时只在服务器环境统一维护，并确保其值与数据库 `home`/`siteurl` 一致。
+- 修改相关函数或文档后运行：
+
+  ```bash
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_wp_config_https.py" -v
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v
+  ```
+
 ## robots.txt 模板与 Sitemap 更新
 
 ### 修改环节与职责
@@ -101,8 +144,8 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 | 对象 | 自动更新行为 | 边界 |
 | --- | --- | --- |
 | 站点目录与数据库 | 站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库名使用 `<user>_<target>` 并导入 SQL | 旧目录与旧数据库不会自动删除 |
-| `wp-config.php` | 文件存在时改写 `DB_HOST`、`DB_NAME`、`DB_USER` 与数据库密码常量，并插入启用 HTTPS 的配置行 | 文件缺失时跳过并继续部署；不修改 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等自定义常量，也不处理其它硬编码域名 |
-| 数据库站点地址 | 执行 SQL 把 `wp_options` 中 `home`、`siteurl` 设为 `https://www.<target>` | 仅这两个选项；Elementor 数据中的旧域名引用由 Elementor 迁移修复处理，其余文章正文、`postmeta`、小工具、序列化选项、插件表等不批量替换 |
+| `wp-config.php` | 文件存在时改写 `DB_HOST`、`DB_NAME`、`DB_USER` 与数据库密码常量，并按托管块规范 HTTPS 配置：移除历史重复/废弃写法后写入唯一托管块（`FORCE_SSL_ADMIN` + 按 `X-Forwarded-Proto` 判断的 `$_SERVER['HTTPS']` 赋值），写入前 `php -l` 校验并原子替换 | 文件缺失时跳过并继续部署；不修改 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等自定义常量，也不处理其它硬编码域名；HTTPS 托管块的锚点、清理范围与幂等规则见上文 **wp-config.php 的 HTTPS 配置与数据库站点地址** |
+| 数据库站点地址 | 执行 SQL 把 `wp_options` 中 `home`、`siteurl` 设为 `https://www.<target>` | 仅这两个选项，且当前 SQL 固定表名 `wp_options`（现有站点前缀均为 `wp_`）；不以 `WP_HOME`/`WP_SITEURL` 常量替代数据库更新，原因见上文；Elementor 数据中的旧域名引用由 Elementor 迁移修复处理，其余文章正文、`postmeta`、小工具、序列化选项、插件表等不批量替换 |
 | `robots.txt` | 移除旧 `Sitemap:` 行并按目标域名追加三条 Sitemap；文件缺失时从 `$SH/robots.txt` 初始化 | 其它规则和注释保留；非 Sitemap 行中的旧域名不替换；写入失败只记警告，不阻断部署 |
 | Elementor 数据与样式缓存 | 导入 SQL 后替换 `wp_postmeta._elementor_data` 中源域名 URL 并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后删除 `wp-content/uploads/elementor/css/*.css` | 只处理源包域名到最终域名的替换；更早的第三方模板域名、其它缓存目录与其它数据库表不在自动范围，见上文 **Elementor 迁移修复** |
 | 伪静态 rewrite | `deploy_recovery_sites.sh` 在部署成功后把伪静态模板复制到 `/www/server/panel/vhost/rewrite/<target>.conf` | `deploy_wp_full.sh` 当前按源域名写入 `<source>.conf`，直接使用 `-N` 时需自行补写目标域名 rewrite 并清理旧域名文件；包装脚本也不删除旧域名 rewrite |
@@ -113,7 +156,7 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 自动更新范围之外，按以下顺序处理旧域名残留。命令中的域名、用户与路径需替换为实际值，执行前先备份数据库和站点目录。
 
 1. 确认源/目标映射与部署方式：批量改名优先使用 `deploy_recovery_sites.sh`，先用 `--dry-run` 核对计划；单站可使用 `deploy_wp_full.sh -M single -u <user> -n <source> -N <target>`，目标域名传裸域名，不带协议与 `www.`。
-2. 检查 `wp-config.php` 与自定义代码：确认是否存在 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等硬编码常量，并搜索主题、插件与 `functions.php` 中残留的旧域名：
+2. 检查 `wp-config.php` 与自定义代码：确认是否存在 `WP_HOME`、`WP_SITEURL`（这两个常量会覆盖数据库 `home`/`siteurl`，如存在须与新域名及数据库值一致）、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等硬编码常量，并搜索主题、插件与 `functions.php` 中残留的旧域名：
 
    ```bash
    grep -RIn --include='*.php' --include='*.js' --include='*.css' --include='*.html' 'old.example' /path/to/wordpress
