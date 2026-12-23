@@ -25,6 +25,7 @@ from typing import Any
 
 from .errors import ConfigError
 from .paths import deploy_configs_dir, run_stamp
+from .php_version import normalize_php_version
 from .registrars.base import validate_proxy_url
 from .registrars.options import (
     PROVIDER_PROXY_ENV,
@@ -99,6 +100,7 @@ _DEPLOY_KEYS = {
     "progress_interval",
     "wait_log_interval",
     "trigger_check",
+    "php_version",
     "sites_home",
     "remote_site_table",
     "scheme",
@@ -280,6 +282,12 @@ def _parse_deploy_section(
             scalar[key] = _require_int(value, path, label, minimum=0)
         elif key == "trigger_check":
             scalar[key] = _require_bool(value, path, label)
+        elif key == "php_version":
+            text = _require_str(value, path, label)
+            try:
+                scalar[key] = normalize_php_version(text)
+            except ValueError as exc:
+                _fail(path, label, str(exc))
         elif key in {"sites_home", "remote_site_table"}:
             scalar[key] = _require_str(value, path, label)
         elif key == "scheme":

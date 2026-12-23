@@ -563,21 +563,28 @@ def test_bt_create_sites_prechecks_existing_without_rewrite() -> None:
     assert states[3].bt_status == "skipped"
     assert ("example.com", "/www/wwwroot/zs/example.com/wordpress") in client.sites
     assert all(domain != "exists.com" for domain, _ in client.sites)
-    assert client.add_kwargs[0]["php_version"] == "74"
+    assert client.add_kwargs[0]["php_version"] == "85"
     rewrite_domains = {Path(path).stem for path, _ in client.rewrites}
     assert rewrite_domains == {"example.com"}
 
 
-def test_bt_create_sites_uses_highest_installed_php_when_default_missing() -> None:
-    class FakeBtClientWithPhp(FakeBtClient):
-        def get_phpversion(self) -> list[dict[str, Any]]:
-            return [
-                {"version": "00", "name": "纯静态", "status": True},
-                {"version": "82", "name": "PHP-82", "status": True},
-                {"version": "85", "name": "PHP-85", "status": True},
-            ]
+class FakeBtClientWithPhp(FakeBtClient):
+    def __init__(self, versions: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self._versions = versions
 
-    client = FakeBtClientWithPhp()
+    def get_phpversion(self) -> list[dict[str, Any]]:
+        return self._versions
+
+
+def test_bt_create_sites_uses_highest_installed_php_when_default_missing() -> None:
+    client = FakeBtClientWithPhp(
+        [
+            {"version": "00", "name": "纯静态", "status": True},
+            {"version": "74", "name": "PHP-74", "status": True},
+            {"version": "82", "name": "PHP-82", "status": True},
+        ]
+    )
     state = ZoneState(domain="example.org", user="张三")
     bt.create_sites(
         client=client,
@@ -598,8 +605,40 @@ def test_bt_create_sites_uses_highest_installed_php_when_default_missing() -> No
     )
 
     assert state.bt_status == "created"
-    assert client.add_kwargs[0]["php_version"] == "85"
-    assert bt.resolve_php_version(client, _logger("BT")) == "85"
+    assert client.add_kwargs[0]["php_version"] == "82"
+    assert bt.resolve_php_version(client, _logger("BT")) == "82"
+
+
+def test_bt_create_sites_uses_configured_php_version_when_installed() -> None:
+    client = FakeBtClientWithPhp(
+        [
+            {"version": "74", "name": "PHP-74", "status": True},
+            {"version": "85", "name": "PHP-85", "status": True},
+        ]
+    )
+    state = ZoneState(domain="example.net", user="张三")
+    bt.create_sites(
+        client=client,
+        states=[state],
+        config=bt.BtConfig(
+            server=bt.ServerInfo(
+                name="server2",
+                ip="192.0.2.20",
+                reverse_ip="198.51.100.30",
+                bt_panel="http://192.0.2.20:8888",
+                bt_key="key",
+            ),
+            workers=1,
+            interval=0,
+            team_mapping={"张三": "zs"},
+            php_version="7.4",
+        ),
+        logger=_logger("BT"),
+    )
+
+    assert state.bt_status == "created"
+    assert client.add_kwargs[0]["php_version"] == "74"
+    assert bt.resolve_php_version(client, _logger("BT"), "7.4") == "74"
 
 
 class FakeActivationUpdater:

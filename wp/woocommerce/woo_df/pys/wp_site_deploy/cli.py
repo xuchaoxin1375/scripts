@@ -21,6 +21,11 @@ from .paths import (
     default_result_csv,
     default_routes_map_path,
 )
+from .php_version import (
+    DEFAULT_PHP_VERSION,
+    format_php_version,
+    normalize_php_version,
+)
 from .pipeline import Deployment
 from .site_table import resolve_table_config_path
 
@@ -44,6 +49,13 @@ def _scheme(value: str) -> str:
             "--scheme 只能是 auto、http、https、none 或空值"
         )
     return text
+
+
+def _php_version(value: str) -> str:
+    try:
+        return normalize_php_version(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"--php-version {exc}") from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -383,6 +395,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="宝塔 API 调用最小间隔（秒），默认 0.5；0 表示不额外等待。",
     )
     parser.add_argument(
+        "--php-version",
+        type=_php_version,
+        default=DEFAULT_PHP_VERSION,
+        metavar="VERSION",
+        help=(
+            f"宝塔建站使用的 PHP 版本（如 8.5 或 85），默认 {format_php_version(DEFAULT_PHP_VERSION)}；"
+            "可在 deploy_defaults.json 的 deploy.php_version 配置；"
+            "服务器未安装该版本时自动回退到已安装的最高 PHP 版本。"
+        ),
+    )
+    parser.add_argument(
         "--cf-rate-interval",
         type=float,
         default=0.5,
@@ -603,6 +626,10 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
     if args.bt_interval < 0:
         raise ConfigError("--bt-interval 不能为负数。")
     ssl_mode = str(args.ssl_mode or "").strip()
+    try:
+        php_version = normalize_php_version(args.php_version)
+    except ValueError as exc:
+        raise ConfigError(f"--php-version：{exc}") from exc
     forward_email, forward_email_fallback = defaults.effective_forward_email(
         args
     )
@@ -700,6 +727,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         team_json=team_json,
         sites_home=args.sites_home,
         remote_site_table=args.remote_site_table,
+        php_version=php_version,
         scheme=args.scheme,
         reverse_mode=args.reverse_mode,
         admin_id=args.admin_id,

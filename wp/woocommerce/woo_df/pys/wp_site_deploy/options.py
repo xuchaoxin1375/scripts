@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .php_version import DEFAULT_PHP_VERSION
+
 
 @dataclass
 class DeployOptions:
@@ -25,6 +27,7 @@ class DeployOptions:
     team_json: Path | None = None
     sites_home: str = "/www/wwwroot"
     remote_site_table: str = "/www/site_table.conf"
+    php_version: str = DEFAULT_PHP_VERSION
     scheme: str = "auto"
     reverse_mode: str = "tenants"
     admin_id: str = ""

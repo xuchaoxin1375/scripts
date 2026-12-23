@@ -36,6 +36,7 @@ from .logging_utils import StageLogger
 from .models import DomainRow, ReverseTarget, ServerInfo, ZoneState
 from .options import DeployOptions
 from .paths import default_ledger_path
+from .php_version import format_php_version
 from .registrars import engine as registrar_engine
 from .registrars.base import RegistrarConfigError
 from .registrars.labels import registrar_display_name
@@ -306,7 +307,7 @@ class Deployment:
         )
         self.main.info(
             "CF provision 显式参数：ssl_mode=%s，forward_email=%s，security=%s，optimize=%s；"
-            "DNS 记录名=%s；宝塔间隔=%.2fs；批量进度=%.1fs；等待心跳=%.1fs",
+            "DNS 记录名=%s；宝塔 PHP=%s；宝塔间隔=%.2fs；批量进度=%.1fs；等待心跳=%.1fs",
             self.options.ssl_mode or "(取配置)",
             self.options.forward_email
             or (
@@ -316,6 +317,7 @@ class Deployment:
             self.options.security,
             self.options.optimize,
             "@,www,*" if self.options.include_wildcard else "@,www",
+            format_php_version(self.options.php_version),
             self.options.bt_interval,
             self.options.progress_interval,
             self.options.wait_log_interval,
@@ -417,6 +419,7 @@ class Deployment:
                 interval=self.options.bt_interval,
                 progress_interval=self.options.progress_interval,
                 team_mapping=self.team_mapping,
+                php_version=self.options.php_version,
             )
             try:
                 self.bt_client = bt.make_client(bt_config)
@@ -1126,6 +1129,7 @@ class Deployment:
                     interval=self.options.bt_interval,
                     progress_interval=self.options.progress_interval,
                     team_mapping=self.team_mapping,
+                    php_version=self.options.php_version,
                 )
                 if self.bt_client is None:
                     try:

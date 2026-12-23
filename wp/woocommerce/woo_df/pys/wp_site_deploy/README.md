@@ -160,7 +160,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | --- | --- | --- |
 | 顶层 | `version`、`table` | `version` 当前为 `1`；`table` 为默认统一中文主表路径，省略 `--table` 时使用 |
 | `paths` | `table_config`、`ns_table`、`routes_map`、`server_config`、`cf_config`、`cf_defaults`、`spaceship_config`、`team_json`、`ledger` | 各配置文件与部署记录路径；未配置的项继续按原规则自动发现 |
-| `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值、并发与等待、建站目录与反代参数 |
+| `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`php_version`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值、并发与等待、宝塔 PHP 版本偏好（如 `"8.5"`）、建站目录与反代参数 |
 | `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；存在时覆盖 `cf_config.json` 中同名字段；`default_forward_email` 仅作账号无注册邮箱时的旧全局兜底 |
 | `registrars.<name>` | `config`、`account`、`proxy` | 指定域名商配置路径、账号与显式代理 URL；当前支持显式代理的内置适配器为 Ultahost、Hostinger、NameSilo、OpenProvider；Spaceship 仍使用系统/环境代理 |
 | `output` | `results_dir`、`log_dir` | 未显式指定 `--result-csv`/`--log-file` 时，结果 CSV 写入 `results_dir`；设置 `log_dir` 且未指定 `--log-file` 时按运行时间戳生成日志文件 |
@@ -176,7 +176,8 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
     "workers": 5,
     "max_retries": 20,
     "retry_gap": 30,
-    "trigger_check": true
+    "trigger_check": true,
+    "php_version": "8.5"
   },
   "cloudflare": {
     "ssl_mode": "flexible",
@@ -399,6 +400,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--ss-workers` | 跟随 `--workers` | NS 更新并发（Spaceship 等 API 域名商） |
 | `--bt-workers` | 跟随 `--workers` | 宝塔建站并发 |
 | `--bt-interval` | `0.5` | 宝塔 API 调用最小间隔（秒）；`0` 表示不额外等待 |
+| `--php-version` | `8.5` | 宝塔建站使用的 PHP 版本（支持 `8.5` 或 `85`）；默认读取 `deploy_defaults.json` 的 `deploy.php_version`；服务器未安装该版本时自动回退到已安装的最高 PHP 版本 |
 | `--activation-workers` | 跟随 `--workers` | 激活状态查询并发 |
 | `--one-by-one` | 关闭 | 将各阶段内部并发数设为 1；NS、CF provision、宝塔建站三个并行阶段仍会同时启动 |
 
@@ -568,7 +570,7 @@ flowchart LR
 - **API 幂等与恢复**：NS 阶段当前 NS 与目标一致时记 `unchanged` 且不发写请求；写请求响应异常但回读已确认时按 `updated` 处理，回读不一致/不可用记 `unverified` 而不是重复写入；Cloudflare 创建 zone 或写 DNS 记录返回异常时会回查已存在资源，POST 不自动重发；DNSSEC 关闭先读后写，原本已关闭不发写请求；宝塔已有站点保留现有跳过策略，不覆盖伪静态。
 - **Cloudflare zone 名额限制（1118）与 moved 清理**：创建新 zone 返回 `HTTP 429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）有两类常见原因。其一是待激活 zone 占用名额：新账号或大量新建 zone 尚未激活时会限制继续添加，`moved` zone 通常为空，此时 `cf-remove-moved` 无效；需先完成已有 zone 的 NS 更新并等待激活，再按每批不超过当次可用名额分批重跑剩余域名。完整部署与 `cf-zone-dns` 会在某个 CF 账号首次收到 1118 后停止继续为该账号创建 zone，后续未尝试创建的域名记 `zone_action=skipped-zone-limit` 并写入错误，其它 CF 账号不受影响；已成功创建的域名和 DNS 由部署记录保留，修正后重跑即可续接。其二是账号中大量 `status=moved` 的 zone 占用名额：使用 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 先预览当前账号的 moved zone 并写出结果 CSV，确认后加 `--execute` 才逐个回读确认仍为 `moved` 并调用删除接口；状态已变化的 zone 记 `skipped-not-moved` 不删除，删除失败的记 `error` 并继续其它项，删除成功后可回查账号剩余 moved 数量。支持 `--offset/--limit` 分批验证、`--workers` 与 `--cf-rate-interval` 控制请求节奏。`cf-remove-moved` 只处理当前指定账号中的 `moved` 记录，不会删除 `active` 或 `pending` zone。
 - **DNSSEC 门禁与独立关闭**：完整部署与 `ns` 阶段在需要改 NS 且适配器声明 `dnssec.read`（当前 OpenProvider）时先实时读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `ns_action=blocked` 并写入 `errors`，阻止该域名更新 NS；`disabled` 继续。需先用 `wp_site_stage.py dnssec --ns-table ... --disable` 关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再改 NS，或用 `--allow-dnssec-risk` 显式放行（会在 `dnssec_status` 记录风险状态）。`dnssec` 阶段默认只读，`--disable` 才写；先实时读取状态，原本已关闭的域名幂等跳过写请求，仅 `enabled` / `unknown` 提交关闭并回读，回读失败或回读仍非关闭记 `unverified`。完整部署不会自动把关闭 DNSSEC 与切换 NS 合并执行，也不提供重新开启。
-- **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。创建站点优先使用 PHP 7.4；若通过宝塔 API 读取到服务器未安装 7.4，则自动改用已安装的最高 PHP 版本（跳过纯静态 `00`），读取失败时才回退 7.4，避免因面板缺少 7.4 导致建站报“指定PHP版本不存在”。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
+- **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。创建站点优先使用偏好配置的 PHP 版本（默认 `deploy_defaults.json` 的 `deploy.php_version` 为 `8.5`，可用 `--php-version` 或 `wp_site_stage.py bt --php-version` 覆盖）；若通过宝塔 API 读取到服务器未安装该版本，则自动回退到已安装的最高 PHP 版本（跳过纯静态 `00`），读取失败时才回退配置版本，避免因面板缺少指定版本导致建站报“指定PHP版本不存在”。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
 - **激活轮询失败与催激活**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，激活阶段超时日志与汇总都会提示重跑时加 `--trigger-check` 触发一次 Cloudflare `activation_check`（只是进入优先检查队列，不代表立即 `active`）。已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行；请先确认注册商侧 NS 已修改并传播，再催激活。
 - **已有 active zone 不等于已完成配置**：`cf_batch_activate.py` 只创建 zone、更新 NS 并检查激活，不写 DNS/SSL/安全/邮箱；只对"缺失 zone"子集运行部署也不会触及表内其它已有 zone。补配既有域名时应对完整表运行 `wp_site_stage.py cf-zone-dns` 与 `cf-provision`（或幂等重跑完整部署），并按结果 CSV、DNS 记录与 zone 状态复核；不要仅凭 zone 为 `active` 判断已配置。
 

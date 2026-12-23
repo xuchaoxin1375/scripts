@@ -168,7 +168,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20,
 
 API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。自动发现但缺少密钥或格式无效的配置会警告并跳过，显式指定的配置仍直接报错。
 
-常用参数可写入统一部署默认参数 `deploy_configs/deploy_defaults.json`（模板见 [deploy_configs_templates/deploy_defaults.json](deploy_configs_templates/deploy_defaults.json)）：默认表路径、CF 账号、并发/等待、Cloudflare provision 默认值、域名商配置路径与代理、结果/日志目录。优先级为命令行显式参数 > 环境变量 > 部署默认参数 > `cf_config.json`/内置默认值。例如 Ultahost 代理可写在 `registrars.ultahost.proxy`，命令行用 `--ultahost-proxy URL` 或 `--registrar-proxy ultahost=URL` 覆盖，环境变量 `ULTAHOST_PROXY` 仍兼容；完整部署与 `wp_site_stage.py` 各阶段共享同一份配置。`--no-defaults` 可忽略自动发现的默认参数；`deploy_wpsitesonline.py --show-effective-config` 可查看最终生效配置（代理凭据打码）。不要在仓库或文档中保存真实代理地址与凭据。
+常用参数可写入统一部署默认参数 `deploy_configs/deploy_defaults.json`（模板见 [deploy_configs_templates/deploy_defaults.json](deploy_configs_templates/deploy_defaults.json)）：默认表路径、CF 账号、并发/等待、宝塔 PHP 版本偏好（`deploy.php_version`，当前默认 `8.5`）、Cloudflare provision 默认值、域名商配置路径与代理、结果/日志目录。优先级为命令行显式参数 > 环境变量 > 部署默认参数 > `cf_config.json`/内置默认值。例如 Ultahost 代理可写在 `registrars.ultahost.proxy`，命令行用 `--ultahost-proxy URL` 或 `--registrar-proxy ultahost=URL` 覆盖，环境变量 `ULTAHOST_PROXY` 仍兼容；完整部署与 `wp_site_stage.py` 各阶段共享同一份配置。`--no-defaults` 可忽略自动发现的默认参数；`deploy_wpsitesonline.py --show-effective-config` 可查看最终生效配置（代理凭据打码）。不要在仓库或文档中保存真实代理地址与凭据。
 
 Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组合：
 
@@ -397,7 +397,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 
 ## 宝塔建站、并发与站点数据
 
-- 宝塔阶段通过 API 创建 PHP 站点（目录形如 `/www/wwwroot/<人员目录>/<域名>/wordpress`，域名列表包含 `www.<域名>` 与 `*.<域名>`）并写入 WordPress 伪静态。PHP 版本优先使用 7.4；若服务器未安装 7.4，会自动改用面板中已安装的最高 PHP 版本（跳过纯静态 `00`），读取版本列表失败时才回退 7.4。
+- 宝塔阶段通过 API 创建 PHP 站点（目录形如 `/www/wwwroot/<人员目录>/<域名>/wordpress`，域名列表包含 `www.<域名>` 与 `*.<域名>`）并写入 WordPress 伪静态。PHP 版本优先使用偏好配置值（`deploy_defaults.json` 的 `deploy.php_version`，当前默认 `8.5`，可用 `--php-version` 覆盖，支持 `8.5` 或 `85`）；若服务器未安装该版本，会自动回退到面板中已安装的最高 PHP 版本（跳过纯静态 `00`），读取版本列表失败时才回退配置值。
 - 建站前会调用 `get_sites` 预查现有站点；已存在的域名记为 `exists`，跳过创建与伪静态写入，避免重复创建和覆盖已有站点的伪静态配置。
 - `add_site` 与伪静态写入受 `--bt-interval` 控制（默认 0.5 秒）；并发由 `--bt-workers` 控制（默认跟随 `--workers` 为 5）。一次性大批量高并发可能导致宝塔创建失败率升高、卡住或出现带 `_80` 后缀的站点，建议小批量试跑并适当降低并发与加大间隔；可用 `--offset`/`--limit` 对同一份清单分批处理，例如先 `--limit 5`，确认后再 `--offset 5 --limit 5`。
 - 预检会调用宝塔 `check_connection()` 检查面板连通性；面板不可达或 IP 白名单错误会在写入阶段前失败。
@@ -430,7 +430,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **`--reverse-ip` 在独立阶段报多目标不适用**：`cf-zone-dns` / `cf-provision` 的 `--reverse-ip` 只在全表入口目标一致时用于核对；表中存在多个反代目标时删除该参数，由 `反代服务器` 列逐行决定。
 - **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，先看结果 CSV 的 `ns_manual_reason`、自动生成的 `<结果名>-manual-ns.csv` 与汇总中的下一步命令，按待办到注册商控制台修改 NS，再用 `wp_site_stage.py activation --trigger-check` 复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。`registrar-not-integrated` 表示注册商未接入（如西部数码），`provider-not-configured` 表示已有适配器但未加载到配置，`account-not-covered` 表示已接入 API 但当前配置账号未覆盖该域名；如果本应自动处理的域名显示 `manual`，按原因检查配置与账号归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入结果不明或确认不一致，请到注册商控制台核对，不要当作已确认成功；Ultahost 无回读接口，但请求成功且响应回显与目标一致时按成功处理并记 `updated`。
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。
-- **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。
+- **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。若报“指定PHP版本不存在”，检查 `deploy_defaults.json` 的 `deploy.php_version` 或 `--php-version`；服务器未安装指定版本时会自动回退到已安装的最高 PHP 版本。
 - **旧格式表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一中文表头主表（参考 [sites_template.csv](deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或旧英文表头 CSV 不再处理。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 只透传显式参数并读取统一部署默认参数，不暴露 `--skip-*`、`--workers`、`--ssl-mode` 等全部 Python 选项；已提供 `-Defaults`/`-NoDefaults`、`-UltahostProxy`、`-RegistrarProxy`、`-ResultCsv`、`-LogFile`、`-ForceStages`、`-TriggerCheck`、`-NoWait`、`-ShowEffectiveConfig`。需要其他选项时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑并加 `--trigger-check` 触发 CF 激活检查（只是进入优先检查队列，不代表立即 `active`），或调整 `--retry-gap`、`--max-retries`。重跑前先确认注册商侧 NS 已保存并传播。

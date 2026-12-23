@@ -14,6 +14,11 @@ from .. import deps
 from ..errors import ConfigError
 from ..logging_utils import ProgressReporter, StageLogger
 from ..models import ServerInfo, ZoneState
+from ..php_version import (
+    DEFAULT_PHP_VERSION,
+    format_php_version,
+    normalize_php_version,
+)
 
 REWRITE_CONTENT_WP = r"""
 location /
@@ -34,6 +39,7 @@ class BtConfig:
     interval: float = 0.5
     progress_interval: float = 2.0
     team_mapping: Mapping[str, str] | None = None
+    php_version: str = DEFAULT_PHP_VERSION
 
 
 class _RequestPacer:
@@ -70,9 +76,6 @@ def make_client(config: BtConfig) -> Any:
     return btapi.BTApi(panel, config.server.bt_key)
 
 
-DEFAULT_PHP_VERSION = "74"
-
-
 def _parse_php_versions(response: Any) -> list[str]:
     """从宝塔 get_phpversion 响应提取已安装的 PHP 版本号（跳过纯静态 00）。"""
     items: Any = response
@@ -101,27 +104,47 @@ def resolve_php_version(
     logger: StageLogger,
     preferred: str = DEFAULT_PHP_VERSION,
 ) -> str:
-    """选择建站 PHP 版本：优先 preferred，未安装时取服务器上可用的最高版本。"""
+    """选择建站 PHP 版本：优先 preferred，未安装时回退到服务器已安装的最高版本。"""
+    try:
+        preferred_code = normalize_php_version(preferred)
+    except ValueError as exc:
+        logger.warning("PHP 版本配置无效（%s），回退使用默认 PHP %s", exc, format_php_version(DEFAULT_PHP_VERSION))
+        preferred_code = DEFAULT_PHP_VERSION
     getter = getattr(client, "get_phpversion", None)
     if not callable(getter):
-        return preferred
+        return preferred_code
     try:
         response = getter()
-    except Exception as exc:  # noqa: BLE001 - 读取失败回退默认版本
-        logger.warning("读取宝塔已安装 PHP 版本失败，回退使用 PHP %s：%s", preferred, exc)
-        return preferred
+    except Exception as exc:  # noqa: BLE001 - 读取失败回退配置版本
+        logger.warning(
+            "读取宝塔已安装 PHP 版本失败，回退使用 PHP %s：%s",
+            format_php_version(preferred_code),
+            exc,
+        )
+        return preferred_code
     versions = _parse_php_versions(response)
     if not versions:
-        logger.warning("宝塔未返回可用 PHP 版本，回退使用 PHP %s", preferred)
-        return preferred
-    if preferred in versions:
-        return preferred
+        logger.warning(
+            "宝塔未返回可用 PHP 版本，回退使用 PHP %s",
+            format_php_version(preferred_code),
+        )
+        return preferred_code
+    available_text = "、".join(
+        format_php_version(item) for item in sorted(versions, key=lambda value: int(value))
+    )
+    if preferred_code in versions:
+        logger.info(
+            "宝塔使用 PHP %s（服务器可用：%s）",
+            format_php_version(preferred_code),
+            available_text,
+        )
+        return preferred_code
     chosen = max(versions, key=lambda value: int(value))
     logger.info(
-        "宝塔未安装 PHP %s，改用已安装的最高版本 PHP %s（可用：%s）",
-        preferred,
-        chosen,
-        "、".join(sorted(versions)),
+        "宝塔未安装 PHP %s，回退使用已安装的最高版本 PHP %s（可用：%s）",
+        format_php_version(preferred_code),
+        format_php_version(chosen),
+        available_text,
     )
     return chosen
 
@@ -224,7 +247,7 @@ def create_sites(
         existing_hint,
         f"，部署记录跳过={skipped_by_ledger}" if skipped_by_ledger else "",
     )
-    php_version = resolve_php_version(client, logger)
+    php_version = resolve_php_version(client, logger, config.php_version)
 
     def _run(state: ZoneState) -> bool:
         domain_key = state.domain.strip().lower()

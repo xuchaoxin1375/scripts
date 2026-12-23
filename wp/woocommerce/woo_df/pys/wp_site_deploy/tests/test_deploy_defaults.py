@@ -116,6 +116,7 @@ def _base_profile(inputs: dict[str, Path], tmp_path: Path) -> dict[str, Any]:
             "progress_interval": 2,
             "wait_log_interval": 10,
             "trigger_check": True,
+            "php_version": "8.5",
             "sites_home": "/www/wwwroot",
             "remote_site_table": "/www/site_table.conf",
             "scheme": "none",
@@ -166,6 +167,7 @@ def test_load_deploy_defaults_resolves_paths_and_maps_fields(
         (profile_path.parent / "table.csv").resolve()
     )
     assert profile.scalar["cf_account"] == "cf10"
+    assert profile.scalar["php_version"] == "85"
     assert profile.scalar["scheme"] == ""
     assert profile.scalar["record_type"] == "A"
     assert profile.scalar["security"] is True
@@ -194,6 +196,7 @@ def test_template_deploy_defaults_is_valid() -> None:
     profile = defaults.load_deploy_defaults(template)
     assert profile.loaded is True
     assert profile.scalar["cf_account"] == "cf10"
+    assert profile.scalar["php_version"] == "85"
     assert profile.registrar_proxies["ultahost"] == "http://127.0.0.1:8080"
 
 
@@ -239,6 +242,14 @@ def test_load_deploy_defaults_auto_discovery_and_validation(
     with pytest.raises(ConfigError, match="http://"):
         defaults.load_deploy_defaults(bad)
 
+    for invalid_version in ("abc", "00", "8.5.1"):
+        bad = _write_json(
+            tmp_path / "bad.json",
+            {"deploy": {"php_version": invalid_version}},
+        )
+        with pytest.raises(ConfigError, match="deploy\\.php_version"):
+            defaults.load_deploy_defaults(bad)
+
 
 def test_full_cli_profile_defaults_and_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -266,6 +277,7 @@ def test_full_cli_profile_defaults_and_overrides(
     assert args.cf_account == "cf10"
     assert args.workers == 5
     assert args.trigger_check is True
+    assert args.php_version == "85"
     assert args.ssl_mode == "flexible"
     assert args.security is True
     assert args.optimize is True
@@ -293,6 +305,7 @@ def test_full_cli_profile_defaults_and_overrides(
     assert options.registrar_proxies["spaceship"] == "http://127.0.0.1:7891"
     assert options.workers == 5
     assert options.trigger_check is True
+    assert options.php_version == "85"
     assert options.scheme == ""
     assert options.reverse_mode == "base"
     assert options.ns_table == (tmp_path / "deploy_configs/ns.csv").resolve()
@@ -322,6 +335,8 @@ def test_full_cli_profile_defaults_and_overrides(
             "--proxied",
             "--no-include-wildcard",
             "--no-trigger-check",
+            "--php-version",
+            "7.4",
             "--ultahost-proxy",
             "http://127.0.0.1:1080",
             "--log-file",
@@ -344,6 +359,7 @@ def test_full_cli_profile_defaults_and_overrides(
     assert cli_options.proxied is True
     assert cli_options.include_wildcard is False
     assert cli_options.trigger_check is False
+    assert cli_options.php_version == "74"
     assert cli_options.registrar_proxies["ultahost"] == "http://127.0.0.1:1080"
     assert cli_args.log_file == str(tmp_path / "custom.log")
     assert cli_options.result_csv == tmp_path / "custom.csv"
@@ -467,6 +483,31 @@ def test_stage_cli_reads_profile_defaults_and_proxy(
     )
     assert act_args.table == str((tmp_path / "table.csv").resolve())
     assert act_args.trigger_check is False
+
+    bt_args, _ = defaults.parse_args_with_defaults(
+        build_stage_parser(),
+        [
+            "bt",
+            "--defaults",
+            str(profile_path),
+            "--no-result-csv",
+        ],
+        program="wp_site_stage",
+    )
+    assert bt_args.php_version == "85"
+    bt_override_args, _ = defaults.parse_args_with_defaults(
+        build_stage_parser(),
+        [
+            "bt",
+            "--defaults",
+            str(profile_path),
+            "--php-version",
+            "8.2",
+            "--no-result-csv",
+        ],
+        program="wp_site_stage",
+    )
+    assert bt_override_args.php_version == "82"
 
     ns_args, _ = defaults.parse_args_with_defaults(
         build_stage_parser(),
@@ -595,6 +636,7 @@ def test_main_uses_auto_profile_and_show_effective_config(
     assert code == 0
     assert payload["defaults"]["source"] == "auto"
     assert payload["options"]["cf_account"] == "cf10"
+    assert payload["options"]["php_version"] == "85"
     assert payload["options"]["registrar_proxies"]["ultahost"] == (
         "http://127.0.0.1:7897"
     )

@@ -23,6 +23,7 @@
     "progress_interval": 2,
     "wait_log_interval": 10,
     "trigger_check": true,
+    "php_version": "8.5",
     "sites_home": "/www/wwwroot",
     "remote_site_table": "/www/site_table.conf",
     "scheme": "auto",

@@ -34,6 +34,11 @@ from .paths import (
     default_routes_map_path,
     default_stage_result_csv,
 )
+from .php_version import (
+    DEFAULT_PHP_VERSION,
+    format_php_version,
+    normalize_php_version,
+)
 from .registrars import engine as registrar_engine
 from .registrars.base import RegistrarConfigError, RegistrarProvider
 from .registrars.options import specs_from_options
@@ -185,6 +190,13 @@ def _scheme(value: str) -> str:
     if text not in {"auto", "http", "https"}:
         raise argparse.ArgumentTypeError("--scheme 只能是 auto、http、https、none 或空值")
     return text
+
+
+def _php_version(value: str) -> str:
+    try:
+        return normalize_php_version(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"--php-version {exc}") from exc
 
 
 # ---------------------------------------------------------------- 本地辅助
@@ -1409,6 +1421,10 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
         ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
         for row in rows
     ]
+    try:
+        php_version = normalize_php_version(getattr(args, "php_version", DEFAULT_PHP_VERSION))
+    except ValueError as exc:
+        raise ConfigError(f"--php-version：{exc}") from exc
     bt_config = bt.BtConfig(
         server=server,
         sites_home=args.sites_home,
@@ -1416,6 +1432,7 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
         interval=args.bt_interval,
         progress_interval=args.progress_interval,
         team_mapping=team_mapping,
+        php_version=php_version,
     )
     try:
         if ledger is not None:
@@ -2205,6 +2222,17 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser.add_argument("--sites-home", default="/www/wwwroot", help="宝塔站点总目录；默认 /www/wwwroot。")
     bt_parser.add_argument("--workers", type=int, default=5, help="宝塔建站并发（1-20），默认 5。")
     bt_parser.add_argument("--bt-interval", type=float, default=0.5, help="宝塔 API 最小调用间隔（秒），默认 0.5。")
+    bt_parser.add_argument(
+        "--php-version",
+        type=_php_version,
+        default=DEFAULT_PHP_VERSION,
+        metavar="VERSION",
+        help=(
+            f"宝塔建站使用的 PHP 版本（如 8.5 或 85），默认 {format_php_version(DEFAULT_PHP_VERSION)}；"
+            "可在 deploy_defaults.json 的 deploy.php_version 配置；"
+            "服务器未安装该版本时自动回退到已安装的最高 PHP 版本。"
+        ),
+    )
     _add_ledger_options(bt_parser, force_stage="bt")
     _add_output_options(bt_parser)
     _add_logging_options(bt_parser)
