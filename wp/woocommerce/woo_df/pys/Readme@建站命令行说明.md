@@ -397,7 +397,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 
 ## 宝塔建站、并发与站点数据
 
-- 宝塔阶段通过 API 创建 PHP 站点（目录形如 `/www/wwwroot/<人员目录>/<域名>/wordpress`，域名列表包含 `www.<域名>` 与 `*.<域名>`）并写入 WordPress 伪静态。
+- 宝塔阶段通过 API 创建 PHP 站点（目录形如 `/www/wwwroot/<人员目录>/<域名>/wordpress`，域名列表包含 `www.<域名>` 与 `*.<域名>`）并写入 WordPress 伪静态。PHP 版本优先使用 7.4；若服务器未安装 7.4，会自动改用面板中已安装的最高 PHP 版本（跳过纯静态 `00`），读取版本列表失败时才回退 7.4。
 - 建站前会调用 `get_sites` 预查现有站点；已存在的域名记为 `exists`，跳过创建与伪静态写入，避免重复创建和覆盖已有站点的伪静态配置。
 - `add_site` 与伪静态写入受 `--bt-interval` 控制（默认 0.5 秒）；并发由 `--bt-workers` 控制（默认跟随 `--workers` 为 5）。一次性大批量高并发可能导致宝塔创建失败率升高、卡住或出现带 `_80` 后缀的站点，建议小批量试跑并适当降低并发与加大间隔；可用 `--offset`/`--limit` 对同一份清单分批处理，例如先 `--limit 5`，确认后再 `--offset 5 --limit 5`。
 - 预检会调用宝塔 `check_connection()` 检查面板连通性；面板不可达或 IP 白名单错误会在写入阶段前失败。

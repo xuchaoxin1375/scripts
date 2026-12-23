@@ -70,6 +70,62 @@ def make_client(config: BtConfig) -> Any:
     return btapi.BTApi(panel, config.server.bt_key)
 
 
+DEFAULT_PHP_VERSION = "74"
+
+
+def _parse_php_versions(response: Any) -> list[str]:
+    """从宝塔 get_phpversion 响应提取已安装的 PHP 版本号（跳过纯静态 00）。"""
+    items: Any = response
+    if isinstance(response, dict):
+        for key in ("version", "versions", "data"):
+            if isinstance(response.get(key), list):
+                items = response[key]
+                break
+    if not isinstance(items, list):
+        return []
+    versions: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            if item.get("status") is False:
+                continue
+            value = str(item.get("version") or "").strip()
+        else:
+            value = str(item or "").strip()
+        if value.isdigit() and value != "00" and value not in versions:
+            versions.append(value)
+    return versions
+
+
+def resolve_php_version(
+    client: Any,
+    logger: StageLogger,
+    preferred: str = DEFAULT_PHP_VERSION,
+) -> str:
+    """选择建站 PHP 版本：优先 preferred，未安装时取服务器上可用的最高版本。"""
+    getter = getattr(client, "get_phpversion", None)
+    if not callable(getter):
+        return preferred
+    try:
+        response = getter()
+    except Exception as exc:  # noqa: BLE001 - 读取失败回退默认版本
+        logger.warning("读取宝塔已安装 PHP 版本失败，回退使用 PHP %s：%s", preferred, exc)
+        return preferred
+    versions = _parse_php_versions(response)
+    if not versions:
+        logger.warning("宝塔未返回可用 PHP 版本，回退使用 PHP %s", preferred)
+        return preferred
+    if preferred in versions:
+        return preferred
+    chosen = max(versions, key=lambda value: int(value))
+    logger.info(
+        "宝塔未安装 PHP %s，改用已安装的最高版本 PHP %s（可用：%s）",
+        preferred,
+        chosen,
+        "、".join(sorted(versions)),
+    )
+    return chosen
+
+
 def _is_exists_error(exc: BaseException) -> bool:
     text = str(exc).lower()
     return any(marker in text for marker in ("已存在", "already exist", "already exists"))
@@ -168,6 +224,7 @@ def create_sites(
         existing_hint,
         f"，部署记录跳过={skipped_by_ledger}" if skipped_by_ledger else "",
     )
+    php_version = resolve_php_version(client, logger)
 
     def _run(state: ZoneState) -> bool:
         domain_key = state.domain.strip().lower()
@@ -188,7 +245,7 @@ def create_sites(
                 path=path,
                 type_id=0,
                 site_type="PHP",
-                php_version="74",
+                php_version=php_version,
                 port=80,
                 ps=f"by python deploy@{created_at}",
                 ftp=False,

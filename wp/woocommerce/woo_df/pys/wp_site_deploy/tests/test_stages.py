@@ -509,14 +509,16 @@ class FakeBtClient:
         self.sites: list[tuple[str, str]] = []
         self.rewrites: list[tuple[str, str]] = []
         self.list_calls = 0
+        self.add_kwargs: list[dict[str, Any]] = []
 
     def get_sites(self, limit: int = 0, **_: Any) -> list[dict[str, Any]]:
         self.list_calls += 1
         return [{"name": "exists.com"}]
 
-    def add_site(self, webname: dict[str, Any], path: str, **_: Any) -> dict[str, Any]:
+    def add_site(self, webname: dict[str, Any], path: str, **kwargs: Any) -> dict[str, Any]:
         domain = str(webname.get("domain"))
         self.sites.append((domain, path))
+        self.add_kwargs.append(kwargs)
         if domain == "exists.com":
             return {"status": False, "msg": "站点已存在"}
         if domain == "bad.com":
@@ -561,8 +563,43 @@ def test_bt_create_sites_prechecks_existing_without_rewrite() -> None:
     assert states[3].bt_status == "skipped"
     assert ("example.com", "/www/wwwroot/zs/example.com/wordpress") in client.sites
     assert all(domain != "exists.com" for domain, _ in client.sites)
+    assert client.add_kwargs[0]["php_version"] == "74"
     rewrite_domains = {Path(path).stem for path, _ in client.rewrites}
     assert rewrite_domains == {"example.com"}
+
+
+def test_bt_create_sites_uses_highest_installed_php_when_default_missing() -> None:
+    class FakeBtClientWithPhp(FakeBtClient):
+        def get_phpversion(self) -> list[dict[str, Any]]:
+            return [
+                {"version": "00", "name": "纯静态", "status": True},
+                {"version": "82", "name": "PHP-82", "status": True},
+                {"version": "85", "name": "PHP-85", "status": True},
+            ]
+
+    client = FakeBtClientWithPhp()
+    state = ZoneState(domain="example.org", user="张三")
+    bt.create_sites(
+        client=client,
+        states=[state],
+        config=bt.BtConfig(
+            server=bt.ServerInfo(
+                name="server2",
+                ip="192.0.2.20",
+                reverse_ip="198.51.100.30",
+                bt_panel="http://192.0.2.20:8888",
+                bt_key="key",
+            ),
+            workers=1,
+            interval=0,
+            team_mapping={"张三": "zs"},
+        ),
+        logger=_logger("BT"),
+    )
+
+    assert state.bt_status == "created"
+    assert client.add_kwargs[0]["php_version"] == "85"
+    assert bt.resolve_php_version(client, _logger("BT")) == "85"
 
 
 class FakeActivationUpdater:
