@@ -4,7 +4,7 @@
 
 本文说明在 Cloudflare 账号中为已激活域名启用 **Email Routing**(电子邮件路由)接收并转发邮件的配置方式、常见用法、风险与限制、Cloudflare API 能力，以及本仓库与参考项目 [cf_dashboard](https://github.com/xuchaoxin1375/cf_dashboard) 的配套支持。
 
-Cloudflare 当前文档已将 Email Routing 归入 **Cloudflare Email Service**(云邮件服务)体系；控制台入口为 **Compute > Email Service > Email Routing**，部分旧文档或界面仍显示为 Email Routing 或 Email。Email Routing 继续按原方式工作，已有配置无需迁移。本文事实以 2026-12-22 核对的官方文档和本仓库代码为准；Cloudflare 的套餐、额度和控制台路径可能继续调整，实际操作前以控制台和官方文档为准。
+Cloudflare 当前文档已将 Email Routing 归入 **Cloudflare Email Service**(云邮件服务)体系；控制台入口为 **Compute > Email Service > Email Routing**，部分旧文档或界面仍显示为 Email Routing 或 Email。Email Routing 继续按原方式工作，已有配置无需迁移。本文事实以 2026-12-23 核对的官方文档、社区反馈和本仓库代码为准；Cloudflare 的套餐、额度和控制台路径可能继续调整，实际操作前以控制台和官方文档为准。
 
 相关文档：
 
@@ -16,9 +16,9 @@ Cloudflare 当前文档已将 Email Routing 归入 **Cloudflare Email Service**(
 ## 结论摘要
 
 - **Email Routing 是收信转发服务，不是独立邮箱。** Cloudflare 接收发往域名的邮件，按路由规则转发到账号内已验证的目标邮箱或交给 Worker 处理；Cloudflare 不提供可登录的邮箱账号，也不提供 IMAP/POP 收信、邮件存储、搜索、日历或联系人功能。
-- **转发目标邮箱是账号级资源。** 同一个 Cloudflare 账号下只需添加并验证一次目标邮箱，即可被该账号下多个域名复用；不同 Cloudflare 账号之间不共享，域名转移到另一个账号后需要在新账号重新添加并验证目标邮箱。
+- **转发目标邮箱是账号级资源。** 同一个 Cloudflare 账号下只需添加并验证一次目标邮箱，即可被该账号下多个域名复用；不同 Cloudflare 账号之间不共享，一个账号已验证的地址在另一个账号中仍为未验证，域名转移到另一个账号后需要在新账号重新添加并验证目标邮箱。若目标地址就是该 Cloudflare 账号自身的注册邮箱，Cloudflare 通常会直接视为已验证并跳过单独的验证邮件；官方文档未单独承诺该例外，实际以目标地址 API 的 `verified` 字段或 `cf-status` 为准。
 - **“创建多个同域名后缀邮箱”通常是指创建多个转发地址或别名。** 可以用命名路由规则、catch-all 规则或子地址(`+` 后缀)实现；这些地址最终都转发到已验证的目标邮箱，并不是多个独立邮箱。用于接收验证码在技术上可行，也是常见的域名别名用法，但存在平台风控、垃圾邮件、账号找回和合规风险，不适合作为批量注册或规避平台限制的工具。
-- **Cloudflare API 已覆盖主要管理能力。** 支持账号级目标地址的增删查改、zone 级启用/停用/设置、按收件人匹配的命名规则、catch-all 规则和所需 DNS 记录查询；验证目标邮箱仍需收件人点击 Cloudflare 验证邮件，当前 API 参考未列出独立的重发验证接口。
+- **Cloudflare API 已覆盖主要管理能力。** 支持账号级目标地址的增删查改、zone 级启用/停用/设置、按收件人匹配的命名规则、catch-all 规则和所需 DNS 记录查询；普通目标邮箱仍需收件人点击 Cloudflare 验证邮件（账号注册邮箱通常自动验证），当前 API 参考未列出独立的重发验证接口。
 - **邮件发送是另一项能力。** Email Routing 只负责入站；对外发信或回信需要 **Email Sending**([邮件发送](https://developers.cloudflare.com/email-service/get-started/send-emails/))，其域名接入配置、DNS 记录、套餐限制和额度独立于 Email Routing，且当前仍为 Beta。
 - **本仓库已接入 Email Routing 常用管理能力。** `cloudflare_dns_tool.py` 提供目标地址、规则、设置与 catch-all 底层方法；`--provision`、`wp_site_deploy` 与 `Add-CFZoneConfig` 可自动配置网站域名 catch-all 转发；`cf-status` 可只读核对建站表状态；独立的 `cloudflare_email_routing_tool.py` 支持目标邮箱列表/添加/删除、命名规则列表/创建/更新/删除、catch-all 设置、子地址开关、仅邮箱路由 setup 与只读 status。重发验证（API 参考未提供）、停用路由/解锁记录、Worker 动作管理和 Email Sending 仍未接入 CLI。`cf_dashboard` 提供账号级目标邮箱和 zone 级 catch-all 的 WebUI 管理。
 
@@ -89,13 +89,15 @@ Cloudflare 侧不创建独立邮箱账号；多个同域名后缀地址通过以
 
 - 域名已加入 Cloudflare 账号，nameservers 已改为 Cloudflare 分配值，zone 状态为 `active`。未激活 zone 调用邮箱路由启用接口会返回 403/code 2009。
 - 域名当前没有其他邮件服务商的根域名 MX 记录。Email Routing 要求独占根域名 MX；如果已有 Google Workspace、Microsoft 365、Zoho 等 MX，直接启用会失败并报 error 2008(“Non-Cloudflare MX records exist”)，需要先按迁移流程切换。
-- 至少准备一个可接收验证邮件的真实邮箱作为目标地址。目标地址属于 Cloudflare 账号，可被该账号下的多个域名复用。
+- 至少准备一个可接收验证邮件的真实邮箱作为目标地址。目标地址属于 Cloudflare 账号，可被该账号下的多个域名复用；验证状态不跨 Cloudflare 账号共享。
 - API 操作应使用最小权限 API Token，不要使用全局 API Key 或提交真实凭据到仓库。
+
+**多账号与目标邮箱的限制**：若目标地址就是当前 Cloudflare 账号的注册邮箱，通常会被自动视为已验证，无需点击验证邮件；其它个人邮箱（如 Gmail）在当前账号下仍需点击 Cloudflare 验证邮件后才能用作转发目标。`wp_site_deploy` 当前的 `default_forward_email` 与 `--forward-email` 是整批全局配置，同一张表内多个 CF 账号会共用同一个目标地址，无法在单次运行中按账号分别指定；需要为不同账号使用各自注册邮箱或不同目标时，按账号拆表并分别传 `--forward-email`，或在各账号中验证共同的目标邮箱。
 
 ### 控制台配置步骤
 
 1. 登录 Cloudflare 控制台，确认目标域名已激活且当前没有冲突的外部 MX 记录。
-2. 进入 **Compute > Email Service > Email Routing > Destination Addresses**，添加目标邮箱。Cloudflare 会向该邮箱发送验证邮件，打开邮件并点击 **Verify email address**。验证前，转发规则不会生效，指向未验证地址的规则请求也会被 API 拒绝。
+2. 进入 **Compute > Email Service > Email Routing > Destination Addresses**，添加目标邮箱。普通目标邮箱会收到 Cloudflare 验证邮件，打开邮件并点击 **Verify email address**；如果目标就是该 Cloudflare 账号的注册邮箱，通常会直接显示为已验证而无须点击邮件。验证前，转发规则不会生效，指向未验证地址的规则请求也会被 API 拒绝。
 3. 进入 **Compute > Email Service > Email Routing**，选择域名并完成 **Onboard Domain**。Cloudflare 会在根域名添加并锁定以下记录：
 
    | 记录 | 名称 | 值或说明 |
@@ -212,7 +214,7 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 
 - **目标地址是账号级共享资源**：验证一次后同账号下多个域名都能使用；如果删除目标地址，所有指向它的规则会自动停用；如果账号被入侵或 API Token 泄露，攻击者可能添加并验证自己的目标地址、改动规则或停用路由。
 - **最小权限**：只给需要的账号和 zone 授予 Email Routing Addresses、Email Routing Rules、Zone Settings、DNS、Zone Read 等权限；不要使用全局 API Key，不把 Token 写进仓库或日志；定期轮换。
-- **验证不可跳过**：普通 API 调用只能查询目标地址，`PATCH` 更新状态需要管理员权限才能设为 `verified`；非管理员只能把已验证地址改回未验证。不要把 API 当成绕过邮箱验证的手段。
+- **验证不可跳过**：普通 API 调用只能查询目标地址，`PATCH` 更新状态需要管理员权限才能设为 `verified`；非管理员只能把已验证地址改回未验证。不要把 API 当成绕过邮箱验证的手段；账号自身注册邮箱通常由 Cloudflare 自动标记为已验证，这是平台行为而非 API 绕过。
 - **API 参考未提供独立重发验证接口**：当前 API 方法列表包含目标地址的列表、查询、创建、更新和删除；重发验证邮件在 Cloudflare 控制台的 Destination Addresses 页面操作。本仓库 CLI 在目标地址待验证时给出控制台操作提示，不提供重发命令。
 - **日志与可见性**：Cloudflare 活动日志可筛选最近 30 分钟到 30 天的时间范围用于排查，记录的是邮件事件和认证/投递状态，不是可恢复的邮箱备份；账号成员或具备权限的 Token 可能看到这些事件及相关配置，敏感邮件仍应以目标邮箱和其安全策略为主。
 
@@ -324,7 +326,7 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 - **建站自动配置仍只写 catch-all**：`configure_email_routing` 固定设置 catch-all；需要按地址创建命名规则、drop 规则、修改/删除规则或切换子地址时，使用 `cloudflare_email_routing_tool.py`、Cloudflare 控制台/API 或 `cf_dashboard`。
 - **仍未接入的管理能力**：未提供重发验证邮件(当前 API 参考无独立接口)、目标地址验证状态 PATCH、停用 Email Routing/解锁记录、Worker 动作的 CLI 创建、IMAP/POP 收信、邮件内容读取、Email Workers 管理与 Email Sending 发信接入。
 - **独立 CLI 的账号约束**：`addresses list` 可列出所选账号或全部账号；其余命令需要配置中只有一个账号或用 `-s/--select-account` 明确指定单个账号，避免账号级写入误作用到其他账号。`rules update/delete` 与 `addresses delete` 支持 `--dry-run` 预览。
-- **目标地址验证需要人工点击邮件**：工具只负责创建地址、检查状态或提示待验证，不能跳过验证；目标未验证时规则/转发检查会阻止配置并提示到收件箱完成验证或到控制台重发。
+- **目标地址验证通常需要人工点击邮件**：普通外部目标邮箱需要收件人点击 Cloudflare 验证邮件；若目标是当前 Cloudflare 账号的注册邮箱，通常会由平台自动标记为已验证。工具只负责创建地址、检查状态或提示待验证，不能跳过验证；目标未验证时规则/转发检查会阻止配置并提示到收件箱完成验证或到控制台重发。
 - **DNS 记录逐条写入的已知限制**：邮箱所需的 MX/SPF/DKIM 在 `configure_email_routing` 中逐条幂等写入；某一条写入失败时只在 `--verbose` 详情日志中体现，不会改变 `email_status`/`provision_email` 的 `ok` 结果。收信异常时请用 `--verbose` 重跑，或直接检查该 zone 的 DNS 记录。
 - **账号配置里的 `email_routing_verified` 不是 API 验证状态**：`cf_config` 的 `email_routing_verified` 字段只是配置读取时的透传字段/本地标记，实际是否已验证应以 Cloudflare 目标地址 API、`cf-status` 或 `cloudflare_email_routing_tool.py status` 的检查结果为准。
 - **只读与写入分离**：`cf-status` 和 `status` 不修改 DNS、SSL、安全、加速或邮箱配置；`--provision` 与 `setup` 会写入远端配置，运行前应确认目标域名和账号。

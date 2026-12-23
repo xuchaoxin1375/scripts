@@ -388,7 +388,10 @@ Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.csv -SsAccount de
 - **域名不在 Spaceship 账号中**：完整部署与 `cf_batch_activate.py` 会记为 `ns_action=manual`，需要到注册商控制台手动改 NS；在 `wp_site_deploy` 中查看结果 CSV 的 `ns_manual_reason` 与 `<结果名>-manual-ns.csv` 待办清单：若是「已接入 API 但当前配置账号未找到该域名」，而实际是 Spaceship/Ultahost 等已接入域名，先确认配置包含对应账号或补上账号后重跑；若注册商是西部数码等在 `registrar-not-integrated` 原因下，则直接按待办手动改 NS。
 - **注册商 NS 未保存**：`Update-SSNameServers` 成功只代表 API 调用成功，仍需用 `Resolve-DnsName` 或注册商面板复核。
 - **PS 包装器没有 dry-run**：`Update-SSNameServers` 直接提交；先直接用 Python 加 `--dry-run` 预览。
-- **限流与 zone 名额不足**：CF API 返回 429 时，底层工具按限流与重试策略处理；若错误体为 `code 1118` / `You have exceeded the limit for adding zones. Please activate some zones.`，不是普通请求频率限流，而是账号 zone 名额受限。先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对 `moved` zone 清单，确认后加 `--execute` 删除仍为 `moved` 的旧记录再重试；其它普通 429 仍应缩小单批数量或降低频率。
+- **限流与 zone 名额不足（1118）**：CF API 返回 429 时，底层工具按限流与重试策略处理；若错误体为 `code 1118` / `You have exceeded the limit for adding zones. Please activate some zones.`，不是普通请求频率限流，而是账号 zone 名额受限，需区分两类原因：
+  - **待激活 zone 占用名额**：新账号或大量新建 zone 尚未激活时，先完成已有 zone 的 NS 更新并等待激活，再分批重跑剩余域名（每批不超过账号当次可用名额，新账号常见为 50 个）；完整部署与 `cf-zone-dns` 在该账号首次收到 1118 后会把后续未尝试创建的域名记为 `zone_action=skipped-zone-limit` 并停止继续请求，已成功部分由部署记录跳过；
+  - **moved zone 占用名额**：若账号存在大量 `moved` 旧 zone，先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对清单，确认后加 `--execute` 删除仍为 `moved` 的旧记录再重试。该命令只处理 `moved`，不会删除 `active`/`pending`，不能解决待激活名额不足。
+  其它普通 429 仍应缩小单批数量或降低频率；完整说明见 [建站命令行说明](Readme@建站命令行说明.md) 与 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
 - **基础方案（反代与后端合为一体）**：主表 `反代服务器` 列留空并让服务器 `ip_reverse` 等于 `ip`（或留空），或显式填与 `服务器` 相同的名称/IP，Cloudflare DNS 直接指向后端服务器；不需要 `vps.vps_set`，全表基础方案时完整部署自动跳过 `routes.map`，无需再加 `--skip-routes`。若服务器默认 `ip_reverse` 指向独立反代，可在 `反代服务器` 列显式填后端服务器名或 IP 覆盖为基础方案。结果 CSV 中出现 `would-update`/`updated` 等 NS 状态正常。
 
 ## 验收

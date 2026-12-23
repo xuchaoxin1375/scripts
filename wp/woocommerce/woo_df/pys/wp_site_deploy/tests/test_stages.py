@@ -235,6 +235,72 @@ def test_cloudflare_apply_creates_and_reuses() -> None:
     assert all(call[3] == "198.51.100.30" for call in updater.dns_calls)
 
 
+def test_cloudflare_apply_stops_creating_zones_after_1118_limit() -> None:
+    class LimitUpdater(FakeCloudflareUpdater):
+        def __init__(self, allowed: int):
+            super().__init__()
+            self.allowed = allowed
+
+        def create_zone(self, domain: str) -> dict[str, Any]:
+            self.create_calls.append(domain)
+            if len(self.create_calls) > self.allowed:
+                raise RuntimeError(
+                    "zone: HTTP 429: {\"success\":false,\"errors\":[{\"code\":1118,"
+                    "\"message\":\"You have exceeded the limit for adding zones. "
+                    "Please activate some zones.\"}]}"
+                )
+            zone = {
+                "id": f"id-{domain}",
+                "name": domain,
+                "status": "pending",
+                "name_servers": ["ns1.example.net", "ns2.example.net"],
+            }
+            self.zones[domain] = zone
+            return {"result": zone}
+
+    updater = LimitUpdater(allowed=1)
+    states = [
+        ZoneState(
+            domain=f"d{index}.example.com",
+            cf_account="account1",
+            zone_action="would-create",
+        )
+        for index in range(4)
+    ]
+    context = cloudflare.CloudflareContext(
+        updater=updater,
+        account={"name": "account1"},
+        states=states,
+        updaters={"account1": updater},
+        accounts={"account1": {"name": "account1"}},
+    )
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        workers=1,
+        rate_interval=0.0,
+    )
+    cloudflare.apply(
+        context,
+        reverse_ip="198.51.100.30",
+        config=config,
+        logger=_logger("CF"),
+    )
+
+    assert updater.create_calls == ["d0.example.com", "d1.example.com"]
+    assert states[0].zone_action == "created"
+    assert states[1].zone_action == "error"
+    assert "1118" in states[1].error_text()
+    assert states[2].zone_action == "skipped-zone-limit"
+    assert states[3].zone_action == "skipped-zone-limit"
+    assert "1118" in states[2].error_text()
+    assert len(updater.dns_calls) == 2
+    assert cloudflare.is_zone_limit_error(
+        RuntimeError('{"code":1118,"message":"You have exceeded the limit for adding zones."}')
+    )
+    assert not cloudflare.is_zone_limit_error(RuntimeError("HTTP 429 rate limited"))
+
+
 def test_cloudflare_apply_logs_each_dns_record_by_default(caplog) -> None:
     existing = {
         "id": "id-example.com",

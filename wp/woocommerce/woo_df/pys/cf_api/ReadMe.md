@@ -725,7 +725,7 @@ python cloudflare_dns_tool.py --add-domain domain.com \
 
 ## 清理 moved zone（独立阶段）
 
-当 Cloudflare 创建新 zone 返回 `429 code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，账号中残留的 `status=moved` zone 可能占用名额。使用 `wp_site_stage.py cf-remove-moved` 定向清理，默认先预览：
+当 Cloudflare 创建新 zone 返回 `429 code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，先区分两类原因。若账号原本 zone 很少或为空，通常是待激活 zone 达到数量上限：先完成已有 zone 的 NS 更新并等待激活，再分批重跑剩余域名；完整部署与 `cf-zone-dns` 在该账号首次遇到 1118 后会停止继续创建，未尝试创建的域名记 `zone_action=skipped-zone-limit`，已成功部分由部署记录跳过。若账号中残留大量 `status=moved` zone 占用名额，使用 `wp_site_stage.py cf-remove-moved` 定向清理（只处理 `moved`，不能解决待激活名额不足），默认先预览：
 
 ```powershell
 # 只读预览当前账号的 moved zone，并写结果 CSV
@@ -772,7 +772,7 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
 
 说明：
 
-- 邮箱转发目标地址必须先在 Cloudflare 完成验证；未验证时 `configure_email_routing` 只确保目标地址存在并返回 `pending_verification`，不修改 DNS、MX 或路由，避免 catch-all 未生效就切换收信。
+- 邮箱转发目标地址必须在当前 Cloudflare 账号完成验证（验证状态不跨账号共享；目标为该账号注册邮箱时通常自动验证）；未验证时 `configure_email_routing` 只确保目标地址存在并返回 `pending_verification`，不修改 DNS、MX 或路由，避免 catch-all 未生效就切换收信。
 - DNS 记录、SSL 模式、基础安全与加速在 `pending` zone 上即可写入，不等待激活；只有 **Email Routing 要求 zone 为 `active`**（否则 API 报 403/code 2009）。`provision_zone` 的顺序是 DNS → SSL → 基础安全/加速 → 可选激活等待 → 邮箱；邮箱配置前会检查 zone 状态，未激活时记 `deferred:requires-active-zone` 而非 error，待激活后重跑补配。
 - `provision_zone` 的 `do_activation` 只控制配置写入之后的激活等待：开启时先写入 DNS、SSL、基础安全与加速，再轮询到 `active` 或超时，随后尝试邮箱；关闭时跳过等待，邮箱在 `pending` 状态下直接记延期。PS 的 `Add-CFZoneConfig` 与 `wp_site_deploy` 均关闭该等待，完整部署由后续 activation 阶段等待并在激活后补配邮箱。
 - `get_cf_accounts()` 会透传 `default_server_ip` 与 `email_routing_verified`（JSON 旧配置及 CSV/Excel 对应列）。

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import threading
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -29,6 +30,16 @@ _ZONE_EXISTS_MARKERS = (
     "code: 1061",
     "code 1061",
     " 1061",
+)
+_ZONE_LIMIT_MARKERS = (
+    "exceeded the limit for adding zones",
+    "activate some zones",
+    "'code': 1118",
+    "'code':1118",
+    '"code": 1118',
+    '"code":1118',
+    "code: 1118",
+    "code 1118",
 )
 
 
@@ -312,6 +323,34 @@ def is_zone_exists_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _ZONE_EXISTS_MARKERS)
 
 
+def is_zone_limit_error(exc: BaseException) -> bool:
+    """判断是否为 Cloudflare 添加 zone 数量上限（HTTP 429 / code 1118）。"""
+    text = str(exc).lower()
+    return any(marker in text for marker in _ZONE_LIMIT_MARKERS)
+
+
+class _ZoneLimitGuard:
+    """按 CF 账号记录已触发添加 zone 上限（1118）的状态。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._blocked: set[str] = set()
+
+    def block(self, account: str) -> None:
+        key = str(account or "").strip()
+        if not key:
+            return
+        with self._lock:
+            self._blocked.add(key)
+
+    def is_blocked(self, account: str) -> bool:
+        key = str(account or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            return key in self._blocked
+
+
 def _state_from_zone(state: ZoneState, zone: dict[str, Any], action: str) -> None:
     state.zone_id = str(zone.get("id") or "")
     state.zone_status = str(zone.get("status") or "")
@@ -526,8 +565,17 @@ def _apply_one(
     ip: str,
     config: CloudflareConfig,
     logger: StageLogger,
+    account_name: str = "",
+    zone_limit_guard: _ZoneLimitGuard | None = None,
 ) -> bool:
     """创建缺失 zone、补齐 DNS；返回该域名是否无错误。"""
+    if zone_limit_guard is not None and zone_limit_guard.is_blocked(account_name):
+        state.zone_action = "skipped-zone-limit"
+        state.add_error(
+            f"zone: 账号 {account_name} 已达到添加 zone 数量上限（1118），"
+            "未继续创建；请先激活已有 pending zone 后重跑，部署记录会跳过已成功部分"
+        )
+        return False
     if state.zone_action != "reused":
         try:
             response = updater.create_zone(state.domain)
@@ -547,6 +595,8 @@ def _apply_one(
                     exc,
                 )
             else:
+                if zone_limit_guard is not None and is_zone_limit_error(exc):
+                    zone_limit_guard.block(account_name)
                 state.zone_action = "error"
                 state.add_error(f"zone: {exc}")
                 return False
@@ -620,6 +670,14 @@ def apply(
         logger.info("zone/DNS 全部由部署记录跳过")
         return
 
+    default_account_name = (
+        account_display_name(context.account) if context.account else ""
+    )
+    zone_limit_guard = _ZoneLimitGuard()
+
+    def _account_name(state: ZoneState) -> str:
+        return state.cf_account or default_account_name
+
     with ThreadPoolExecutor(
         max_workers=max(1, config.workers),
         thread_name_prefix="cf-zone",
@@ -636,9 +694,12 @@ def apply(
                 ),
                 config=config,
                 logger=logger,
+                account_name=_account_name(state),
+                zone_limit_guard=zone_limit_guard,
             ): state
             for state in targets
         }
+        skipped_limit: list[ZoneState] = []
         for future in as_completed(futures):
             state = futures[future]
             try:
@@ -646,6 +707,10 @@ def apply(
             except Exception as exc:  # noqa: BLE001 - 兜底，避免一个线程异常中断整批
                 state.add_error(f"zone/dns: {exc}")
                 ok = False
+            if state.zone_action == "skipped-zone-limit":
+                skipped_limit.append(state)
+                reporter.advance(ok=False)
+                continue
             if not ok:
                 logger.warning("%s 处理失败：%s", state.domain, state.error_text())
             if on_done is not None:
@@ -656,14 +721,31 @@ def apply(
             reporter.advance(ok=ok)
     reporter.finish()
 
+    if skipped_limit:
+        by_account = Counter(
+            _account_name(state) or "(默认)" for state in skipped_limit
+        )
+        for account_name, count in sorted(by_account.items()):
+            logger.warning(
+                "账号 %s 已达到添加 zone 数量上限（1118），已停止继续创建；"
+                "本次因上限跳过 %d 个域名。请先激活已有 pending zone 后重跑，"
+                "部署记录会跳过已成功部分。",
+                account_name,
+                count,
+            )
+
     created = sum(1 for state in targets if state.zone_action == "created")
     reused = sum(1 for state in targets if state.zone_action == "reused")
     failed = sum(1 for state in targets if state.zone_action == "error")
+    skipped_limit_count = sum(
+        1 for state in targets if state.zone_action == "skipped-zone-limit"
+    )
     logger.info(
-        "zone 汇总：创建=%d，复用=%d，失败=%d，部署记录跳过=%d",
+        "zone 汇总：创建=%d，复用=%d，失败=%d，因上限跳过=%d，部署记录跳过=%d",
         created,
         reused,
         failed,
+        skipped_limit_count,
         skipped,
     )
 

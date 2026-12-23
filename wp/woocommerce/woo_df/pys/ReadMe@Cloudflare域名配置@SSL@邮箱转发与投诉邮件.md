@@ -202,12 +202,12 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 ### 前置条件与配置步骤
 
-1. 在 Cloudflare 配置中填写目标邮箱 `default_forward_email`；`--provision` 可用 `--forward-email` 指定。
+1. 在 Cloudflare 配置中填写目标邮箱 `default_forward_email`；`--provision` 可用 `--forward-email` 指定。当前这两个配置项都是整批全局值，同一张表内多个 CF 账号会共用同一个目标地址；需要按账号使用不同目标邮箱（例如各账号自己的注册邮箱）时，按账号拆表并分别运行。
 2. 确保 zone 已激活。Email Routing 要求 zone 为 `active`，未激活时 Cloudflare 返回 403/code 2009；当前实现会先把状态记为 `deferred:requires-active-zone`，不修改 DNS、MX 或路由。
-3. 完成目标邮箱验证。`configure_email_routing` 会先检查目标邮箱是否已在 Cloudflare Email Routing 地址列表中验证：
+3. 完成目标邮箱验证。`configure_email_routing` 会先检查目标邮箱是否已在当前 Cloudflare Email Routing 地址列表中验证；目标地址是账号级资源，在一个账号已验证不适用于其它账号：
    - 未验证时会创建或保留该地址，返回 `pending_verification`，不会修改 MX/SPF/DKIM、不会启用路由、不会设置 catch-all；
-   - 验证邮件会发送到目标邮箱，需要人工点击验证链接后重新运行配置。
-4. 目标邮箱验证通过后，脚本会查询 Cloudflare 要求的 MX/SPF/DKIM 记录并逐条幂等写入，启用 Email Routing，再把 catch-all 转发规则指向目标邮箱。
+   - 普通目标邮箱会收到验证邮件，需要人工点击验证链接后重新运行配置；若目标就是当前 CF 账号的注册邮箱，Cloudflare 通常会自动视为已验证而无需点击验证邮件，实际以目标地址 API 状态为准。
+4. 目标邮箱验证通过后，脚本会查询 Cloudflare 要求的 MX/SPF/DKIM 记录并逐条幂等写入，启用 Email Routing，再把 catch-all 转发规则指向目标邮箱。各账号目标验证差异与多账号限制详见 [Cloudflare 域名邮箱说明](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 
 ### 在完整部署中的时序
 
@@ -217,7 +217,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 
 - 新加入的 zone 在 provision 执行时通常还是 `pending`，邮箱转发会得到 `deferred:requires-active-zone`。
 - 激活等待结束后，`wp_site_deploy` 会对已经是 `active` 且邮箱状态为 `deferred:requires-active-zone` 的域名自动补配一次邮箱转发；不需要为了等待激活后的邮箱步骤再手工重跑整条命令。
-- 如果目标邮箱尚未验证，自动补配会得到 `pending_verification`，需要人工在目标邮箱点击验证邮件后重跑部署命令（或单独运行 `cloudflare_dns_tool.py --provision`）；如果 zone 在等待预算内仍未激活，则等激活后再重跑。`domain_fix.py` 的激活回访也有类似的激活后补配逻辑。
+- 如果目标邮箱在当前 CF 账号中尚未验证，自动补配会得到 `pending_verification`，需要人工在目标邮箱点击验证邮件后重跑部署命令（或单独运行 `cloudflare_dns_tool.py --provision`）；若目标就是该账号注册邮箱通常自动验证；如果 zone 在等待预算内仍未激活，则等激活后再重跑。`domain_fix.py` 的激活回访也有类似的激活后补配逻辑。
 
 ### 结果状态
 

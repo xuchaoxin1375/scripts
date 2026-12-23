@@ -50,12 +50,12 @@ flowchart TB
     F --> G["输出结果 CSV<br>与汇总"]
 ```
 
-图中的并行阶段由线程池同时执行；`routes.map` 后台上传在 CF 凭据校验通过后即启动，与 CF zone/DNS 及并行阶段重叠，并在目标机 nginx 前汇合。邮箱转发要求 zone 为 `active`，因此在首次 provision 中通常先记为延期 `deferred:requires-active-zone`，再由激活后的补配步骤处理；目标邮箱未验证时记为 `pending_verification`，需要人工点击验证邮件后重跑。
+图中的并行阶段由线程池同时执行；`routes.map` 后台上传在 CF 凭据校验通过后即启动，与 CF zone/DNS 及并行阶段重叠，并在目标机 nginx 前汇合。邮箱转发要求 zone 为 `active`，因此在首次 provision 中通常先记为延期 `deferred:requires-active-zone`，再由激活后的补配步骤处理；目标邮箱在当前 CF 账号未验证时记为 `pending_verification`，普通邮箱需要人工点击验证邮件后重跑（若目标是该 CF 账号注册邮箱通常自动验证）。
 
 部分步骤不严格分先后：Cloudflare 的 DNS、SSL、基础安全与加速配置可在 zone 为 `pending` 时写入；API 域名商 NS 更新、Cloudflare provision 与宝塔建站在同一阶段并行执行。以下环节存在明确的前置条件或等待关系：
 
 - **DNSSEC 与 NS**：OpenProvider 域名在 NS 需要变更时先检查 DNSSEC，状态为 `enabled` / `unknown` 且未显式使用 `--allow-dnssec-risk` 时会记 `ns_action=blocked` 并阻止改 NS；先用 `wp_site_stage.py dnssec --disable` 关闭并等待 DS 缓存过期（常见 24–48 小时）后再改 NS。完整部署不会自动关闭 DNSSEC。
-- **Cloudflare 邮箱转发**要求 zone 已激活（`active`）且目标邮箱已验证；zone 尚未激活时会在首次 provision 中记为 `deferred:requires-active-zone`，由激活后的补配步骤继续；目标邮箱未验证时记为 `pending_verification`，需要人工点击验证邮件后重跑。
+- **Cloudflare 邮箱转发**要求 zone 已激活（`active`）且目标邮箱在当前 CF 账号已验证；目标地址验证按账号独立，不跨账号共享。zone 尚未激活时会在首次 provision 中记为 `deferred:requires-active-zone`，由激活后的补配步骤继续；目标邮箱未验证时记为 `pending_verification`，普通邮箱需要人工点击验证邮件后重跑，账号注册邮箱通常自动验证。
 - **Cloudflare 边缘证书**在 SSL 模式设为 `flexible` 后仍需等待 Cloudflare 签发，常见为几分钟到数小时，少数情况更久；等待期间 HTTPS 访问可能失败，工具会等待 zone 激活，但不会等待证书签发完成。
 
 完整的并行与串行依赖分类、独立阶段顺序见 [批量建站总览](Readme@批量建站总览.md)。
@@ -307,9 +307,12 @@ python $pys/wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv 
 - **等待 DS 缓存**：关闭 DNSSEC 后不要立刻改 NS，等待 DS 缓存过期（常见 24–48 小时）后再运行 `ns` 阶段；回读只证明 OpenProvider 侧记录已关闭，不代表注册局 DS 立即消失。
 - **NS 阶段门禁**：`ns` 阶段与完整部署在改 NS 前检查声明 `dnssec.read` 的适配器（当前 OpenProvider）；状态为 `enabled` / `unknown` 时记 `ns_action=blocked`、写入 `errors` 并阻止更新该域名，状态为 `disabled` 或 NS 已一致时正常处理。确认风险仍要继续改 NS 时可显式加 `--allow-dnssec-risk` 放行，并在 `dnssec_status` 记录状态；不推荐在 DS 缓存可能未过期时使用。
 
-### Cloudflare zone 名额与 moved zone 清理
+### Cloudflare zone 名额限制（1118）与 moved zone 清理
 
-Cloudflare 创建新 zone 返回 `HTTP 429`、`code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，账号中大量 `status=moved` 的旧 zone 可能占用了名额。使用独立阶段清理前先预览，确认后再实际删除：
+Cloudflare 创建新 zone 返回 `HTTP 429`、`code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）时，有两类常见原因，处理方式不同：
+
+- **待激活 zone 占用名额**：新账号或大量新建 zone 尚未激活时，可添加的 zone 数量会受限；需要先完成 NS 更新并等待一部分 zone 变为 `active` 后，才能继续创建。此时 `moved` zone 清单通常为空或很少，运行 `cf-remove-moved` 无效。应把新增域名分批处理（每批不超过账号当次可用名额，新账号常见为 50 个），先用子表完成该批的 NS 更新、建站与激活，再处理下一批；部署记录会跳过已成功创建 zone 的域名。完整部署与 `cf-zone-dns` 在某个 CF 账号首次收到 1118 后，会把该账号后续尚未尝试创建的域名记为 `zone_action=skipped-zone-limit` 并停止继续请求，其它账号不受影响。
+- **`moved` zone 占用名额**：账号中大量 `status=moved` 的旧 zone 可能占用名额。使用独立阶段清理前先预览，确认后再实际删除：
 
 ```powershell
 # 只读预览：列出 account 中的 moved zone 并写结果 CSV，不发送删除请求
@@ -328,6 +331,12 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
 - 实际删除前逐个回读 zone 详情确认仍为 `moved`；状态已变化记 `skipped-not-moved` 不删除，删除失败记 `error` 并继续其它项；删除完成后会回查剩余 `moved` 数量。
 - 只处理 `moved` zone，不会删除 `active` 或 `pending`；结果 CSV 的 `zone_action` 取值为 `would-remove` / `removed` / `skipped-not-moved` / `error`。
 - 清理完成后重新运行 `cf-zone-dns` 或完整部署；账户中 `moved` zone 是否占用名额以 Cloudflare 实际返回为准，遇到 `moved` 删除错误（例如个别孤立 moved zone 被上游拒绝）请查看结果 CSV 的 `errors`。
+
+分批创建待激活 zone 的操作建议：
+
+1. 从主表筛出尚未创建 zone 的域名生成子表（保持相同表头和 `CF账号` 等列），每批数量不超过账号当前可用名额；沿用原部署记录文件并保留相同账号参数运行完整部署。
+2. 等待该批 NS 更新与 zone 激活完成（激活等待超时后可直接重跑同一命令，已成功的阶段由部署记录跳过）。
+3. 前一批激活释放名额后，再生成下一批子表继续；全部完成后对完整主表重跑一次，让 `nginx` 等整批记录按最终域名列表收口。
 
 ### 手动改 NS（无可用 API 的注册商）
 
@@ -351,7 +360,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - SSL 模式：`ssl_mode`，模板默认 `flexible`；由 Cloudflare 颁发边缘证书，源站不需要自建证书；证书生效需要等待；
 - 基础安全：`always_use_https`、`browser_check`（需要 `security_mode` 或 `--security` 开启）；
 - 免费加速：`speed_brain`、`0rtt`、`early_hints`（默认开启，可用 `--no-optimize` 关闭）；
-- 网站域名邮箱转发：通过 Cloudflare Email Routing 把所有发往网站域名的邮件 catch-all 转发到 `default_forward_email`；需要 zone `active` 且目标邮箱完成验证。目标邮箱验证邮件会发送到该目标邮箱，需要人工点击验证链接。
+- 网站域名邮箱转发：通过 Cloudflare Email Routing 把所有发往网站域名的邮件 catch-all 转发到 `default_forward_email`；需要 zone `active` 且目标邮箱在当前 CF 账号中完成验证。目标邮箱验证状态按 CF 账号独立，不跨账号共享；普通目标邮箱需要人工点击验证邮件，若目标就是当前 CF 账号的注册邮箱通常会自动验证，实际以目标地址 API 状态为准。当前 `default_forward_email` 为全局配置，多账号表如需各账号使用不同目标邮箱，需按账号拆表运行并分别传 `--forward-email`，详见 [Cloudflare 域名邮箱说明](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 
 **网站域名邮箱转发与 Cloudflare 投诉通知的区别**：
 
@@ -401,7 +410,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **统一使用中文主表并先预检**：`--table` 显式传入主表，先用 `wp_site_table.py validate` 与 `--local-debug` 校验表头、注册商别名、服务器与逐行反代目标映射及行数；旧无表头表与旧英文 CSV 不再支持，检测到后会直接报错。
 - **明确后端工作模式与入口列语义**：`服务器` 列是批次后端服务器，`反代服务器` 列是 Cloudflare 入口，可留空沿用服务器 `ip_reverse`、填与 `服务器` 相同的值切到基础方案，或填独立反代（`servers` 名称/IP、`vps.vps_set` 条目名/IP）切到增强反代；同一张表可按行混合，多后端仍需拆表。基础方案不需要 `vps.vps_set`，全表基础方案自动跳过 routes，无需 `--skip-routes`；增强反代由反代按 `routes.map` 转发到后端 `ip`。完整说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md) 的 **后端工作模式：基础方案与增强反代**。
 - **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`、`default_forward_email`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/邮箱/基础安全被跳过。
-- **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，建议在批量建站前完成验证；否则后续批量补配只会停在 `pending_verification`。
+- **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证是账号级动作，且不跨账号共享，建议在每个目标 CF 账号中提前完成验证；否则后续批量补配只会停在 `pending_verification`。若目标就是该账号的注册邮箱通常会自动验证。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
 - **控制日志与进度输出**：写入 DNS 时默认逐条输出每条记录与操作结果（如 `example.com DNS A @ -> 192.0.2.10 [added]（已新增记录）`），`--quiet` 可隐藏这类 INFO 行；控制台级别由 `--verbose`、默认 `INFO`、`--quiet` 控制；`--progress-interval` 控制批量进度间隔，`--wait-log-interval` 控制激活等待心跳间隔，设为 `0` 可关闭对应周期性输出；`--log-file` 始终记录 DEBUG 级别与线程名，适合后台运行或排查并发问题，建议与其他运行记录一起放入 `deploy_results/logs/` 等专门目录，避免与输入表和源码混放。
 - **手动改 NS 时形成闭环**：以自动生成的 `<结果名>-manual-ns.csv` 或结果 CSV 中 `ns_action=manual` 的行作为待办，在注册商控制台保存后用公共解析器核对，再运行 `activation --trigger-check` 与 `cf-provision`；不要把 `manual` 当作失败，也不要重复创建 zone。使用 `--no-wait` 时仍有 manual/pending 也可能退出码为 0，请同时核对汇总和结果 CSV。
@@ -413,7 +422,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **HTTPS 证书错误或等待很久**：确认 SSL 模式为 `flexible` 且 `provision_ssl` 已设置；证书签发需要等待，不要反复重建 zone；极端情况更换账号需按上述流程手动操作。
 - **网站访问出现 404/520 等错误**：可能是 Cloudflare 配置未完整写入，可重新运行部署命令（已有 zone 会复用，按幂等补齐）或使用 `cloudflare_dns_tool.py --provision` 指定 `--ssl-mode`、`--forward-email`、`--security` 等参数补配。
 - **SSL/邮箱/基础安全没有生效**：检查是否只用了账号 CSV/Excel 而没有同目录 `cf_config.json`、`--cf-defaults` 或对应命令行参数；补充默认参数 JSON 或传入 `--ssl-mode`、`--forward-email`、`--security`。
-- **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱已验证；完整部署会在激活后自动补配一次 `deferred` 项，目标邮箱未验证时需点击验证邮件后重跑。
+- **邮箱转发未配置或显示 deferred**：确认 zone 已激活、目标邮箱在当前 CF 账号已验证（验证状态不跨账号共享；目标为该账号注册邮箱时通常自动验证）；完整部署会在激活后自动补配一次 `deferred` 项，普通目标邮箱未验证时需点击验证邮件后重跑。
 - **服务器列解析失败或与 `--server` 冲突**：确认 `server_config.json` 中存在该 IP 或服务器名，且整张表的 `服务器` 列一致；显式 `--server` 必须与主表推导结果相同，否则在写入前报错。
 - **反代服务器列报错**：显式填写的独立反代必须能在 `vps.vps_set` 按 IP 或条目名匹配到 SSH 与 nginx 配置；填 `vps.vps_set` 条目名时其 `ips` 必须唯一，含多个 IP 时改为填写具体 IP。若只是想直连后端，在 `反代服务器` 列填与 `服务器` 相同的服务器名/IP（或整列留空并将该服务器 `ip_reverse` 设为自身或留空）。基础方案全表时自动跳过 routes，不必再传 `--skip-routes`。
 - **切换模式后旧反代仍残留域名映射**：从增强反代切回基础方案或换到另一台反代后，旧反代远端 `routes.map` 中的对应域名行不会自动删除；Cloudflare DNS 已指向新目标，解析不受影响，如需清理请在旧反代 map 文件中删除对应行并执行 `nginx -t && nginx -s reload`。
@@ -425,7 +434,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **旧格式表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一中文表头主表（参考 [sites_template.csv](deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或旧英文表头 CSV 不再处理。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 只透传显式参数并读取统一部署默认参数，不暴露 `--skip-*`、`--workers`、`--ssl-mode` 等全部 Python 选项；已提供 `-Defaults`/`-NoDefaults`、`-UltahostProxy`、`-RegistrarProxy`、`-ResultCsv`、`-LogFile`、`-ForceStages`、`-TriggerCheck`、`-NoWait`、`-ShowEffectiveConfig`。需要其他选项时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑并加 `--trigger-check` 触发 CF 激活检查（只是进入优先检查队列，不代表立即 `active`），或调整 `--retry-gap`、`--max-retries`。重跑前先确认注册商侧 NS 已保存并传播。
-- **Cloudflare 添加 zone 报 `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）**：账号可能被大量 `moved` 旧 zone 占用名额。先运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone，再重跑部署；该动作只处理 `moved`，不会动 `active`/`pending`。个别 `moved` zone 删除被上游拒绝时记录在结果 CSV 的 `errors`，不代表其它 zone 也失败。
+- **Cloudflare 添加 zone 报 `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）**：先区分原因。若账号中有大量 `moved` 旧 zone，运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone 后重跑；该动作只处理 `moved`，不会动 `active`/`pending`。若账号原本没有 zone（或 moved 很少），通常是待激活 zone 达到数量上限：先把已有 zone 改 NS 并激活，再按每批不超过可用名额分批重跑剩余域名；达到上限后本次未创建成功的域名记为 `zone_action=skipped-zone-limit`，修正后重跑即可，已成功部分由部署记录跳过。个别 `moved` zone 删除被上游拒绝时记录在结果 CSV 的 `errors`，不代表其它 zone 也失败。
 
 更多细节见：
 
