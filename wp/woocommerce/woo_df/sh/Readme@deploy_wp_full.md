@@ -141,7 +141,8 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 - `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 与 `uploads/elementor/css/*.css` 都是可重建缓存，清理不会影响文章、页面或商品数据。
 - 清理后首次访问会触发 Elementor 重建 CSS，页面会有一次性生成开销；如需批量预生成，可在站点根目录执行 `wp elementor flush-css --regenerate`，注意使用与站点文件相同的属主并提高 WP-CLI 内存限制。
 - 修改相关函数后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v`，验证 SQL 变体替换、URL 边界匹配、非法域名拒绝、CSS 缓存清理与幂等性；同时运行既有 robots 测试确认部署脚本函数未被破坏。
-- 已有站点需要批量修复时使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py)：默认预览，`--apply` 需显式选择站点，修改前备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 TSV 报告；不要通过重跑本部署脚本修复在线站点。
+- 已有站点需要批量修复时使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py)：默认预览，`--apply` 需显式选择站点，修改前备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 TSV 报告；不要通过重跑本部署脚本修复在线站点。若旧域名目录已删除或不是当前站点的同级目录（例如多次改名或模板带入），脚本无法自动推导旧域名，需用 `--domain-map <文件>` 按行写明 `<当前域名> <旧域名> [更多旧域名...]`；否则只会把旧主机列入 `other_hosts`/`needs_mapping` 提示，不会修改。
+- 旧版部署脚本只在 `uploads/elementor/css/post-*.css` 中执行 `s/http:\/\/<源域名>/https:\/\/www.<最终域名>/g`，没有更新数据库 `_elementor_data`，也匹配不到 `https://www.<旧域名>`；因此同一批迁移中会出现“有的站广告图正常（CSS 中恰好是 `http://<旧域名>`）、有的站广告图消失（CSS 中为 `https://www.<旧域名>`、CSS 缺失且 `_elementor_css` 仍是 `file`，或 `WP_HOME`/`WP_SITEURL` 仍指向旧域名）”的差异。当前脚本已改为数据库替换并删除样式缓存，`WP_HOME`/`WP_SITEURL` 由部署收尾一致性检查阻断，不再依赖 CSS 文本替换。
 - 故障现象、手工修复命令和验收步骤见 [Readme@服务器环境配置流程和迁移指南.md](Readme@服务器环境配置流程和迁移指南.md)，WordPress 迁移与 Elementor 问题汇总见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
 
 ## 域名更换部署与旧域名清理
@@ -158,6 +159,7 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 | 站点地址一致性检查 | 部署收尾调用 `audit_site_url_consistency`，以 `https://www.<target>` 为基准核对数据库 `home`/`siteurl` 与 `wp-config.php` 活跃的 `WP_HOME`/`WP_SITEURL`（如有） | 未配置常量时以数据库为准并通过；仅核对单行静态字符串，动态/多行写法报无法静态核对；任一值不一致时站点部署失败，不归档压缩包、不写状态标记，检查不改写常量 |
 | `robots.txt` | 移除旧 `Sitemap:` 行并按目标域名追加三条 Sitemap；文件缺失时从 `$SH/robots.txt` 初始化 | 其它规则和注释保留；非 Sitemap 行中的旧域名不替换；写入失败只记警告，不阻断部署 |
 | Elementor 数据与样式缓存 | 导入 SQL 后替换 `wp_postmeta._elementor_data` 中源域名 URL 并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后删除 `wp-content/uploads/elementor/css/*.css` | 只处理源包域名到最终域名的替换；更早的第三方模板域名、其它缓存目录与其它数据库表不在自动范围，见上文 **Elementor 迁移修复** |
+| Yoast SEO 索引 | 不自动处理。`wp_yoast_indexable` 的 `permalink`、`canonical`、`twitter_image`、`open_graph_image` 等字段与 `wp_yoast_seo_links` 可能保留旧域名或多轮迁移前的旧域名 | 影响 canonical、Open Graph、Twitter Card、JSON-LD 与 Sitemap 的域名一致性；需要 SEO 时由 `wp yoast index --reindex` 重建（见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) 的 Yoast 章节），耗时随 indexable 数量增长，不纳入默认解压部署 |
 | 伪静态 rewrite | `deploy_recovery_sites.sh` 在部署成功后把伪静态模板复制到 `/www/server/panel/vhost/rewrite/<target>.conf` | `deploy_wp_full.sh` 当前按源域名写入 `<source>.conf`，直接使用 `-N` 时需自行补写目标域名 rewrite 并清理旧域名文件；包装脚本也不删除旧域名 rewrite |
 | 状态标记与历史产物 | 部署状态、已部署包、日志与归档按原有流程保存 | 开启 `--enable-tag` 时存在性检查使用最终域名而创建标记仍使用源域名，状态目录可能保留源域名标记；旧域名备份包、日志和归档目录不会自动清理 |
 

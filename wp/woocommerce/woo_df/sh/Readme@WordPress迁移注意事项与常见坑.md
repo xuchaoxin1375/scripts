@@ -24,7 +24,7 @@
 - **序列化与转义数据**：Elementor 的 `_elementor_data` 是 JSON，URL 常写成 `http:\/\/old.example.com\/...`；主题自定义器、小工具、菜单、表单动作和缓存 transient 也可能包含旧域名。
 - **数据库兼容**：确认 MySQL 版本、字符集 `utf8mb4`、SQL mode、用户权限、表前缀与导入完整性；导入失败不要继续切换流量。
 - **固定链接与重写**：执行 `wp rewrite flush` 或在后台保存固定链接；检查 nginx 伪静态模板是否与站点目录匹配。
-- **残留旧域名**：Yoast 结构化数据、SEO indexable、表单提交记录、历史订单与邮件模板、过期 transient 可能仍引用旧域名；先备份，再限定范围清理或重建索引。
+- **残留旧域名**：Yoast 结构化数据、SEO indexable、表单提交记录、历史订单与邮件模板、过期 transient 可能仍引用旧域名；先备份，再限定范围清理或重建索引，Yoast 的影响与重建见本文 [Yoast SEO 与旧域名索引](#yoast-seo-与旧域名索引)。
 - **定时任务与缓存**：清理对象缓存、页面缓存、transient；检查 `wp-cron` 是否被禁用以及系统 cron 是否正常触发。
 - **WooCommerce 相关**：检查商店页面 ID、支付回调 URL、Webhook、邮件模板、订单归因和第三方支付插件配置；支付插件目录与版本不能用错。
 
@@ -56,7 +56,7 @@ Elementor 及 Elementor Pro 把页面结构、样式和模板分散保存在数�
 - 模板导入、站点克隆或历史更名后，数据里可能残留更早的第三方域名，例如 `old.example.com` 仍留在背景图 URL 中。
 - Elementor Pro 的 Theme Builder（Header、Footer、Single、Archive）、Popup、全局模板、Loop Item 和 WooCommerce Builder 模板都各自有独立 post ID 与 `_elementor_data`，不要把首页修好就忽略模板。
 - 动态标签（站点 URL、Logo、ACF 自定义字段、作者信息）可能引用旧站点或缺失字段；迁移后检查首页、商品页和归档页。
-- Elementor 数据之外，Yoast 结构化数据、自定义 CSS、表单动作与邮件模板、第三方缓存 transient 也可能保留旧域名；通常不影响页面渲染，但做 SEO 验收时要抽查。
+- Elementor 数据之外，Yoast 结构化数据、自定义 CSS、表单动作与邮件模板、第三方缓存 transient 也可能保留旧域名；通常不影响页面渲染，但做 SEO 验收时要按 [Yoast SEO 与旧域名索引](#yoast-seo-与旧域名索引) 抽查并重建索引。
 
 ### 样式与缓存层：生成 CSS 与元数据不一致
 
@@ -82,12 +82,65 @@ Elementor 及 Elementor Pro 把页面结构、样式和模板分散保存在数�
 - 若 Elementor 数据残留不属于源域名或目标域名的历史第三方域名，需要先备份，再对每个旧 URL 变体（`http://`、`https://`、带 `www.`、JSON 转义形式）分别执行 `wp elementor replace-urls`。
 - 验收至少覆盖首页、Header、Footer、普通页面、商品详情、商品归档、购物车、结账和我的账户；检查浏览器控制台、Network 请求状态和 PHP 错误日志。
 
+## Yoast SEO 与旧域名索引
+
+Yoast SEO 会把页面、文章、商品、分类、作者等对象的 SEO 数据预生成到自定义表，迁移域名后这些表不会随 `wp_options.home`/`siteurl` 自动更新。Elementor 或页面布局正常，并不代表 SEO 输出已经指向新域名。
+
+### 影响范围
+
+- `wp_yoast_indexable` 保存 `permalink`、`permalink_hash`、`canonical`、`twitter_image`、`open_graph_image`、`open_graph_image_meta` 等字段；旧域名会导致页面头部的 `<link rel="canonical">`、`og:url`、Twitter/Open Graph 图片地址、JSON-LD `@id`/`url`/breadcrumb 以及 Sitemap 仍指向旧域名或更早的模板域名。
+- `wp_yoast_seo_links` 保存站内/站外链接分析记录，残留旧 URL 主要影响后台 SEO 链接统计与后续分析，通常不影响页面渲染。
+- 典型症状是页面能正常打开、广告图也正常，但搜索引擎抓取到的 canonical/结构化数据/站点地图指向已失效旧域名，或分享到社交平台时抓取旧地址/旧图片；这不会直接造成白屏或图片缺失，却会削弱新域名的收录、权重归并与分享展示。
+- 多轮迁移或模板导入的站点常同时残留多个旧域名。例如首页只检查到 `https://www.apiculturestore.com/`，而 `wp_yoast_indexable` 中大量记录还包含更早的 `www.frenchhoneyfarm.com`；只替换最近一次域名不够，需按当前站点地址整体重建或完整映射全部旧域名。
+
+### 是否值得重建、耗时如何
+
+- 对正式对外、依赖搜索流量的站点值得做；对测试站、禁止索引的站点或已确认 Yoast 表中没有旧域名的站点可以跳过。
+- 不要用 SQL 直接替换 `wp_yoast_indexable.permalink`：Yoast 用 `permalink_hash = <permalink 长度>:<md5(permalink)>` 定位索引记录，只改 URL 不更新哈希会造成索引查找不一致。优先使用 Yoast 自带 WP-CLI 重建。
+- 耗时主要随 `wp_yoast_indexable` 记录数和站点插件复杂度增长，而不是随页面数量线性对应；WooCommerce 站可能有数万条 indexable（含商品、变体、分类、归档等）。执行前先统计行数与旧域名命中数，低峰期在后台分批运行，避免多个大站同时重建压满数据库/PHP。实测 `apiculturestoremeta.com` 约 2.1 万条 indexable，使用 `--interval=0` 重建耗时约 16 分钟；5 万~7 万条规模的站点应预留更长时间并严格错峰，不宜放进同步部署流程。
+- `wp yoast index` 默认只处理未索引对象，已存在的旧记录不会被刷新；需要带 `--reindex`（会清空并重建 `wp_yoast_indexable` 与 `wp_yoast_indexable_hierarchy`）。`--interval` 默认 500000 微秒（0.5 秒），表示每批之间的等待；`--interval=0` 可去掉批间等待，但不会改变单条索引本身的 PHP/数据库开销。
+- 重建只影响可再生的 SEO 索引表，不修改文章、商品、订单或页面内容；执行前仍应备份 Yoast 相关表，避免中途失败或需要回滚。
+
+常用流程：
+
+```bash
+# 1. 先统计 Yoast 索引是否有旧域名（把 old.example.com 替换为实际旧域名）
+#    以及 indexable 总行数，评估耗时
+mysql -N -B <db_name> -e "
+SELECT COUNT(*) AS total_indexables FROM wp_yoast_indexable;
+SELECT COUNT(*) AS old_refs FROM wp_yoast_indexable
+WHERE permalink LIKE '%old.example.com%'
+   OR canonical LIKE '%old.example.com%'
+   OR twitter_image LIKE '%old.example.com%'
+   OR open_graph_image LIKE '%old.example.com%';
+"
+
+# 2. 备份 Yoast 表（密码通过 MYSQL_PWD 环境变量传入，不要写入命令历史）
+mysqldump --single-transaction --quick <db_name> \
+  wp_yoast_indexable wp_yoast_indexable_hierarchy wp_yoast_primary_term \
+  wp_yoast_seo_links wp_yoast_migrations | gzip > /path/to/yoast_before.sql.gz
+
+# 3. 以站点属主执行全量重建；内存不足时提高 memory_limit
+sudo -u www php -d memory_limit=768M /usr/local/bin/wp \
+  --path=/www/wwwroot/<user>/<domain>/wordpress \
+  yoast index --reindex --skip-confirmation --interval=0
+```
+
+### 验收与回退
+
+- 首页与商品页源码中的 `<link rel="canonical">`、`og:url`、`og:image`、JSON-LD `@id`/`url` 不再出现旧域名；`wp_yoast_indexable` 和 `wp_yoast_seo_links` 的旧域名命中数应为 0（若链接表有孤儿记录，可再运行 `wp yoast cleanup`）。
+- 访问 `sitemap_index.xml` 与对应子 Sitemap，确认 URL 均使用最终域名；刷新 WordPress 固定链接与页面/CDN 缓存后再用无痕窗口抽查。
+- 需要回退时停止重建，导入备份的 Yoast 表 SQL 恢复；随后刷新页面/对象缓存即可。
+
 ## 迁移后审计与修复策略
 
 ### 为什么有的站点正常、有的异常
 
+- **旧版脚本的 CSS 文本替换只覆盖一种写法**：旧版 `deploy_wp_full.sh` 只对 `wp-content/uploads/elementor/css/post-*.css` 执行 `s/http:\/\/<源域名>/https:\/\/www.<最终域名>/g`。源站 CSS 中恰好是 `http://<源域名>/...` 的站点会被改成新域名，首页广告图看起来正常；CSS 中使用 `https://www.<旧域名>/...`、`https://<旧域名>/...` 或 `http://www.<旧域名>/...` 的站点匹配不到，广告图或背景图继续请求已失效旧域名，所以显示不出来。而且旧脚本没有改数据库 `_elementor_data`，只是把问题暂时藏在已生成的 CSS 中：以后保存 Elementor 页面、升级插件、清理缓存或重新生成样式时，旧地址会再次出现。
+- **`WP_HOME`/`WP_SITEURL` 常量覆盖数据库**：若 `wp-config.php` 残留指向旧域名的活跃常量，WordPress 会优先使用常量地址，即使数据库 `home`/`siteurl` 已改成新域名，页面输出、Elementor 重新生成的 CSS 与资源地址仍可能落回旧域名；当前部署脚本已在收尾检查并阻断此类不一致，存量站点需删除错误常量或改为新域名。
 - **首页 CSS 文件是否存在**：Elementor 首页 CSS `post-<首页ID>.css` 与 kit/Header/Footer 模板 CSS 完整时，页面可以直接加载完整样式；文件缺失但 `_elementor_css` 仍标记 `status=file` 时会持续 404。即使同一主题、同一批迁移，不同站点备份包中的 CSS 文件完整度也可能不同。
 - **旧域名所在位置不同**：旧域名只出现在已生成的 CSS 文件里时，旧部署脚本的 CSS 文本替换可以让页面暂时正常；旧域名仍存在于 `_elementor_data` 的 JSON 中时属于潜在问题，一旦保存页面、升级插件或清理缓存触发 CSS 重建，旧图片地址会重新出现。
+- **旧域名不是源包目录名**：多次改名或模板导入会让 `_elementor_data` 或旧 CSS 中保留更早的第三方域名；这种域名不是本次部署的 `domain_name`，自动替换不会命中，需要显式提供域名映射后修复。
 - **表面正常不代表没有隐患**：首页 CSS 文件存在且已修补的站点，其首页数据里仍可能残留旧域名；另一些站点只有搜索、归档、弹窗等模板 CSS 元数据指向缺失文件，首页正常但访问对应页面才会异常。
 - **主题相关性不是根因**：Astra、Woostify 等主题都有受影响站点。主题主要影响页面布局对 Elementor CSS 与 Theme Builder 模板的依赖程度，真正根因仍是数据库元数据、生成 CSS 文件和旧 URL 的一致性。
 - **备份包与数据库可能不同步**：只更新数据库包的增量备份不会刷新站点目录包；如果数据库中的 `_elementor_data`、`_elementor_css` 或元素缓存比目录包里的生成 CSS 更新，部署后就会出现元数据指向缺失文件的问题。
@@ -104,7 +157,7 @@ Elementor 及 Elementor Pro 把页面结构、样式和模板分散保存在数�
 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 用于修复已经部署的站点：
 
 - 默认只读预览；`--apply` 必须显式指定 `--site`、`--site-file`、`--user` 或 `--all`，避免误改全部站点。
-- 自动从站点目录同级的旧域名目录推导旧域名，也支持 `--domain-map` 文件按行指定 `<当前域名> <旧域名> [更多旧域名...]`。
+- 自动从站点目录同级的旧域名目录推导旧域名，也支持 `--domain-map` 文件按行指定 `<当前域名> <旧域名> [更多旧域名...]`。旧域名目录已删除或不是同级目录（多次改名、模板带入）时，自动推导只能得到当前域名，必须显式传 `--domain-map`；只读预览会列出 `other_hosts`/`needs_mapping`，不会静默替换第三方域名。
 - 修改前备份相关 `wp_postmeta` 行（`postmeta_elementor_before.sql.gz`，使用 `REPLACE INTO` 安全恢复格式）和 Elementor CSS 目录（`elementor_css_before.tar.gz`）。
 - 替换 `_elementor_data` 中的旧域名变体，删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据，清理 `uploads/elementor/css/*.css`。
 - `--warm` 会向本机 nginx 发送一次首页请求以触发 CSS 重建，并检查首页 CSS 文件是否生成；`--report` 输出 TSV 报告便于分批对账。
@@ -132,6 +185,15 @@ MYSQL_PWD='<mysql-password>' python3 /www/sh/repair_wp_elementor_migration.py \
 ```
 
 回滚时按备份目录中的 `postmeta_elementor_before.sql.gz` 导入对应数据库恢复相关元数据，并将 `elementor_css_before.tar.gz` 解压回 `wp-content/uploads`；恢复后再次访问首页或清理缓存即可。备份 SQL 只包含 Elementor 相关 postmeta 行，使用 `REPLACE INTO`，不会删除其他文章、商品或订单数据。
+
+存量排查不能只看当前首页是否显示广告图：旧版 CSS 文本替换可能已经把 `post-*.css` 中的 `http://<旧域名>` 改成新域名，页面暂时正常，但 `wp_postmeta._elementor_data` 仍保留旧 URL，下次重建缓存或保存 Elementor 页面时会再次出问题。可先用只读预览或 SQL 抽查：
+
+```sql
+SELECT COUNT(*) FROM wp_postmeta
+WHERE meta_key = '_elementor_data' AND meta_value LIKE '%old.example.com%';
+```
+
+发现残留后按 `--site`/`--site-file` 分批修复并保留报告；旧域名不是同级目录时先在 `--domain-map` 中补充映射。
 
 ### 浏览器自动化验收
 

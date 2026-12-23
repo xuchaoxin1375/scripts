@@ -1739,10 +1739,11 @@ merge_dir -u yxj ./s4 ./s1 deployed
 迁移部署后如果首页样式错乱、布局像没有 CSS、Elementor 生成的样式表返回 404，或者顶部背景广告图/图片消失，可按以下顺序排查和修复：
 
 - **典型原因**：Elementor 页面样式文件位于 `wp-content/uploads/elementor/css/post-<页面ID>.css`。备份包可能缺少该文件，而 `wp_postmeta._elementor_css` 仍记录为文件状态，前端继续引用缺失文件并返回 404，Elementor 不会自动重建；同时 `wp_options` 的 `home`/`siteurl` 虽已更新为新域名，但 `wp_postmeta._elementor_data` 中仍可能保存旧域名的背景图或资源 URL（模板导入时也可能带入更早的域名）。
+- **为什么同批有的正常、有的广告图消失**：旧版脚本只在 CSS 文件中替换 `http://<源域名>`（不带 `www.`），旧地址若为 `https://www.<旧域名>` 就匹配不到；CSS 文件缺失但 `_elementor_css` 仍为 `file` 时也不会自动重建；另有站点在 `wp-config.php` 中残留指向旧域名的 `WP_HOME`/`WP_SITEURL` 常量，会覆盖数据库并继续生成旧域名地址。当前部署脚本已改为替换 `_elementor_data` 并清理样式缓存，同时在收尾阻断不一致的站点地址常量；详情与排查表见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
 - **部署脚本自动处理**：`deploy_wp_full.sh` 导入数据库后会替换 Elementor 数据中的旧域名变体并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后会清理 `wp-content/uploads/elementor/css/*.css`，首次访问由 Elementor 自动重建。使用 `-N` 更换域名和 `deploy_recovery_sites.sh` 批量映射部署时同样生效；实现与边界见 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md)。
-- **已有站点批量修复**：使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 先只读预览，再按站点清单 `--apply` 修复；修改前自动备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 `--report` 报告。不要通过重跑部署脚本修复在线站点；策略、命令和浏览器验收方法见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
+- **已有站点批量修复**：使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 先只读预览，再按站点清单 `--apply` 修复；修改前自动备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 `--report` 报告。旧域名目录已删除或不是同级目录时，需用 `--domain-map` 映射 `<当前域名> <旧域名>`；不要通过重跑部署脚本修复在线站点；策略、命令和浏览器验收方法见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
 - **日志确认**：检查站点错误日志，例如 `tail -n 50 /www/wwwlogs/<domain>.error.log`，常见特征为 `open() ".../wp-content/uploads/elementor/css/post-<ID>.css" failed (2: No such file or directory)`，以及浏览器 Network 中该 CSS 返回 404。
-- **已有站点手工修复**：先备份数据库，再按旧地址变体分别替换（`http://`、`https://`、带 `www.` 的旧地址都各执行一次），随后清理样式缓存：
+- **已有站点手工修复**：先确认 `wp-config.php` 中没有过期 `WP_HOME`/`WP_SITEURL`，备份数据库后再按旧地址变体分别替换（`http://`、`https://`、带 `www.` 的旧地址都各执行一次），随后清理样式缓存：
 
   ```bash
   # 将 old.example.com 替换为最终域名；WP-CLI 以站点属主执行并提高内存限制
@@ -1756,7 +1757,23 @@ merge_dir -u yxj ./s4 ./s1 deployed
 
   如果旧地址还包含 `https://old.example.com`、`http://www.old.example.com` 或 `https://www.old.example.com`，对每个变体各执行一次 `replace-urls`。修复的核心是替换 `wp_postmeta._elementor_data` 中的旧域名、删除 Elementor 缓存元数据，并清理 `wp-content/uploads/elementor/css/*.css`；部署脚本已自动化这些步骤。WP-CLI 继承的 PHP 内存限制较低时可能报 `Allowed memory size exhausted`，通过 `php -d memory_limit=768M` 调用即可。
 - **验收**：使用无痕窗口或强制刷新打开首页，确认 `wp-content/uploads/elementor/css/post-<ID>.css` 与首页引用的资源均返回 200，计算样式和布局恢复，背景广告图可见；再检查服务器错误日志没有新的 404。站点启用自定义 JS 挑战或反爬规则时，`curl` 可能返回 302/403/444，应使用真实浏览器或白名单 UA 打开页面，并以浏览器 Network 与渲染结果为准，不要只根据 `curl` 状态码判断。
-- **残留项**：Elementor 数据之外，Yoast 结构化数据、表单提交记录或缓存 transient 可能仍保留旧域名；它们通常不影响首页渲染。清理前先备份数据库，按需使用 `wp search-replace` 限定表或在 WP 后台重建 SEO 索引数据，避免无范围替换改动历史提交内容。
+- **残留项**：Elementor 数据之外，Yoast 结构化数据、表单提交记录或缓存 transient 可能仍保留旧域名；它们通常不影响首页渲染，但 Yoast 的 canonical、Open Graph、JSON-LD 与 Sitemap 会指向旧域名。Yoast 索引需按下一节重建或按需清理；表单提交记录与缓存 transient 可在备份后按需处理，避免无范围替换改动历史提交内容。
+
+#### Yoast SEO 旧域名残留与重建
+
+- **影响**：`wp_yoast_indexable` 保存页面/商品/分类等的 `permalink`、`canonical`、`twitter_image`、`open_graph_image` 与 JSON-LD 相关数据；只改数据库 `home`/`siteurl` 不会自动刷新这些索引。旧域名残留会让 canonical、`og:url`、社交图片、结构化数据和 Sitemap 指向旧地址，影响新域名收录、权重归并与分享预览，但不阻塞页面渲染。
+- **是否值得**：正式对外站点且存在旧域名残留时值得重建；测试/禁止索引站点可跳过。多轮迁移或模板导入可能同时存在多个旧域名，应按当前站点地址整体重建。
+- **先检查再决定**：统计 `wp_yoast_indexable` 总行数及包含旧域名的记录数；没有命中且站点地址已正确时可跳过。不要直接 SQL `REPLACE` `permalink`，因为 `permalink_hash` 按 `<长度>:<md5>` 计算，单改 URL 会导致索引查找不一致；重建前先备份 Yoast 表，更多命令见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) 的 Yoast 章节。
+- **执行重建**：
+
+  ```bash
+  sudo -u www php -d memory_limit=768M /usr/local/bin/wp \
+    --path=/www/wwwroot/<user>/<domain>/wordpress \
+    yoast index --reindex --skip-confirmation --interval=0
+  ```
+
+  `--reindex` 会清空并重建 `wp_yoast_indexable` 与 `wp_yoast_indexable_hierarchy`；`--interval=0` 去掉批间 0.5 秒等待但不会减少单条索引的 PHP/数据库开销。耗时随 indexable 数量与插件复杂度增长，WooCommerce 站可能有数万条记录（含商品、变体、分类与归档）：实测约 2.1 万条 indexable 耗时约 16 分钟，5 万~7 万条站点应预留更长时间，在低峰期后台执行并避免多个大站并发；`wp yoast index` 不带 `--reindex` 只处理未索引对象，不会刷新已有旧记录。
+- **验收**：首页和商品页源码中的 canonical、`og:url`、`og:image`、JSON-LD URL 应为最终域名；`wp_yoast_indexable` 与 `wp_yoast_seo_links` 中旧域名命中数应为 0（链接表如残留孤儿记录可运行 `wp yoast cleanup`）；访问 `sitemap_index.xml` 及各子 Sitemap 确认均为最终域名，并清理页面/CDN 缓存后无痕复查。
 
 ### 清理备份包
 
