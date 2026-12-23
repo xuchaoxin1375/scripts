@@ -128,6 +128,7 @@ git config --global core.autocrlf false
 | [backup_sites/DESIGN.backup_sites.md](backup_sites/DESIGN.backup_sites.md) | 备份导出、白名单拉取与映射部署设计 |
 | [Readme@MySQL运维与故障排查.md](Readme@MySQL运维与故障排查.md) | MySQL 参数基线、OOM/连接数/socket 排障与事件复盘 |
 | [Readme@deploy_omz.md](Readme@deploy_omz.md) | omz 与插件清单、版本钉扎、更新与排障 |
+| [Readme@zsh会话卡顿排查.md](Readme@zsh会话卡顿排查.md) | zsh/终端偶发卡顿的分层排查、证据采集与事件记录 |
 | [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md) | WordPress 站点完整部署设计、robots.txt 模板与修改环节、Sitemap 更新及域名更换后的旧域名清理 |
 | [Readme@qps.md](Readme@qps.md) | `qps.sh`：nginx 聚合日志实时 QPS 监控 |
 | [nginx_conf/Readme.md](nginx_conf/Readme.md) | nginx 配置总入口 |

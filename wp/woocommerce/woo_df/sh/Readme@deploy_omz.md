@@ -311,6 +311,8 @@ git -C "${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zasync" remote -v
 
 ## 故障排查
 
+整会话偶发卡住数分钟、按键无反应时，先按 [Readme@zsh会话卡顿排查.md](Readme@zsh会话卡顿排查.md) 区分 SSH/终端链路与插件问题，不要先删插件或重写配置。
+
 ### zsh 停在 `Cloning into '.../zasync'`
 
 原因：新版 `zsh-autocomplete` 在 prompt 前 clone GitHub。
