@@ -5,6 +5,9 @@
 修复内容：
 - 将 wp_postmeta._elementor_data 中旧站点域名的 http/https、带 www 及 JSON 转义 URL 替换为
   https://www.<当前域名>；
+- 除同级旧站点目录和 --domain-map 外，自动把 .test/.local/.localhost/.invalid/.example
+  保留测试域名视为旧域名，并忽略 www.w3.org 这类 XML 命名空间主机；
+- 预览报告会列出生成 CSS 中残留的旧主机和其它主机，便于发现只存在于 CSS 的旧域名；
 - 删除 _elementor_css、_elementor_element_cache、_elementor_page_assets 缓存元数据；
 - 删除 wp-content/uploads/elementor/css/*.css，由首次访问或 --warm 请求触发 Elementor 重建。
 
@@ -51,6 +54,14 @@ ELEMENTOR_CACHE_META_KEYS = (
     "_elementor_css",
     "_elementor_element_cache",
     "_elementor_page_assets",
+)
+IGNORED_HOSTS = frozenset({"www.w3.org"})
+AUTO_LEGACY_TLD_SUFFIXES = (
+    ".test",
+    ".local",
+    ".localhost",
+    ".invalid",
+    ".example",
 )
 DEFAULT_WARM_UA = "GPTBot"
 
@@ -166,6 +177,68 @@ def host_from_url(url: str) -> str:
     return match.group(1).lower().split(":")[0]
 
 
+def is_auto_legacy_host(host: str) -> bool:
+    """判断主机是否使用保留测试 TLD，可安全视为迁移前的旧域名。"""
+    normalized = host.strip().lower()
+    if not normalized or normalized.endswith(".") or normalized in IGNORED_HOSTS:
+        return False
+    return normalized.endswith(AUTO_LEGACY_TLD_SUFFIXES)
+
+
+def classify_elementor_hosts(
+    host_counts: Counter[str],
+    canonical_hosts: set[str],
+    old_domains: list[str],
+) -> tuple[Counter[str], Counter[str], list[str]]:
+    """把 Elementor 数据主机分为已知/自动旧域名与待映射其它主机。"""
+    old_host_set: set[str] = set()
+    for old in old_domains:
+        lowered = old.lower()
+        old_host_set.add(lowered)
+        old_host_set.add(f"www.{lowered}")
+
+    auto_old_domains: set[str] = set()
+    for host in host_counts:
+        if host.endswith("."):
+            # URL 末尾的句号或 HTML 标点（如 http://wp.test.）不是迁移主机。
+            continue
+        if host in canonical_hosts or host in old_host_set or host in IGNORED_HOSTS:
+            continue
+        if is_auto_legacy_host(host):
+            auto_old_domains.add(host.removeprefix("www."))
+    sorted_auto = sorted(auto_old_domains)
+    for domain in sorted_auto:
+        old_host_set.add(domain)
+        old_host_set.add(f"www.{domain}")
+
+    old_hosts: Counter[str] = Counter()
+    other_hosts: Counter[str] = Counter()
+    for host, count in host_counts.items():
+        if host in canonical_hosts or host.endswith("."):
+            continue
+        if host in old_host_set:
+            old_hosts[host] += count
+        elif host in IGNORED_HOSTS:
+            continue
+        else:
+            other_hosts[host] += count
+    return old_hosts, other_hosts, sorted_auto
+
+
+def scan_generated_css_hosts(site_root: Path) -> Counter[str]:
+    """统计可重建 Elementor CSS 文件中的 URL 主机出现次数。"""
+    css_dir = site_root / "wp-content" / "uploads" / "elementor" / "css"
+    hosts: Counter[str] = Counter()
+    if not css_dir.is_dir():
+        return hosts
+    for path in sorted(css_dir.glob("*.css")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        hosts.update(normalize_hosts(text))
+    return hosts
+
+
 def cleanup_generated_css(site_root: Path) -> list[Path]:
     """删除 Elementor 生成的 CSS 缓存文件，保留目录和其他文件。"""
     css_dir = site_root / "wp-content" / "uploads" / "elementor" / "css"
@@ -198,6 +271,8 @@ class SiteStatus:
     old_domains: list[str] = field(default_factory=list)
     old_hosts: dict[str, int] = field(default_factory=dict)
     other_hosts: dict[str, int] = field(default_factory=dict)
+    css_old_hosts: dict[str, int] = field(default_factory=dict)
+    css_other_hosts: dict[str, int] = field(default_factory=dict)
     front_hosts: dict[str, int] = field(default_factory=dict)
     stale_css_meta_count: int = 0
     front_css_missing: bool = False
@@ -409,29 +484,53 @@ class MySQLClient:
 
         cur.execute(
             f"SELECT post_id, meta_value FROM `{db}`.`{prefix}postmeta` "
-            "WHERE meta_key='_elementor_data'"
+            "WHERE meta_key='_elementor_data' ORDER BY post_id"
         )
-        old_host_set = set()
-        for old in old_domains:
-            old_host_set.add(old.lower())
-            old_host_set.add(f"www.{old.lower()}")
-        old_hosts: Counter[str] = Counter()
-        other_hosts: Counter[str] = Counter()
-        front_hosts: Counter[str] = Counter()
+        post_hosts: list[tuple[str, Counter[str]]] = []
+        all_hosts: Counter[str] = Counter()
         for post_id, value in cur.fetchall():
             hosts = normalize_hosts(str(value or ""))
-            for host, count in hosts.items():
-                if host in canonical_hosts:
+            post_hosts.append((str(post_id), hosts))
+            all_hosts.update(hosts)
+
+        old_hosts, other_hosts, auto_old_domains = classify_elementor_hosts(
+            all_hosts, canonical_hosts, old_domains
+        )
+        for domain in auto_old_domains:
+            if domain not in status.old_domains:
+                status.old_domains.append(domain)
+        old_host_set: set[str] = set()
+        for old in status.old_domains:
+            old_host_set.add(old.lower())
+            old_host_set.add(f"www.{old.lower()}")
+        front_hosts: Counter[str] = Counter()
+        if status.front_id:
+            for post_id, hosts in post_hosts:
+                if post_id != status.front_id:
                     continue
-                if host in old_host_set:
-                    old_hosts[host] += count
-                    if str(post_id) == status.front_id:
+                for host, count in hosts.items():
+                    if host in old_host_set and host not in canonical_hosts:
                         front_hosts[host] += count
-                else:
-                    other_hosts[host] += count
+
         status.old_hosts = dict(old_hosts.most_common(20))
         status.other_hosts = dict(other_hosts.most_common(20))
         status.front_hosts = dict(front_hosts.most_common(20))
+
+        css_old: Counter[str] = Counter()
+        css_other: Counter[str] = Counter()
+        canonical_bases = {host.removeprefix("www.") for host in canonical_hosts}
+        for host, count in scan_generated_css_hosts(site.root).items():
+            if host in IGNORED_HOSTS:
+                continue
+            base = host.removeprefix("www.")
+            if host in canonical_hosts or base in canonical_bases:
+                continue
+            if host in old_host_set or base in old_host_set:
+                css_old[host] += count
+            else:
+                css_other[host] += count
+        status.css_old_hosts = dict(css_old.most_common(20))
+        status.css_other_hosts = dict(css_other.most_common(20))
 
         cur.execute(
             f"SELECT post_id, meta_value FROM `{db}`.`{prefix}postmeta` "
@@ -453,8 +552,11 @@ class MySQLClient:
             or status.global_template_missing
             or stale > 0
             or old_hosts
+            or css_old
         )
-        status.needs_mapping = bool(other_hosts) and not old_hosts and len(old_domains) <= 1
+        status.needs_mapping = (
+            bool(other_hosts) and not old_hosts and len(status.old_domains) <= 1
+        )
         cur.close()
         return status
 
@@ -635,6 +737,8 @@ def write_report_row(
             "old_hosts": json.dumps(status.old_hosts, ensure_ascii=False),
             "front_hosts": json.dumps(status.front_hosts, ensure_ascii=False),
             "other_hosts": json.dumps(status.other_hosts, ensure_ascii=False),
+            "css_old_hosts": json.dumps(status.css_old_hosts, ensure_ascii=False),
+            "css_other_hosts": json.dumps(status.css_other_hosts, ensure_ascii=False),
             "stale_css_meta_count": status.stale_css_meta_count,
             "front_css_missing": status.front_css_missing,
             "kit_css_missing": status.kit_css_missing,
@@ -750,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
         fieldnames = [
             "user", "domain", "theme", "home", "front_id", "kit_id",
             "old_domains", "old_hosts", "front_hosts", "other_hosts",
+            "css_old_hosts", "css_other_hosts",
             "stale_css_meta_count", "front_css_missing", "kit_css_missing",
             "global_template_missing", "needs_repair", "needs_mapping",
             "status", "detail", "backup_dir", "warm_http_status",
@@ -801,6 +906,16 @@ def main(argv: list[str] | None = None) -> int:
                     f"stale_css_meta={status.stale_css_meta_count} "
                     f"old_hosts={status.old_hosts} other_hosts={other_preview}"
                     + (f"(+{len(status.other_hosts) - 5} more)" if len(status.other_hosts) > 5 else "")
+                    + (
+                        f" css_old_hosts={status.css_old_hosts}"
+                        if status.css_old_hosts
+                        else ""
+                    )
+                    + (
+                        f" css_other_hosts={status.css_other_hosts}"
+                        if status.css_other_hosts
+                        else ""
+                    )
                 )
             if not args.apply:
                 status.status = "needs_repair" if status.needs_repair else "ok"

@@ -23,14 +23,17 @@ if str(SH_DIR) not in sys.path:
 from repair_wp_elementor_migration import (
     build_elementor_cache_delete_sql,
     build_elementor_update_sql,
+    classify_elementor_hosts,
     cleanup_generated_css,
     derive_old_domains,
     discover_sites,
+    is_auto_legacy_host,
     load_domain_map,
     main,
     normalize_hosts,
     parse_wp_config,
     run_mysqldump,
+    scan_generated_css_hosts,
 )
 
 
@@ -97,6 +100,61 @@ class RepairElementorMigrationTest(unittest.TestCase):
         hosts = normalize_hosts(raw)
         self.assertEqual(hosts["old.example.com"], 1)
         self.assertEqual(hosts["www.new.example.org"], 1)
+
+    def test_auto_detects_reserved_test_hosts_and_ignores_w3_org(self) -> None:
+        for host in ("muban5.test", "www.muban1.test", "site.local", "x.invalid"):
+            self.assertTrue(is_auto_legacy_host(host), host)
+        for host in ("www.w3.org", "cdn.example.com", "ukhomepartsclub.com", "wp.test."):
+            self.assertFalse(is_auto_legacy_host(host), host)
+
+        raw = (
+            "http://muban5.test/a.jpg http://www.muban1.test/b.jpg "
+            "http://ukhomeparts.test/c.jpg https://old.example.com/d.jpg "
+            "https://cdn.example.com/e.jpg https://www.w3.org/2000/svg "
+            "http://wp.test."
+        )
+        hosts = normalize_hosts(raw)
+        old_hosts, other_hosts, auto_domains = classify_elementor_hosts(
+            hosts,
+            {"www.ukhomepartsclub.com"},
+            ["old.example.com", "ukhomepartsclub.com"],
+        )
+        self.assertEqual(
+            auto_domains,
+            ["muban1.test", "muban5.test", "ukhomeparts.test"],
+        )
+        self.assertEqual(old_hosts["muban5.test"], 1)
+        self.assertEqual(old_hosts["www.muban1.test"], 1)
+        self.assertEqual(old_hosts["ukhomeparts.test"], 1)
+        self.assertEqual(old_hosts["old.example.com"], 1)
+        self.assertNotIn("www.w3.org", old_hosts)
+        self.assertNotIn("www.w3.org", other_hosts)
+        self.assertNotIn("wp.test.", old_hosts)
+        self.assertNotIn("wp.test.", other_hosts)
+        self.assertEqual(dict(other_hosts), {"cdn.example.com": 1})
+
+    def test_scan_generated_css_hosts_lists_old_css_hosts(self) -> None:
+        site = self.tmp / "site"
+        css_dir = site / "wp-content" / "uploads" / "elementor" / "css"
+        write_text(
+            css_dir / "post-10.css",
+            'body{background:url("https://www.ukhomeparts.com/a.jpg")}'
+            'div{background:url("https://www.ukhomepartsclub.com/b.jpg")}'
+            'svg{background:url("https://www.w3.org/c.svg")}',
+        )
+        write_text(
+            css_dir / "post-414.css",
+            'body{background:url("https://www.ukhomeparts.com/d.jpg")}',
+        )
+        write_text(css_dir / "post-10.css.bak", "https://ignored.example.com/x.jpg")
+        write_text(css_dir / "nested" / "keep.css", "https://nested.example.com/x.jpg")
+        hosts = scan_generated_css_hosts(site)
+        self.assertEqual(hosts["www.ukhomeparts.com"], 2)
+        self.assertEqual(hosts["www.ukhomepartsclub.com"], 1)
+        self.assertEqual(hosts["www.w3.org"], 1)
+        self.assertNotIn("ignored.example.com", hosts)
+        self.assertNotIn("nested.example.com", hosts)
+        self.assertEqual(scan_generated_css_hosts(self.tmp / "missing"), {})
 
     def test_cleanup_only_removes_direct_css_files(self) -> None:
         site = self.tmp / "site"

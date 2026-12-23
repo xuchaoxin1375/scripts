@@ -936,6 +936,7 @@ mysql  -e "SELECT 1" # &>/dev/null
   - 相关进程数参数:1000,100,100,300(简单写就是1111,111,111,333)
 
 - 加速扩展插件:opcache
+- 运行时基线：面向 WooCommerce/Elementor 站点，把 FPM 的 `memory_limit` 保持在 1G 量级（`.user.ini` 若单独设置更低值会覆盖它，PHP-FPM pool 的 `php_admin_value[memory_limit]` 则不可被覆盖），修改 `php.ini`/`.user.ini` 后重载 PHP-FPM；CLI 的 `php-cli.ini` 可能仍是 128M，执行 WP-CLI 时按需加 `php -d memory_limit=768M`。迁移前后用 [precheck_wp_php_runtime.py](precheck_wp_php_runtime.py) 只读检查站点有效内存、执行时间和错误日志中的内存耗尽记录，完整说明见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) 的 PHP 运行时与内存预检章节。
 
 ## nginx配置
 
@@ -1741,7 +1742,7 @@ merge_dir -u yxj ./s4 ./s1 deployed
 - **典型原因**：Elementor 页面样式文件位于 `wp-content/uploads/elementor/css/post-<页面ID>.css`。备份包可能缺少该文件，而 `wp_postmeta._elementor_css` 仍记录为文件状态，前端继续引用缺失文件并返回 404，Elementor 不会自动重建；同时 `wp_options` 的 `home`/`siteurl` 虽已更新为新域名，但 `wp_postmeta._elementor_data` 中仍可能保存旧域名的背景图或资源 URL（模板导入时也可能带入更早的域名）。
 - **为什么同批有的正常、有的广告图消失**：旧版脚本只在 CSS 文件中替换 `http://<源域名>`（不带 `www.`），旧地址若为 `https://www.<旧域名>` 就匹配不到；CSS 文件缺失但 `_elementor_css` 仍为 `file` 时也不会自动重建；另有站点在 `wp-config.php` 中残留指向旧域名的 `WP_HOME`/`WP_SITEURL` 常量，会覆盖数据库并继续生成旧域名地址。当前部署脚本已改为替换 `_elementor_data` 并清理样式缓存，同时在收尾阻断不一致的站点地址常量；详情与排查表见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
 - **部署脚本自动处理**：`deploy_wp_full.sh` 导入数据库后会替换 Elementor 数据中的旧域名变体并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后会清理 `wp-content/uploads/elementor/css/*.css`，首次访问由 Elementor 自动重建。使用 `-N` 更换域名和 `deploy_recovery_sites.sh` 批量映射部署时同样生效；实现与边界见 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md)。
-- **已有站点批量修复**：使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 先只读预览，再按站点清单 `--apply` 修复；修改前自动备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 `--report` 报告。旧域名目录已删除或不是同级目录时，需用 `--domain-map` 映射 `<当前域名> <旧域名>`；不要通过重跑部署脚本修复在线站点；策略、命令和浏览器验收方法见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
+- **已有站点批量修复**：使用 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 先只读预览，再按站点清单 `--apply` 修复；修改前自动备份 Elementor 相关 postmeta 与 CSS，支持 `--warm` 预热和 `--report` 报告。脚本会自动把 `.test`/`.local`/`.localhost`/`.invalid`/`.example` 保留测试域名识别为旧域名，并在预览中列出 `css_old_hosts`/`css_other_hosts` 提示只残留在生成 CSS 中的旧主机；真实历史旧域名或旧域名目录已删除时，仍需用 `--domain-map` 映射 `<当前域名> <旧域名>`；不要通过重跑部署脚本修复在线站点，策略、命令和浏览器验收方法见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md)。
 - **日志确认**：检查站点错误日志，例如 `tail -n 50 /www/wwwlogs/<domain>.error.log`，常见特征为 `open() ".../wp-content/uploads/elementor/css/post-<ID>.css" failed (2: No such file or directory)`，以及浏览器 Network 中该 CSS 返回 404。
 - **已有站点手工修复**：先确认 `wp-config.php` 中没有过期 `WP_HOME`/`WP_SITEURL`，备份数据库后再按旧地址变体分别替换（`http://`、`https://`、带 `www.` 的旧地址都各执行一次），随后清理样式缓存：
 
@@ -1788,6 +1789,21 @@ merge_dir -u yxj ./s4 ./s1 deployed
 
   `--reindex` 会清空并重建 `wp_yoast_indexable` 与 `wp_yoast_indexable_hierarchy`；`--interval=0` 只去掉批间 0.5 秒等待，不减少逐条索引开销。WooCommerce 站可能有数万条 indexable，实测 2.1 万条约 16 分钟，5 万~7 万条应低峰后台执行并严格错峰；`wp yoast index` 不带 `--reindex` 只处理未索引对象，不会刷新已有旧记录。初次安装 Yoast 也会为对象建立索引，但通常分批在后台进行，因此不像一次性同步重建那样集中阻塞。
 - **验收**：首页和商品页源码中的 canonical、`og:url`、`og:image`、JSON-LD URL 应为最终域名；`wp_yoast_indexable` 与 `wp_yoast_seo_links` 中旧域名命中数应为 0，且 `permalink_hash` 校验无不一致；`sitemap_index.xml` 及各子 Sitemap 使用最终域名；清理页面/CDN 缓存后无痕复查。
+
+#### PHP 运行时与内存预检
+
+- **适用场景**：页面内容加载不完整、页脚缺失、Elementor CSS 生成失败或错误日志出现 `Allowed memory size ... exhausted` 时，先检查站点实际生效的 PHP 运行时配置，而不是只改 `wp-config.php` 或重复清缓存。
+- **只读预检**：`precheck_wp_php_runtime.py` 根据 nginx vhost 的 `enable-php-<版本>.conf` 定位 `/www/server/php/<版本>/etc/php.ini`，并读取 PHP-FPM pool、站点 `.user.ini`、`wp-config.php` 的 `WP_MEMORY_LIMIT`/`WP_MAX_MEMORY_LIMIT`；同时检查 `/www/wwwlogs/<domain>.error.log` 最近时间窗内的内存耗尽与执行超时致命错误、WooCommerce/Elementor/Yoast 重插件栈，不修改配置或数据库：
+
+  ```bash
+  # 单站检查
+  python3 /www/sh/precheck_wp_php_runtime.py --site <domain>
+
+  # 批量检查并保存 TSV，存在 fail/error 时退出码为 1
+  python3 /www/sh/precheck_wp_php_runtime.py --report /tmp/php_runtime_<时间>.tsv
+  ```
+
+- **判定与处理**：默认建议最低 256M、危险阈值 128M、日志回溯 24 小时，可用 `--min-memory-mb`、`--critical-memory-mb`、`--log-window-hours` 调整。`fail` 表示有效内存不高于危险阈值、低于建议值且启用重插件，或当前配置修改后仍出现致命错误；`warn` 用于接近阈值、历史错误或 `max_execution_time < 60`。按报告提升 `php.ini` 的 `memory_limit`（本机基线 1G）或站点 `.user.ini` 并重载 PHP-FPM，确认日志不再新增错误后重新运行预检；判定规则、错误日志排查与完整命令见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) 的 PHP 运行时与内存预检章节。
 
 ### 清理备份包
 

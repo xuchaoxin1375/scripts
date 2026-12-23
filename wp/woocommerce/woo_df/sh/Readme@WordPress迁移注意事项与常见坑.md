@@ -38,6 +38,26 @@
 - **主题与模板**：确认使用正确主题或子主题、Header/Footer 模板和菜单位置；不要遗漏自定义 CSS/JS、favicon、logo、社交图片。
 - **敏感配置**：`wp-config.php` 数据库凭据、密钥盐、代理与支付配置只保留在正确环境，不复制到公开备份或仓库。
 
+## PHP 运行时与内存预检
+
+- **症状与根因**：PHP 进程内存不足时，页面可能在输出中途被 `PHP Fatal error: Allowed memory size of ... bytes exhausted` 截断，表现为页脚或部分区块缺失、空白页或 Elementor 样式生成失败。触发点通常在首页/商品页/后台加载大量数据或生成 Elementor CSS 时；WooCommerce、Elementor、Yoast 等重插件会显著提高内存需求。错误日志位于 `/www/wwwlogs/<domain>.error.log`，可用 `grep -n "Allowed memory size" ...` 查看。
+- **配置分层**：站点前台实际 `memory_limit` 取决于 PHP-FPM pool 的 `php_admin_value[memory_limit]`（最高优先级且不可被覆盖）、站点 `.user.ini`、PHP-FPM pool 的 `php_value[memory_limit]`、对应版本的 `php.ini`，以及 `wp-config.php` 的 `WP_MEMORY_LIMIT`（WordPress 只会抬高而不会降低 PHP 限制）。宝塔环境各站点通常共用 `/www/server/php/<版本>/etc/php.ini` 与同一个 PHP-FPM，修改后要重载 PHP-FPM；CLI 使用的 `php-cli.ini` 与 FPM 的 `php.ini` 可能不同（本机 CLI 默认 128M），WP-CLI 仍应使用 `php -d memory_limit=768M`。`WP_MAX_MEMORY_LIMIT` 只用于后台提权，不能替代前台的 PHP 限制。
+- **预检脚本**：[precheck_wp_php_runtime.py](precheck_wp_php_runtime.py) 只读扫描 `/www/wwwroot/*/*/wordpress` 布局的站点，结合 nginx vhost 的 `enable-php-<版本>.conf` 解析对应 PHP 配置，汇总 `memory_limit`、`max_execution_time`、上传限制、重插件栈、最近错误日志中的内存耗尽/执行超时次数与最近配置修改时间，不修改任何配置或数据库。
+  - 默认阈值为建议最低 256M、危险 128M、错误日志回溯 24 小时；可用 `--min-memory-mb`、`--critical-memory-mb`、`--log-window-hours` 调整。
+  - 结果标注 `ok`/`warn`/`fail`/`error`：当前配置修改后仍有致命错误、有效内存不高于危险阈值，或低于建议阈值且启用重插件时标为 `fail`；仅有历史错误或接近阈值时标为 `warn`。历史错误会同时给出 `mem_fatals_since_config` 区分是否已由当前配置修复；只有存在 `fail`/`error` 时退出码为 1，可放入迁移后或部署前检查。
+
+  ```bash
+  # 单个站点预检并输出报告
+  python3 /www/sh/precheck_wp_php_runtime.py \
+    --site ukhomepartsclub.com --report /tmp/php_runtime_ukhomepartsclub.tsv
+
+  # 全量只读扫描，筛选指定用户或站点清单
+  python3 /www/sh/precheck_wp_php_runtime.py --report /tmp/php_runtime_all.tsv
+  python3 /www/sh/precheck_wp_php_runtime.py --user zw --log-window-hours 48
+  ```
+
+- **处理与验收**：确认站点属主和 PHP 版本后，在 `php.ini` 中把 `memory_limit` 提高到适合业务的值（本机以 `1G` 为基线，经重载 PHP-FPM 生效）；也可以只对单站设置 `.user.ini`，但需注意 FPM pool 的 `php_admin_value` 会覆盖它。修复后清理 Elementor/页面缓存，重新加载首页与商品页确认内容完整，并再次运行预检确认 `mem_fatals_since_config=0` 且状态恢复；旧错误未超过回溯窗口前可能仍显示 `warn`，属于历史记录提示而非当前配置仍失败。修改预检脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_precheck_wp_php_runtime.py" -v`。
+
 ## 缓存、CDN 与反爬
 
 - **Cloudflare 与 SSL**：确认 SSL 模式与源站证书匹配，否则容易出现 520、重定向循环或 403；切换后清理 Cloudflare 缓存。
@@ -156,7 +176,7 @@ sudo -u www php -d memory_limit=768M /usr/local/bin/wp \
 [repair_wp_elementor_migration.py](repair_wp_elementor_migration.py) 用于修复已经部署的站点：
 
 - 默认只读预览；`--apply` 必须显式指定 `--site`、`--site-file`、`--user` 或 `--all`，避免误改全部站点。
-- 自动从站点目录同级的旧域名目录推导旧域名，也支持 `--domain-map` 文件按行指定 `<当前域名> <旧域名> [更多旧域名...]`。旧域名目录已删除或不是同级目录（多次改名、模板带入）时，自动推导只能得到当前域名，必须显式传 `--domain-map`；只读预览会列出 `other_hosts`/`needs_mapping`，不会静默替换第三方域名。
+- 自动从站点目录同级的旧域名目录推导旧域名，并把 `.test`/`.local`/`.localhost`/`.invalid`/`.example` 保留测试域名自动识别为旧域名（忽略 `www.w3.org` 等 XML 命名空间），也支持 `--domain-map` 文件按行指定 `<当前域名> <旧域名> [更多旧域名...]`。旧域名目录已删除、是历史真实域名或不是同级目录（多次改名、模板带入）时，自动推导只能得到当前域名和保留测试域名，需显式传 `--domain-map`；只读预览会列出 `other_hosts`/`needs_mapping`，以及生成 CSS 中的 `css_old_hosts`/`css_other_hosts`，不会静默替换第三方域名。
 - 修改前备份相关 `wp_postmeta` 行（`postmeta_elementor_before.sql.gz`，使用 `REPLACE INTO` 安全恢复格式）和 Elementor CSS 目录（`elementor_css_before.tar.gz`）。
 - 替换 `_elementor_data` 中的旧域名变体，删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据，清理 `uploads/elementor/css/*.css`。
 - `--warm` 会向本机 nginx 发送一次首页请求以触发 CSS 重建，并检查首页 CSS 文件是否生成；`--report` 输出 TSV 报告便于分批对账。
@@ -204,7 +224,7 @@ WHERE meta_key = '_elementor_data' AND meta_value LIKE '%old.example.com%';
 - 对比修复前后截图与页面高度，检查 Header、首页主体、Footer 和商品栅格布局是否恢复。
 - 修复脚本默认使用本机回环预热并检查 CSS 文件生成；公开访问验收仍建议用真实浏览器抽查，避免本机与 CDN/浏览器缓存差异。
 
-修改修复脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_repair_wp_elementor_migration.py" -v`，覆盖 SQL 变体与转义替换、域名/表前缀校验、CSS 清理、域名映射、站点发现和 `--apply` 选择保护。
+修改修复脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_repair_wp_elementor_migration.py" -v`，覆盖 SQL 变体与转义替换、域名/表前缀校验、保留测试域名自动识别、CSS 主机扫描、CSS 清理、域名映射、站点发现和 `--apply` 选择保护。
 
 ## 迁移后验收清单
 
