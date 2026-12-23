@@ -653,6 +653,133 @@ update_wp_config() {
 }
 export -f update_wp_config
 
+# === 函数：检查 wp-config.php 站点地址常量与数据库/最终域名一致性 ===
+# 输出不一致项并返回状态：0 表示一致或未配置常量，1 表示存在不一致/无法静态解析。
+wp_site_url_consistency_issues() {
+    local wp_config_path="$1"
+    local expected_url="${2%/}"
+    local db_home="$3"
+    local db_siteurl="$4"
+    local issues=0
+    local key value line constants_output found_constant=0
+
+    if [ ! -f "$wp_config_path" ]; then
+        log "Warning⚠️ 未找到 wp-config.php，跳过站点地址一致性检查: $wp_config_path"
+        return 0
+    fi
+
+    # 数据库站点地址必须与最终地址一致（部署脚本已执行 UPDATE，这里校验结果）
+    if [ "${db_home%/}" != "$expected_url" ]; then
+        log "Error❌ 数据库 wp_options.home=[$db_home] 与最终站点地址[$expected_url] 不一致"
+        issues=1
+    fi
+    if [ "${db_siteurl%/}" != "$expected_url" ]; then
+        log "Error❌ 数据库 wp_options.siteurl=[$db_siteurl] 与最终站点地址[$expected_url] 不一致"
+        issues=1
+    fi
+
+    # 仅解析活跃的单行静态 define；未配置常量时直接以数据库为准，不要求补写常量。
+    if ! constants_output=$(awk '
+        BEGIN {
+            sq = "\047"
+            dq = "\""
+            qchars = "[" sq dq "]"
+        }
+        function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            line = trim(line)
+            if (line == "" || line ~ /^\/\// || line ~ /^#/ || line ~ /^\*/ || line ~ /^\/\*/) next
+            if (line !~ /WP_HOME/ && line !~ /WP_SITEURL/) next
+            key = (line ~ /WP_HOME/) ? "WP_HOME" : "WP_SITEURL"
+            define_re = "^define[[:space:]]*\\([[:space:]]*" qchars key qchars "[[:space:]]*,[[:space:]]*.*\\)[[:space:]]*;?[[:space:]]*(//.*)?$"
+            if (line !~ define_re) {
+                if (line ~ /^define[[:space:]]*\(/ || line ~ ("^" qchars key qchars "[[:space:]]*,")) {
+                    printf "%s\t__UNPARSED__\t%s\n", key, line
+                }
+                next
+            }
+            rest = line
+            sub("^define[[:space:]]*\\([[:space:]]*" qchars key qchars "[[:space:]]*,[[:space:]]*", "", rest)
+            sub("\\)[[:space:]]*;?[[:space:]]*(//.*)?$", "", rest)
+            rest = trim(rest)
+            q = substr(rest, 1, 1)
+            if (length(rest) >= 2 && (q == sq || q == dq) && substr(rest, length(rest), 1) == q) {
+                inner = substr(rest, 2, length(rest) - 2)
+                if (index(inner, q) == 0) {
+                    printf "%s\t%s\n", key, inner
+                    next
+                }
+            }
+            printf "%s\t__UNPARSED__\t%s\n", key, line
+        }
+    ' "$wp_config_path"); then
+        log "Error❌ 解析 wp-config.php 站点地址常量失败: $wp_config_path"
+        return 1
+    fi
+
+    while IFS=$'\t' read -r key value line; do
+        [ -z "$key" ] && continue
+        found_constant=1
+        if [ "$value" = "__UNPARSED__" ]; then
+            log "Error❌ wp-config.php 的 $key 不是可静态核对的字符串常量，无法确认与最终站点地址[$expected_url] 一致: $line"
+            issues=1
+            continue
+        fi
+        if [ "${value%/}" != "$expected_url" ]; then
+            log "Error❌ wp-config.php 的 $key=[$value] 与最终站点地址[$expected_url] 不一致（该常量会覆盖数据库对应选项）"
+            issues=1
+        fi
+    done <<< "$constants_output"
+
+    if [ "$issues" -eq 0 ]; then
+        if [ "$found_constant" -eq 1 ]; then
+            log "✅ wp-config.php 自定义站点地址常量与数据库 home/siteurl 均指向最终站点地址: $expected_url"
+        else
+            log "ℹ️ wp-config.php 未定义活跃 WP_HOME/WP_SITEURL，使用数据库 home/siteurl 并指向最终站点地址: $expected_url"
+        fi
+    fi
+    return "$issues"
+}
+export -f wp_site_url_consistency_issues
+
+# === 函数：查询数据库并审计站点地址一致性 ===
+audit_site_url_consistency() {
+    local wp_config_path="$1"
+    local db_name="$2"
+    local final_domain="$3"
+    local expected_url db_rows option value db_home="" db_siteurl=""
+
+    if [ ! -f "$wp_config_path" ]; then
+        log "Warning⚠️ 未找到 wp-config.php，跳过站点地址一致性检查: $wp_config_path"
+        return 0
+    fi
+    if [ -z "$db_name" ] || [ -z "$final_domain" ]; then
+        log "Error❌ 站点地址一致性检查参数无效: db_name=[$db_name] final_domain=[$final_domain]"
+        return 1
+    fi
+    if ! [[ $final_domain =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
+        log "Error❌ 站点地址一致性检查域名无效: [$final_domain]"
+        return 1
+    fi
+    expected_url="https://www.${final_domain}"
+
+    if ! db_rows=$(MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -N -B "$db_name" -e "SELECT option_name, option_value FROM wp_options WHERE option_name IN ('home','siteurl');" 2>&1); then
+        log "Error❌ 查询数据库[$db_name] 的 home/siteurl 失败: $db_rows"
+        return 1
+    fi
+    while IFS=$'\t' read -r option value; do
+        case "$option" in
+            home) db_home="$value" ;;
+            siteurl) db_siteurl="$value" ;;
+        esac
+    done <<< "$db_rows"
+
+    wp_site_url_consistency_issues "$wp_config_path" "$expected_url" "$db_home" "$db_siteurl"
+}
+export -f audit_site_url_consistency
+
 # === 函数：按最终域名更新 robots.txt 的 Sitemap 指令 ===
 # 若 robots.txt 不存在，则优先从模板 $SH/robots.txt 初始化（模板仅含 ASCII 英文规则）；
 # 若存在，则移除旧 Sitemap 行并按最终域名追加三条 Sitemap，保留其余自定义规则。
@@ -1519,6 +1646,15 @@ WHERE option_name IN ('home', 'siteurl');
         wait $pid_db || status=1
         wait $pid_root_dir || status=1
         [[ status -eq 1 ]] && return 1
+    fi
+    # 检查 wp-config.php 自定义 WP_HOME/WP_SITEURL、数据库 home/siteurl 与最终域名的一致性
+    local site_root_check="$PROJECT_HOME/$user_name/$final_domain_name"
+    if [[ -n $SITE_ROOT_NAME ]]; then
+        site_root_check="$site_root_check/$SITE_ROOT_NAME"
+    fi
+    if ! audit_site_url_consistency "$site_root_check/wp-config.php" "$db_name" "$final_domain_name"; then
+        log "Error❌ 站点[$final_domain_name] 站点地址一致性检查失败，本轮未归档压缩包且未创建状态标记；修复后重试"
+        return 1
     fi
     # ===如果上述操作没有出错(return 1没有执行),则按需执行文件归档或者移除操作
     if [[ $KEEP_PACK == "true" ]]; then

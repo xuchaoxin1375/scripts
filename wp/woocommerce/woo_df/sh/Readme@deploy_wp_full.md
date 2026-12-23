@@ -51,10 +51,19 @@ if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] )
 - 部署脚本 `process_db` 导入 SQL 后仍执行 SQL 把 `wp_options` 的 `home`/`siteurl` 写为 `https://www.<最终域名>`，普通部署与 `-N` 改名部署都依赖这一步；当前 SQL 固定表名 `wp_options`，适用于现有 `wp_` 前缀，出现自定义表前缀时需同步修改。
 - 不用 `WP_HOME`/`WP_SITEURL` 常量替代数据库更新：常量只覆盖 WordPress 核心的 `home_url()`/`site_url()`，插件或主题直接读取 `get_option('home')`/`get_option('siteurl')`、`wp option get`、后台“设置→常规”和部分缓存/SEO/邮件代码仍会看到数据库旧值；同时正文、`postmeta`、菜单与小工具中的绝对 URL 仍需迁移替换。核心地址与数据库选项保持一致，排障与验收才可复核。
 - 自定义 `WP_HOME`/`WP_SITEURL` 常量若存在会优先于数据库，容易与新域名或数据库值冲突；托管块不写入也不修改这两个常量。确有需要时只在服务器环境统一维护，并确保其值与数据库 `home`/`siteurl` 一致。
+
+### 站点地址一致性检查
+
+- `deploy_site` 在 `process_db` 与 `process_site_root` 均成功后、归档压缩包与写入状态标记前调用 `audit_site_url_consistency`，以最终地址 `https://www.<最终域名>` 为基准核对数据库 `wp_options` 的 `home`/`siteurl` 与 `wp-config.php` 中活跃的自定义 `WP_HOME`/`WP_SITEURL`。
+- 数据库检查始终执行：`home`/`siteurl` 缺少任一或值与最终地址不同都会报错；SQL 固定查询 `wp_options`，存在自定义表前缀时会在此暴露为数据库地址不一致。
+- 常量检查按需执行：`wp-config.php` 未配置活跃 `WP_HOME`/`WP_SITEURL` 时跳过常量比较并以数据库为准；只配置其中一条时只核对已配置项；比较时忽略末尾 `/`。仅识别单行静态字符串 `define('WP_HOME', 'https://...')` 形式，以 `//`、`#`、`*`、`/*` 开头的注释行不计入。
+- 动态表达式、字符串拼接、多行 `define` 或其他无法静态解析的写法会记录“不是可静态核对的字符串常量”错误；需要人工改为静态字符串或删除常量后重试。
+- 任一不一致会输出具体实际值、期望值与文件路径，`deploy_site` 返回失败：本轮不归档压缩包且不创建部署状态标记，修复 `wp-config.php` 或数据库后重新部署；检查不会自动改写常量。
 - 修改相关函数或文档后运行：
 
   ```bash
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_wp_config_https.py" -v
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_site_url_consistency.py" -v
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v
   ```
@@ -146,6 +155,7 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 | 站点目录与数据库 | 站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库名使用 `<user>_<target>` 并导入 SQL | 旧目录与旧数据库不会自动删除 |
 | `wp-config.php` | 文件存在时改写 `DB_HOST`、`DB_NAME`、`DB_USER` 与数据库密码常量，并按托管块规范 HTTPS 配置：移除历史重复/废弃写法后写入唯一托管块（`FORCE_SSL_ADMIN` + 按 `X-Forwarded-Proto` 判断的 `$_SERVER['HTTPS']` 赋值），写入前 `php -l` 校验并原子替换 | 文件缺失时跳过并继续部署；不修改 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等自定义常量，也不处理其它硬编码域名；HTTPS 托管块的锚点、清理范围与幂等规则见上文 **wp-config.php 的 HTTPS 配置与数据库站点地址** |
 | 数据库站点地址 | 执行 SQL 把 `wp_options` 中 `home`、`siteurl` 设为 `https://www.<target>` | 仅这两个选项，且当前 SQL 固定表名 `wp_options`（现有站点前缀均为 `wp_`）；不以 `WP_HOME`/`WP_SITEURL` 常量替代数据库更新，原因见上文；Elementor 数据中的旧域名引用由 Elementor 迁移修复处理，其余文章正文、`postmeta`、小工具、序列化选项、插件表等不批量替换 |
+| 站点地址一致性检查 | 部署收尾调用 `audit_site_url_consistency`，以 `https://www.<target>` 为基准核对数据库 `home`/`siteurl` 与 `wp-config.php` 活跃的 `WP_HOME`/`WP_SITEURL`（如有） | 未配置常量时以数据库为准并通过；仅核对单行静态字符串，动态/多行写法报无法静态核对；任一值不一致时站点部署失败，不归档压缩包、不写状态标记，检查不改写常量 |
 | `robots.txt` | 移除旧 `Sitemap:` 行并按目标域名追加三条 Sitemap；文件缺失时从 `$SH/robots.txt` 初始化 | 其它规则和注释保留；非 Sitemap 行中的旧域名不替换；写入失败只记警告，不阻断部署 |
 | Elementor 数据与样式缓存 | 导入 SQL 后替换 `wp_postmeta._elementor_data` 中源域名 URL 并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后删除 `wp-content/uploads/elementor/css/*.css` | 只处理源包域名到最终域名的替换；更早的第三方模板域名、其它缓存目录与其它数据库表不在自动范围，见上文 **Elementor 迁移修复** |
 | 伪静态 rewrite | `deploy_recovery_sites.sh` 在部署成功后把伪静态模板复制到 `/www/server/panel/vhost/rewrite/<target>.conf` | `deploy_wp_full.sh` 当前按源域名写入 `<source>.conf`，直接使用 `-N` 时需自行补写目标域名 rewrite 并清理旧域名文件；包装脚本也不删除旧域名 rewrite |
