@@ -177,9 +177,9 @@ sudo -u www php -d memory_limit=768M /usr/local/bin/wp \
 
 - 默认只读预览；`--apply` 必须显式指定 `--site`、`--site-file`、`--user` 或 `--all`，避免误改全部站点。
 - 自动从站点目录同级的旧域名目录推导旧域名，并把 `.test`/`.local`/`.localhost`/`.invalid`/`.example` 保留测试域名自动识别为旧域名（忽略 `www.w3.org` 等 XML 命名空间），也支持 `--domain-map` 文件按行指定 `<当前域名> <旧域名> [更多旧域名...]`。旧域名目录已删除、是历史真实域名或不是同级目录（多次改名、模板带入）时，自动推导只能得到当前域名和保留测试域名，需显式传 `--domain-map`；只读预览会列出 `other_hosts`/`needs_mapping`，以及生成 CSS 中的 `css_old_hosts`/`css_other_hosts`，不会静默替换第三方域名。
-- 修改前备份相关 `wp_postmeta` 行（`postmeta_elementor_before.sql.gz`，使用 `REPLACE INTO` 安全恢复格式）和 Elementor CSS 目录（`elementor_css_before.tar.gz`）。
-- 替换 `_elementor_data` 中的旧域名变体，删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据，清理 `uploads/elementor/css/*.css`。
-- `--warm` 会向本机 nginx 发送一次首页请求以触发 CSS 重建，并检查首页 CSS 文件是否生成；`--report` 输出 TSV 报告便于分批对账。
+- 修改前备份相关 `wp_postmeta` 行（`postmeta_elementor_before.sql.gz`，使用 `REPLACE INTO` 安全恢复格式）和 Elementor CSS 目录（`elementor_css_before.tar.gz`）；涉及小工具选项时另行备份 `wp_options` 中的 `widget_block`、`widget_text`、`widget_custom_html`、`widget_media_image`、`widget_media_gallery` 行为 `options_widgets_before.sql.gz`。
+- 替换 `_elementor_data` 中的旧域名变体（覆盖 URL 边界与紧随其后的 `<` 锚文本场景），同步修复上述小工具选项中残留的旧域名 URL；小工具选项是 PHP 序列化数据，使用 PHP `unserialize`/`serialize` 更新以保持字符串长度正确，不直接对序列化文本做 SQL `REPLACE`。随后删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据，清理 `uploads/elementor/css/*.css`。
+- `--warm` 会向本机 nginx 发送一次首页请求以触发 CSS 重建，并检查首页 CSS 文件是否生成；`--report` 输出 TSV 报告便于分批对账，包含 `css_old_hosts`、`css_other_hosts` 与 `widget_old_options` 便于预览只残留在 CSS 或小工具中的旧域名。
 
 常用流程：
 
@@ -222,9 +222,9 @@ WHERE meta_key = '_elementor_data' AND meta_value LIKE '%old.example.com%';
 - `wp-content/uploads/elementor/css/post-<ID>.css` 及首页引用资源是否返回 200，浏览器控制台是否有资源 404。
 - `getComputedStyle(el).backgroundImage` 是否指向最终域名，图片是否存在破图。
 - 对比修复前后截图与页面高度，检查 Header、首页主体、Footer 和商品栅格布局是否恢复。
-- 修复脚本默认使用本机回环预热并检查 CSS 文件生成；公开访问验收仍建议用真实浏览器抽查，避免本机与 CDN/浏览器缓存差异。
+- 修复脚本默认使用本机回环预热并检查 CSS 文件生成；公开访问验收仍建议用真实浏览器抽查，避免本机与 CDN/浏览器缓存差异。Playwright 在无桌面服务器上可复用单个无头 Chromium 实例、限制并发页面数并在结束前关闭浏览器；等待 JS 挑战通过、页面标题/正文非空后再检查 `uploads/elementor/css/post-*.css` 响应 200、计算背景图与 `img`/`source` 属性不含旧域名、无旧域名请求与破图。数据库复查无残留只代表元数据已清理，不能替代真实渲染抽查；对批量修复可按用户/模板类型/旧域名类型抽样，并同时抽查 Elementor CSS 与 WordPress 小工具区块（`widget_block`）的图片渲染。
 
-修改修复脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_repair_wp_elementor_migration.py" -v`，覆盖 SQL 变体与转义替换、域名/表前缀校验、保留测试域名自动识别、CSS 主机扫描、CSS 清理、域名映射、站点发现和 `--apply` 选择保护。
+修改修复脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_repair_wp_elementor_migration.py" -v`，覆盖 SQL 变体与转义替换、锚文本 `<` 边界、保留测试域名自动识别、CSS 主机扫描、CSS 清理、PHP 序列化小工具选项更新、域名映射、站点发现和 `--apply` 选择保护。
 
 ## 迁移后验收清单
 

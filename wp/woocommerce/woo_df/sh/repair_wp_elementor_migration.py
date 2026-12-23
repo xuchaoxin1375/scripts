@@ -1,17 +1,20 @@
-"""修复 WordPress 迁移后的 Elementor 旧域名引用与样式缓存。
+"""修复 WordPress 迁移后的 Elementor 旧域名引用、小工具选项与样式缓存。
 
 默认只读预览；传入 --apply 并指定站点选择条件后才会修改数据库和删除 CSS 缓存。
 
 修复内容：
-- 将 wp_postmeta._elementor_data 中旧站点域名的 http/https、带 www 及 JSON 转义 URL 替换为
-  https://www.<当前域名>；
+- 将 wp_postmeta._elementor_data 以及 widget_block/widget_text/widget_custom_html/
+  widget_media_image/widget_media_gallery 小工具选项中旧站点域名的 http/https、带 www
+  及 JSON 转义 URL 替换为 https://www.<当前域名>；小工具选项通过 PHP unserialize/serialize
+  保持序列化长度正确；
 - 除同级旧站点目录和 --domain-map 外，自动把 .test/.local/.localhost/.invalid/.example
   保留测试域名视为旧域名，并忽略 www.w3.org 这类 XML 命名空间主机；
 - 预览报告会列出生成 CSS 中残留的旧主机和其它主机，便于发现只存在于 CSS 的旧域名；
 - 删除 _elementor_css、_elementor_element_cache、_elementor_page_assets 缓存元数据；
 - 删除 wp-content/uploads/elementor/css/*.css，由首次访问或 --warm 请求触发 Elementor 重建。
 
-依赖：python3、PyMySQL、mysqldump；--warm 仅使用 Python 标准库访问本机 nginx。
+依赖：python3、PyMySQL、mysqldump、php（仅处理序列化小工具选项时需要）；
+--warm 仅使用 Python 标准库访问本机 nginx。
 """
 
 from __future__ import annotations
@@ -55,6 +58,13 @@ ELEMENTOR_CACHE_META_KEYS = (
     "_elementor_element_cache",
     "_elementor_page_assets",
 )
+WIDGET_OPTION_NAMES = (
+    "widget_block",
+    "widget_text",
+    "widget_custom_html",
+    "widget_media_image",
+    "widget_media_gallery",
+)
 IGNORED_HOSTS = frozenset({"www.w3.org"})
 AUTO_LEGACY_TLD_SUFFIXES = (
     ".test",
@@ -93,7 +103,7 @@ def build_elementor_update_sql(
     for scheme in ("http", "https"):
         for host in (old_domain, f"www.{old_domain}"):
             variant = f"{scheme}://{host}"
-            for suffix in ("/", "?", "#", '"', ")", "]"):
+            for suffix in ("/", "?", "#", '"', ")", "]", "<"):
                 expression = (
                     f"REPLACE({expression}, '{variant}{suffix}', "
                     f"'{plain_placeholder}{suffix}')"
@@ -112,7 +122,7 @@ def build_elementor_update_sql(
                 f"REPLACE({expression}, CONCAT({escaped_old}, CHAR(92)), "
                 f"CONCAT('{escaped_placeholder}', CHAR(92)))"
             )
-            for suffix in ('"', "/", "?", "#"):
+            for suffix in ('"', "/", "?", "#", "<"):
                 expression = (
                     f"REPLACE({expression}, CONCAT({escaped_old}, '{suffix}'), "
                     f"CONCAT('{escaped_placeholder}', '{suffix}'))"
@@ -239,6 +249,87 @@ def scan_generated_css_hosts(site_root: Path) -> Counter[str]:
     return hosts
 
 
+PHP_WIDGET_OPTION_FILTER = r"""
+$payload = json_decode(stream_get_contents(STDIN), true);
+if (!is_array($payload) || !isset($payload['serialized'], $payload['old_domains'], $payload['new_domain'])) {
+    fwrite(STDERR, "invalid payload\n");
+    exit(2);
+}
+$serialized = $payload['serialized'];
+$data = @unserialize($serialized, ['allowed_classes' => false]);
+if ($data === false && $serialized !== 'b:0;') {
+    fwrite(STDERR, "unserialize failed\n");
+    exit(3);
+}
+$domains = [];
+foreach ((array) $payload['old_domains'] as $domain) {
+    $domain = strtolower(trim((string) $domain, ". \t\n\r\0\x0B"));
+    if ($domain === '') {
+        continue;
+    }
+    if (strpos($domain, 'www.') === 0) {
+        $domain = substr($domain, 4);
+    }
+    $domains[$domain] = true;
+}
+if (!$domains) {
+    echo $serialized;
+    exit(0);
+}
+$quoted = array_map(static function ($domain) {
+    return preg_quote($domain, '~');
+}, array_keys($domains));
+$pattern = '~https?://(?:www\.)?(?:' . implode('|', $quoted) . ')(?![A-Za-z0-9-]|\.[A-Za-z0-9])~i';
+$new_url = 'https://www.' . $payload['new_domain'];
+$replace = static function (&$value) use (&$replace, $pattern, $new_url) {
+    if (is_array($value)) {
+        foreach ($value as &$item) {
+            $replace($item);
+        }
+        unset($item);
+    } elseif (is_string($value)) {
+        $value = preg_replace_callback($pattern, static function () use ($new_url) {
+            return $new_url;
+        }, $value);
+    }
+};
+$replace($data);
+echo serialize($data);
+"""
+
+
+def replace_widget_option_urls(
+    serialized: str,
+    old_domains: list[str],
+    new_domain: str,
+    php_bin: str = "php",
+) -> str:
+    """反序列化 PHP 小工具选项，替换字符串中的旧域名 URL 后重新序列化。"""
+    if not is_valid_domain_name(new_domain):
+        raise ValueError(f"域名无效: {new_domain!r}")
+    payload = json.dumps(
+        {
+            "serialized": serialized,
+            "old_domains": old_domains,
+            "new_domain": new_domain,
+        }
+    )
+    try:
+        proc = subprocess.run(
+            [php_bin, "-d", "memory_limit=256M", "-r", PHP_WIDGET_OPTION_FILTER],
+            input=payload.encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"调用 PHP 处理小工具选项失败: {exc}") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"PHP 处理小工具选项失败(退出码 {proc.returncode}): {err[:500]}")
+    return proc.stdout.decode("utf-8")
+
+
 def cleanup_generated_css(site_root: Path) -> list[Path]:
     """删除 Elementor 生成的 CSS 缓存文件，保留目录和其他文件。"""
     css_dir = site_root / "wp-content" / "uploads" / "elementor" / "css"
@@ -273,8 +364,10 @@ class SiteStatus:
     other_hosts: dict[str, int] = field(default_factory=dict)
     css_old_hosts: dict[str, int] = field(default_factory=dict)
     css_other_hosts: dict[str, int] = field(default_factory=dict)
+    widget_old_options: dict[str, dict[str, int]] = field(default_factory=dict)
     front_hosts: dict[str, int] = field(default_factory=dict)
     stale_css_meta_count: int = 0
+    widget_options_updated: int = 0
     front_css_missing: bool = False
     kit_css_missing: bool = False
     global_template_missing: list[str] = field(default_factory=list)
@@ -493,10 +586,30 @@ class MySQLClient:
             post_hosts.append((str(post_id), hosts))
             all_hosts.update(hosts)
 
+        placeholders = ", ".join(["%s"] * len(WIDGET_OPTION_NAMES))
+        cur.execute(
+            f"SELECT option_name, option_value FROM `{db}`.`{prefix}options` "
+            f"WHERE option_name IN ({placeholders})",
+            WIDGET_OPTION_NAMES,
+        )
+        widget_rows: list[tuple[str, Counter[str]]] = []
+        for option_name, value in cur.fetchall():
+            hosts = normalize_hosts(str(value or ""))
+            widget_rows.append((str(option_name), hosts))
+
         old_hosts, other_hosts, auto_old_domains = classify_elementor_hosts(
             all_hosts, canonical_hosts, old_domains
         )
         for domain in auto_old_domains:
+            if domain not in status.old_domains:
+                status.old_domains.append(domain)
+        widget_all_hosts: Counter[str] = Counter()
+        for _option_name, hosts in widget_rows:
+            widget_all_hosts.update(hosts)
+        _, _, widget_auto_old_domains = classify_elementor_hosts(
+            widget_all_hosts, canonical_hosts, status.old_domains
+        )
+        for domain in widget_auto_old_domains:
             if domain not in status.old_domains:
                 status.old_domains.append(domain)
         old_host_set: set[str] = set()
@@ -532,6 +645,19 @@ class MySQLClient:
         status.css_old_hosts = dict(css_old.most_common(20))
         status.css_other_hosts = dict(css_other.most_common(20))
 
+        widget_old: dict[str, dict[str, int]] = {}
+        for option_name, hosts in widget_rows:
+            matched = Counter()
+            for host, count in hosts.items():
+                base = host.removeprefix("www.")
+                if host in canonical_hosts or base in canonical_bases:
+                    continue
+                if host in old_host_set or base in old_host_set:
+                    matched[host] += count
+            if matched:
+                widget_old[option_name] = dict(matched.most_common(20))
+        status.widget_old_options = widget_old
+
         cur.execute(
             f"SELECT post_id, meta_value FROM `{db}`.`{prefix}postmeta` "
             "WHERE meta_key='_elementor_css'"
@@ -553,6 +679,7 @@ class MySQLClient:
             or stale > 0
             or old_hosts
             or css_old
+            or widget_old
         )
         status.needs_mapping = (
             bool(other_hosts) and not old_hosts and len(status.old_domains) <= 1
@@ -574,6 +701,29 @@ class MySQLClient:
                     build_elementor_update_sql(old_domain, status.site.domain, prefix)
                 )
                 updated_rows += max(cur.rowcount, 0)
+            if status.widget_old_options:
+                updated_widgets = 0
+                for option_name in status.widget_old_options:
+                    if option_name not in WIDGET_OPTION_NAMES:
+                        continue
+                    cur.execute(
+                        f"SELECT option_value FROM `{db}`.`{prefix}options` "
+                        "WHERE option_name=%s FOR UPDATE",
+                        (option_name,),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        continue
+                    new_value = replace_widget_option_urls(
+                        str(row[0] or ""), status.old_domains, status.site.domain
+                    )
+                    cur.execute(
+                        f"UPDATE `{db}`.`{prefix}options` SET option_value=%s "
+                        "WHERE option_name=%s",
+                        (new_value, option_name),
+                    )
+                    updated_widgets += max(cur.rowcount, 0)
+                status.widget_options_updated = updated_widgets
             cur.execute(build_elementor_cache_delete_sql(prefix))
             self.conn.commit()
         except Exception:
@@ -592,8 +742,11 @@ def run_mysqldump(
     user: str,
     password: str,
     output_path: Path,
+    *,
+    table: str = "postmeta",
+    where: str | None = None,
 ) -> None:
-    where = (
+    where = where or (
         "meta_key IN ('_elementor_data','_elementor_css',"
         "'_elementor_element_cache','_elementor_page_assets')"
     )
@@ -616,7 +769,7 @@ def run_mysqldump(
         "--default-character-set=utf8mb4",
         f"--where={where}",
         db_name,
-        f"{table_prefix}postmeta",
+        f"{table_prefix}{table}",
     ]
     proc = subprocess.Popen(
         cmd,
@@ -663,6 +816,21 @@ def backup_site_before_repair(
         password,
         target / "postmeta_elementor_before.sql.gz",
     )
+    if status.widget_old_options:
+        widget_where = "option_name IN (" + ",".join(
+            f"'{name}'" for name in WIDGET_OPTION_NAMES
+        ) + ")"
+        run_mysqldump(
+            site.db_name,
+            site.table_prefix,
+            host,
+            port,
+            user,
+            password,
+            target / "options_widgets_before.sql.gz",
+            table="options",
+            where=widget_where,
+        )
     css_dir = site.root / "wp-content" / "uploads" / "elementor" / "css"
     if css_dir.is_dir():
         with tarfile.open(target / "elementor_css_before.tar.gz", "w:gz") as tar:
@@ -675,6 +843,9 @@ def backup_site_before_repair(
         "theme": status.theme,
         "old_domains": status.old_domains,
         "old_hosts": status.old_hosts,
+        "css_old_hosts": status.css_old_hosts,
+        "css_other_hosts": status.css_other_hosts,
+        "widget_old_options": status.widget_old_options,
         "front_css_missing": status.front_css_missing,
         "kit_css_missing": status.kit_css_missing,
         "global_template_missing": status.global_template_missing,
@@ -739,6 +910,7 @@ def write_report_row(
             "other_hosts": json.dumps(status.other_hosts, ensure_ascii=False),
             "css_old_hosts": json.dumps(status.css_old_hosts, ensure_ascii=False),
             "css_other_hosts": json.dumps(status.css_other_hosts, ensure_ascii=False),
+            "widget_old_options": json.dumps(status.widget_old_options, ensure_ascii=False),
             "stale_css_meta_count": status.stale_css_meta_count,
             "front_css_missing": status.front_css_missing,
             "kit_css_missing": status.kit_css_missing,
@@ -757,7 +929,7 @@ def write_report_row(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "修复 WordPress 迁移后的 Elementor 旧域名引用与样式缓存；"
+            "修复 WordPress 迁移后的 Elementor 旧域名引用、小工具选项与样式缓存；"
             "默认只预览，指定 --apply 才写入，且 --apply 需要显式站点选择或 --all。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -854,7 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
         fieldnames = [
             "user", "domain", "theme", "home", "front_id", "kit_id",
             "old_domains", "old_hosts", "front_hosts", "other_hosts",
-            "css_old_hosts", "css_other_hosts",
+            "css_old_hosts", "css_other_hosts", "widget_old_options",
             "stale_css_meta_count", "front_css_missing", "kit_css_missing",
             "global_template_missing", "needs_repair", "needs_mapping",
             "status", "detail", "backup_dir", "warm_http_status",
@@ -916,6 +1088,11 @@ def main(argv: list[str] | None = None) -> int:
                         if status.css_other_hosts
                         else ""
                     )
+                    + (
+                        f" widget_old_options={status.widget_old_options}"
+                        if status.widget_old_options
+                        else ""
+                    )
                 )
             if not args.apply:
                 status.status = "needs_repair" if status.needs_repair else "ok"
@@ -952,6 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
                 repaired_sites.append(f"{site.user}/{site.domain}")
                 log(
                     f"{prefix} 已修复: updated_rows={updated_rows}, "
+                    f"updated_widgets={status.widget_options_updated}, "
                     f"removed_css={len(removed_css)}, backup={status.backup_dir}"
                     + (
                         f", warm={status.warm_http_status}, "

@@ -32,6 +32,7 @@ from repair_wp_elementor_migration import (
     main,
     normalize_hosts,
     parse_wp_config,
+    replace_widget_option_urls,
     run_mysqldump,
     scan_generated_css_hosts,
 )
@@ -60,6 +61,7 @@ class RepairElementorMigrationTest(unittest.TestCase):
             self.assertIn(f"'{variant}/'", sql)
             self.assertIn(f"'{variant}?',", sql)
             self.assertIn(f"'{variant}\"',", sql)
+            self.assertIn(f"'{variant}<'", sql)
             self.assertIn(f"CONCAT('{variant}', CHAR(92))", sql)
         for scheme in ("http", "https"):
             for host in ("old.example.com", "www.old.example.com"):
@@ -68,6 +70,7 @@ class RepairElementorMigrationTest(unittest.TestCase):
                 )
                 self.assertIn(f"CONCAT({escaped_old}, CHAR(92))", sql)
                 self.assertIn(f"CONCAT({escaped_old}, '\"')", sql)
+                self.assertIn(f"CONCAT({escaped_old}, '<')", sql)
         self.assertIn("'__ELEMENTOR_MIGRATION_URL__'", sql)
         self.assertIn("'__ELEMENTOR_MIGRATION_ESCAPED_URL__'", sql)
         self.assertIn("'https://www.new.example.org'", sql)
@@ -91,6 +94,43 @@ class RepairElementorMigrationTest(unittest.TestCase):
             build_elementor_update_sql("bad domain", "new.example.org")
         with self.assertRaises(ValueError):
             build_elementor_update_sql("old.example.com", "new.example.org", "wp_;drop")
+
+    def test_replace_widget_option_urls_round_trips_serialized_php(self) -> None:
+        import shutil
+
+        if shutil.which("php") is None:
+            self.skipTest("php 命令不可用")
+        content = (
+            '<figure><img src="https://www.old.example.com/a.png">'
+            '<a href="http://old.example.com/b">x</a>'
+            '<p>mail support@old.example.com</p></figure>'
+        )
+        serialized = (
+            f'a:2:{{i:1;a:1:{{s:7:"content";s:{len(content)}:"{content}";}}'
+            f'i:2;a:1:{{s:7:"content";s:0:"";}}}}'
+        )
+        updated = replace_widget_option_urls(
+            serialized,
+            ["old.example.com", "old.example.com"],
+            "new.example.org",
+        )
+        self.assertIn('https://www.new.example.org/a.png', updated)
+        self.assertIn('https://www.new.example.org/b', updated)
+        self.assertIn("support@old.example.com", updated)
+        self.assertNotIn("old.example.com/a.png", updated)
+        self.assertNotIn("old.example.com/b", updated)
+        # PHP 序列化字符串长度由 unserialize/serialize 重算，可再次反序列化。
+        verify = subprocess.run(
+            ["php", "-r", "$v=unserialize(stream_get_contents(STDIN)); echo $v[1]['content'];"],
+            input=updated.encode("utf-8"),
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(verify.stdout.decode("utf-8"), content.replace(
+            "https://www.old.example.com/a.png", "https://www.new.example.org/a.png"
+        ).replace(
+            "http://old.example.com/b", "https://www.new.example.org/b"
+        ))
 
     def test_normalize_hosts_handles_escaped_slashes(self) -> None:
         raw = (
