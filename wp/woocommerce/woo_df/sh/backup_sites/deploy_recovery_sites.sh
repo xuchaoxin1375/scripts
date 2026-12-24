@@ -38,6 +38,10 @@ TERMINATE_TIMEOUT=5
 REWRITE_TEMPLATE="${REWRITE_TEMPLATE:-/www/sh/nginx_conf/RewriteRules.LF.conf}"
 REWRITE_DIR="${REWRITE_DIR:-/www/server/panel/vhost/rewrite}"
 WWWROOT="${WWWROOT:-/www/wwwroot}"
+DB_USER_OPT=""
+DB_PASSWORD_OPT=""
+DB_HOST_OPT=""
+DB_PORT_OPT=""
 
 TMP_WORK_DIR=""
 STAGE_ROOT=""
@@ -154,6 +158,11 @@ usage() {
   --results <file>           最终结果 TSV（默认: <pack-root>/deploy_results_<时间戳>.tsv）
   -j, --jobs <n>             固定 worker 数（默认: 4，范围 1-$MAX_JOBS）
   --only <domains>           仅处理指定源域名，逗号分隔
+  --db-user <user>           数据库用户名（传给 deploy_wp_full.sh 的 --db-user）
+  --db-pass, --db-password <pass>
+                             数据库密码（通过环境变量 DB_PASSWORD 传给部署脚本，不进入子进程参数或续跑命令）
+  --db-host <host>           数据库主机（传给 deploy_wp_full.sh 的 --db-host）
+  --db-port <port>           数据库端口，范围 1-65535（传给 deploy_wp_full.sh 的 --db-port）
   --remove-after-deploy      部署成功后删除该站两个压缩包；默认使用 -K 保留原包
   --force                    忽略有效完成标记、映射不一致与已有目标目录冲突并重新部署（覆盖目标站点目录与数据库）；不会清理旧目标目录、数据库、vhost/rewrite、日志与建站状态
   -n, --dry-run              干跑，不部署、不获取锁、不创建状态/日志目录
@@ -252,6 +261,27 @@ parse_args() {
 			ONLY_DOMAINS="$2"
 			shift 2
 			;;
+		--db-user)
+			require_arg "$@"
+			DB_USER_OPT="$2"
+			shift 2
+			;;
+		--db-pass | --db-password)
+			require_arg "$@"
+			DB_PASSWORD_OPT="$2"
+			shift 2
+			;;
+		--db-host)
+			require_arg "$@"
+			DB_HOST_OPT="$2"
+			shift 2
+			;;
+		--db-port)
+			require_arg "$@"
+			validate_positive_int "--db-port" "$2" 65535
+			DB_PORT_OPT="$2"
+			shift 2
+			;;
 		--remove-after-deploy)
 			REMOVE_AFTER=1
 			shift
@@ -314,6 +344,9 @@ parse_args() {
 	validate_positive_int "--heartbeat-interval" "$HEARTBEAT_INTERVAL" 3600
 	if ((REPORT == 1 && DRY_RUN == 1)); then
 		die "--report 与 --dry-run 不能同时使用"
+	fi
+	if [[ -n "$DB_PASSWORD_OPT" ]]; then
+		export DB_PASSWORD="$DB_PASSWORD_OPT"
 	fi
 }
 
@@ -1087,6 +1120,19 @@ write_running_marker() {
 		"log=$log_file"
 }
 
+append_db_deploy_args() {
+	local -n _args="$1"
+	if [[ -n "$DB_USER_OPT" ]]; then
+		_args+=(--db-user "$DB_USER_OPT")
+	fi
+	if [[ -n "$DB_HOST_OPT" ]]; then
+		_args+=(--db-host "$DB_HOST_OPT")
+	fi
+	if [[ -n "$DB_PORT_OPT" ]]; then
+		_args+=(--db-port "$DB_PORT_OPT")
+	fi
+}
+
 extract_error_summary() {
 	local log_file="$1"
 	local summary=""
@@ -1162,6 +1208,7 @@ process_task() {
 	else
 		deploy_args+=(-K)
 	fi
+	append_db_deploy_args deploy_args
 
 	if ((stage_failed == 0)); then
 		if [[ "$LOG_LEVEL" == "verbose" ]]; then
@@ -1534,7 +1581,19 @@ print_final_summary() {
 		if ((REMOVE_AFTER == 1)); then
 			rerun_cmd+=" --remove-after-deploy"
 		fi
+		if [[ -n "$DB_USER_OPT" ]]; then
+			rerun_cmd+=" --db-user $(printf '%q' "$DB_USER_OPT")"
+		fi
+		if [[ -n "$DB_HOST_OPT" ]]; then
+			rerun_cmd+=" --db-host $(printf '%q' "$DB_HOST_OPT")"
+		fi
+		if [[ -n "$DB_PORT_OPT" ]]; then
+			rerun_cmd+=" --db-port $(printf '%q' "$DB_PORT_OPT")"
+		fi
 		notice "[汇总] 续跑命令: $rerun_cmd"
+		if [[ -n "${DB_PASSWORD:-}" ]]; then
+			notice "[汇总] 续跑需重新提供或保持数据库密码（--db-pass 或环境变量 DB_PASSWORD），续跑命令不保存密码"
+		fi
 	fi
 	notice "[汇总] 计划清单: $PLAN_FILE"
 	notice "[汇总] 结果清单: $RESULTS_FILE"

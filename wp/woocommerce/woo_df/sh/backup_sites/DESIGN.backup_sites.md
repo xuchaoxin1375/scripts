@@ -267,7 +267,7 @@ flowchart LR
 
 #### 职责与边界
 
-- 一次调用处理一站，读取同一 `<sN>/<user>/deployed/` 下的站点包与 SQL 包，并调用 [deploy_wp_full.sh](../deploy_wp_full.sh) 的 `-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`（或替换为 `--remove-after-deploy`），避免拆成站点/数据库两次调用产生半站状态。
+- 一次调用处理一站，读取同一 `<sN>/<user>/deployed/` 下的站点包与 SQL 包，并调用 [deploy_wp_full.sh](../deploy_wp_full.sh) 的 `-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`（或替换为 `--remove-after-deploy`；指定数据库连接信息时追加 `--db-user`/`--db-host`/`--db-port`，密码导出为 `DB_PASSWORD` 传给子进程，不进入命令行参数与日志），避免拆成站点/数据库两次调用产生半站状态。
 - 封装层不复制包内容、不修改压缩包、不替代单站部署逻辑；默认保留压缩包，成功后补充复制伪静态模板到目标域名 rewrite 文件。
 - 改名部署的自动更新范围与旧域名残留清理边界（数据库正文、Elementor 缓存、旧域名 vhost/rewrite、反代路由、Cloudflare DNS 等）见 [Readme@deploy_wp_full.md](../Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理**。
 - 映射不一致（`mapping_mismatch`）冲突会同时显示当前目标和状态标记中的旧 `marker_target`，默认退出而不重部署；`--force` 只按当前映射重部署，不清理旧目标的目录、数据库、vhost/rewrite、日志与建站状态。修正错误目标域名后的流程见 [README.get_site_pkgs.md](README.get_site_pkgs.md#目标映射写错后的重部署与旧实例清理)。

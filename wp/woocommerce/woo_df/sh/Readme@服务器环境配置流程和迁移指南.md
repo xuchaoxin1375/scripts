@@ -424,6 +424,7 @@ git pull
 
 ```ini
 # 不同服务器管理员要维护自己的网站结构修改自己的定时部署/解压脚本,文件名可能形如deploy_wp_schd_s1.sh
+# deploy_wp_full.sh 不再内置数据库密码，使用密码认证时需在 crontab 或服务器专属脚本中提供 DB_PASSWORD 等环境变量
 */30 * * * * bash /www/sh/deploy_wp_schd.sh
 ```
 
@@ -1127,6 +1128,7 @@ fi
 30 22 * * * bash /www/sh/backup_sites/backup_site_pkgs.sh -s /srv/uploads/uploader/files -b <backupIp> -d /www/wwwroot/username?/server? #修改"username?","server?"值为具体情况(务必要配置好免密登录!配置完手动运行此行检查连通性)
 
 # 不同服务器管理员要维护自己的网站结构修改自己的定时部署/解压脚本,文件名可能形如deploy_wp_schd_s1.sh
+# deploy_wp_full.sh 不再内置数据库密码，使用密码认证时需在 crontab 或服务器专属脚本中提供 DB_PASSWORD 等环境变量
 */30 * * * * bash /www/sh/deploy_wp_schd.sh
 
 
@@ -1431,7 +1433,13 @@ bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --jobs 4
 # 只部署指定源域名；成功站点部署后删除两个原包
 bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --only source.example.com
 bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --remove-after-deploy
+
+# 指定 MySQL 连接信息部署（密码也可通过环境变量 DB_PASSWORD 提供）
+bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --jobs 4 \
+  --db-host 127.0.0.1 --db-port 3306 --db-user root --db-pass '<mysql-password>'
 ```
+
+部署脚本不再内置默认数据库密码；未通过 `--db-*` 参数指定时，请通过环境变量 `DB_USER`、`DB_PASSWORD`、`DB_HOST`、`DB_PORT` 提供连接信息。定时入口 `deploy_wp_schd.sh` 不带参数调用 `/deploy.sh`，同样依赖这些环境变量（可在 crontab 行内设置，或在服务器专属副本中注入）。
 
 拉取与部署的完整参数、状态恢复、清单字段和约束分别见 [pull_migrate_pkgs.sh 说明](backup_sites/README.get_site_pkgs.md#pull_migrate_pkgssh)、[deploy_recovery_sites.sh 说明](backup_sites/README.get_site_pkgs.md#deploy_recovery_sitessh) 与 [设计说明](backup_sites/DESIGN.backup_sites.md#按白名单拉取与双列映射部署方案)。
 

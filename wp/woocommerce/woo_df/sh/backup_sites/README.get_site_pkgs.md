@@ -333,7 +333,7 @@ shop.example.net shop.example.com
 
 - 同一站的站点包 `<source>.zst` 与 SQL 包 `<source>.sql.zst` 必须位于同一 `<sN>/<user>/deployed/` 目录；同一域名同一类型存在多份包、缺包或同站两包跨层/跨用户时，计划生成失败并返回 `2`。
 - `sN` 作为 `--pack-root` 传给部署脚本；`archived` 目录不属于有效 `*/deployed/*` 路径，归档包需先移到同站另一包所在的 `deployed` 层级。
-- 每站调用一次部署脚本，同时处理站点包与 SQL 包（`-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`，或加 `--remove-after-deploy`）。默认保留原包；部署脚本按目标新域名重写 `robots.txt` Sitemap、数据库 `home`/`siteurl` 与 `wp-config.php` 数据库配置，成功后包装脚本补充复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`。改名部署不清理数据库正文、旧域名 vhost/rewrite、反代路由与 Cloudflare DNS 等残留，清理清单见 [Readme@deploy_wp_full.md](../Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理**。
+- 每站调用一次部署脚本，同时处理站点包与 SQL 包（`-M single -u <user> -n <source> -N <target> --pack-root <pack-root>/<sN> --ssp '' --yes -K`，或加 `--remove-after-deploy`；指定数据库连接信息时追加 `--db-user`/`--db-host`/`--db-port`，密码经环境变量 `DB_PASSWORD` 传入）。默认保留原包；部署脚本按目标新域名重写 `robots.txt` Sitemap、数据库 `home`/`siteurl` 与 `wp-config.php` 数据库配置，成功后包装脚本补充复制伪静态模板到 `/www/server/panel/vhost/rewrite/<target>.conf`。改名部署不清理数据库正文、旧域名 vhost/rewrite、反代路由与 Cloudflare DNS 等残留，清理清单见 [Readme@deploy_wp_full.md](../Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理**。
 - 本脚本不创建宝塔站点或 nginx vhost；如需外网访问，站点创建方案、方式对比与验收步骤见[设计说明中的宝塔站点批量创建设计](DESIGN.backup_sites.md#宝塔站点批量创建设计)。
 
 #### 工作模式
@@ -357,6 +357,10 @@ shop.example.net shop.example.com
 | `--results <file>` | `<pack-root>/deploy_results_<时间戳>.tsv` | 最终/增量结果 TSV |
 | `-j, --jobs <n>` | `4`（范围 `1-16`） | 固定 worker 数 |
 | `--only <domains>` | 空 | 仅处理逗号分隔的指定源域名；未命中计划时报错 |
+| `--db-user <user>` | 未指定 | 传给 `deploy_wp_full.sh --db-user`；未指定时使用部署脚本的环境变量或默认值 |
+| `--db-pass, --db-password <pass>` | 未指定 | 数据库密码；包装脚本导出为 `DB_PASSWORD` 传给部署脚本，不进入子进程参数、日志与续跑命令；未指定时继承已有环境变量 |
+| `--db-host <host>` | 未指定 | 传给 `deploy_wp_full.sh --db-host`；未指定时使用部署脚本的环境变量或默认值 |
+| `--db-port <port>` | 未指定 | 数据库端口，范围 `1-65535`；传给 `deploy_wp_full.sh --db-port` |
 | `--remove-after-deploy` | 关闭 | 部署成功后删除该站两个包；默认保留原包 |
 | `--force` | 关闭 | 忽略有效完成标记、映射不一致与已有目标目录冲突，强制重新部署全部命中站点；会覆盖目标站点目录与数据库且旧内容不保留 |
 | `-n, --dry-run` | 关闭 | 预览模式 |
@@ -408,6 +412,10 @@ bash /path/to/deploy_recovery_sites.sh --jobs 4 --remove-after-deploy
 
 # 仅部署指定源域名
 bash /path/to/deploy_recovery_sites.sh --only source.example.com,shop.example.net
+
+# 指定 MySQL 连接信息部署（密码也可通过环境变量 DB_PASSWORD 提供）
+bash /path/to/deploy_recovery_sites.sh --jobs 4 \
+  --db-host 127.0.0.1 --db-port 3306 --db-user root --db-pass '<mysql-password>'
 
 # 只读对账（必须提供既有计划文件）
 bash /path/to/deploy_recovery_sites.sh --report --plan /path/to/deploy_plan_20260101_120000.tsv

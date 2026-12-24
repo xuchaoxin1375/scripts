@@ -14,8 +14,10 @@ cat <<eof >/dev/null
 对于多硬盘服务器,可能需要设置--pack-root(可选),--project-home:
 选项:
   -p,--pack-root DIR        设置压缩包根目录 (默认: /srv/uploads/uploader/files)
-  --db-user USER            设置数据库用户名 (默认: root)
-  --db-pass PASS            设置数据库密码
+  --db-user USER            设置数据库用户名 (默认: root;也可用环境变量 DB_USER)
+  --db-pass, --db-password PASS 设置数据库密码 (也可用环境变量 DB_PASSWORD;默认不再内置密码)
+  --db-host HOST            设置数据库主机 (默认: localhost;也可用环境变量 DB_HOST)
+  --db-port PORT            设置数据库端口 (默认: 3306;也可用环境变量 DB_PORT)
   --user-dir DIR            仅处理指定用户目录
   --deployed-dir DIR        默认存储已部署的包文件(默认: /srv/uploads/uploader/deployed_all)
   -r,--project-home DIR     设置站点所属的项目目录PROJECT_HOME (默认: /www/wwwroot)
@@ -25,5 +27,7 @@ eof
 
 LOG_FILE="/srv/uploads/uploader/files/$(date +%Y-%m-%d).log"
 
+# 本脚本以定时任务方式无参数调用 /deploy.sh，数据库密码通过环境变量继承。
+# 请在 crontab 或服务器专属脚本中提供 DB_USER/DB_PASSWORD/DB_HOST/DB_PORT，不要在仓库脚本中写入密码。
 bash /deploy.sh >> "$LOG_FILE" 2>&1
 # bash /deploy.sh -r /wwwdata/wwwroot >> "$LOG_FILE" 2>&1

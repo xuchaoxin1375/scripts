@@ -16,12 +16,29 @@
   - 我们考虑将提供完整路径情况下,解析其中的所属人员,域名等信息,并生成一个统一表示,再根据这个统一表示进行部署操作;
 为了代码逻辑更加统一,减少代码嵌套深度,即便将内部循环搬出来,在外部遍历任务列表
 
+## 数据库连接参数
+
+`deploy_wp_full.sh` 通过命令行选项指定 MySQL 连接信息，覆盖顺序为**命令行选项 > 同名环境变量 > 内置默认值**：
+
+| 选项 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--db-user USER` | `DB_USER` | `root` | 数据库用户名 |
+| `--db-pass PASS`、`--db-password PASS` | `DB_PASSWORD` | 空 | 数据库密码；未提供时尝试免密连接 |
+| `--db-host HOST` | `DB_HOST` | `localhost` | 数据库主机 |
+| `--db-port PORT` | `DB_PORT` | `3306` | 数据库端口，范围 `1-65535` |
+
+- 脚本不内置默认数据库密码；使用密码认证时通过 `--db-pass`、`--db-password` 或环境变量 `DB_PASSWORD` 提供，避免把凭据写入仓库或脚本。
+- 数据库名没有命令行参数，按 `<人员目录名>_<最终域名>` 生成(例如 `user_example.com`)。
+- 非 `3306` 端口部署时，`update_wp_config` 将 `wp-config.php` 的 `DB_HOST` 写成 `HOST:PORT`，避免 WordPress 仍连接默认端口；`DB_PORT` 同时用于 `mysql` 客户端连接与部署前连通性检查。
+- `mysql` 客户端调用(含部署前 `check_mysql` 检查)通过 `MYSQL_PWD` 传递密码，密码不进入命令行参数；`update_wp_config` 通过环境变量向 `awk` 传值并转义 PHP 单引号字符串，密码包含 `/`、`&`、引号或反斜杠时可正常写入 `wp-config.php`。
+- 用户名或主机为空、端口不在 `1-65535`、主机/用户名/密码包含换行符时，脚本在部署前报错退出；`--dry-run` 跳过数据库连通性检查。
+
 ## wp-config.php 的 HTTPS 配置与数据库站点地址
 
 ### 本地建站与服务器部署的职责
 
 - 本地建站使用 HTTP 访问：本地站点数据库 `home`/`siteurl` 由 `wp_site_deploy/local` 写为 `http://<域名>`，本地模板与站点包不写入 `FORCE_SSL_ADMIN`、`FORCE_SSL_LOGIN` 或 `$_SERVER['HTTPS']`，避免本地后台被重定向到 HTTPS。
-- 服务器解压部署时由 `deploy_wp_full.sh` 的 `update_wp_config` 接管：先改写 `DB_HOST`、`DB_NAME`、`DB_USER`、`DB_PASSWORD`，再调用 `normalize_wp_config_https_block` 维护唯一一份 HTTPS 托管配置块。
+- 服务器解压部署时由 `deploy_wp_full.sh` 的 `update_wp_config` 接管：先改写 `DB_HOST`（非默认端口写成 `HOST:PORT`）、`DB_NAME`、`DB_USER`、`DB_PASSWORD`，再调用 `normalize_wp_config_https_block` 维护唯一一份 HTTPS 托管配置块。
 - 浏览器到 Cloudflare 的 HTTP→HTTPS 跳转由 Cloudflare（Always Use HTTPS/HSTS）负责；源站 nginx 当前只监听 80、Cloudflare 以 HTTP 回源时，WordPress 通过托管块读取 `HTTP_X_FORWARDED_PROTO` 判断原始请求是否为 HTTPS。
 - 如果后续源站改为监听 443 并使用 Cloudflare Full (strict)，PHP-FPM 会通过 nginx 的 FastCGI 参数直接得到 `HTTPS=on`，托管块中的 `X-Forwarded-Proto` 赋值不再是必需；若要彻底移除则需要同步调整部署脚本，否则下次部署仍会重新写入托管块。
 
@@ -63,9 +80,11 @@ if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] )
 
   ```bash
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_wp_config_https.py" -v
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_db_options.py" -v
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_site_url_consistency.py" -v
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_recovery_sites_db_args.py" -v
   ```
 
 ## robots.txt 模板与 Sitemap 更新
@@ -162,7 +181,7 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 | 对象 | 自动更新行为 | 边界 |
 | --- | --- | --- |
 | 站点目录与数据库 | 站点解压到 `/www/wwwroot/<user>/<target>/wordpress`，数据库名使用 `<user>_<target>` 并导入 SQL | 旧目录与旧数据库不会自动删除 |
-| `wp-config.php` | 文件存在时改写 `DB_HOST`、`DB_NAME`、`DB_USER` 与数据库密码常量，并按托管块规范 HTTPS 配置：移除历史重复/废弃写法后写入唯一托管块（`FORCE_SSL_ADMIN` + 按 `X-Forwarded-Proto` 判断的 `$_SERVER['HTTPS']` 赋值），写入前 `php -l` 校验并原子替换 | 文件缺失时跳过并继续部署；不修改 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等自定义常量，也不处理其它硬编码域名；HTTPS 托管块的锚点、清理范围与幂等规则见上文 **wp-config.php 的 HTTPS 配置与数据库站点地址** |
+| `wp-config.php` | 文件存在时改写 `DB_HOST`（非默认端口写成 `HOST:PORT`）、`DB_NAME`、`DB_USER` 与数据库密码常量，并按托管块规范 HTTPS 配置：移除历史重复/废弃写法后写入唯一托管块（`FORCE_SSL_ADMIN` + 按 `X-Forwarded-Proto` 判断的 `$_SERVER['HTTPS']` 赋值），写入前 `php -l` 校验并原子替换 | 文件缺失时跳过并继续部署；不修改 `WP_HOME`、`WP_SITEURL`、`WP_CONTENT_URL`、`COOKIE_DOMAIN` 等自定义常量，也不处理其它硬编码域名；HTTPS 托管块的锚点、清理范围与幂等规则见上文 **wp-config.php 的 HTTPS 配置与数据库站点地址** |
 | 数据库站点地址 | 执行 SQL 把 `wp_options` 中 `home`、`siteurl` 设为 `https://www.<target>` | 仅这两个选项，且当前 SQL 固定表名 `wp_options`（现有站点前缀均为 `wp_`）；不以 `WP_HOME`/`WP_SITEURL` 常量替代数据库更新，原因见上文；Elementor 数据中的旧域名引用由 Elementor 迁移修复处理，其余文章正文、`postmeta`、小工具、序列化选项、插件表等不批量替换 |
 | 站点地址一致性检查 | 部署收尾调用 `audit_site_url_consistency`，以 `https://www.<target>` 为基准核对数据库 `home`/`siteurl` 与 `wp-config.php` 活跃的 `WP_HOME`/`WP_SITEURL`（如有） | 未配置常量时以数据库为准并通过；仅核对单行静态字符串，动态/多行写法报无法静态核对；任一值不一致时站点部署失败，不归档压缩包、不写状态标记，检查不改写常量 |
 | `robots.txt` | 移除旧 `Sitemap:` 行并按目标域名追加三条 Sitemap；文件缺失时从 `$SH/robots.txt` 初始化 | 其它规则和注释保留；非 Sitemap 行中的旧域名不替换；写入失败只记警告，不阻断部署 |

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ DEPLOY_SCRIPT = SH_DIR / "deploy_wp_full.sh"
 FUNCTIONS = (
     "build_wp_config_https_block",
     "normalize_wp_config_https_block",
+    "php_escape_single_quoted",
     "update_wp_config",
 )
 CONSTANT_NAMES = (
@@ -310,13 +312,47 @@ class DeployWpConfigHttpsTest(unittest.TestCase):
         result = self.run_function(body)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         text = config.read_text(encoding="utf-8")
-        self.assertIn("define( 'DB_HOST','db.internal');", text)
-        self.assertIn("define( 'DB_NAME','user_site');", text)
-        self.assertIn("define( 'DB_USER','new_user');", text)
-        self.assertIn("define( 'DB_PASSWORD','new_pass');", text)
+        self.assertIn("define( 'DB_HOST', 'db.internal' );", text)
+        self.assertIn("define( 'DB_NAME', 'user_site' );", text)
+        self.assertIn("define( 'DB_USER', 'new_user' );", text)
+        self.assertIn("define( 'DB_PASSWORD', 'new_pass' );", text)
         self.assertEqual(text.count(START_MARKER), 1)
         self.assert_single_active_admin_define(text)
         self.assertNotIn("FORCE_SSL_LOGIN", text)
+        self.assert_php_lint_ok(config)
+
+        first_bytes = config.read_bytes()
+        second = self.run_function(body)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(config.read_bytes(), first_bytes)
+
+    def test_update_wp_config_appends_non_default_port_and_escapes_values(self) -> None:
+        config = self.write_config(
+            "<?php\n"
+            "define('DB_NAME', 'old_db');\n"
+            'define("DB_USER", "old_user");\n'
+            "define( 'DB_PASSWORD', 'old_pass' );\n"
+            "define( 'DB_HOST', 'old_host' );\n"
+            '/* Add any custom values between this line and the "stop editing" line. */\n'
+            "require_once ABSPATH . 'wp-settings.php';\n"
+        )
+        password = "pa/ss&wo'rd\\x"
+        body = (
+            'DB_HOST="db.internal"\n'
+            'DB_PORT="3307"\n'
+            'DB_USER="new_user"\n'
+            f"DB_PASSWORD={shlex.quote(password)}\n"
+            'db_name="user_site"\n'
+            f'update_wp_config "{config}"\n'
+        )
+        result = self.run_function(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = config.read_text(encoding="utf-8")
+        self.assertIn("define( 'DB_HOST', 'db.internal:3307' );", text)
+        self.assertIn("define( 'DB_NAME', 'user_site' );", text)
+        self.assertIn("define( 'DB_USER', 'new_user' );", text)
+        self.assertIn("define( 'DB_PASSWORD', 'pa/ss&wo\\'rd\\\\x' );", text)
+        self.assertEqual(text.count(START_MARKER), 1)
         self.assert_php_lint_ok(config)
 
         first_bytes = config.read_bytes()

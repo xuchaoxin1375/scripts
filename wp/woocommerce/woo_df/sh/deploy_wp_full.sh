@@ -18,7 +18,7 @@
 # 1. 对于多个磁盘的服务器,检测磁盘使用情况自动处理解压位置(为每个盘事先设定一个项目目录)
 # 2. 并发部署中的日志打印在终端容易错乱,改进此问题.
 
-VERSION=20260703.1511
+VERSION=20261224.1753
 shopt -s extglob globstar
 shopt -s nullglob
 # === 配置参数 ===
@@ -47,10 +47,11 @@ ARCHIVE_FORMATS=(zip 7z tar lz4 zst)
 
 # ARCHIVE_FORMATS_STR=$(IFS=,; echo "${ARCHIVE_FORMATS[*]}") #可以配合eval使用
 # 默认的网站压缩包存放目录的共同祖先目录(下面有各个人员名的专属目录)
-DB_HOST="localhost" # 数据库主机
-DB_USER="root"
-DB_PASSWORD="15a58524d3bd2e49"
-DB_PORT="3306"
+# 数据库连接默认值(覆盖顺序: 命令行选项 > 同名环境变量 > 以下默认值; 密码不设内置默认值)
+DB_HOST="${DB_HOST:-localhost}" # 数据库主机
+DB_USER="${DB_USER:-root}"
+DB_PASSWORD="${DB_PASSWORD:-}"
+DB_PORT="${DB_PORT:-3306}"
 
 DEPLOYED_DIR="$UPLOADER_DIR/deployed_all"
 PLUGIN_INSTALL_MODE="symlink"    # 插件安装模式: symlink(符号链接), copy(复制)
@@ -134,11 +135,12 @@ show_help() {
           -S, --site-dir-pack-standard FILE  单站模式：设置网站目录压缩包（标准路径）
           -P, --site-dir-pack FILE   单站模式：设置网站目录压缩包路径
 
-        数据库配置:
-          --db-user USER                            设置数据库用户名 (默认:$DB_USER)
-          --db-pass,--db-password PASS              设置数据库密码
-          --db-host HOST                            设置数据库主机 (默认:$DB_HOST)
-          --db-port PORT                            设置数据库端口 (默认:$DB_PORT)
+        数据库配置(覆盖顺序: 命令行选项 > 同名环境变量 > 默认值; 数据库名按 <用户目录>_<最终域名> 生成):
+          --db-user USER                            设置数据库用户名 (环境变量 DB_USER,默认:$DB_USER)
+          --db-pass, --db-password PASS             设置数据库密码 (环境变量 DB_PASSWORD,默认空,未提供时尝试免密连接)
+          --db-host HOST                            设置数据库主机 (环境变量 DB_HOST,默认:$DB_HOST)
+          --db-port PORT                            设置数据库端口 (环境变量 DB_PORT,默认:$DB_PORT,范围 1-65535;
+                                                    非 3306 时写入 wp-config.php 的 DB_HOST 为 HOST:PORT)
 
         站点配置:
         -u, -U, --user-dir DIR     指定用户目录（可多次使用以处理多个用户）
@@ -246,18 +248,34 @@ parse_args() {
                 shift
                 ;;
             --db-user)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "错误: 选项 $1 需要一个非空参数值" >&2
+                    exit 1
+                fi
                 DB_USER="$2"
                 shift
                 ;;
-            --db-pass)
+            --db-pass | --db-password)
+                if [[ $# -lt 2 ]]; then
+                    echo "错误: 选项 $1 需要一个参数值" >&2
+                    exit 1
+                fi
                 DB_PASSWORD="$2"
                 shift
                 ;;
             --db-host)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "错误: 选项 $1 需要一个非空参数值" >&2
+                    exit 1
+                fi
                 DB_HOST="$2"
                 shift
                 ;;
             --db-port)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "错误: 选项 $1 需要一个非空参数值" >&2
+                    exit 1
+                fi
                 DB_PORT="$2"
                 shift
                 ;;
@@ -398,7 +416,33 @@ parse_args() {
         shift
     done
 }
+# === 函数：校验数据库连接参数 ===
+validate_db_config() {
+    if [[ -z "$DB_USER" ]]; then
+        echo "错误: 数据库用户名不能为空 (--db-user 或环境变量 DB_USER)" >&2
+        exit 1
+    fi
+    if [[ -z "$DB_HOST" ]]; then
+        echo "错误: 数据库主机不能为空 (--db-host 或环境变量 DB_HOST)" >&2
+        exit 1
+    fi
+    if [[ -z "$DB_PORT" ]]; then
+        echo "错误: 数据库端口不能为空 (--db-port 或环境变量 DB_PORT)" >&2
+        exit 1
+    fi
+    if ! [[ $DB_PORT =~ ^[1-9][0-9]{0,4}$ ]] || ((10#$DB_PORT > 65535)); then
+        echo "错误: 数据库端口必须是 1-65535 的整数: $DB_PORT" >&2
+        exit 1
+    fi
+    if [[ "$DB_HOST" == *$'\n'* || "$DB_USER" == *$'\n'* || "$DB_PASSWORD" == *$'\n'* ]]; then
+        echo "错误: 数据库主机、用户名或密码不能包含换行符" >&2
+        exit 1
+    fi
+}
+export -f validate_db_config
+
 parse_args "$@"
+validate_db_config
 # 严格模式(也可以用于调试(DEBUG)和故障排查,改进代码质量)
 [[ $STRICT_MODE == "true" ]] && set -euo pipefail
 
@@ -631,9 +675,21 @@ AWK
 }
 export -f normalize_wp_config_https_block
 
+# === 函数：转义 PHP 单引号字符串内容 ===
+php_escape_single_quoted() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\'/\\\'}"
+    printf '%s' "$value"
+}
+export -f php_escape_single_quoted
+
 # === 函数：修改wp-config.php ===
 update_wp_config() {
     local wp_config_path="$1"
+    local db_port effective_db_host
+    local escaped_db_host escaped_db_name escaped_db_user escaped_db_password
+    local tmp_file awk_program
 
     if [ ! -f "$wp_config_path" ]; then
         log "Error❌ 错误：找不到 wp-config.php 文件：$wp_config_path"
@@ -642,11 +698,69 @@ update_wp_config() {
 
     log "正在修改 $wp_config_path ..."
 
-    # 编辑数据库链接信息
-    sed -ri "s/(define\(\s*'DB_HOST',)(.*)\)/\1'${DB_HOST}')/" "$wp_config_path"
-    sed -ri "s/(define\(\s*'DB_NAME',)(.*)\)/\1'$db_name')/" "$wp_config_path"
-    sed -ri "s/(define\(\s*'DB_USER',)(.*)\)/\1'${DB_USER}')/" "$wp_config_path"
-    sed -ri "s/(define\(\s*'DB_PASSWORD',)(.*)\)/\1'${DB_PASSWORD}')/" "$wp_config_path"
+    # WordPress 通过 DB_HOST 的 host:port 形式使用非默认端口
+    db_port="${DB_PORT:-3306}"
+    effective_db_host="$DB_HOST"
+    if [[ "$db_port" != "3306" && "$DB_HOST" != *:* && "$DB_HOST" != /* ]]; then
+        effective_db_host="${DB_HOST}:${db_port}"
+    fi
+
+    escaped_db_host=$(php_escape_single_quoted "$effective_db_host")
+    escaped_db_name=$(php_escape_single_quoted "$db_name")
+    escaped_db_user=$(php_escape_single_quoted "$DB_USER")
+    escaped_db_password=$(php_escape_single_quoted "$DB_PASSWORD")
+
+    tmp_file=$(mktemp "${wp_config_path}.tmp.XXXXXX") || {
+        log "Error❌ 创建 wp-config.php 临时文件失败: $wp_config_path"
+        return 1
+    }
+    awk_program=$(cat <<'AWK'
+BEGIN {
+    host = ENVIRON["WP_DB_HOST"]
+    name = ENVIRON["WP_DB_NAME"]
+    user = ENVIRON["WP_DB_USER"]
+    password = ENVIRON["WP_DB_PASSWORD"]
+}
+{
+    line = $0
+    sub(/\r$/, "", line)
+    if (line ~ /^[ \t]*define[ \t]*\([ \t]*['"]DB_HOST['"][ \t]*,/) {
+        print "define( 'DB_HOST', '" host "' );"
+        next
+    }
+    if (line ~ /^[ \t]*define[ \t]*\([ \t]*['"]DB_NAME['"][ \t]*,/) {
+        print "define( 'DB_NAME', '" name "' );"
+        next
+    }
+    if (line ~ /^[ \t]*define[ \t]*\([ \t]*['"]DB_USER['"][ \t]*,/) {
+        print "define( 'DB_USER', '" user "' );"
+        next
+    }
+    if (line ~ /^[ \t]*define[ \t]*\([ \t]*['"]DB_PASSWORD['"][ \t]*,/) {
+        print "define( 'DB_PASSWORD', '" password "' );"
+        next
+    }
+    print line
+}
+AWK
+)
+    # 数据库密码等值通过环境变量传给 awk，避免出现在命令行参数/进程列表中
+    if ! WP_DB_HOST="$escaped_db_host" \
+        WP_DB_NAME="$escaped_db_name" \
+        WP_DB_USER="$escaped_db_user" \
+        WP_DB_PASSWORD="$escaped_db_password" \
+        awk "$awk_program" "$wp_config_path" >"$tmp_file"; then
+        log "Error❌ 更新 wp-config.php 数据库配置失败: $wp_config_path"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+    chmod --reference="$wp_config_path" "$tmp_file" 2>/dev/null || chmod 644 "$tmp_file"
+    chown --reference="$wp_config_path" "$tmp_file" 2>/dev/null || true
+    if ! mv -f -- "$tmp_file" "$wp_config_path"; then
+        log "Error❌ 替换 wp-config.php 失败: $wp_config_path"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
 
     # 规范化 HTTPS 托管配置块(替代旧版按精确行去重后追加插入的方式)
     normalize_wp_config_https_block "$wp_config_path"
@@ -934,7 +1048,7 @@ update_elementor_after_import() {
     if ! sql="$(build_elementor_migration_sql "$old_domain" "$new_domain" "$table_prefix")"; then
         return 1
     fi
-    if ! mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -p"$DB_PASSWORD" "$db_name" <<<"$sql"; then
+    if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$db_name" <<<"$sql"; then
         log "Error❌ 更新 Elementor 数据失败: 数据库=[$db_name], 旧域名=[$old_domain], 新域名=[$new_domain]"
         return 1
     fi
@@ -1003,21 +1117,21 @@ import_sql_file() {
     log "📦 正在处理数据库: $db_name"
 
     # 导入前现检查是否有对应数据库存在,如果有先移除旧数据库!
-    if mysql -h "$DB_HOST" -u "$DB_USER" -p"$DB_PASSWORD" -P "$DB_PORT" -e "DROP DATABASE IF EXISTS \`${db_name}\`;"; then
+    if MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -e "DROP DATABASE IF EXISTS \`${db_name}\`;"; then
         log "🗑️ 旧数据库已删除。"
     else
         log "Error❌ 删除旧数据库失败，请检查数据库连接和权限。"
         return 1
     fi
     # 创建数据库(空数据库)
-    if ! echo "CREATE DATABASE IF NOT EXISTS \`${db_name}\`;" | mysql -h "$DB_HOST" -u "$DB_USER" -p"$DB_PASSWORD" -P "$DB_PORT"; then
+    if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" <<<"CREATE DATABASE IF NOT EXISTS \`${db_name}\`;"; then
         log "Error❌ 创建数据库失败，请检查数据库连接和权限。"
         return 1
     fi
 
     # 导入 SQL 文件
     log "🚚 正在导入 SQL 文件: $sql_file 到数据库 $db_name"
-    if mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -p"$DB_PASSWORD" "$db_name" < "$sql_file"; then
+    if MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$db_name" < "$sql_file"; then
         # log "✅ 数据库 $db_name 成功导入。"
         return 0
     else
@@ -1479,7 +1593,7 @@ WHERE option_name IN ('home', 'siteurl');
 
             # === 配置数据库===
 
-            if ! mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -p"$DB_PASSWORD" "$db_name" -e "$URL_MODE_SQL"; then
+            if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$db_name" -e "$URL_MODE_SQL"; then
                 log "Error❌ 更新站点[$db_name]的 home/siteurl 失败"
                 return 1
             fi
@@ -2158,11 +2272,15 @@ main() {
 if [ "$DRY_RUN" == "true" ]; then
     log "⚠️ 模拟运行,请勿将此结果用于生产环境!"
 else
-    args=(-H "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD")
+    args=(-H "$DB_HOST" -P "$DB_PORT" -u "$DB_USER")
     verbose && args+=(-v)
     declare -p args
-    # 检查数据库连通性(如果无法连接,直接停止脚本.)
-    check_mysql "${args[@]}" || exit
+    # 检查数据库连通性(如果无法连接,直接停止脚本.);密码通过 MYSQL_PWD 传递
+    if [[ -n "$DB_PASSWORD" ]]; then
+        MYSQL_PWD="$DB_PASSWORD" check_mysql "${args[@]}" || exit
+    else
+        check_mysql "${args[@]}" || exit
+    fi
 fi
 
 start_time=$(date +%s)
