@@ -9,6 +9,7 @@
 | [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、统一建站主表规范（默认英文表头）、配置与常见问题 |
 | [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一建站主表规范、默认英文表头与中文兼容、多余列忽略、服务器值提取与反代语义、预检与模块边界 |
 | [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
+| [服务器端宝塔建站设计（bt-server，草案）](wp_site_deploy/DESIGN.bt-server.md) | 本地生成批次、上传服务器并通过 btpython 新建宝塔站点的设计草案 |
 | [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
 | [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
 | [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) | DNS、SSL、基础安全、免费加速、免费套餐安全与爬虫防护建议、安全配置只读审计、邮箱转发与投诉邮件区别 |

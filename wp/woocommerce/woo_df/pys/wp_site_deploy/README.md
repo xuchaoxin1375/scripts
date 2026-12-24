@@ -748,6 +748,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
 
 - [建站命令行说明](../Readme@建站命令行说明.md)
 - [批量建站总览：流程、域名商接入与阶段独立执行](../Readme@批量建站总览.md)
+- [服务器端宝塔建站阶段（bt-server）设计（草案）](DESIGN.bt-server.md)
 - [本地建站阶段 wp_site_local](local/README.md)
 - [域名商适配器开发约定](registrars/README.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)
