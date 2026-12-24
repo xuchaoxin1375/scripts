@@ -1,6 +1,6 @@
 # wp_site_deploy — Deploy-WpSitesOnline 的 Python 主实现
 
-本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，把域名加入指定 Cloudflare 账号，写 DNS 记录与 NS 结果表，通过 API 域名商适配器更新 nameservers（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），在宝塔创建空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare 激活并输出结果 CSV。
+本包把原先由 PowerShell 编排的批量建站上线流程收敛为 Python 主实现：读取域名表与配置，把域名加入指定 Cloudflare 账号，写 DNS 记录与 NS 结果表，通过 API 域名商适配器更新 nameservers（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix），在宝塔创建空站并写入 WordPress 伪静态，维护反代 `routes.map` 与目标机 nginx，最后等待 Cloudflare 激活并输出结果 CSV。
 
 流程总览、已接入域名商、无 API 人工流程与适配器接入约定见 [批量建站总览](../Readme@批量建站总览.md)；只需要重跑单个环节时使用 `wp_site_stage.py`，见下方“独立阶段执行”。
 
@@ -26,7 +26,7 @@ flowchart TB
 
 本流程覆盖：
 
-- 读取域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）和人员映射；
+- 读取域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix）和人员映射；
 - 在指定 Cloudflare 账号中创建或复用 zone，按每行解析出的入口目标写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并取回 CF 分配的 NS；
 - 通过 API 域名商适配器更新域名 nameservers；未被任何已配置适配器管理的域名记为 `ns_action=manual` 并记录 `ns_manual_reason`，存在手动待办时自动生成 `<结果名>-manual-ns.csv`，也可通过 `--skip-ns` 跳过自动更新并配合手动修改 NS；
 - 通过 API 域名商适配器检查 DNSSEC 状态（当前 OpenProvider）并在显式 `--disable` 时幂等关闭；NS 阶段对 OpenProvider 启用或未知 DNSSEC 默认阻止改 NS，`--allow-dnssec-risk` 可显式放行；
@@ -164,7 +164,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | `paths` | `table_config`、`ns_table`、`routes_map`、`server_config`、`cf_config`、`cf_defaults`、`spaceship_config`、`team_json`、`ledger` | 各配置文件与部署记录路径；未配置或留空的项继续按原规则自动发现 |
 | `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`php_version`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值（`cf_account` 可留空依赖主表列）、并发与等待、宝塔 PHP 版本偏好（如 `"8.5"`）、建站目录与反代参数；除显式允许空值的字段外，留空按未配置回退并警告 |
 | `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；非空时覆盖 `cf_config.json` 中同名字段，留空按未配置回退；`default_forward_email` 仅作账号无注册邮箱时的旧全局兜底 |
-| `registrars.<name>` | `config`、`account`、`proxy` | 指定域名商配置路径、账号与显式代理 URL；留空按未配置回退；当前支持显式代理的内置适配器为 Ultahost、Hostinger、NameSilo、OpenProvider；Spaceship 仍使用系统/环境代理 |
+| `registrars.<name>` | `config`、`account`、`proxy` | 指定域名商配置路径、账号与显式代理 URL；留空按未配置回退；当前支持显式代理的内置适配器为 Ultahost、Hostinger、NameSilo、OpenProvider、Wix；Spaceship 仍使用系统/环境代理 |
 | `output` | `results_dir`、`log_dir` | 未显式指定 `--result-csv`/`--log-file` 时，结果 CSV 写入 `results_dir`；设置 `log_dir` 且未指定 `--log-file` 时按运行时间戳生成日志文件；留空按未配置回退 |
 
 示例（路径与代理按本机修改）：
@@ -352,7 +352,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--cf-defaults` | 同目录 `cf_config.json` 或旧版 JSON 自身 | Cloudflare 默认参数 JSON 路径（顶层 `ssl_mode`、`security_mode`、`default_forward_email`；其中 `default_forward_email` 仅在账号无注册邮箱且未配置 `forward_email` 列时兜底），与账号配置独立；显式指定优先 |
 | `--spaceship-config` | 自动发现 | Spaceship 配置路径（兼容选项，等价于 `--registrar-config spaceship=PATH`） |
 | `--ss-account` | 配置默认账号 | Spaceship 账号名（兼容选项，等价于 `--registrar-account spaceship=ACCOUNT`） |
-| `--registrar-config` | 自动发现 | API 域名商配置，`NAME=PATH`，可重复；内置 `spaceship`、`hostinger`、`namesilo`、`openprovider`、`ultahost`；示例 `--registrar-config hostinger=/path/to/hostiginer.csv`；适配器约定见 [域名商适配器开发约定](registrars/README.md) |
+| `--registrar-config` | 自动发现 | API 域名商配置，`NAME=PATH`，可重复；内置 `spaceship`、`hostinger`、`namesilo`、`openprovider`、`ultahost`、`wix`；示例 `--registrar-config hostinger=/path/to/hostiginer.csv`；适配器约定见 [域名商适配器开发约定](registrars/README.md) |
 | `--registrar-account` | 尝试配置中全部账号 | 指定域名商单个账号，`NAME=ACCOUNT`，可重复；不指定时多账号配置会依次尝试 |
 | `--registrar-proxy` | 无 | 指定域名商显式代理，`NAME=URL`，可重复；优先级高于环境变量与部署默认参数 |
 | `--ultahost-proxy` | 无 | 等价于 `--registrar-proxy ultahost=URL`，便于覆盖 Ultahost 常用代理 |
@@ -408,7 +408,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 
 Cloudflare API 出现 429 或大批量失败时，优先降低 `--cf-workers` 或使用 `--offset`/`--limit` 分批处理。宝塔建站并发过高可能导致建站失败率增加或出现带 `_80` 后缀的站点，建议先小批量、低并发试跑。`--one-by-one` 只将各阶段内部并发数设为 1，不关闭 NS、CF provision、宝塔建站之间的阶段级并行。并发各阶段使用独立线程池，线程名分别为 `cf-zone`、`cf-provision`、`cf-email`、`cf-activation`、`ns-update`、`ss-index`、`bt-site` 与 `stage`，便于结合 `--log-file` 排查。
 
-API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内部的账号级节流：Spaceship 默认 1.0 秒/账号（可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖，索引并发 3 个账号）、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒；同一账号不会并发发出多个请求。读请求仅对连接错误/429 做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或耗尽即熔断），写请求不自动重发，结果不明时先回读对账；401/403/429 会在本次运行内熔断该账号。自动发现的无效配置（例如缺少密钥）会警告并跳过，显式 `--registrar-config` 仍严格报错。
+API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内部的账号级节流：Spaceship 默认 1.0 秒/账号（可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖，索引并发 3 个账号）、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒、Wix 1.0 秒；同一账号不会并发发出多个请求。读请求仅对连接错误/429 做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或耗尽即熔断），写请求不自动重发，结果不明时先回读对账；401/403/429 会在本次运行内熔断该账号。自动发现的无效配置（例如缺少密钥）会警告并跳过，显式 `--registrar-config` 仍严格报错。
 
 ### 跳过阶段
 
@@ -568,7 +568,7 @@ flowchart LR
 - **CSV/Excel 格式的 Cloudflare 配置没有全局默认字段**：`ssl_mode`、`security_mode` 未通过命令行参数提供时，SSL 设置跳过、基础安全不开启；免费加速默认开启。邮箱转发默认使用行所属 CF 账号的注册邮箱（`cf_api_email`），也可用账号配置 `forward_email` 列按账号覆盖，或用 `--forward-email` 整批覆盖；只有账号无注册邮箱且无 `forward_email`/旧全局兜底时才是 `no-forward-email`。使用 `--ssl-mode`、`--security`/`--no-security` 可以覆盖或补齐，启动时会提示仍然缺失的项。
 - **邮箱转发目标解析优先级**：`--forward-email`（整批显式覆盖）> 账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > 默认参数 JSON `default_forward_email`（仅账号无注册邮箱时兜底）。目标地址必须在当前 CF 账号已验证；额外指定的个人邮箱未在该账号验证时返回 `pending_verification`，不修改 DNS/MX/路由、不自动回退，验证后重跑才会成功。
 - **SSL 证书生效延迟**：`flexible` 模式可在 `pending` zone 上设置，但边缘证书签发需要等待，激活等待结束不代表 HTTPS 已经可访问；工具没有证书状态查询或自动换账号逻辑。
-- **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost），主表 `注册商` 列对应适配器优先；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在结果 CSV 的 `ns_manual_reason` 区分具体阻碍：`registrar-not-integrated`（注册商未接入适配器，如西部数码）、`provider-not-configured`（已注册适配器但本次未加载可用配置）、`account-not-covered`（已接入 API 但当前配置账号未找到该域名）、`no-api-provider`（未配置任何 API 域名商）、`unmatched-provider`（无注册商提示且未命中任何适配器）、`read-only-provider`（适配器只读）。主表内置 `西部数码`/`west.cn`（规范为 `westcn`）、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等本工作流未接入适配器的常见注册商别名，未知名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识；这些别名只用于主表解析与 manual 待办，不代表已接入 API。Wix 的 NS 写入 `PATCH` 已用真实域名通过 API 验证成功并生效，但当前 NS 读取与 `GET` 回读仍返回 403、仅支持恰好 2 个 NS，本工作流暂未实现 Wix 适配器。汇总按“手动原因 + 注册商”分组并输出待办文件与后续命令；结果 CSV 记录 `registrar`（主表规范化标识）与 `ns_manual_reason`，存在 `manual` 行时自动生成同目录的 `<结果名>-manual-ns.csv`（含 `domain`、`nameserver1`、`nameserver2`、`registrar`、`registrar_name`、`user`、`ns_manual_reason`、`ns_manual_reason_text`、`next_step`）。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求结果不明、无法确认成功或回读/回显不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`。`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
+- **未命中适配器或未接入适配器的域名商**：NS 阶段按配置顺序尝试已注册的 API 域名商适配器（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix），主表 `注册商` 列对应适配器优先；未被任何适配器管理的域名标记为 `ns_action=manual`、`ns_provider=manual`，不记为错误，并在结果 CSV 的 `ns_manual_reason` 区分具体阻碍：`registrar-not-integrated`（注册商未接入适配器，如西部数码）、`provider-not-configured`（已注册适配器但本次未加载可用配置）、`account-not-covered`（已接入 API 但当前配置账号未找到该域名）、`no-api-provider`（未配置任何 API 域名商）、`unmatched-provider`（无注册商提示且未命中任何适配器）、`read-only-provider`（适配器只读）。主表内置 `西部数码`/`west.cn`（规范为 `westcn`）、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等本工作流未接入适配器的常见注册商别名，未知名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识；这些别名只用于主表解析与 manual 待办，不代表已接入 API。Wix 通过 Premium Assets V2 自动发现域名，NS 写入 `PATCH` 仅支持恰好 2 个不同 NS；当前 NS 读取与 `GET` 回读仍返回 403，PATCH 响应回显与目标一致时按成功处理（类似 Ultahost 无回读语义，日志标明无回读）。汇总按“手动原因 + 注册商”分组并输出待办文件与后续命令；结果 CSV 记录 `registrar`（主表规范化标识）与 `ns_manual_reason`，存在 `manual` 行时自动生成同目录的 `<结果名>-manual-ns.csv`（含 `domain`、`nameserver1`、`nameserver2`、`registrar`、`registrar_name`、`user`、`ns_manual_reason`、`ns_manual_reason_text`、`next_step`）。适配器查询错误（鉴权/网络/限流等）记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。写入请求结果不明、无法确认成功或回读/回显不一致时记为 `ns_action=unverified` 并写入提示，需要到注册商控制台核对；Ultahost 无回读接口、Wix 当前 `GET` 回读仍 403，二者请求成功且响应回显与目标一致按成功处理并记 `updated`。`--skip-ns` 可整体跳过自动更新。新增 API 域名商按 [域名商适配器开发约定](registrars/README.md) 实现适配器，并通过 `--registrar-config NAME=PATH` 配置。
 - **API 幂等与恢复**：NS 阶段当前 NS 与目标一致时记 `unchanged` 且不发写请求；写请求响应异常但回读已确认时按 `updated` 处理，回读不一致/不可用记 `unverified` 而不是重复写入；Cloudflare 创建 zone 或写 DNS 记录返回异常时会回查已存在资源，POST 不自动重发；DNSSEC 关闭先读后写，原本已关闭不发写请求；宝塔已有站点保留现有跳过策略，不覆盖伪静态。
 - **Cloudflare zone 名额限制（1118）与 moved 清理**：创建新 zone 返回 `HTTP 429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）有两类常见原因。其一是待激活 zone 占用名额：新账号或大量新建 zone 尚未激活时会限制继续添加，`moved` zone 通常为空，此时 `cf-remove-moved` 无效；需先完成已有 zone 的 NS 更新并等待激活，再按每批不超过当次可用名额分批重跑剩余域名。完整部署与 `cf-zone-dns` 会在某个 CF 账号首次收到 1118 后停止继续为该账号创建 zone，后续未尝试创建的域名记 `zone_action=skipped-zone-limit` 并写入错误，其它 CF 账号不受影响；已成功创建的域名和 DNS 由部署记录保留，修正后重跑即可续接。其二是账号中大量 `status=moved` 的 zone 占用名额：使用 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 先预览当前账号的 moved zone 并写出结果 CSV，确认后加 `--execute` 才逐个回读确认仍为 `moved` 并调用删除接口；状态已变化的 zone 记 `skipped-not-moved` 不删除，删除失败的记 `error` 并继续其它项，删除成功后可回查账号剩余 moved 数量。支持 `--offset/--limit` 分批验证、`--workers` 与 `--cf-rate-interval` 控制请求节奏。`cf-remove-moved` 只处理当前指定账号中的 `moved` 记录，不会删除 `active` 或 `pending` zone。
 - **DNSSEC 门禁与独立关闭**：完整部署与 `ns` 阶段在需要改 NS 且适配器声明 `dnssec.read`（当前 OpenProvider）时先实时读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `ns_action=blocked` 并写入 `errors`，阻止该域名更新 NS；`disabled` 继续。需先用 `wp_site_stage.py dnssec --ns-table ... --disable` 关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再改 NS，或用 `--allow-dnssec-risk` 显式放行（会在 `dnssec_status` 记录风险状态）。`dnssec` 阶段默认只读，`--disable` 才写；先实时读取状态，原本已关闭的域名幂等跳过写请求，仅 `enabled` / `unknown` 提交关闭并回读，回读失败或回读仍非关闭记 `unverified`。完整部署不会自动把关闭 DNSSEC 与切换 NS 合并执行，也不提供重新开启。
@@ -609,7 +609,7 @@ flowchart LR
 - `zone_status`：CF 当前状态，常见为 `pending` / `active` / `moved`；`cf-remove-moved` 删除前会更新为回读到的状态
 - `nameserver1`、`nameserver2`：CF 分配的 NS
 - `dns_status`：CF 阶段 `@`、`www` 记录结果（开启 `--include-wildcard` 时还包含 `*`）
-- `ns_action`：`updated`（已回读确认，或如 Ultahost 请求成功且响应回显一致）/ `unchanged` / `would-update`（仅 `--dry-run`）/ `blocked`（DNSSEC 为 `enabled` 或 `unknown` 且未放行）/ `unverified`（写入结果不明、无法确认成功或回读/回显不一致）/ `manual` / `error` / `skipped`
+- `ns_action`：`updated`（已回读确认，或如 Ultahost、Wix 请求成功且响应回显一致）/ `unchanged` / `would-update`（仅 `--dry-run`）/ `blocked`（DNSSEC 为 `enabled` 或 `unknown` 且未放行）/ `unverified`（写入结果不明、无法确认成功或回读/回显不一致）/ `manual` / `error` / `skipped`
 - `ns_provider`：命中的 API 域名商与账号（如 `spaceship:account1`），人工兜底为 `manual`，未处理为空
 - `ns_manual_reason`：仅 `manual` 时记录原因代码：`registrar-not-integrated`（注册商未接入 API 适配器）、`provider-not-configured`（该注册商有适配器但本次未加载可用配置）、`account-not-covered`（当前配置账号未覆盖该域名）、`no-api-provider`（未配置可用 API 域名商）、`unmatched-provider`（无注册商提示且未命中任何已配置适配器）、`read-only-provider`（适配器只读）
 - `dnssec_action`：`disabled`（本次关闭并回读确认）/ `unchanged`（原本已关闭或幂等跳过）/ `would-disable`（只读检查发现 `enabled` 或 `unknown`）/ `unverified`（关闭已提交但回读未确认）/ `manual` / `error` / `skipped`
@@ -742,7 +742,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一建站主表解析（默认英文表头、列顺序与多余列忽略、中文别名兼容、带修饰噪音的服务器值 IP 提取、TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器解析、CF账号预检与导出）、行级反代目标解析（留空继承 `ip_reverse`、显式与后端同值的基础方案、独立反代与 `vps.vps_set` 校验、按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁、部署记录参数指纹/原子写回/损坏备份/强制阶段、历史结果导入与完整流程跳过，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
+现有离线测试覆盖统一建站主表解析（默认英文表头、列顺序与多余列忽略、中文别名兼容、带修饰噪音的服务器值 IP 提取、TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器解析、CF账号预检与导出）、行级反代目标解析（留空继承 `ip_reverse`、显式与后端同值的基础方案、独立反代与 `vps.vps_set` 校验、按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost/Wix 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁、部署记录参数指纹/原子写回/损坏备份/强制阶段、历史结果导入与完整流程跳过，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
 
 ## 相关文档
 

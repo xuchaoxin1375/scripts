@@ -3,7 +3,7 @@
 - ``base``：适配器公共契约与数据结构；
 - ``engine``：与具体域名商无关的批量 NS 更新与 DNSSEC 检查/关闭逻辑；
 - ``registry``：适配器发现、配置解析与实例构建；
-- ``providers``：各域名商实现（Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）。
+- ``providers``：各域名商实现（Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix）。
 """
 
 from __future__ import annotations

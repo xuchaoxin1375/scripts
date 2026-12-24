@@ -1359,6 +1359,11 @@ def test_registry_discovers_new_providers_from_domain_accounts(
         "account,password,api_key\nacc-u,ignored,u-key\n",
         encoding="utf-8",
     )
+    (accounts / "wix.csv").write_text(
+        "account,password,api_key,account_id,domains\n"
+        "acc-w,ignored,w-key,11111111-1111-1111-1111-111111111111,example.com\n",
+        encoding="utf-8",
+    )
 
     providers = registry.build_providers([], discover_defaults=True)
     try:
@@ -1370,8 +1375,8 @@ def test_registry_discovers_new_providers_from_domain_accounts(
             "namesilo",
             "openprovider",
             "ultahost",
+            "wix",
         }
-        assert "wix" not in names
     finally:
         registry.close_providers(providers)
 

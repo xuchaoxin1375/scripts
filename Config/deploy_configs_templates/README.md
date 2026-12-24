@@ -21,6 +21,7 @@
 | `domain_accounts/namesilo.csv` | NameSilo 账号配置 | 列 `account,password,api_key` |
 | `domain_accounts/openprovider.csv` | OpenProvider 账号配置 | 列 `account,password,endpoint,api_token`；用户名密码与 Token 二选一 |
 | `domain_accounts/ultahost.csv` | Ultahost 账号配置 | 列 `account,password,api_key` |
+| `domain_accounts/wix.csv` | Wix 账号配置 | 列 `account,password,api_key,account_id,domains`；`password` 与 `domains` 可选/忽略，`domains` 不参与同步 |
 | `domain_accounts/spaceship.csv` | Spaceship 账号配置 | 列 `account,api_key,api_secret` |
 
 ## 使用方式

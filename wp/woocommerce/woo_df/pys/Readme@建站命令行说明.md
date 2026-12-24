@@ -10,7 +10,7 @@
 - 域名提交购买（这一步通常手动，或由购买人员定期查看在线表格，购买后把状态改为待部署）；
 - 在宝塔面板中添加对应网站（通过 API 批量添加，并一并写入 WordPress 伪静态）；
 - 在 Cloudflare（简称 CF）中添加域名、配置 DNS、SSL、安全与加速选项，必要时配置网站域名邮箱转发；
-- 通过 API（优先，内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost）或在注册商控制台手动修改域名的 DNS 服务器（nameservers，简称 NS）为 Cloudflare 分配的 NS；
+- 通过 API（优先，内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix）或在注册商控制台手动修改域名的 DNS 服务器（nameservers，简称 NS）为 Cloudflare 分配的 NS；
 - 等待 Cloudflare 检查并激活域名后，网站即可通过 HTTPS 访问。
 
 当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
@@ -21,9 +21,9 @@
 
 ## 建站主流程
 
-1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，按 `server`（服务器）与可选 `reverse_server`（反代服务器）列解析每行入口目标，并按独立反代目标生成本地 `routes.map`。
+1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，按 `server`（服务器）与可选 `reverse_server`（反代服务器）列解析每行入口目标，并按独立反代目标生成本地 `routes.map`。
 2. 在 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`。主表 `cf_account`（CF账号）列非空的行使用该账号，空白行使用 `--cf-account` 默认账号；DNS 记录默认开启橙云代理，每个域名的目标 IP 按行解析：`reverse_server`（反代服务器）列留空时取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`），显式填值时以表列为准（基础方案指向后端 IP，增强反代指向反代 IP）。
-3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost 适配器；未命中或只读适配器的域名记 `manual` 并记录 `ns_manual_reason`，写入结果不明或确认不一致的记 `unverified`；Ultahost 无回读接口，请求成功且响应回显与目标一致按成功处理并记 `updated`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
+3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix 适配器；未命中或只读适配器的域名记 `manual` 并记录 `ns_manual_reason`，写入结果不明或确认不一致的记 `unverified`；Ultahost 无回读接口、Wix 当前 NS 与 `GET` 回读仍 403，二者请求成功且响应回显与目标一致时按成功处理并记 `updated`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
 4. 等待后台各独立反代 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行；基础方案行不生成路由，全表基础方案时自动跳过 routes。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。
 6. 输出结果 CSV 与控制台汇总。之后由用户通过 SFTP 等方式上传站点数据并部署（本流程不处理）。
@@ -298,7 +298,7 @@ python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account acco
 
 ### 自动改 NS（API 域名商）
 
-当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；Ultahost 无回读接口，写入请求成功且响应回显与目标一致按成功处理（`updated`）；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明或确认不一致时记 `unverified`。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
+当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；Ultahost 无回读接口、Wix 当前 NS 与 `GET` 回读仍 403（仅支持恰好 2 个 NS），二者写入请求成功且响应回显与目标一致按成功处理（`updated`）；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明或确认不一致时记 `unverified`。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
 
 ```powershell
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --dry-run
@@ -358,9 +358,9 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 --execute
 
 对于拿不到可用 API、尚未接入适配器、需要登录注册商账号控制台修改 NS 的域名：
 
-- 直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual`，不会中断批次，其余域名继续处理；汇总会按“手动原因 + 注册商”分组，并提示这些域名需要手动修改。结果 CSV 的 `registrar`、`ns_provider=manual`、`ns_manual_reason` 可辅助筛选与判断阻碍：`registrar-not-integrated`（注册商未接入，如西部数码）、`provider-not-configured`（已有适配器但未加载可用配置）、`account-not-covered`（已接入 API 但当前账号未找到域名）、`no-api-provider`、`unmatched-provider`、`read-only-provider`。写入请求结果不明或确认不一致的域名记为 `ns_action=unverified`，需要到控制台核对；Ultahost 请求成功且回显一致按成功处理并记 `updated`。
+- 直接运行完整部署时，未被任何 API 域名商适配器管理的域名会被标记为 `ns_action=manual`，不会中断批次，其余域名继续处理；汇总会按“手动原因 + 注册商”分组，并提示这些域名需要手动修改。结果 CSV 的 `registrar`、`ns_provider=manual`、`ns_manual_reason` 可辅助筛选与判断阻碍：`registrar-not-integrated`（注册商未接入，如西部数码）、`provider-not-configured`（已有适配器但未加载可用配置）、`account-not-covered`（已接入 API 但当前账号未找到域名）、`no-api-provider`、`unmatched-provider`、`read-only-provider`。写入请求结果不明或确认不一致的域名记为 `ns_action=unverified`，需要到控制台核对；Ultahost 请求成功且回显一致按成功处理并记 `updated`；Wix 请求成功且 PATCH 响应 `registeredDomain.nameServers` 回显一致同样按成功处理并记 `updated`。
 - 存在 `manual` 行时会自动在结果 CSV 同目录生成 `<结果名>-manual-ns.csv`（逐域名包含 `nameserver1`、`nameserver2`、`registrar`、`registrar_name`、`user`、原因代码/说明与下一步），汇总会打印该路径以及后续 `activation --trigger-check` 与 `cf-provision` 命令；`--no-result-csv` 时不生成待办文件。
-- 主表可直接填写 `西部数码`/`west.cn`（规范为 `westcn`）、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入适配器的注册商并按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。这些别名不代表本工作流已接入该注册商的 API 适配器。
+- 主表可直接填写 `西部数码`/`west.cn`（规范为 `westcn`）、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入适配器的注册商并按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。这些别名不代表本工作流已接入该注册商的 API 适配器。
 - 也可以使用 `--skip-ns` 跳过全部自动 NS 更新，或使用 `cf_batch_activate.py --skip-ns` 只创建 zone 并取回 NS。只跑单个环节时，先用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用无 API 配置的 `wp_site_stage.py ns --ns-table ... --table ...` 生成带原因的 `manual` 结果 CSV 与待办文件，修改完成后用 `wp_site_stage.py activation` 检查或等待激活。
 - 手动操作依据自动生成的 `manual-ns.csv`、`domains_nameservers.csv`（`domain,nameserver1,nameserver2`）或结果 CSV 中 `ns_action=manual` 的行；登录注册商控制台，把每个域名的 nameservers 改为该 zone 实际分配的两条 NS，移除旧 NS 后保存。
 - 修改后用 `Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1` 或 `nslookup -type=NS example.com 1.1.1.1` 核对；如注册商启用了 DNSSEC，先按注册商流程移除旧 DS 或关闭 DNSSEC 再修改 NS（OpenProvider 可用 `wp_site_stage.py dnssec --disable` 检查并关闭，等待 DS 缓存过期后再改 NS）。
