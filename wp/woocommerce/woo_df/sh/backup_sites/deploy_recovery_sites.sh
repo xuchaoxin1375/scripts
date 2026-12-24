@@ -40,6 +40,7 @@ REWRITE_DIR="${REWRITE_DIR:-/www/server/panel/vhost/rewrite}"
 WWWROOT="${WWWROOT:-/www/wwwroot}"
 
 TMP_WORK_DIR=""
+STAGE_ROOT=""
 STAMP=""
 RUN_ID=""
 RUN_START_EPOCH=0
@@ -61,6 +62,8 @@ FORCED_TOTAL=0
 CONFLICTS=0
 MAPPING_CONFLICTS=0
 declare -A HB_LAST=()
+declare -A PKG_SITE_PATH=()
+declare -A PKG_SQL_PATH=()
 
 M_SOURCE=""
 M_STATE=""
@@ -164,7 +167,9 @@ usage() {
 前置条件:
   - mapping 文件每行两列：源域名 目标新域名；源、目标域名均需唯一且合法
   - pack-root 下包路径为 <sN>/<user>/deployed/<source>.zst 与 <source>.sql.zst；
-    同一站的站点包与 SQL 包必须在同一 <sN>/<user>/deployed 目录
+    同一站的站点包与 SQL 包必须在同一 <sN>/<user>/deployed 目录；
+    旧批次层目录（如 s1-2026-06）按 s1 处理并在部署时硬链接暂存，不移动原包；
+    不符合该结构的包路径及未在映射中的包会被忽略并计入校验统计
   - 依赖 bash(4 及以上)、awk、find、sort、mysql、zstd、tar、nginx、flock、tail、sed、grep、tr、ps、sleep、stat 等
   - 目标伪静态模板与 rewrite 目录存在；本脚本不创建宝塔站点/nginx vhost
   - 以有权限写 /www/wwwroot 与 /www/server/panel/vhost/rewrite 的用户执行
@@ -397,6 +402,9 @@ cleanup() {
 		terminate_active_worker_jobs || true
 		rm -rf -- "$TMP_WORK_DIR" || true
 	fi
+	if [[ -n "$STAGE_ROOT" && -d "$STAGE_ROOT" ]]; then
+		rm -rf -- "$STAGE_ROOT" || true
+	fi
 }
 trap cleanup EXIT
 trap 'handle_signal INT 130' INT
@@ -407,6 +415,9 @@ build_plan() {
 	local mapping_err="$TMP_WORK_DIR/mapping.err"
 	local packages_raw="$TMP_WORK_DIR/packages.raw"
 	local packages_err="$TMP_WORK_DIR/packages.err"
+	local packages_stats="$TMP_WORK_DIR/packages.stats"
+	local packages_awk_err="$TMP_WORK_DIR/packages.awk.err"
+	local packages_paths="$TMP_WORK_DIR/package_paths.tsv"
 	local plan_filtered="$TMP_WORK_DIR/plan.filtered.tsv"
 
 	awk '
@@ -426,24 +437,24 @@ build_plan() {
 			if (line == "" || line ~ /^[#;]/) next
 			n = split(line, f, /[ \t]+/)
 			if (n < 2) {
-				print "第 " NR " 行缺少目标域名: " line
+				print "第 " NR " 行缺少目标域名: " line > "/dev/stderr"
 				err++
 				next
 			}
 			src = normalize(f[1])
 			tgt = normalize(f[2])
 			if (src !~ /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/ || tgt !~ /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/) {
-				print "第 " NR " 行域名不合法: " f[1] " -> " f[2]
+				print "第 " NR " 行域名不合法: " f[1] " -> " f[2] > "/dev/stderr"
 				err++
 				next
 			}
 			if (src in src_seen) {
-				print "重复源域名: " src "（第 " NR " 行）"
+				print "重复源域名: " src "（第 " NR " 行）" > "/dev/stderr"
 				err++
 			}
 			src_seen[src] = NR
 			if (tgt in tgt_seen) {
-				print "重复目标域名: " tgt "（第 " NR " 行）"
+				print "重复目标域名: " tgt "（第 " NR " 行）" > "/dev/stderr"
 				err++
 			}
 			tgt_seen[tgt] = NR
@@ -456,25 +467,35 @@ build_plan() {
 				src = order[i]
 				tgt = target_of[src]
 				if (tgt != src && (tgt in src_seen)) {
-					print "目标域名与源域名冲突: " tgt
+					print "目标域名与源域名冲突: " tgt > "/dev/stderr"
 					err++
 				}
 			}
 			if (err > 0) exit 1
 		}
 	' "$MAPPING_FILE" >"$mapping_tsv" 2>"$mapping_err" || {
-		cat "$mapping_err" >&2
+		while IFS= read -r msg || [[ -n "$msg" ]]; do
+			printf '[%s] 错误: %s\n' "$(timestamp)" "$msg" >&2
+		done <"$mapping_err"
 		die "映射文件校验失败: $MAPPING_FILE"
 	}
 	if [[ -s "$mapping_err" ]]; then
-		cat "$mapping_err" >&2
+		while IFS= read -r msg || [[ -n "$msg" ]]; do
+			printf '[%s] 错误: %s\n' "$(timestamp)" "$msg" >&2
+		done <"$mapping_err"
 		die "映射文件校验失败: $MAPPING_FILE"
 	fi
 	[[ -s "$mapping_tsv" ]] || die "映射文件中没有有效映射: $MAPPING_FILE"
+	local mapping_count
+	mapping_count=$(awk 'END { print NR + 0 }' "$mapping_tsv")
+	log "映射校验通过: $MAPPING_FILE（有效映射 ${mapping_count} 条）"
 
+	log "扫描迁移包根目录: $PACK_ROOT"
 	find "$PACK_ROOT" -type f -name '*.zst' -path '*/deployed/*' -printf '%P\t%s\n' >"$packages_raw" || fatal "扫描迁移包失败: $PACK_ROOT"
 
-	awk -F'\t' '
+	local awk_rc=0
+	awk -v err_file="$packages_err" -v stats_file="$packages_stats" -v paths_file="$packages_paths" '
+		BEGIN { FS = "\t" }
 		FILENAME == ARGV[1] {
 			m = $1
 			order[++mcount] = m
@@ -485,72 +506,148 @@ build_plan() {
 		{
 			p = $1
 			sz = $2 + 0
+			scanned++
 			n = split(p, a, "/")
-			if (n != 4 || a[1] !~ /^s[0-9]+$/ || a[3] != "deployed") {
-				print "包路径不符合 sN/user/deployed/file 结构: " p
-				errs++
-				next
-			}
-			layer = a[1]
-			user = a[2]
-			base = a[4]
+			base = a[n]
 			if (base ~ /\.sql\.zst$/) {
 				domain = base
 				sub(/\.sql\.zst$/, "", domain)
 				kind = "sql"
-			} else {
+			} else if (base ~ /\.zst$/) {
 				domain = base
 				sub(/\.zst$/, "", domain)
 				kind = "site"
+			} else {
+				domain = ""
+				kind = ""
 			}
-			if (!(domain in is_mapped)) {
-				print "包域名不在映射文件中: " domain " (" p ")"
-				errs++
+			if (n != 4 || a[3] != "deployed" || a[1] !~ /^s[0-9]+([-_.].*)?$/) {
+				ignored++
+				if (domain != "" && (domain in is_mapped)) {
+					ikey = domain SUBSEP kind
+					ignored_count[ikey]++
+					if (!(ikey in ignored_first)) ignored_first[ikey] = p
+				}
 				next
 			}
+			layer_dir = a[1]
+			match(layer_dir, /^s[0-9]+/)
+			layer = substr(layer_dir, RSTART, RLENGTH)
+			user = a[2]
+			if (!(domain in is_mapped)) {
+				unmapped++
+				next
+			}
+			matched++
 			key = domain SUBSEP kind
 			count[key]++
-			if (count[key] == 1) {
-				pkg_layer[key] = layer
-				pkg_user[key] = user
-				pkg_path[key] = p
-				pkg_size[key] = sz
+			if (count[key] == 1) all_paths[key] = p
+			else all_paths[key] = all_paths[key] " 与 " p
+			if (layer_dir == layer) {
+				exact_count[key]++
+				if (exact_count[key] == 1) {
+					exact_layer[key] = layer
+					exact_user[key] = user
+					exact_path[key] = p
+					exact_size[key] = sz
+				}
 			} else {
-				print "同一域名同一类型存在多份包: " domain " " kind " -> " p
-				errs++
+				nonexact_count[key]++
+				if (nonexact_count[key] == 1) {
+					nonexact_layer[key] = layer
+					nonexact_user[key] = user
+					nonexact_path[key] = p
+					nonexact_size[key] = sz
+				}
 			}
 		}
 		END {
 			for (i = 1; i <= mcount; i++) {
 				d = order[i]
+				for (j = 1; j <= 2; j++) {
+					kind = (j == 1) ? "site" : "sql"
+					key = d SUBSEP kind
+					if (!(key in count)) continue
+					ec = exact_count[key] + 0
+					nc = nonexact_count[key] + 0
+					if (ec == 1) {
+						chosen_layer[key] = exact_layer[key]
+						chosen_user[key] = exact_user[key]
+						chosen_path[key] = exact_path[key]
+						chosen_size[key] = exact_size[key]
+						chosen_legacy[key] = 0
+						if (nc > 0) ignored_dups += nc
+					} else if (ec == 0 && nc == 1) {
+						chosen_layer[key] = nonexact_layer[key]
+						chosen_user[key] = nonexact_user[key]
+						chosen_path[key] = nonexact_path[key]
+						chosen_size[key] = nonexact_size[key]
+						chosen_legacy[key] = 1
+					} else {
+						duplicates++
+						print "同一域名同一类型存在多份包: " d " " kind " -> " all_paths[key] > err_file
+					}
+				}
 				ks = d SUBSEP "site"
 				kq = d SUBSEP "sql"
 				if (!(ks in count)) {
-					print "缺少站点包: " d
-					errs++
+					missing_site++
+					msg = "缺少站点包: " d
+					if (ks in ignored_count) {
+						msg = msg "（同名包位于非标准路径: " ignored_first[ks]
+						if (ignored_count[ks] > 1) msg = msg " 等 " ignored_count[ks] " 个"
+						msg = msg "，请移动到 sN/user/deployed）"
+					}
+					print msg > err_file
 				}
 				if (!(kq in count)) {
-					print "缺少 SQL 包: " d
-					errs++
+					missing_sql++
+					msg = "缺少 SQL 包: " d
+					if (kq in ignored_count) {
+						msg = msg "（同名包位于非标准路径: " ignored_first[kq]
+						if (ignored_count[kq] > 1) msg = msg " 等 " ignored_count[kq] " 个"
+						msg = msg "，请移动到 sN/user/deployed）"
+					}
+					print msg > err_file
 				}
-				if ((ks in count) && (kq in count)) {
-					if (pkg_layer[ks] != pkg_layer[kq] || pkg_user[ks] != pkg_user[kq]) {
-						print "同站包不在同一层/用户: " d " site=" pkg_layer[ks] "/" pkg_user[ks] " sql=" pkg_layer[kq] "/" pkg_user[kq]
-						errs++
+				if ((ks in chosen_path) && (kq in chosen_path)) {
+					if (chosen_layer[ks] != chosen_layer[kq] || chosen_user[ks] != chosen_user[kq]) {
+						mismatches++
+						print "同站包不在同一层/用户: " d " site=" chosen_layer[ks] "/" chosen_user[ks] " sql=" chosen_layer[kq] "/" chosen_user[kq] > err_file
 					} else {
-						printf "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", d, target_of[d], pkg_user[ks], pkg_layer[ks], pkg_path[ks], pkg_path[kq], pkg_size[ks], pkg_size[kq]
+						if (chosen_legacy[ks] == 1) legacy++
+						if (chosen_legacy[kq] == 1) legacy++
+						printf "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", d, target_of[d], chosen_user[ks], chosen_layer[ks], chosen_path[ks], chosen_path[kq], chosen_size[ks], chosen_size[kq]
+						printf "%s\t%s\t%s\n", d, chosen_path[ks], chosen_path[kq] > paths_file
 					}
 				}
 			}
-			if (errs > 0) exit 1
+			printf "mapping\t%d\nscanned\t%d\nmatched\t%d\nignored\t%d\nunmapped\t%d\nlegacy\t%d\nmissing_site\t%d\nmissing_sql\t%d\nduplicates\t%d\nmismatches\t%d\nignored_dups\t%d\n", mcount, scanned, matched, ignored, unmapped, legacy, missing_site, missing_sql, duplicates, mismatches, ignored_dups > stats_file
+			if (missing_site + missing_sql + duplicates + mismatches > 0) exit 1
 		}
-	' "$mapping_tsv" "$packages_raw" >"$TMP_WORK_DIR/plan.all.tsv" 2>"$packages_err" || {
-		cat "$packages_err" >&2
-		fatal "包配对校验失败"
-	}
+	' "$mapping_tsv" "$packages_raw" >"$TMP_WORK_DIR/plan.all.tsv" 2>"$packages_awk_err" || awk_rc=$?
+
+	if [[ -s "$packages_awk_err" ]]; then
+		while IFS= read -r msg || [[ -n "$msg" ]]; do
+			printf '[%s] 错误: %s\n' "$(timestamp)" "$msg" >&2
+		done <"$packages_awk_err"
+	fi
+	if [[ ! -s "$packages_stats" ]]; then
+		fatal "包配对校验执行异常: awk 退出码=${awk_rc}（详见上方错误输出）"
+	fi
+
+	local -A pkg_stats=()
+	while IFS=$'\t' read -r key value || [[ -n "$key" ]]; do
+		[[ -n "$key" ]] && pkg_stats["$key"]="$value"
+	done <"$packages_stats"
+	log "[校验] 映射 ${pkg_stats[mapping]:-0} 个；扫描包 ${pkg_stats[scanned]:-0} 个（映射内命中 ${pkg_stats[matched]:-0} 个，采用非标准层目录 ${pkg_stats[legacy]:-0} 个；忽略非标准路径 ${pkg_stats[ignored]:-0} 个、未在映射 ${pkg_stats[unmapped]:-0} 个、非标准重复包 ${pkg_stats[ignored_dups]:-0} 个）"
 	if [[ -s "$packages_err" ]]; then
-		cat "$packages_err" >&2
-		fatal "包配对校验失败"
+		while IFS= read -r msg || [[ -n "$msg" ]]; do
+			printf '[%s] 错误: %s\n' "$(timestamp)" "$msg" >&2
+		done <"$packages_err"
+	fi
+	if ((awk_rc != 0)) || [[ -s "$packages_err" ]]; then
+		fatal "包配对校验失败: 缺少站点包=${pkg_stats[missing_site]:-0} 缺少SQL包=${pkg_stats[missing_sql]:-0} 重复包=${pkg_stats[duplicates]:-0} 跨层/用户不一致=${pkg_stats[mismatches]:-0}（映射内命中=${pkg_stats[matched]:-0}，采用非标准层目录=${pkg_stats[legacy]:-0}，忽略非标准路径=${pkg_stats[ignored]:-0}，非标准重复包=${pkg_stats[ignored_dups]:-0}，详见上方日志）"
 	fi
 
 	if [[ -n "$ONLY_DOMAINS" ]]; then
@@ -585,6 +682,15 @@ build_plan() {
 	local plan_count
 	plan_count=$(awk 'END { print NR + 0 }' "$PLAN_FILE")
 	((plan_count > 1)) || fatal "部署计划为空: $PLAN_FILE"
+	PKG_SITE_PATH=()
+	PKG_SQL_PATH=()
+	if [[ -s "$packages_paths" ]]; then
+		while IFS=$'\t' read -r d sp qp || [[ -n "$d" ]]; do
+			[[ -n "$d" ]] || continue
+			PKG_SITE_PATH["$d"]="$sp"
+			PKG_SQL_PATH["$d"]="$qp"
+		done <"$packages_paths"
+	fi
 	log "部署计划已生成: $PLAN_FILE（站点 $((plan_count - 1)) 个）"
 }
 
@@ -993,6 +1099,8 @@ process_task() {
 	local error_summary="" result_file="$RESULTS_DIR/${source}.tsv" line
 	local -a deploy_args=()
 	local attempt=0
+	local site_pkg sql_pkg expected_site expected_sql deploy_pack_root stage_dir
+	local stage_used=0 stage_failed=0
 
 	started_at=$(timestamp)
 	started_epoch=$(date +%s)
@@ -1004,12 +1112,34 @@ process_task() {
 	remove_other_state_files "$source" running
 	log "$worker_tag $task_tag 开始部署: source=$source target=$target user=$user layer=$layer"
 
+	site_pkg="${PKG_SITE_PATH[$source]:-}"
+	sql_pkg="${PKG_SQL_PATH[$source]:-}"
+	expected_site="$layer/$user/deployed/${source}.zst"
+	expected_sql="$layer/$user/deployed/${source}.sql.zst"
+	deploy_pack_root="$PACK_ROOT/$layer"
+	if [[ -n "$site_pkg" && -n "$sql_pkg" ]] && [[ "$site_pkg" != "$expected_site" || "$sql_pkg" != "$expected_sql" ]]; then
+		stage_dir="$STAGE_ROOT/$source/$layer/$user"
+		if mkdir -p -- "$stage_dir" &&
+			ln -f -- "$PACK_ROOT/$site_pkg" "$stage_dir/${source}.zst" &&
+			ln -f -- "$PACK_ROOT/$sql_pkg" "$stage_dir/${source}.sql.zst"; then
+			deploy_pack_root="$STAGE_ROOT/$source/$layer"
+			stage_used=1
+			if [[ "$LOG_LEVEL" == "verbose" ]]; then
+				log "$worker_tag $task_tag 使用非标准路径包，已硬链接暂存: site=$site_pkg sql=$sql_pkg"
+			fi
+		else
+			stage_failed=1
+			note="stage_package_failed:$source"
+			printf '[%s] 错误: 暂存非标准路径包失败: site=%s sql=%s stage=%s\n' "$(timestamp)" "$site_pkg" "$sql_pkg" "$stage_dir" >"$log_file"
+		fi
+	fi
+
 	deploy_args=(
 		-M single
 		-u "$user"
 		-n "$source"
 		-N "$target"
-		--pack-root "$PACK_ROOT/$layer"
+		--pack-root "$deploy_pack_root"
 		--ssp ''
 		--yes
 	)
@@ -1019,16 +1149,20 @@ process_task() {
 		deploy_args+=(-K)
 	fi
 
-	if [[ "$LOG_LEVEL" == "verbose" ]]; then
-		set +e
-		bash "$DEPLOY_SCRIPT" "${deploy_args[@]}" 2>&1 | tee "$log_file" | while IFS= read -r line || [[ -n "$line" ]]; do
-			printf '[%s] %s %s %s\n' "$(timestamp)" "$worker_tag" "$task_tag" "$line" >&2
-		done
-		rc=${PIPESTATUS[0]}
-		set -e
+	if ((stage_failed == 0)); then
+		if [[ "$LOG_LEVEL" == "verbose" ]]; then
+			set +e
+			bash "$DEPLOY_SCRIPT" "${deploy_args[@]}" 2>&1 | tee "$log_file" | while IFS= read -r line || [[ -n "$line" ]]; do
+				printf '[%s] %s %s %s\n' "$(timestamp)" "$worker_tag" "$task_tag" "$line" >&2
+			done
+			rc=${PIPESTATUS[0]}
+			set -e
+		else
+			rc=0
+			bash "$DEPLOY_SCRIPT" "${deploy_args[@]}" >"$log_file" 2>&1 || rc=$?
+		fi
 	else
-		rc=0
-		bash "$DEPLOY_SCRIPT" "${deploy_args[@]}" >"$log_file" 2>&1 || rc=$?
+		rc=90
 	fi
 
 	if ((rc == 0)); then
@@ -1048,6 +1182,11 @@ process_task() {
 		if [[ "$attempt" =~ ^[0-9]+$ ]] && ((attempt > 0)); then
 			rc=96
 			note="deploy_script_reported_failures:$attempt"
+		fi
+	fi
+	if ((rc == 0 && REMOVE_AFTER == 1 && stage_used == 1)); then
+		if ! rm -f -- "$PACK_ROOT/$site_pkg" "$PACK_ROOT/$sql_pkg"; then
+			warn "$worker_tag $task_tag 删除非标准路径原包失败: source=$source site=$site_pkg sql=$sql_pkg"
 		fi
 	fi
 	finished_at=$(timestamp)
@@ -1657,6 +1796,7 @@ main() {
 		TMP_WORK_DIR=""
 		fatal "无法创建临时目录"
 	fi
+	STAGE_ROOT="$PACK_ROOT/.deploy_stage_${RUN_ID}"
 	PENDING_QUEUE_FILE="$TMP_WORK_DIR/pending.tsv"
 	SKIPPED_FILE="$TMP_WORK_DIR/skipped_done.tsv"
 	CONFLICT_FILE="$TMP_WORK_DIR/conflicts.tsv"
