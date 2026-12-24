@@ -3,6 +3,22 @@
 把 GitHub 加速前缀收敛到一处：`~/.config/git/github-mirror.inc`，由全局 `includeIf` 只对
 `C:\repos` 下的仓库生效。fetch 走当前可用镜像，push 仍回原站；镜像失败时按冷却退避自动切换候选或直连。
 
+## 实现边界
+
+GitHub 镜像有两套独立实现，互不调用，也不共享冷却状态：
+
+| 实现 | 位置 | 负责 | 状态与依赖 |
+| --- | --- | --- | --- |
+| PowerShell | `PS/Git/Git.psm1`、`PS/TestLinks/TestLinks.psm1`、`PS/RepoSync/RepoSync.psm1` | git 仓库的镜像选择、测速、冷却与回退（`Update-GitMirrorConfig`、`gitm`、`Update-ReposesConfiged`） | 只用 PowerShell 与 git；状态保存在 `github-mirror.json`，不依赖 Python |
+| Python（skill） | `network-access` skill 的 `scripts/check_github_mirrors.py` | 按 raw、archive、Release（Range 前若干字节）与 git 传输分别核验候选前缀 | 纯标准库；只读探测，不写 git 配置或冷却，适合跨平台体检 |
+
+PowerShell 的核心探测是 `TestLinks` 的 `Get-FastestGithubMirror`（逐候选 `git ls-remote --heads` 计时），
+不调用 Python；需要按资源类型体检或跨平台探测时，另跑 skill 脚本。两套候选列表手工同步：PowerShell 用
+`TestLinks.psm1` 的 `$GithubMirrors`，Python 用 `SEED_PREFIXES`；每次实测的环境、日期与结果记录在 skill 的
+`references/local-observations.md`。候选不是自动新鲜抓取，也不保存永久可用域名清单；临时覆盖用
+`-Candidates` / `$env:PsGithubMirrorCandidates` / `-GithubMirrorCandidates`（PowerShell）或
+`--prefix` / `--from-file`（Python）。
+
 ## 文件
 
 | 文件 | 作用 |
@@ -47,11 +63,12 @@
 
 镜像失败按原因写入 `github-mirror.json` 的 `cooldowns`：
 
-- 429/限流：解析 `Retry-After`（若有），否则基础冷却 60 秒起；403：300 秒起；5xx/网络/TLS/超时：30 秒起；
+- 429/限流：立即切换下一候选或直连，不在同一镜像上等待或重试；`Retry-After` 只并入后续冷却跳过时长（受上限约束）；其余基础冷却 60 秒起；403：300 秒起；5xx/网络/TLS/超时：30 秒起；
 - 连续失败按 `base * 2^(failures-1)` 指数增长，默认上限 1800 秒，可用
   `$env:PsGithubMirrorCooldownSec`（基础秒数）与 `$env:PsGithubMirrorMaxCooldownSec`（上限）覆盖；
 - 冷却中的前缀不会进入自动选择/候选回退；恢复后可显式 `-IgnoreCooldown` 复测，或用
-  `Clear-GitMirrorCooldown -Prefix <前缀>` / `-All` 提前解除。
+  `Clear-GitMirrorCooldown -Prefix <前缀>` / `-All` 提前解除；
+- `Test-MirrorAvailability` 收到 HTTP 429 时直接判本次不可用，不再对同一镜像补发 GET。
 
 ## 推送保护
 
@@ -77,7 +94,7 @@
 - 私有仓库在 `C:\repos` 下也会应用镜像前缀；镜像无法获取 GitHub 凭据，通常会认证失败，不会把凭据交给第三方。`Update-ReposesConfiged` 的私有仓库名单仍直接走源站。
 - LFS 对象是否随 `.inc` 改写未验证；有 LFS 的仓库先单独测试。
 - 只扫描与改写 `RepoRoot` 一层的仓库；嵌套仓库用 `-RepoRoot` 指向具体目录。
-- 镜像健康只描述当次网络/当次探测；跨平台 Python 探测可用 `network-access` skill 的 `scripts/check_github_mirrors.py`。
+- 镜像健康只描述当次网络/当次探测；跨平台 Python 探测可用 `network-access` skill 的 `scripts/check_github_mirrors.py`（独立实现，不共享本模块冷却，边界见「实现边界」）。
 
 ## 卸载
 

@@ -5,18 +5,13 @@ TestLinks 模块:GitHub 镜像站可用性测试(曾与 Git.psm1 重复,现收�
 # 数据源 $GithubMirrors 与 Test-Links*/Get-AvailableGithubMirrors 曾在 Git.psm1 有重复定义,已收敛到此
 
 # 镜像站数据源(从 Git.psm1 迁入,与测试函数同模块,自包含)
-# 2026-11-22 本机实测(raw/git/archive/release,5s 超时;Release 前 256KiB 小样本):
-# gh-proxy.org(约 109KB/s) / ghfast.top / ghfile.geekertao.top 四类可用;
-# ghproxy.net / v4.gh-proxy.org / cors.isteed.cc 仅 raw。
-# 已剔除:gh-proxy.com(403,转发层拒绝;首页仍 200) / cdn.crashmc.com(跨域重定向到 cdn.akaere.online) /
-# gh.noki.icu(503) /
-# gh.zwy.one(超时) / ghproxy.cxkpro.top(429) / git.yylx.win(超时) /
-# gh.xxooo.cf(DNS) / ghproxy.cc(证书) / hub.gitmirror.com(DNS) /
-# github.moeyy.xyz(停服) / gh.llkk.cc(超时) / ghproxy.link(返回 HTML) /
-# slink.ltd(内容与源不一致) / mirror.ghproxy.com / cf.ghproxy.cc(SSL) /
-# ghproxy.homeboyc.cn / gh.h233.eu.org(403) / github.akams.cn(404,非前缀式) /
-# ghps.cc / github.ur1.fun(402) / gh.ddlc.top / gh.con.sh
-# 新候选先用 Test-MirrorAvailability 或 Get-FastestGithubMirror 验证再入库;顺序即线性测试顺序(快的在前)
+# 2026-12-24 本机实测(raw/archive/release 前 256KiB/git;HTTP 5s,git 10s;默认进程网络):
+# 四类可用: gh-proxy.com / ghproxy.net;
+# 部分可用: v4.gh-proxy.org(raw/archive/release) / gh-proxy.org(raw/archive;git 当次 429) /
+# ghfast.top(raw/archive,release/git DNS 失败) / ghfile.geekertao.top(archive/release);
+# 已剔除: cors.isteed.cc(当次 403/429/超时);已恢复的 gh-proxy.com 重新纳入(2026-11-22 曾 403)。
+# 新候选先用 Test-MirrorAvailability 或 Get-FastestGithubMirror 验证再入库;429 直接换下一候选,
+# 不在同一镜像重试;顺序即线性测试顺序(快的在前)。候选与 Python check_github_mirrors.py 种子手工同步。
 $global:github_mirror = "https://gh-proxy.org"
 # Set-Variable -Name github-mirror -Value "https://gh-proxy.org"  -Scope Global
 
@@ -30,12 +25,12 @@ $GithubMirrorsTest = @(
 )
 
 $GithubMirrorsInString = @'
+https://gh-proxy.com/,
+https://ghproxy.net/,
+https://v4.gh-proxy.org/,
 https://gh-proxy.org/,
 https://ghfast.top/,
 https://ghfile.geekertao.top/,
-https://ghproxy.net/,
-https://v4.gh-proxy.org/,
-https://cors.isteed.cc/,
 '@
 
 $GithubMirrorsInString = $GithubMirrorsInString -replace '#.*', ' ' -replace '[",;\n\r]', ' ' -replace "'" , ' ' -replace '\s+', ' '
@@ -358,12 +353,25 @@ function Test-MirrorAvailability
     catch
     {
         $availability = $false
-        # 超时/DNS/连接失败再试 GET 只是白等一倍时间;只有服务器明确回了非 200 才值得换 GET 重试
+        # 超时/DNS/连接失败再试 GET 只是白等一倍时间;只有服务器明确回了非 429 的非 200 才值得换 GET 重试
         $skipGet = $false
         $ex = $_.Exception
         while ($ex)
         {
             $typeName = $ex.GetType().FullName
+            if ($ex.PSObject.Properties['Response'] -and $null -ne $ex.Response)
+            {
+                try
+                {
+                    $statusCode = [int]$ex.Response.StatusCode
+                    if ($statusCode -eq 429)
+                    {
+                        $skipGet = $true
+                        break
+                    }
+                }
+                catch { }
+            }
             if (($ex -is [System.Net.WebException] -and $ex.Status -ne 'ProtocolError') -or
                 $typeName -eq 'System.Threading.Tasks.TaskCanceledException' -or
                 $typeName -eq 'System.Net.Http.HttpRequestException')
@@ -372,6 +380,11 @@ function Test-MirrorAvailability
                 break
             }
             $ex = $ex.InnerException
+        }
+        # 429 表示该镜像正在限流:直接判本次不可用并换下一个,不在同一镜像补发 GET
+        if (-not $skipGet -and ($_.Exception.Message -match '(?i)\b429\b|Too Many Requests'))
+        {
+            $skipGet = $true
         }
     }
     if (-not $availability -and -not $skipGet)
@@ -435,6 +448,8 @@ function Test-GitRemoteUrl
     {
         $env:GIT_TERMINAL_PROMPT = '0'
         $p = Start-Process -FilePath 'git' -ArgumentList @('ls-remote', '--heads', $Url) -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+        # PS 5.1 的 Start-Process -PassThru 需先取 Handle,WaitForExit 后 ExitCode 才可读
+        $null = $p.Handle
         if (-not $p.WaitForExit($TimeoutSec * 1000))
         {
             $result.TimedOut = $true
@@ -444,7 +459,9 @@ function Test-GitRemoteUrl
             return $false
         }
         $result.ExitCode = $p.ExitCode
-        $errText = [string](Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue)
+        $errText = ''
+        $errRaw = Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue
+        if ($null -ne $errRaw) { $errText = [string]$errRaw }
         $result.Error = $errText.Trim()
         $outItem = Get-Item -LiteralPath $out -ErrorAction SilentlyContinue
         $outLength = if ($outItem) { [long]$outItem.Length } else { 0L }
@@ -589,7 +606,7 @@ function Get-AvailableGithubMirrors
     .LINK
     # 镜像站搜集和参考
     https://github.com/hunshcn/gh-proxy/issues/116
-    # 内置列表 2026-09-24 本机实测,新候选先用 Test-MirrorAvailability 验证再入库
+    # 内置列表 2026-12-24 本机四类实测,新候选先用 Test-MirrorAvailability 验证再入库;429 直接换下一候选
     #>
     [CmdletBinding()]
     param(

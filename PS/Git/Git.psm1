@@ -849,6 +849,7 @@ function New-GitMirrorCooldownEntry
     $retryAfter = [int](Get-GitMirrorStateValue $Info 'RetryAfterSec')
     if ($retryAfter -gt 86400) { $retryAfter = 86400 }
     if ($retryAfter -gt 0 -and $delay -lt $retryAfter) { $delay = [double]$retryAfter }
+    if ($delay -gt $MaxCooldownSec) { $delay = [double]$MaxCooldownSec }
     $until = (Get-Date).AddSeconds([Math]::Ceiling($delay))
     return @{
         prefix        = $Prefix
@@ -866,10 +867,11 @@ function Register-GitMirrorFailure
 {
     <#
     .SYNOPSIS
-    为镜像记录一次失败并写入指数退避冷却;429 遵守 Retry-After。
+    为镜像记录一次失败并写入指数退避冷却;429 立即切走，不在同一镜像重试或等待。
     .DESCRIPTION
     仅镜像相关故障(限流、403、5xx、网络/TLS/超时)写入冷却;鉴权、404 与本地错误只返回
-    Recorded=$false,不会错误地拉黑镜像。冷却时长 = min(max, base * 2^(failures-1)),
+    Recorded=$false,不会错误地拉黑镜像。429 的 Retry-After 只并入后续冷却跳过时长并受上限约束，
+    当前操作不等待也不重试同一镜像。冷却时长 = min(max, base * 2^(failures-1))，
     可用环境变量 PsGithubMirrorCooldownSec / PsGithubMirrorMaxCooldownSec 覆盖。
     #>
     [CmdletBinding()]
@@ -1537,9 +1539,9 @@ function gitm
     git 包装:fetch/pull/clone 前按 TTL 检查镜像缓存,失败时按退避状态自动切换候选或直连。
     .DESCRIPTION
     普通 git 命令读 includeIf 缓存;本函数在网络型子命令前补一次有界测速刷新。
-    镜像失败(429/403/5xx/网络/超时)会记录冷却并按指数退避跳过,随后自动换下一候选或直连重试
-    (默认最多 3 次尝试,可用 $env:PsGithubMirrorMaxAttempts 调整);冲突与本地错误不重试。
-    clone 失败会清理本次新建的半成品目录;fetch/pull 不改写 remote URL。
+    镜像失败(429/403/5xx/网络/超时)会记录冷却并按指数退避跳过,429 不等待 Retry-After,
+    随后自动换下一候选或直连重试(默认最多 3 次尝试,可用 $env:PsGithubMirrorMaxAttempts 调整);
+    冲突与本地错误不重试。clone 失败会清理本次新建的半成品目录;fetch/pull 不改写 remote URL。
     .EXAMPLE
     gitm fetch origin
     .EXAMPLE

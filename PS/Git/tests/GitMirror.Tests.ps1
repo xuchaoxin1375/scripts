@@ -41,6 +41,13 @@ try
     Assert-True ($info429.IsMirrorFailure -and $info429.Reason -eq 'rate-limit' -and $info429.StatusCode -eq 429 -and $info429.CanFailover) '429 classification'
     $infoRetry = Get-GitMirrorFailureInfo -Text "HTTP 429`nRetry-After: 120" -ExitCode 1
     Assert-True ($infoRetry.Reason -eq 'rate-limit' -and $infoRetry.RetryAfterSec -eq 120) 'Retry-After parsing'
+    $infoRetryLong = Get-GitMirrorFailureInfo -Text "HTTP 429`nRetry-After: 99999" -ExitCode 1
+    $clamped = & (Get-Module Git) {
+        param($Info)
+        New-GitMirrorCooldownEntry -Prefix 'https://retry.example' -Info $Info -BaseCooldownSec 60 -MaxCooldownSec 600
+    } $infoRetryLong
+    $clampedDelay = ([datetime]::Parse([string]$clamped.until, [System.Globalization.CultureInfo]::InvariantCulture) - (Get-Date)).TotalSeconds
+    Assert-True ($clampedDelay -le 601) 'Retry-After cooldown respects MaxCooldownSec'
     $info403 = Get-GitMirrorFailureInfo -Text 'remote: Access to proxy rules is forbidden on this hostname: gh-proxy.com' -ExitCode 128
     Assert-True ($info403.IsMirrorFailure -and $info403.Reason -eq 'forbidden' -and $info403.StatusCode -eq 403) '403 classification'
     $infoAuth = Get-GitMirrorFailureInfo -Text 'fatal: Authentication failed for https://github.com/example/repo.git' -ExitCode 128

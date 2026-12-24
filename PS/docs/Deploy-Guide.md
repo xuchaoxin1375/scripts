@@ -451,14 +451,19 @@ zoxide 缓存（`~/.zoxide_init_cache.ps1`）都是“二进制更新才重建�
   `Update-ReposesConfiged` 为保证更新可复现，固定使用默认值或 `-GithubMirror`，不做测速。
 - **候选列表 `$env:PsGithubMirrorCandidates`**（可选）：逗号分隔，按顺序探测最快；为空时用
   `TestLinks` 内置列表。固定使用某个前缀时设置 `PsGithubMirror`，它在探测前短路。
+- **两套探测实现**：PowerShell 侧 `Get-FastestGithubMirror` 只用 `git ls-remote --heads`，不调用 Python；
+  `network-access` skill 的 `scripts/check_github_mirrors.py` 是独立的 raw/archive/Release/git 四类体检工具，
+  不共享冷却或写入 git 配置。候选列表不是自动新鲜抓取，分别维护在 `TestLinks.psm1` 与脚本 `SEED_PREFIXES`，
+  按 skill 的带日期观测同步（当前记录与实测结果见 `network-access` skill 的 `local-observations.md`）。
 - **git 仓库单点**：`Update-GitMirrorConfig` 把当前前缀写进 `~/.config/git/github-mirror.inc`，
   并在全局 gitconfig 加 `includeIf "gitdir/i:C:/repos/"`；fetch 走 `insteadOf`，push 用
   `pushInsteadOf` 指回 `https://github.com:443/`（不能写成同值 no-op，否则 push 会回退到镜像）。
   选择顺序：显式 `-Prefix` > `$env:PsGithubMirror` > 未过期缓存 > `-Candidates`/`$env:PsGithubMirrorCandidates`/内置候选测速 > 直连；
   `-MaxCandidates` 控制探测数量，全部在冷却或不可用时直连。
-  `gitm fetch|pull|clone` 在缓存超过 10 分钟或上次失败时先刷新；执行失败会分类 429（遵守 `Retry-After`）、
-  403、5xx/网络/超时并写入 `github-mirror.json` 的 `cooldowns`，按指数退避冷却该镜像后自动切换下一候选或直连重试
-  （默认最多 3 次，`$env:PsGithubMirrorMaxAttempts` 可调；冲突/本地错误不重试；clone 清理本次半成品目录）。
+  `gitm fetch|pull|clone` 在缓存超过 10 分钟或上次失败时先刷新；执行失败按 429/403/5xx/网络/超时写入
+  `github-mirror.json` 的 `cooldowns`，按指数退避跳过并自动切换下一候选或直连重试；429 立即切走，不等待
+  `Retry-After` 也不在原镜像重试（默认最多 3 次尝试，`$env:PsGithubMirrorMaxAttempts` 可调；冲突/本地错误不重试；
+  clone 清理本次半成品目录）。
   `Get-GitMirrorStatus` 展示冷却；`Clear-GitMirrorCooldown` 提前解除；`Repair-GitMirrorRemoteUrls` 清理旧 remote 的嵌套镜像前缀（origin 与 pushurl）。
 - **一键部署的镜像**：`Deploy-CxxuPsModules -GithubMirror 'https://gh-proxy.org'` 显式指定，
   同一前缀用于 git clone、raw 脚本与离线包下载；克隆失败会自动回退离线包，直连失败不再让部署中断。
@@ -492,7 +497,7 @@ Sync-CxxuPredictor            # 单点操作（首次安装生成/手动修复/�
 
 | 资源 | 位置 | 现状快照 | 检查（只读） | 更新动作 | 频率 |
 |---|---|---|---|---|---|
-| GH 镜像站 13 个 | `TestLinks.psm1` 头部 | 全可用（本机 raw 实测） | `Get-AvailableGithubMirrors` | 删失效条目 | 季度 / 部署失败时 |
+| GitHub 镜像站（内置候选） | `TestLinks.psm1` 头部 + `network-access` skill 的 `check_github_mirrors.py` 种子 | 2026-12-24 当次四类实测见 skill 的 `local-observations.md`（gh-proxy.com / ghproxy.net 四类可用） | `Get-FastestGithubMirror -Detailed`；`python -X utf8 <skill>/scripts/check_github_mirrors.py --timeout 5` | 按当次结果手工同步两处候选并更新 skill 带日期记录 | 季度 / 镜像失效时 |
 | 默认镜像 `gh-proxy.org` | 各独立脚本内联 + `$env:PsGithubMirror` | OK（约 500ms） | `Test-MirrorAvailability -Url <镜像>` | 挑最快的 `Add-EnvVar PsGithubMirror` 持久化 | 同上 |
 | Git for Windows 默认版 | `Deploy-GitForWindows.ps1` 的 `$url` 回退值（`-url`/`-PackagePath` 可覆盖） | `v2.55.0.windows.5`（api 实测 latest） | 查 `api.github.com/repos/git-for-windows/git/releases/latest` 的 tag | 改默认值（api 失败自动回退，不急） | 有新版时 |
 | pwsh Ubuntu deb 版 | `Install-PwshUbuntu.ps1` 头部 `$pwsh_version`（一处，环境变量可覆盖） | `v7.6.6`（LTS 现行） | 查 PowerShell releases | 改头变量即可 | LTS 更新时 |
