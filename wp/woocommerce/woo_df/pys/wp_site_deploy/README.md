@@ -605,6 +605,7 @@ flowchart LR
 - **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。创建站点优先使用偏好配置的 PHP 版本（默认 `deploy_defaults.json` 的 `deploy.php_version` 为 `8.5`，可用 `--php-version` 或 `wp_site_stage.py bt --php-version` 覆盖）；若通过宝塔 API 读取到服务器未安装该版本，则自动回退到已安装的最高 PHP 版本（跳过纯静态 `00`），读取失败时才回退配置版本，避免因面板缺少指定版本导致建站报“指定PHP版本不存在”。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
 - **激活轮询失败与催激活**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，激活阶段超时日志与汇总都会提示重跑时加 `--trigger-check` 触发一次 Cloudflare `activation_check`（只是进入优先检查队列，不代表立即 `active`）。已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行；请先确认注册商侧 NS 已修改并传播，再催激活。完整部署进入激活等待前会跳过 NS 状态为 `error` / `blocked` 且已有 zone 的域名（标记 `skipped:ns-*`），仅对可能已切换 NS 的域名轮询；修复 NS 后重跑即可。
 - **NameSilo 5xx/超时熔断**：NameSilo 适配器在连续多次收到 5xx 或请求超时后熔断本次运行的 NameSilo 请求，后续域名不再逐次请求与重试，直接标记 `ns_action=error` 并提示恢复后重跑；部署记录会保留已成功阶段，NameSilo 恢复后重跑未完成域名即可。
+- **NS 未确认但 zone 已激活**：NS 写入请求成功但回读超时/失败时先记 `ns_action=unverified`；若后续 Cloudflare zone 已进入 `active`，说明注册商侧 NS 已生效，流程会清除该未确认提示、改为 `updated` 并补记 NS 部署记录，避免重跑仍显示未确认。
 - **已有 active zone 不等于已完成配置**：`cf_batch_activate.py` 只创建 zone、更新 NS 并检查激活，不写 DNS/SSL/安全/邮箱；只对"缺失 zone"子集运行部署也不会触及表内其它已有 zone。补配既有域名时应对完整表运行 `wp_site_stage.py cf-zone-dns` 与 `cf-provision`（或幂等重跑完整部署），并按结果 CSV、DNS 记录与 zone 状态复核；不要仅凭 zone 为 `active` 判断已配置。
 
 ## 手动修改 NS（无可用 API 的域名商）

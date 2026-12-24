@@ -61,6 +61,28 @@ def split_activation_targets(
     return wait, skipped
 
 
+def reconcile_active_ns_states(states: list[ZoneState]) -> list[ZoneState]:
+    """zone 已激活时把此前写入后回读未确认的 NS 视为已生效。
+
+    Cloudflare zone 进入 ``active`` 说明注册商侧 NS 已指向分配的
+    名称服务器，可补记 NS 成功并清除 ``unverified`` 错误，避免后续
+    重跑仍显示未确认。
+    """
+    reconciled: list[ZoneState] = []
+    for state in states:
+        if (
+            state.activation == "active"
+            and state.ns_action == "unverified"
+            and state.nameservers_ready
+        ):
+            state.ns_action = "updated"
+            state.errors[:] = [
+                item for item in state.errors if not item.startswith("ns:")
+            ]
+            reconciled.append(state)
+    return reconciled
+
+
 class Deployment:
     def __init__(self, options: DeployOptions, logger: Any):
         self.options = options
@@ -1263,6 +1285,7 @@ class Deployment:
             for state in self.states:
                 if state.zone_id and not state.is_ledger_skipped("activation"):
                     self.ledger.clear(state.domain, "activation")
+        self._reconcile_active_ns()
         activation_states, skipped_ns = split_activation_targets(self.states)
         if skipped_ns:
             self.main.warning(
@@ -1292,6 +1315,7 @@ class Deployment:
                 on_done=self._record_activation_success,
             )
             self.activation_timeout = not ok
+            self._reconcile_active_ns()
         except KeyboardInterrupt:
             self.stop_event.set()
             raise
@@ -1299,6 +1323,17 @@ class Deployment:
             self._record_stage_error("ACTIVATE", exc)
             self.logger.error("[ACTIVATE] 等待失败：%s", exc)
             self.activation_timeout = True
+
+    def _reconcile_active_ns(self) -> None:
+        reconciled = reconcile_active_ns_states(self.states)
+        if not reconciled:
+            return
+        for state in reconciled:
+            self._record_ns_success(state, True)
+            self.main.info(
+                "[ACTIVATE] %s zone 已激活，NS 未确认状态按生效处理并补记部署记录",
+                state.domain,
+            )
 
     def _backfill_email(self) -> None:
         if self.options.skip_provision or self.options.skip_cf:

@@ -776,6 +776,34 @@ def test_split_activation_targets_skips_ns_errors() -> None:
     assert manual_state.activation == "skipped"
 
 
+def test_reconcile_active_ns_states_clears_unverified_when_active() -> None:
+    from wp_site_deploy.pipeline import reconcile_active_ns_states
+
+    active = ZoneState(
+        domain="active.example.com",
+        zone_id="zone-1",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+        ns_action="unverified",
+        activation="active",
+    )
+    active.add_error("ns: 写入请求已成功，但回读失败")
+    active.add_error("provision: other")
+    pending = ZoneState(
+        domain="pending.example.com",
+        zone_id="zone-2",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+        ns_action="unverified",
+        activation="pending:pending",
+    )
+    pending.add_error("ns: 尚未确认")
+    reconciled = reconcile_active_ns_states([active, pending])
+    assert reconciled == [active]
+    assert active.ns_action == "updated"
+    assert active.errors == ["provision: other"]
+    assert pending.ns_action == "unverified"
+    assert pending.errors == ["ns: 尚未确认"]
+
+
 def test_activation_reports_timeout() -> None:
     updater = FakeActivationUpdater(["pending"])
     state = ZoneState(domain="example.com", zone_id="id-1")
