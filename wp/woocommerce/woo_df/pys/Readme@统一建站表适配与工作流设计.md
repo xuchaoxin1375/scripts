@@ -25,7 +25,7 @@
 
 ### 默认列名与兼容别名
 
-主表允许的规范列如下；除 `domain` 外，其余列在结构解析阶段可缺省，但对应阶段执行前会检查自己需要的字段。默认模板见 [sites_template.csv](deploy_configs_templates/sites_template.csv)，使用英文表头并以 UTF-8 BOM 保存，便于 Excel 直接打开。
+主表允许的规范列如下；除 `domain` 外，其余列在结构解析阶段可缺省，但对应阶段执行前会检查自己需要的字段。默认模板见 [sites_template.csv](../../../../Config/deploy_configs_templates/sites_template.csv)，使用英文表头并以 UTF-8 BOM 保存，便于 Excel 直接打开。
 
 | 默认英文列名 | 兼容中文表头（示例） | 内部字段 | 用途与规则 |
 | --- | --- | --- | --- |
@@ -43,10 +43,39 @@
 
 - 归一化表头时统一全角与半角字符（Unicode NFKC），去除 BOM、首尾空白、全部空白、下划线与连字符，并忽略大小写；因此 `Domain`、`domain`、`CF-Account`、`cf_account`、`Server IP`、`reverse-server` 等写法都能映射；
 - 保留中文表头别名，例如带换行的 `mallpay/xpaid品类限制移除插件2` 与 `限制品类等级` 都映射到 `remove_mall`；
-- 可选配置默认查找 `deploy_configs/site_table.json`，或通过 `--table-config /path/to/site_table.json` 指定，结构为 `columns` 与 `registrars` 两个映射表；内置别名始终存在，配置文件用于补充或覆盖；模板见 [site_table.json](deploy_configs_templates/site_table.json)；
+- 可选配置文件用于补充或覆盖表头别名、域名商别名，内置别名始终存在；配置格式、加载优先级与校验见下文“表头与域名商别名配置”；
 - 域名商别名默认内置 `飞船 -> spaceship`、`spaceship -> spaceship`、`ultahost -> ultahost` 等，未知别名在预检时报错并列出可用别名；
 - 列顺序无关；未识别列与空表头列会被忽略并输出警告（列出被忽略的列名），不阻断读取；
 - 同一逻辑列出现多个表头（例如 `domain` 与 `域名`、`server` 与 `backend_ip` 并存）属于语义歧义，直接报错；缺少 `domain` 列报错。
+
+### 表头与域名商别名配置
+
+`site_table.json` 用于在内置别名之外补充或覆盖表头与域名商别名，顶层只允许 `columns` 与 `registrars` 两个可选对象：
+
+| 字段 | 结构 | 规则 |
+| --- | --- | --- |
+| `columns` | `{"表头文本": "规范字段"}` | 键按与表头相同的归一化规则匹配（NFKC、去 BOM/空白/下划线/连字符、小写）；值必须是 `domain`、`registrar`、`cf_account`、`user`、`template`、`title`、`remove_mall`、`server`、`reverse_server` 之一；可覆盖内置别名 |
+| `registrars` | `{"注册商别名": "适配器标识"}` | 别名去空白并小写后匹配；值必须匹配 `^[a-z][a-z0-9_-]*$`；可覆盖内置别名，内置常用注册商继续生效 |
+
+配置示例（只写需要补充或覆盖的项，未列出的内置别名继续生效；文件使用 UTF-8，可带 BOM）：
+
+```json
+{
+  "columns": {
+    "反代ip": "reverse_server",
+    "站点地址": "domain"
+  },
+  "registrars": {
+    "我的商": "spaceship"
+  }
+}
+```
+
+- **校验规则**：顶层出现未知字段、`columns` 或 `registrars` 不是对象、空键、`columns` 值不是规范字段、`columns` 键归一化后重复、`registrars` 值不符合标识格式、`registrars` 别名归一化后重复时直接报 `ConfigError`，不静默跳过；
+- **加载优先级**（高到低）：命令行 `--table-config PATH` 或 PowerShell `-TableConfig PATH`（显式路径必须存在）；`deploy_defaults.json` 的 `paths.table_config`（相对该 JSON 所在目录解析，完整部署、`wp_site_stage.py`、`wp_site_local.py`、`wp_site_table.py` 支持）；自动查找 `deploy_configs/site_table.json`（存在才加载）；内置英文与中文别名；
+- **旧独立脚本边界**：`cf_batch_activate.py` 与 `Invoke-CFBatchActivate` 支持 `--table-config` / `-TableConfig` 与自动查找 `deploy_configs/site_table.json`，不读取 `deploy_defaults.json`；
+- **PowerShell 包装同步**：`Get-DomainUserDictFromTableLite`、`Get-DomainRoutesMaps`、`Deploy-WpSitesLocal`、`Remove-WpSitesLocal`、`Confirm-WpEnvironment`、`Deploy-WpSitesOnline` 与 `Invoke-CFBatchActivate` 均透传 `-TableConfig`；其中 `Get-DomainUserDictFromTableLite` 还会把解析警告输出为 PowerShell 警告，结果记录包含 `cfAccount` 与 `reverseServer`；
+- **模板与集中管理**：随仓库分发的通用配置模板位于 [Config/deploy_configs_templates](../../../../Config/deploy_configs_templates/README.md)（含 `site_table.json`、`sites_template.csv`、`deploy_defaults.json`、账号配置占位模板等）；本机可复制为 `deploy_configs/site_table.json`，或把多种模板集中在 `deploy_configs/templates/` 后按需复制到上级 `deploy_configs/`。真实凭据与个人配置不提交仓库。
 
 ### 编码、分隔符与解析
 
@@ -148,7 +177,7 @@ flowchart LR
 - [cf_batch_activate.py](cf_batch_activate.py) 的 `--domains` 复用统一解析入口：无表头 `.conf`/`.txt` 直接报错；默认英文表头、中文别名、额外列忽略与旧英文表头映射均与主流程一致；`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表；
 - [PS/Web/Web.psm1](../../../../PS/Web/Web.psm1) 的 `Get-DomainUserDictFromTableLite` 保留为适配层 JSON 读取包装；[PS/WordPress/WordPress.psm1](../../../../PS/WordPress/WordPress.psm1) 的本地建站命令改为调用 Python `wp_site_local.py`，不再原地写回主表；
 - PowerShell 包装 `Deploy-WpSitesOnline`：`-FromTable` 显式传入，`-HostName` 可省略或作为一致性校验；文档与示例同步更新；
-- 配置模板 `deploy_configs_templates/sites_template.csv` 改为默认英文表头（UTF-8 BOM），`deploy_configs_templates/site_table.json` 作为可选别名配置骨架；用户真实别名配置留在本地 `deploy_configs/`，不提交仓库；
+- 配置模板 `Config/deploy_configs_templates/sites_template.csv` 改为默认英文表头（UTF-8 BOM），`Config/deploy_configs_templates/site_table.json` 作为可选别名配置骨架；用户真实别名配置留在本地 `deploy_configs/`，不提交仓库；
 - 文档更新：[批量建站总览](Readme@批量建站总览.md)、[wp_site_deploy 部署说明](wp_site_deploy/README.md)、[建站命令行说明](Readme@建站命令行说明.md) 与 [本地建站环境依赖和流程说明](Readme@本地建站环境依赖和流程说明.md) 写明默认英文主表规范、中文兼容、额外列忽略、服务器值提取、显式路径、服务器与注册商语义。
 
 ## 关键决策与替代方案
@@ -187,5 +216,6 @@ flowchart LR
 - 域名商引擎测试覆盖：注册商提示命中优先、提示未命中回退其他适配器、提示对应适配器报错后继续尝试、无提示保持原顺序；
 - CLI 测试覆盖：完整部署与各阶段 `--table` 必填、`--server` 可由主表推导、`--local-debug` 只读计划与分组 map 输出、`--reverse-ip` 仅适用全表统一目标、预检命令退出码与错误输出、英文主表与带噪音服务器值预检；
 - 本地建站适配验证：用合成英文表分别运行 `wp_site_table.py export` 与 `wp_site_local.py build --dry-run`，确认 `Get-DomainUserDictFromTableLite` 字段映射、本地建站读取统一解析结果且不修改输入文件；
+- 表头别名配置测试覆盖：自定义 `columns`/`registrars` 映射、内置别名合并、归一化后重复键报错、非法字段/顶层报错、`wp_site_table.py` 与 `cf_batch_activate.py` 的 `--table-config`、`deploy_defaults.json` 的 `paths.table_config` 优先级及显式参数覆盖；PowerShell 包装参数透传使用临时脚本验证 `-TableConfig` 到达 Python 入口；
 - 全量离线测试与 `ruff`、`pyright` 检查；真实账号的 Cloudflare、域名商与宝塔写入不在本轮自动化验证范围，先用实际主表运行只读 `validate` 与 `--local-debug` 核对服务器、注册商和行数；
 - 验收前使用合成数据覆盖成功与失败路径，不在仓库提交任何真实域名、服务器 IP、人员映射或账号配置。

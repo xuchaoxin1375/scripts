@@ -58,12 +58,13 @@ python $pys/wp_site_local.py clean --table /path/to/table.csv --execute
 python $pys/wp_site_local.py package --site-dir /path/to/site --mode zstd
 ```
 
-PowerShell 常用命令保留原名称：
+PowerShell 常用命令保留原名称（`Deploy-WpSitesLocal`、`Remove-WpSitesLocal` 与 `Confirm-WpEnvironment` 已同步 `-TableConfig`，预检还支持 `-Table`）：
 
 ```powershell
 Deploy-WpSitesLocal -Table /path/to/table.csv
-Deploy-WpSitesLocal -Table /path/to/table.csv -WhatIf
+Deploy-WpSitesLocal -Table /path/to/table.csv -TableConfig /path/to/site_table.json -WhatIf
 Remove-WpSitesLocal -Table /path/to/table.csv -WhatIf
+Confirm-WpEnvironment -Table /path/to/table.csv -TableConfig /path/to/site_table.json -NoMysqlCheck
 Get-WpSitePacks -SiteDirecotry /path/to/site -Mode zstd
 Confirm-WpEnvironment
 ```

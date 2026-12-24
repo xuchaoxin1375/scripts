@@ -31,7 +31,7 @@ function Deploy-WpSitesOnline
     本批次建站主表路径；支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名，多余列忽略）。可省略，此时必须存在
     部署默认参数 JSON 且其中的 table 字段配置了默认主表。
     .PARAMETER TableConfig
-    可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。
+    表头与域名商别名配置 JSON（columns/registrars）；显式指定时文件必须存在；省略时使用部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。
     .PARAMETER RemoteSiteTable
     上传到目标服务器的站点表路径，默认 /www/site_table.conf。
     .PARAMETER ToTable
@@ -111,7 +111,7 @@ function Deploy-WpSitesOnline
         $SitesHome = "/www/wwwroot",
         # 本批次要部署的建站主表（可省略，此时读取部署默认参数的 table）
         [alias('Table')]$FromTable,
-        # 可选建站表别名配置 JSON
+        # 可选表头与域名商别名配置 JSON（columns/registrars）
         $TableConfig = "",
         # 网站域名表在服务器上的路径
         $RemoteSiteTable = '/www/site_table.conf',

@@ -57,7 +57,14 @@ def _add_local_config_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mysqldump-bin", default="", help="mysqldump 可执行文件，默认 PATH 中 mysqldump。")
     parser.add_argument("--hosts-file", default="", help="hosts 文件路径；默认系统 hosts，可用 WP_HOSTS_FILE 覆盖。")
     parser.add_argument("--site-image-relative", default="", help="站点图片目录相对路径，默认 wp-content/uploads/<当年>。")
-    parser.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。")
+    parser.add_argument(
+        "--table-config",
+        default="",
+        help=(
+            "表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 "
+            "paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。"
+        ),
+    )
 
 
 def _add_table_option(parser: argparse.ArgumentParser, *, required: bool = False) -> None:

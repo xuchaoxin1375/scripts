@@ -24,7 +24,7 @@ _PYS_DIR = Path(__file__).resolve().parent
 if str(_PYS_DIR) not in sys.path:
     sys.path.insert(0, str(_PYS_DIR))
 
-from wp_site_deploy import config, site_table, tables
+from wp_site_deploy import config, defaults, site_table, tables
 from wp_site_deploy.errors import ConfigError, DeployError
 from wp_site_deploy.exit_codes import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK
 from wp_site_deploy.models import DomainRow
@@ -74,7 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument(
         "--table-config",
         default="",
-        help="可选别名配置 JSON；默认查找 deploy_configs/site_table.json。",
+        help=(
+            "表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 "
+            "paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。"
+        ),
     )
     validate.add_argument(
         "--server-config",
@@ -115,7 +118,10 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--table-config",
         default="",
-        help="可选别名配置 JSON；默认查找 deploy_configs/site_table.json。",
+        help=(
+            "表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 "
+            "paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。"
+        ),
     )
     export.add_argument(
         "--format",
@@ -129,6 +135,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="导出文件路径；UTF-8 无 BOM。",
     )
     export.set_defaults(handler=_cmd_export)
+    defaults.add_defaults_arguments(parser)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for subparser in action.choices.values():
+                defaults.add_defaults_arguments(subparser)
     return parser
 
 
@@ -283,8 +294,15 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
     try:
+        remaining, explicit_defaults, no_defaults = defaults.extract_defaults_arguments(
+            argv
+        )
+        profile = defaults.load_deploy_defaults(
+            explicit_defaults, disabled=no_defaults
+        )
+        defaults.apply_parser_defaults(parser, profile)
+        args = parser.parse_args(remaining)
         return int(args.handler(args))
     except DeployError as exc:
         print(f"错误：{exc}", file=sys.stderr)

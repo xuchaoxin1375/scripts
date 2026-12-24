@@ -31,7 +31,7 @@
 Cloudflare 配置拆成两个相互独立的来源，可分别保存、分别指定，也兼容旧版单文件 JSON：
 
 - **账号配置**（`--cf-config` / `--config`）：推荐使用 CSV/Excel（如 `cf_config.csv`），便于用表格批量维护账号；除 `account`、`cf_api_email`、`cf_api_key` 等列外，可用可选列 `forward_email` 为该账号手动指定额外转发目标（留空即可，默认使用该账号注册邮箱 `cf_api_email`）。旧版包含 `accounts` 对象的 `cf_config.json` 仍可继续作为账号配置使用。账号配置默认按 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json` 顺序查找。
-- **默认参数配置**（`--cf-defaults`）：使用 JSON 文件（通常命名为 `cf_config.json`），只放顶层默认参数 `ssl_mode`、`security_mode`、`default_forward_email`，不放账号密码；其中 `default_forward_email` 仅作无注册邮箱账号的旧全局兜底，不再覆盖各账号注册邮箱默认目标。模板见 [deploy_configs_templates/cf_config.json](deploy_configs_templates/cf_config.json)，账号表示例见 [deploy_configs_templates/cf_config_accounts.csv](deploy_configs_templates/cf_config_accounts.csv)。
+- **默认参数配置**（`--cf-defaults`）：使用 JSON 文件（通常命名为 `cf_config.json`），只放顶层默认参数 `ssl_mode`、`security_mode`、`default_forward_email`，不放账号密码；其中 `default_forward_email` 仅作无注册邮箱账号的旧全局兜底，不再覆盖各账号注册邮箱默认目标。模板见 [deploy_configs_templates/cf_config.json](../../../../Config/deploy_configs_templates/cf_config.json)，账号表示例见 [deploy_configs_templates/cf_config_accounts.csv](../../../../Config/deploy_configs_templates/cf_config_accounts.csv)。
 - 未显式传 `--cf-defaults` 时的自动配对规则：账号配置为 CSV/Excel 时，读取其同目录下的 `cf_config.json`（存在才使用）；账号配置为旧版 JSON 时，读取该 JSON 自身的顶层字段。显式 `--cf-defaults` 始终优先。
 - 项目内其他入口（`wp_site_stage.py` 的 `cf-provision`、`cloudflare_dns_tool.py --provision`、`domain_fix/domain_fix.py`）采用相同的独立配置规则。
 

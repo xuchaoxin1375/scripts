@@ -12,6 +12,8 @@ function Remove-WpSitesLocal
     传入 --execute；-WhatIf 只预览清理计划。
     .PARAMETER Table
     建站主表路径，必须显式传入；支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名）。
+    .PARAMETER TableConfig
+    表头与域名商别名配置 JSON（columns/registrars）；显式指定时文件必须存在；省略时使用部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。
     .PARAMETER SitesDir
     本地站点总目录；省略时使用 Python 配置或环境变量 MY_WP_SITES_DIR。
     .PARAMETER NginxVhostsDir
@@ -26,6 +28,7 @@ function Remove-WpSitesLocal
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
     param(
         $Table = "",
+        $TableConfig = "",
         $SitesDir = "",
         $NginxVhostsDir = "",
         [switch]$Force,
@@ -49,6 +52,10 @@ function Remove-WpSitesLocal
         }
     }
     $arguments = @('clean', '--table', [string]$Table)
+    if ($PSBoundParameters.ContainsKey('TableConfig') -and $TableConfig)
+    {
+        $arguments += @('--table-config', [string]$TableConfig)
+    }
     if ($PSBoundParameters.ContainsKey('SitesDir') -and $SitesDir)
     {
         $arguments += @('--sites-dir', [string]$SitesDir)
@@ -379,13 +386,31 @@ function Confirm-WpEnvironment
     .DESCRIPTION
     调用 wp_site_local.py preflight 检查目录、模板与 SQL、nginx 模板与二进制、
     MySQL 连接；可用 -NoMysqlCheck 跳过 MySQL 连接检查。
+    .PARAMETER Table
+    可选建站主表路径；指定后由 Python preflight 同时预检主表字段与模板目录。
+    .PARAMETER TableConfig
+    表头与域名商别名配置 JSON（columns/registrars）；显式指定时文件必须存在；省略时使用部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。
+    .PARAMETER NoMysqlCheck
+    跳过 MySQL 连接检查，仅检查目录、模板、二进制与主表。
+    .PARAMETER LogFile
+    可选日志文件路径。
     #>
     [CmdletBinding()]
     param(
+        [string]$Table = "",
+        [string]$TableConfig = "",
         [switch]$NoMysqlCheck,
         $LogFile = ""
     )
     $arguments = @('preflight')
+    if ($PSBoundParameters.ContainsKey('Table') -and -not [string]::IsNullOrWhiteSpace($Table))
+    {
+        $arguments += @('--table', [string]$Table)
+    }
+    if ($PSBoundParameters.ContainsKey('TableConfig') -and -not [string]::IsNullOrWhiteSpace($TableConfig))
+    {
+        $arguments += @('--table-config', [string]$TableConfig)
+    }
     if ($NoMysqlCheck)
     {
         $arguments += '--no-mysql-check'
@@ -639,6 +664,8 @@ function Deploy-WpSitesLocal
     .PARAMETER Table
     建站主表路径，必须显式传入；支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名）。网站标题空白时以
     域名作为标题；限制品类等级为 1 时移除 mallpay 与 xpaid_pay。
+    .PARAMETER TableConfig
+    表头与域名商别名配置 JSON（columns/registrars）；显式指定时文件必须存在；省略时使用部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。
     .PARAMETER WpSitesTemplatesDir
     本地 WordPress 模板总目录；省略时使用配置/环境变量/默认 C:/sites/wp_sites。
     .PARAMETER MyWpSitesHomeDir
@@ -679,6 +706,7 @@ function Deploy-WpSitesLocal
     [cmdletbinding(SupportsShouldProcess = $true)]
     param (
         $Table = "",
+        $TableConfig = "",
         $WpSitesTemplatesDir = "",
         $MyWpSitesHomeDir = "",
         $SqlFileDir = "",
@@ -706,6 +734,7 @@ function Deploy-WpSitesLocal
     $arguments = @('build', '--table', [string]$Table)
     $envOverrides = @{}
     $mapping = @{
+        TableConfig            = '--table-config'
         WpSitesTemplatesDir    = '--templates-dir'
         MyWpSitesHomeDir       = '--sites-dir'
         SqlFileDir             = '--sql-dir'

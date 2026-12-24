@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from wp_site_deploy import defaults, stage_cli
+from wp_site_deploy import defaults, site_table, stage_cli
 from wp_site_deploy.cli import build_options, build_parser
 from wp_site_deploy.errors import ConfigError
 from wp_site_deploy.registrars import registry
@@ -189,7 +189,8 @@ def test_load_deploy_defaults_resolves_paths_and_maps_fields(
 
 def test_template_deploy_defaults_is_valid() -> None:
     template = (
-        Path(__file__).resolve().parents[2]
+        Path(__file__).resolve().parents[6]
+        / "Config"
         / "deploy_configs_templates"
         / "deploy_defaults.json"
     )
@@ -198,6 +199,18 @@ def test_template_deploy_defaults_is_valid() -> None:
     assert profile.scalar["cf_account"] == "cf10"
     assert profile.scalar["php_version"] == "85"
     assert profile.registrar_proxies["ultahost"] == "http://127.0.0.1:8080"
+
+
+def test_repo_config_templates_are_valid() -> None:
+    templates = Path(__file__).resolve().parents[6] / "Config" / "deploy_configs_templates"
+    assert (templates / "README.md").is_file()
+    assert (templates / "SpiderTeam.json").is_file()
+    for path in templates.rglob("*.json"):
+        json.loads(path.read_text(encoding="utf-8-sig"))
+    site_config = site_table.load_site_table_config(templates / "site_table.json")
+    assert site_config.resolve_column("domain") == "domain"
+    assert site_config.resolve_column("reverse_server") == "reverse_server"
+    assert site_config.resolve_registrar("spaceship") == "spaceship"
 
 
 def test_load_deploy_defaults_auto_discovery_and_validation(

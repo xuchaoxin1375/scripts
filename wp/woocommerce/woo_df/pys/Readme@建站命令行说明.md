@@ -137,7 +137,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 
 校验与行为：
 
-- 表头匹配先统一全角/半角字符，去掉 BOM、空白、下划线与连字符并忽略大小写；`Domain`、`CF-Account`、`Server IP` 等写法均可识别。内置英文与中文别名始终生效，也可在 `deploy_configs/site_table.json` 的 `columns` 中补充别名（或通过 `--table-config` 指定）；例如 `mallpay/xpaid品类限制移除插件2`（含单元格内换行时归一化后）与 `限制品类等级` 都映射到同一逻辑列。配置模板见 [deploy_configs_templates/site_table.json](deploy_configs_templates/site_table.json)。
+- 表头匹配先统一全角/半角字符，去掉 BOM、空白、下划线与连字符并忽略大小写；`Domain`、`CF-Account`、`Server IP` 等写法均可识别。内置英文与中文别名始终生效；`site_table.json` 可用 `columns` 映射自定义表头到规范字段、用 `registrars` 映射注册商别名，只需写补充或覆盖项。加载优先级：`--table-config` > `deploy_defaults.json` 的 `paths.table_config` > `deploy_configs/site_table.json` > 内置别名；顶层只允许 `columns`、`registrars`，键归一化后重复或字段非法会直接报错。配置模板见 [site_table.json](../../../../Config/deploy_configs_templates/site_table.json)，完整说明见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)，集中模板目录见 `deploy_configs/templates/`。
 - 列顺序不限，多余列与空表头列会被忽略并在警告中列出列名；同一逻辑列出现重复表头（如 `domain` 与 `域名`、`server` 与 `backend_ip` 并存）时报错。
 - `domain` 兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀，不截断多级公共后缀。
 - `server` 与 `reverse_server` 支持纯 IPv4/IPv6、`[IPv6]`，以及带修饰噪音的写法（如 `A(192.0.2.20)`、`A192.0.2.20`、`1(192.0.2.20)`、全角括号形式），解析时提取唯一 IP 并去掉噪音；同一 IP 的不同写法归一化后视为一致。值中出现多个不同 IP、非法 IP 形态（如 `999.1.1.1`、`1.2.3.4.5`）时报错；值中没有 IP 时按服务器名称处理，与 `server_config.json` 的 `servers` 匹配。
@@ -147,7 +147,21 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 - `reverse_server` 列的非空值必须能匹配 `server_config.json` 的 `servers` 名称/IP 或 `vps.vps_set` 条目名/其 `ips` 中的 IP；`vps.vps_set` 条目名含多个 IP 时须改填具体 IP；显式填写独立反代但未在 `vps.vps_set` 配置时在解析/预检报错。
 - 上传到目标机的 `/www/site_table.conf` 由已解析的域名行重新生成（每行一个根域名），不会把原始主表原样上传，因此远端 `maintain_nginx_vhosts.py` 无需改动。
 - `cf_batch_activate.py --domains` 复用统一解析入口：默认英文表头、中文别名、额外列忽略与旧英文表头映射均与主流程一致；无表头 `.conf`/`.txt` 会直接报错。`cloudflare_dns_tool.py --provision` 的域名配置表是独立配置输入，不属于统一建站主表。
-- 模板示例见 [deploy_configs_templates/sites_template.csv](deploy_configs_templates/sites_template.csv)（英文表头，UTF-8 BOM，便于 Excel 直接打开）。
+- 模板示例见 [deploy_configs_templates/sites_template.csv](../../../../Config/deploy_configs_templates/sites_template.csv)（英文表头，UTF-8 BOM，便于 Excel 直接打开）；完整配置模板清单见 [Config/deploy_configs_templates/README.md](../../../../Config/deploy_configs_templates/README.md)。
+
+**表头别名配置示例**（写入 `deploy_configs/site_table.json` 或通过 `--table-config` / `-TableConfig` 指定；只保留需要的项）：
+
+```json
+{
+  "columns": {
+    "反代ip": "reverse_server",
+    "站点地址": "domain"
+  },
+  "registrars": {
+    "我的商": "spaceship"
+  }
+}
+```
 
 **后端工作模式与 IP 语义**：
 
@@ -170,7 +184,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 
 API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的同名账号文件（`hostiginer.csv`、`namesilo.csv`、`openprovider.csv`、`ultahost.csv`、`spaceship.csv`），各文件的列名与 NS 限制见 [批量建站总览](Readme@批量建站总览.md) 与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)；也可用 `--registrar-config NAME=PATH` 显式指定配置文件。自动发现但缺少密钥或格式无效的配置会警告并跳过，显式指定的配置仍直接报错。
 
-常用参数可写入统一部署默认参数 `deploy_configs/deploy_defaults.json`（模板见 [deploy_configs_templates/deploy_defaults.json](deploy_configs_templates/deploy_defaults.json)）：默认表路径、CF 账号、并发/等待、宝塔 PHP 版本偏好（`deploy.php_version`，当前默认 `8.5`）、Cloudflare provision 默认值、域名商配置路径与代理、结果/日志目录。优先级为命令行显式参数 > 环境变量 > 部署默认参数 > `cf_config.json`/内置默认值。例如 Ultahost 代理可写在 `registrars.ultahost.proxy`，命令行用 `--ultahost-proxy URL` 或 `--registrar-proxy ultahost=URL` 覆盖，环境变量 `ULTAHOST_PROXY` 仍兼容；完整部署与 `wp_site_stage.py` 各阶段共享同一份配置。`--no-defaults` 可忽略自动发现的默认参数；`deploy_wpsitesonline.py --show-effective-config` 可查看最终生效配置（代理凭据打码）。不要在仓库或文档中保存真实代理地址与凭据。
+常用参数可写入统一部署默认参数 `deploy_configs/deploy_defaults.json`（模板见 [deploy_configs_templates/deploy_defaults.json](../../../../Config/deploy_configs_templates/deploy_defaults.json)）：默认表路径、CF 账号、并发/等待、宝塔 PHP 版本偏好（`deploy.php_version`，当前默认 `8.5`）、Cloudflare provision 默认值、域名商配置路径与代理、结果/日志目录。优先级为命令行显式参数 > 环境变量 > 部署默认参数 > `cf_config.json`/内置默认值。例如 Ultahost 代理可写在 `registrars.ultahost.proxy`，命令行用 `--ultahost-proxy URL` 或 `--registrar-proxy ultahost=URL` 覆盖，环境变量 `ULTAHOST_PROXY` 仍兼容；完整部署与 `wp_site_stage.py` 各阶段共享同一份配置。`--no-defaults` 可忽略自动发现的默认参数；`deploy_wpsitesonline.py --show-effective-config` 可查看最终生效配置（代理凭据打码）。不要在仓库或文档中保存真实代理地址与凭据。
 
 Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组合：
 
@@ -189,7 +203,7 @@ Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组
 }
 ```
 
-账号 CSV 模板见 [deploy_configs_templates/cf_config_accounts.csv](deploy_configs_templates/cf_config_accounts.csv)，默认参数模板见 [deploy_configs_templates/cf_config.json](deploy_configs_templates/cf_config.json)。
+账号 CSV 模板见 [deploy_configs_templates/cf_config_accounts.csv](../../../../Config/deploy_configs_templates/cf_config_accounts.csv)，默认参数模板见 [deploy_configs_templates/cf_config.json](../../../../Config/deploy_configs_templates/cf_config.json)。
 
 人员映射文件 `SpiderTeam.json` 把人员名映射为目录名，文件缺失时会保留原始人员名并输出警告：
 
@@ -433,7 +447,7 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - **未接入适配器的域名显示 `ns_action=manual`**：这是预期的手动待办，先看结果 CSV 的 `ns_manual_reason`、自动生成的 `<结果名>-manual-ns.csv` 与汇总中的下一步命令，按待办到注册商控制台修改 NS，再用 `wp_site_stage.py activation --trigger-check` 复核；如不希望自动调用任何 API 域名商，可使用 `--skip-ns`。`registrar-not-integrated` 表示注册商未接入（如西部数码），`provider-not-configured` 表示已有适配器但未加载到配置，`account-not-covered` 表示已接入 API 但当前配置账号未覆盖该域名；如果本应自动处理的域名显示 `manual`，按原因检查配置与账号归属；鉴权/网络/限流类查询错误会显示 `error` 而不是 `manual`。`ns_action=unverified` 表示写入结果不明或确认不一致，请到注册商控制台核对，不要当作已确认成功；Ultahost 无回读接口，但请求成功且响应回显与目标一致时按成功处理并记 `updated`。
 - **OpenProvider 域名显示 `ns_action=blocked`**：说明 NS 需要变更但 DNSSEC 状态为 `enabled` 或 `unknown`，或 DNSSEC 状态读取失败（后者记 `error`）。先运行 `wp_site_stage.py dnssec --ns-table /path/to/domains_nameservers.csv` 检查，确认后加 `--disable` 关闭并回读，等待 DS 缓存过期（常见 24–48 小时）再重跑 `ns`；仅在明确承担解析中断风险时才使用 `--allow-dnssec-risk`。`dnssec_action=unverified` 表示关闭已提交但未回读确认，需到 OpenProvider 控制台核对。
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。若报“指定PHP版本不存在”，检查 `deploy_defaults.json` 的 `deploy.php_version` 或 `--php-version`；服务器未安装指定版本时会自动回退到已安装的最高 PHP 版本。
-- **无表头旧表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一建站主表（参考 [sites_template.csv](deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或无表头 `.txt` 仍需转换为带表头 CSV/TSV，旧英文表头 CSV 可按统一表头映射读取（未识别列忽略并警告）。
+- **无表头旧表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一建站主表（参考 [sites_template.csv](../../../../Config/deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或无表头 `.txt` 仍需转换为带表头 CSV/TSV，旧英文表头 CSV 可按统一表头映射读取（未识别列忽略并警告）。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 只透传显式参数并读取统一部署默认参数，不暴露 `--skip-*`、`--workers`、`--ssl-mode` 等全部 Python 选项；已提供 `-Defaults`/`-NoDefaults`、`-UltahostProxy`、`-RegistrarProxy`、`-ResultCsv`、`-LogFile`、`-ForceStages`、`-TriggerCheck`、`-NoWait`、`-ShowEffectiveConfig`。需要其他选项时直接调用 `python $pys/deploy_wpsitesonline.py`。
 - **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑并加 `--trigger-check` 触发 CF 激活检查（只是进入优先检查队列，不代表立即 `active`），或调整 `--retry-gap`、`--max-retries`。重跑前先确认注册商侧 NS 已保存并传播。
 - **Cloudflare 添加 zone 报 `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）**：先区分原因。若账号中有大量 `moved` 旧 zone，运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone 后重跑；该动作只处理 `moved`，不会动 `active`/`pending`。若账号原本没有 zone（或 moved 很少），通常是待激活 zone 达到数量上限：先把已有 zone 改 NS 并激活，再按每批不超过可用名额分批重跑剩余域名；达到上限后本次未创建成功的域名记为 `zone_action=skipped-zone-limit`，修正后重跑即可，已成功部分由部署记录跳过。个别 `moved` zone 删除被上游拒绝时记录在结果 CSV 的 `errors`，不代表其它 zone 也失败。

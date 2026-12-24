@@ -156,12 +156,20 @@ def row_label(row: Row) -> str:
     return row.domain
 
 
-def load_domain_rows(path: str, limit: int = 0, offset: int = 0) -> list[Any]:
+def load_domain_rows(
+    path: str,
+    limit: int = 0,
+    offset: int = 0,
+    table_config: str = "",
+    warnings_out: list[str] | None = None,
+) -> list[Any]:
     source = Path(path)
     try:
-        rows, _ = parse_domain_table(source)
+        rows, warnings = parse_domain_table(source, table_config=table_config or None)
     except DomainTableError as exc:
         raise ValueError(str(exc)) from exc
+    if warnings_out is not None:
+        warnings_out.extend(warnings)
     selected = list(rows)
     if offset and offset > 0:
         selected = selected[offset:]
@@ -172,9 +180,17 @@ def load_domain_rows(path: str, limit: int = 0, offset: int = 0) -> list[Any]:
     return selected
 
 
-def load_domains(path: str, limit: int = 0, offset: int = 0) -> list[str]:
+def load_domains(
+    path: str,
+    limit: int = 0,
+    offset: int = 0,
+    table_config: str = "",
+) -> list[str]:
     return [
-        row.domain for row in load_domain_rows(path, limit=limit, offset=offset)
+        row.domain
+        for row in load_domain_rows(
+            path, limit=limit, offset=offset, table_config=table_config
+        )
     ]
 
 
@@ -656,9 +672,16 @@ def run_batch(
     updater: Any = None,
     ss_client: Any = None,
 ) -> tuple[list[Row], int]:
+    table_warnings: list[str] = []
     domain_rows = load_domain_rows(
-        options.domains, limit=options.limit, offset=options.offset
+        options.domains,
+        limit=options.limit,
+        offset=options.offset,
+        table_config=getattr(options, "table_config", ""),
+        warnings_out=table_warnings,
     )
+    for message in table_warnings:
+        log(message, level=logging.WARNING)
     if updater is None and any(row.cf_account for row in domain_rows):
         raise ValueError(
             "主表包含非空 CF账号 列，cf_batch_activate.py 不支持按行分账号写入；"
@@ -799,6 +822,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "统一主表路径（CSV/TSV，默认英文表头并兼容中文别名，多余列忽略）；"
             "旧无表头 table.conf 会直接报错拒绝"
+        ),
+    )
+    parser.add_argument(
+        "--table-config",
+        default="",
+        help=(
+            "可选建站表头与域名商别名配置 JSON（columns/registrars）；"
+            "未指定时自动查找 deploy_configs/site_table.json（存在才加载）"
         ),
     )
     parser.add_argument(

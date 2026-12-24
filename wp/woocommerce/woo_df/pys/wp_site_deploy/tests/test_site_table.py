@@ -330,6 +330,42 @@ def test_invalid_table_config_rejected(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="未知字段"):
         load_site_table_config(cfg)
 
+    cfg.write_text(
+        json.dumps({"columns": {"反代ip": "reverse_server", "反代IP": "reverse_server"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="归一化后键重复"):
+        load_site_table_config(cfg)
+
+    cfg.write_text(
+        json.dumps({"registrars": {"我的商": "spaceship", "我的 商": "spaceship"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="归一化后别名重复"):
+        load_site_table_config(cfg)
+
+
+def test_table_config_merge_and_override_builtin_alias(tmp_path: Path) -> None:
+    cfg = tmp_path / "site_table.json"
+    cfg.write_text(
+        json.dumps(
+            {"columns": {"域名": "title", "site_address": "domain"}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8-sig",
+    )
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "site_address,域名,server\n"
+        "example.com,自定义标题,192.0.2.20\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table, table_config=cfg)
+    assert warnings == []
+    assert rows[0].domain == "example.com"
+    assert rows[0].title == "自定义标题"
+    assert load_site_table_config(cfg).resolve_registrar("飞船") == "spaceship"
+
 
 def test_resolve_site_server_from_table() -> None:
     server_config = {

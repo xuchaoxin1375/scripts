@@ -249,6 +249,78 @@ def test_table_cli_validate_english_headers_reordered_and_decorated_server(
     assert "extra" in captured.err and "已忽略" in captured.err
 
 
+def test_table_cli_uses_deploy_defaults_table_config_and_explicit_override(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "my_domain,server\nexample.com,A(192.0.2.20)\n",
+        encoding="utf-8",
+    )
+    server_config = tmp_path / "server_config.json"
+    server_config.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "server2": {
+                        "ip": "192.0.2.20",
+                        "ip_reverse": "192.0.2.20",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    defaults_cfg = tmp_path / "defaults_table.json"
+    defaults_cfg.write_text(
+        json.dumps({"columns": {"site_address": "domain"}}), encoding="utf-8"
+    )
+    explicit_cfg = tmp_path / "explicit_table.json"
+    explicit_cfg.write_text(
+        json.dumps({"columns": {"my_domain": "domain"}}), encoding="utf-8"
+    )
+    defaults_file = tmp_path / "deploy_defaults.json"
+    defaults_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "paths": {"table_config": str(defaults_cfg)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    base_args = [
+        "validate",
+        "--table",
+        str(table),
+        "--server-config",
+        str(server_config),
+        "--defaults",
+        str(defaults_file),
+    ]
+    code = wp_site_table.main(
+        [
+            "validate",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--defaults",
+            str(defaults_file),
+            "--table-config",
+            str(explicit_cfg),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "解析行数：1" in captured.out
+
+    code = wp_site_table.main(base_args)
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "缺少必需列" in captured.err
+
+
 def test_table_cli_validate_missing_explicit_server_config(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

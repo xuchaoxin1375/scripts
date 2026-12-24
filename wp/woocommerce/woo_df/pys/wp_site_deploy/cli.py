@@ -134,7 +134,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--table-config",
         default="",
-        help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。",
+        help=(
+            "表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 "
+            "paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。"
+        ),
     )
     parser.add_argument(
         "--ns-table",

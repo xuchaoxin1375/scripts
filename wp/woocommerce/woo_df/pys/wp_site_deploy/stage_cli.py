@@ -108,7 +108,10 @@ def _add_table_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--table-config",
         default="",
-        help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。",
+        help=(
+            "表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 "
+            "paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。"
+        ),
     )
     parser.add_argument("--offset", type=int, default=0, help="跳过前 N 条记录；默认 0。")
     parser.add_argument("--limit", type=int, default=0, help="最多处理 N 条；0 为不限。")
@@ -1922,7 +1925,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ns.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
     ns.add_argument("--table", default="", help="可选统一建站主表（默认英文表头，兼容中文别名），用于按域名补充注册商提示以优先调用对应适配器，并写入 manual 原因与待办清单。")
-    ns.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；仅在传入 --table 时使用。")
+    ns.add_argument("--table-config", default="", help="表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）；仅在传入 --table 时使用。")
     _add_registrar_options(ns)
     ns.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
     ns.add_argument("--dry-run", action="store_true", help="只读取当前 NS 并预览，不提交修改。")
@@ -1952,7 +1955,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dnssec.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
     dnssec.add_argument("--table", default="", help="可选统一建站主表（默认英文表头，兼容中文别名），用于按域名补充注册商提示以优先调用对应适配器。")
-    dnssec.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；仅在传入 --table 时使用。")
+    dnssec.add_argument("--table-config", default="", help="表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）；仅在传入 --table 时使用。")
     _add_registrar_options(dnssec)
     dnssec.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
     dnssec.add_argument(
@@ -2306,7 +2309,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--table", required=True, help="统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，显式必填）。"
     )
     ledger_parser.add_argument(
-        "--table-config", default="", help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。"
+        "--table-config",
+        default="",
+        help=(
+            "表头与域名商别名配置 JSON（columns/registrars）；未指定时读取部署默认参数 "
+            "paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。"
+        ),
     )
     ledger_parser.add_argument(
         "--deploy-ledger",

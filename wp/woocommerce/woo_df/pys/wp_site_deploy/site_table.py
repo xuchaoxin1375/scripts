@@ -223,11 +223,18 @@ def load_site_table_config(
     columns = data.get("columns", {})
     if not isinstance(columns, dict):
         raise ConfigError(f"建站表别名配置 columns 必须是对象：{path}")
+    seen_columns: dict[str, str] = {}
     for raw_name, canonical in columns.items():
         key = normalize_header(raw_name)
         target = str(canonical or "").strip()
         if not key:
             raise ConfigError(f"建站表别名配置 columns 存在空表头：{path}")
+        if key in seen_columns:
+            raise ConfigError(
+                f"建站表别名配置 columns 归一化后键重复："
+                f"{seen_columns[key]!r} 与 {raw_name!r}（{path}）"
+            )
+        seen_columns[key] = str(raw_name)
         if target not in CANONICAL_COLUMNS:
             raise ConfigError(
                 f"建站表别名配置 columns[{raw_name!r}] 的字段 {target!r} 不合法；"
@@ -238,11 +245,18 @@ def load_site_table_config(
     registrars = data.get("registrars", {})
     if not isinstance(registrars, dict):
         raise ConfigError(f"建站表别名配置 registrars 必须是对象：{path}")
+    seen_registrars: dict[str, str] = {}
     for raw_name, provider in registrars.items():
         key = normalize_registrar_alias(raw_name)
         target = str(provider or "").strip().lower()
         if not key:
             raise ConfigError(f"建站表别名配置 registrars 存在空别名：{path}")
+        if key in seen_registrars:
+            raise ConfigError(
+                f"建站表别名配置 registrars 归一化后别名重复："
+                f"{seen_registrars[key]!r} 与 {raw_name!r}（{path}）"
+            )
+        seen_registrars[key] = str(raw_name)
         if not _PROVIDER_NAME_PATTERN.fullmatch(target):
             raise ConfigError(
                 f"建站表别名配置 registrars[{raw_name!r}] 的域名商标识 {provider!r} 不合法"

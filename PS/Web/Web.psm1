@@ -849,18 +849,26 @@ function Get-DomainUserDictFromTableLite
     实际解析由 Python 适配层的 wp_site_table.py export 命令完成：
     支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名）、Tab/逗号自动识别、表头别名与注册商别名；
     列顺序调整、额外列与空表头列不影响读取，未识别列忽略并警告；无表头 table.conf 会被拒绝。结果字段包含
-    domain、user、template、title、ip、registrar、server 与 removeMall；不修改输入表。
+    domain、user、template、title、ip、registrar、server、cfAccount、reverseServer 与 removeMall；不修改输入表。
 
     .PARAMETER Table
     建站主表路径；调用方应显式传入统一建站主表。默认桌面 table.conf 仅为旧辅助命令的参数兼容，该文件也必须使用统一建站主表格式（默认英文表头并兼容中文别名）。
 
+    .PARAMETER TableConfig
+    表头与域名商别名配置 JSON（columns/registrars）；显式指定时文件必须存在；省略时使用部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。
+
     .EXAMPLE
     $rows = Get-DomainUserDictFromTableLite -Table /path/to/table.csv
+    $rows[0].domain
+
+    .EXAMPLE
+    $rows = Get-DomainUserDictFromTableLite -Table /path/to/table.csv -TableConfig /path/to/site_table.json
     $rows[0].domain
     #>
     [CmdletBinding()]
     param(
-        [Alias('Path')][string]$Table = "$env:USERPROFILE/Desktop/table.conf"
+        [Alias('Path')][string]$Table = "$env:USERPROFILE/Desktop/table.conf",
+        [string]$TableConfig = ""
     )
 
     if ([string]::IsNullOrWhiteSpace($Table))
@@ -913,6 +921,10 @@ function Get-DomainUserDictFromTableLite
             '--format', 'json',
             '--output', $tempJson
         )
+        if ($PSBoundParameters.ContainsKey('TableConfig') -and -not [string]::IsNullOrWhiteSpace($TableConfig))
+        {
+            $pythonArguments += @('--table-config', [string]$TableConfig)
+        }
         if ($PSVersionTable.PSVersion.Major -ge 6)
         {
             foreach ($arg in $pythonArguments) { $psi.ArgumentList.Add([string]$arg) }
@@ -945,6 +957,18 @@ function Get-DomainUserDictFromTableLite
                 if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "退出码 $($process.ExitCode)" }
                 throw "解析建站表失败：$Table`n$detail"
             }
+            if (-not [string]::IsNullOrWhiteSpace($stderr))
+            {
+                foreach ($warningLine in ($stderr -split '\r?\n'))
+                {
+                    $text = $warningLine.Trim()
+                    if ($text)
+                    {
+                        $text = $text -replace '^警告：', ''
+                        Write-Warning $text
+                    }
+                }
+            }
         }
         finally
         {
@@ -958,14 +982,16 @@ function Get-DomainUserDictFromTableLite
         {
             if ($null -eq $record) { continue }
             $result += @{
-                'domain'     = [string]$record.domain
-                'user'       = [string]$record.user
-                'template'   = [string]$record.template
-                'title'      = [string]$record.title
-                'ip'         = [string]$record.ip
-                'registrar'  = [string]$record.registrar
-                'server'     = [string]$record.server
-                'removeMall' = [bool]$record.remove_mall
+                'domain'        = [string]$record.domain
+                'user'          = [string]$record.user
+                'template'      = [string]$record.template
+                'title'         = [string]$record.title
+                'ip'            = [string]$record.ip
+                'registrar'     = [string]$record.registrar
+                'server'        = [string]$record.server
+                'cfAccount'     = [string]$record.cf_account
+                'reverseServer' = [string]$record.reverse_server
+                'removeMall'    = [bool]$record.remove_mall
             }
         }
         return $result
@@ -986,6 +1012,8 @@ function Get-DomainRoutesMaps
     param(
         [Alias('Table')]
         $FromTable = "$Desktop/table.conf",
+        # 可选表头与域名商别名配置 JSON（columns/registrars）
+        [string]$TableConfig = "",
         # proxy_pass 的风格,是否带上协议名
         [ValidateSet('http', 'https', '')]
         $Scheme = '',
@@ -995,17 +1023,21 @@ function Get-DomainRoutesMaps
         $RoutesMap
         
     )
-    if ($Scheme)
+    $schemePrefix = if ($Scheme)
     {
-        $Scheme += "://"
+        "${Scheme}://"
     }
-    $items = Get-DomainUserDictFromTableLite -Table $FromTable
+    else
+    {
+        ''
+    }
+    $items = Get-DomainUserDictFromTableLite -Table $FromTable -TableConfig $TableConfig
     Write-Verbose "Get domain-ip mapping table from table.conf,save result to $RoutesMap"
     # 先清空旧文件
     Clear-Content $RoutesMap 
     foreach ($item in $items)
     {
-        $line = ".$($item.domain) ${Scheme}$($item.ip);"
+        $line = ".$($item.domain) ${schemePrefix}$($item.ip);"
         $line | Tee-Object -Append -FilePath $RoutesMap 
     }
     Convert-CRLF -InputObject $RoutesMap -To LF -Replace

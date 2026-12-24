@@ -43,13 +43,14 @@ python $pys/wp_site_local.py clean --table /path/to/table.csv --execute
 python $pys/wp_site_local.py package --site-dir /path/to/site --mode zstd
 ```
 
-PowerShell 包装入口保持原命令名，可继续使用补全和帮助：
+PowerShell 包装入口保持原命令名，可继续使用补全和帮助（本地建站与清理命令支持 `-TableConfig` 透传，预检命令支持 `-Table` 与 `-TableConfig`）：
 
 ```powershell
 Deploy-WpSitesLocal -Table /path/to/table.csv
-Deploy-WpSitesLocal -Table /path/to/table.csv -WhatIf
-Remove-WpSitesLocal -Table /path/to/table.csv -WhatIf
+Deploy-WpSitesLocal -Table /path/to/table.csv -TableConfig /path/to/site_table.json -WhatIf
+Remove-WpSitesLocal -Table /path/to/table.csv -TableConfig /path/to/site_table.json -WhatIf
 Get-WpSitePacks -SiteDirecotry /path/to/site -Mode zstd
+Confirm-WpEnvironment -Table /path/to/table.csv -TableConfig /path/to/site_table.json -NoMysqlCheck
 Confirm-WpEnvironment
 ```
 

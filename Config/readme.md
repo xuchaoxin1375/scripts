@@ -2,6 +2,8 @@
 
 批量恢复有序的基础模板站nginx配置文件
 
+批量建站配置模板见 [deploy_configs_templates/README.md](deploy_configs_templates/README.md)。
+
 ```powershell
 $range = @(1, 2, 4, 6, 7)
 $countries = 'us', 'uk', 'de', 'fr', 'es', 'it'

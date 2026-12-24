@@ -780,6 +780,9 @@ function Invoke-CFBatchActivate
     .PARAMETER Domains
     统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，多余列忽略）；无表头 conf/txt 会直接报错拒绝。
 
+    .PARAMETER TableConfig
+    表头与域名商别名配置 JSON（columns/registrars）；显式指定时文件必须存在；省略时使用部署默认参数 paths.table_config，再回退 deploy_configs/site_table.json（存在才加载）。
+
     .PARAMETER CfAccount
     目标 CF 账号名、邮箱或序号（cf_config 中的 accounts 键）。
 
@@ -857,6 +860,7 @@ function Invoke-CFBatchActivate
     param(
         [Parameter(Mandatory = $true)]
         [string]$Domains,
+        [string]$TableConfig = "",
         [Parameter(Mandatory = $true)]
         [string]$CfAccount,
         [string]$CfConfig = $cf_config,
@@ -950,6 +954,7 @@ function Invoke-CFBatchActivate
         "--cf-interval", "$CfInterval"
     )
     if (![string]::IsNullOrWhiteSpace($SsConfig)) { $pythonArgs += @("--ss-config", $SsConfig) }
+    if (![string]::IsNullOrWhiteSpace($TableConfig)) { $pythonArgs += @("--table-config", $TableConfig) }
     if (![string]::IsNullOrWhiteSpace($SsAccount)) { $pythonArgs += @("--ss-account", $SsAccount) }
     if (![string]::IsNullOrWhiteSpace($Output)) { $pythonArgs += @("--output", $Output) }
     $preview = $Preview -or $WhatIfPreference

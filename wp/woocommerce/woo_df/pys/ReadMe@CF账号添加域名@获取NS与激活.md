@@ -343,11 +343,14 @@ python $pys/cf_batch_activate.py `
 - 失败重跑是幂等的：已有 zone 复用、NS 一致跳过、已 `active` 的 zone 不再触发检查。
 - 写入顺序是先建 zone、再改 NS；若域名不在 Spaceship 账号中，zone 会保留但 NS 不会自动改，CSV 记 `ns_action=manual`，需要手动改 NS 或补上对应注册商账号后重跑。
 
-PowerShell 入口 `Invoke-CFBatchActivate` 位于 [Cloudflare.psm1](../../../../PS/Cloudflare/Cloudflare.psm1)，参数与 Python 脚本一一对应：
+PowerShell 入口 `Invoke-CFBatchActivate` 位于 [Cloudflare.psm1](../../../../PS/Cloudflare/Cloudflare.psm1)，参数与 Python 脚本一一对应；两者都支持显式 `-TableConfig` / `--table-config` 或自动查找 `deploy_configs/site_table.json`（旧脚本不读取 `deploy_defaults.json`）：
 
 ```powershell
 # 只读预览：不创建 zone、不改 NS
 Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.csv -SsAccount dezhe -WhatIf
+
+# 使用自定义表头别名配置
+Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.csv -TableConfig /path/to/site_table.json -WhatIf
 
 # 小批写入：先处理 5 个
 Invoke-CFBatchActivate -CfAccount cf10 -Domains /path/to/table.csv -SsAccount dezhe -Limit 5

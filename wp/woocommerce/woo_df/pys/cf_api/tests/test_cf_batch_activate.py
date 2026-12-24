@@ -218,6 +218,26 @@ class TestDomainLoading(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_load_table_with_explicit_table_config(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write("site_address,server\nexample.com,192.0.2.10\n")
+            table_path = handle.name
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write('{"columns": {"site_address": "domain"}}')
+            config_path = handle.name
+        try:
+            self.assertEqual(
+                batch.load_domains(table_path, table_config=config_path),
+                ["example.com"],
+            )
+        finally:
+            os.unlink(table_path)
+            os.unlink(config_path)
+
 
 class TestNameserverComparison(unittest.TestCase):
     def test_normalize_and_equal(self):

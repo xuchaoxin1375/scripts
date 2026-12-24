@@ -119,7 +119,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | 人员映射 | `WP_TEAM_JSON`；否则 `C:/sites/wp_sites/SpiderTeam.json`、`~/sites/wp_sites/SpiderTeam.json` |
 | 域名表 | 通过 `--table` 指定统一建站主表路径，或使用部署默认参数的 `table` 字段；代码内置不设固定默认文件；默认英文表头并兼容中文别名，可选 `cf_account`/`CF账号` 与 `reverse_server`/`反代服务器` 列逐行指定账号与入口目标 |
 | 部署记录 | 桌面 `deploy_results/<主表名>.deploy-ledger.json`；`DEPLOY_RESULTS_DIR` 可覆盖根目录，`--deploy-ledger`/`--ledger`/`-L` 可指定完整路径 |
-| 建站表别名配置 | 可选；`--table-config` 优先，否则查找 `deploy_configs/site_table.json` |
+| 建站表别名配置 | 可选；`--table-config` / `-TableConfig`（显式路径必须存在）优先；其次部署默认参数的 `paths.table_config`；否则查找 `deploy_configs/site_table.json`（存在才加载）；均未配置时使用内置英文/中文别名。`cf_batch_activate.py` 与旧 CF 包装只支持显式参数或默认 `deploy_configs/site_table.json`，不读取 `deploy_defaults.json` |
 | NS 结果表 | 桌面 `domains_nameservers.csv` |
 | 本地 routes.map | 桌面 `routes.map.conf` |
 
@@ -143,7 +143,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 ### 统一部署默认参数 deploy_defaults.json
 
-`deploy_defaults.json` 用于收拢日常高频、非敏感的部署默认值，避免每次重复填写表路径、默认 CF 账号、重试参数与域名商代理；账号密钥仍保留在账号配置文件中，不写入该文件。模板见 [deploy_configs_templates/deploy_defaults.json](../deploy_configs_templates/deploy_defaults.json)，真实文件只放在本机 `deploy_configs/`（已在 `.gitignore` 中忽略）。
+`deploy_defaults.json` 用于收拢日常高频、非敏感的部署默认值，避免每次重复填写表路径、默认 CF 账号、重试参数与域名商代理；账号密钥仍保留在账号配置文件中，不写入该文件。模板见 [deploy_configs_templates/deploy_defaults.json](../../../../../Config/deploy_configs_templates/deploy_defaults.json)，真实文件只放在本机 `deploy_configs/`（已在 `.gitignore` 中忽略）。
 
 加载与优先级（高到低）：
 
@@ -247,7 +247,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 - `vps.vps_set.<name>.ips`：独立反代服务器 IP 列表，供主表 `反代服务器` 列的 IP 或 `ip_reverse` 匹配；条目名也可直接填入 `反代服务器` 列，但要求该条目 `ips` 唯一（含多个 IP 时请填具体 IP）；
 - `vps.vps_set.<name>.ssh`、`nginx.prefix`：反代服务器 SSH 参数与反代 nginx 配置前缀；仅在增强反代时需要，基础方案不要求在 `vps.vps_set` 中配置条目。
 
-模板文件位于 [deploy_configs_templates/server_config.json](../deploy_configs_templates/server_config.json)。模板只给出字段骨架，使用前应替换占位内容。
+模板文件位于 [deploy_configs_templates/server_config.json](../../../../../Config/deploy_configs_templates/server_config.json)。模板只给出字段骨架，使用前应替换占位内容。
 
 ### 后端工作模式：基础方案与增强反代
 
@@ -296,7 +296,7 @@ flowchart TD
 
 ### 域名表格式与 IP 语义
 
-`--table`（或部署默认参数 `table`）必须提供统一建站主表；主表默认使用英文表头并兼容中文别名与历史英文别名，无表头旧 `table.conf`、`table-old.conf` 或 `.txt` 会被拒绝。表格支持 UTF-8（可带 BOM）、UTF-16（带 BOM，兼容 Excel Unicode 文本）或 GB18030（兼容 GB2312/GBK）编码、Tab 或逗号分隔，自动识别分隔符与表头别名；按表头名映射，列顺序调整、额外列与空表头列不影响读取（额外列忽略并警告）。规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
+`--table`（或部署默认参数 `table`）必须提供统一建站主表；主表默认使用英文表头并兼容中文别名与历史英文别名，无表头旧 `table.conf`、`table-old.conf` 或 `.txt` 会被拒绝。表格支持 UTF-8（可带 BOM）、UTF-16（带 BOM，兼容 Excel Unicode 文本）或 GB18030（兼容 GB2312/GBK）编码、Tab 或逗号分隔，自动识别分隔符与表头别名；按表头名映射，列顺序调整、额外列与空表头列不影响读取（额外列忽略并警告）。规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../../../../../Config/deploy_configs_templates/sites_template.csv)：
 
 ```csv
 domain,registrar,cf_account,user,template,title,remove_mall,server,reverse_server
@@ -307,7 +307,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 列语义与校验规则：
 
 - `domain`（兼容 `域名`）：必需；兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀（如 `example.co.uk`）；
-- `registrar`（兼容 `注册商`）：可空；按别名映射为 API 域名商标识，如 `飞船` 映射为 `spaceship`，`ultahost` 映射为 `ultahost`；未识别别名在预检阶段报错；配置文件见 [deploy_configs_templates/site_table.json](../deploy_configs_templates/site_table.json)；
+- `registrar`（兼容 `注册商`）：可空；按别名映射为 API 域名商标识，如 `飞船` 映射为 `spaceship`，`ultahost` 映射为 `ultahost`；未识别别名在预检阶段报错；配置文件见 [deploy_configs_templates/site_table.json](../../../../../Config/deploy_configs_templates/site_table.json)；
 - `cf_account`（兼容 `CF账号`）：可选列，也可整列缺省；填 Cloudflare 配置中的账号名，非空时该行查询与写入使用此账号，优先于 `--cf-account`；空白或没有该列的行使用默认账号（部署/阶段为 `--cf-account`，默认 `account1`；`cf-status` 未指定时还可使用环境变量凭据）；只接受配置账号名，不接受邮箱/序号；未知账号名在阶段预检或联网前报错；可用 `wp_site_table.py validate --table ... --cf-config ...` 提前校验；
 - `user`（兼容 `数据采集员`）：人员名，用于人员映射与宝塔站点目录；
 - `template`、`title`、`remove_mall`（兼容 `模板`、`网站标题`、`限制品类等级`）：本地建站字段；线上部署不使用；网站标题空白时本地建站视图以域名替代；限制品类等级仅允许空白、`0`、`1`；
@@ -342,7 +342,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | `--server` | 由主表 `server` 列推导 | `server_config.json` 中的服务器名称，例如 `server2`；显式提供时必须与主表推导结果一致 |
 | `--cf-account` | `account1`，可被部署默认参数覆盖 | 主表 `cf_account`/`CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `cf_account` 非空的行按表列账号执行 |
 | `--table` | 必填，可在部署默认参数中配置 `table` | 统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列不影响读取）；无表头旧表会被拒绝 |
-| `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON；默认查找 `deploy_configs/site_table.json` |
+| `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON（`columns` 映射表头到规范字段、`registrars` 映射注册商别名）；优先级：显式参数 > `deploy_defaults.json` 的 `paths.table_config` > `deploy_configs/site_table.json` > 内置别名；模板见 [Config/deploy_configs_templates/site_table.json](../../../../../Config/deploy_configs_templates/site_table.json) |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |
 | `--routes-map` | 桌面 `routes.map.conf` | 本地生成的 map 文件；单独立反代目标沿用该路径，多目标在同目录派生 `<基名>.<反代IP>.conf`，基础方案行不生成路由 |
 | `--server-config` | 自动发现 | 服务器配置路径 |
