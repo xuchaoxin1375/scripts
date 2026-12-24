@@ -1439,7 +1439,7 @@ bash $sh/backup_sites/deploy_recovery_sites.sh -f ~/migrate.txt --jobs 4 \
   --db-host 127.0.0.1 --db-port 3306 --db-user root --db-pass '<mysql-password>'
 ```
 
-部署脚本不再内置默认数据库密码；未通过 `--db-*` 参数指定时，请通过环境变量 `DB_USER`、`DB_PASSWORD`、`DB_HOST`、`DB_PORT` 提供连接信息。定时入口 `deploy_wp_schd.sh` 不带参数调用 `/deploy.sh`，同样依赖这些环境变量（可在 crontab 行内设置，或在服务器专属副本中注入）。
+部署脚本不再内置默认数据库密码；未通过 `--db-*` 参数指定时，可按顺序通过环境变量 `DB_USER`、`DB_PASSWORD`、`DB_HOST`、`DB_PORT` 提供连接信息，或沿用上文 **mysql免密登录配置** 的 `~/.my.cnf`。使用 `.my.cnf` 免密且未传入 `DB_PASSWORD` 时，部署脚本沿用客户端默认凭证并保留 `wp-config.php` 中原有的数据库密码；若 `.my.cnf` 的用户名/主机/端口与默认值不同，仍需通过参数或环境变量指定。定时入口 `deploy_wp_schd.sh` 不带参数调用 `/deploy.sh`，同样依赖这些环境变量或 `.my.cnf`（可在 crontab 行内设置，或在服务器专属副本中注入）。
 
 拉取与部署的完整参数、状态恢复、清单字段和约束分别见 [pull_migrate_pkgs.sh 说明](backup_sites/README.get_site_pkgs.md#pull_migrate_pkgssh)、[deploy_recovery_sites.sh 说明](backup_sites/README.get_site_pkgs.md#deploy_recovery_sitessh) 与 [设计说明](backup_sites/DESIGN.backup_sites.md#按白名单拉取与双列映射部署方案)。
 

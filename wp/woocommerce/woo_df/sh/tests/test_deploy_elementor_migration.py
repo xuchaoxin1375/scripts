@@ -17,6 +17,7 @@ DEPLOY_SCRIPT = SH_DIR / "deploy_wp_full.sh"
 FUNCTIONS = (
     "is_valid_domain_name",
     "build_elementor_migration_sql",
+    "mysql_cmd",
     "update_elementor_after_import",
     "cleanup_elementor_generated_css",
 )

@@ -18,7 +18,7 @@
 # 1. 对于多个磁盘的服务器,检测磁盘使用情况自动处理解压位置(为每个盘事先设定一个项目目录)
 # 2. 并发部署中的日志打印在终端容易错乱,改进此问题.
 
-VERSION=20261224.1753
+VERSION=20261224.1803
 shopt -s extglob globstar
 shopt -s nullglob
 # === 配置参数 ===
@@ -684,6 +684,18 @@ php_escape_single_quoted() {
 }
 export -f php_escape_single_quoted
 
+# === 函数：执行 mysql 客户端命令 ===
+# DB_PASSWORD 非空时通过 MYSQL_PWD 传入；为空时不设置该变量，沿用 ~/.my.cnf、
+# mysql_config_editor 或已有 MYSQL_PWD 等客户端默认凭证配置。
+mysql_cmd() {
+    if [[ -n "${DB_PASSWORD:-}" ]]; then
+        MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$@"
+    else
+        mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$@"
+    fi
+}
+export -f mysql_cmd
+
 # === 函数：修改wp-config.php ===
 update_wp_config() {
     local wp_config_path="$1"
@@ -697,6 +709,9 @@ update_wp_config() {
     fi
 
     log "正在修改 $wp_config_path ..."
+    if [[ -z "${DB_PASSWORD:-}" ]]; then
+        log "ℹ️ 未提供数据库密码，保留 wp-config.php 中原有 DB_PASSWORD 值（如需覆盖请使用 --db-pass 或环境变量 DB_PASSWORD）"
+    fi
 
     # WordPress 通过 DB_HOST 的 host:port 形式使用非默认端口
     db_port="${DB_PORT:-3306}"
@@ -708,7 +723,7 @@ update_wp_config() {
     escaped_db_host=$(php_escape_single_quoted "$effective_db_host")
     escaped_db_name=$(php_escape_single_quoted "$db_name")
     escaped_db_user=$(php_escape_single_quoted "$DB_USER")
-    escaped_db_password=$(php_escape_single_quoted "$DB_PASSWORD")
+    escaped_db_password=$(php_escape_single_quoted "${DB_PASSWORD:-}")
 
     tmp_file=$(mktemp "${wp_config_path}.tmp.XXXXXX") || {
         log "Error❌ 创建 wp-config.php 临时文件失败: $wp_config_path"
@@ -737,7 +752,11 @@ BEGIN {
         next
     }
     if (line ~ /^[ \t]*define[ \t]*\([ \t]*['"]DB_PASSWORD['"][ \t]*,/) {
-        print "define( 'DB_PASSWORD', '" password "' );"
+        if (password != "") {
+            print "define( 'DB_PASSWORD', '" password "' );"
+        } else {
+            print line
+        }
         next
     }
     print line
@@ -879,7 +898,7 @@ audit_site_url_consistency() {
     fi
     expected_url="https://www.${final_domain}"
 
-    if ! db_rows=$(MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -N -B "$db_name" -e "SELECT option_name, option_value FROM wp_options WHERE option_name IN ('home','siteurl');" 2>&1); then
+    if ! db_rows=$(mysql_cmd -N -B "$db_name" -e "SELECT option_name, option_value FROM wp_options WHERE option_name IN ('home','siteurl');" 2>&1); then
         log "Error❌ 查询数据库[$db_name] 的 home/siteurl 失败: $db_rows"
         return 1
     fi
@@ -1048,7 +1067,7 @@ update_elementor_after_import() {
     if ! sql="$(build_elementor_migration_sql "$old_domain" "$new_domain" "$table_prefix")"; then
         return 1
     fi
-    if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$db_name" <<<"$sql"; then
+    if ! mysql_cmd "$db_name" <<<"$sql"; then
         log "Error❌ 更新 Elementor 数据失败: 数据库=[$db_name], 旧域名=[$old_domain], 新域名=[$new_domain]"
         return 1
     fi
@@ -1117,21 +1136,21 @@ import_sql_file() {
     log "📦 正在处理数据库: $db_name"
 
     # 导入前现检查是否有对应数据库存在,如果有先移除旧数据库!
-    if MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" -e "DROP DATABASE IF EXISTS \`${db_name}\`;"; then
+    if mysql_cmd -e "DROP DATABASE IF EXISTS \`${db_name}\`;"; then
         log "🗑️ 旧数据库已删除。"
     else
         log "Error❌ 删除旧数据库失败，请检查数据库连接和权限。"
         return 1
     fi
     # 创建数据库(空数据库)
-    if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" <<<"CREATE DATABASE IF NOT EXISTS \`${db_name}\`;"; then
+    if ! mysql_cmd <<<"CREATE DATABASE IF NOT EXISTS \`${db_name}\`;"; then
         log "Error❌ 创建数据库失败，请检查数据库连接和权限。"
         return 1
     fi
 
     # 导入 SQL 文件
     log "🚚 正在导入 SQL 文件: $sql_file 到数据库 $db_name"
-    if MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$db_name" < "$sql_file"; then
+    if mysql_cmd "$db_name" < "$sql_file"; then
         # log "✅ 数据库 $db_name 成功导入。"
         return 0
     else
@@ -1593,7 +1612,7 @@ WHERE option_name IN ('home', 'siteurl');
 
             # === 配置数据库===
 
-            if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -P "$DB_PORT" "$db_name" -e "$URL_MODE_SQL"; then
+            if ! mysql_cmd "$db_name" -e "$URL_MODE_SQL"; then
                 log "Error❌ 更新站点[$db_name]的 home/siteurl 失败"
                 return 1
             fi

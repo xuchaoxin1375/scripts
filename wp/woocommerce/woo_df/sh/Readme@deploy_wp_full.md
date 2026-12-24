@@ -28,6 +28,8 @@
 | `--db-port PORT` | `DB_PORT` | `3306` | 数据库端口，范围 `1-65535` |
 
 - 脚本不内置默认数据库密码；使用密码认证时通过 `--db-pass`、`--db-password` 或环境变量 `DB_PASSWORD` 提供，避免把凭据写入仓库或脚本。
+- 未提供数据库密码时兼容免密配置：`mysql` 客户端调用不设置 `MYSQL_PWD`，沿用 `~/.my.cnf`、`mysql_config_editor`、auth_socket 或已有 `MYSQL_PWD` 等客户端默认凭证；`update_wp_config` 保留 `wp-config.php` 中原有的 `DB_PASSWORD`，不会写成空值。若包内 `wp-config.php` 缺少密码或与 `.my.cnf` 中的实际密码不同，仍需通过 `--db-pass`/`DB_PASSWORD` 传入；若数据库账号本身使用空密码且需要清空旧值，需手动调整 `wp-config.php`。
+- 脚本仍会向 `mysql` 显式传递 `-h DB_HOST -u DB_USER -P DB_PORT`；`.my.cnf` 中的用户名、主机或端口与默认值不同时，需通过对应参数或环境变量指定。
 - 数据库名没有命令行参数，按 `<人员目录名>_<最终域名>` 生成(例如 `user_example.com`)。
 - 非 `3306` 端口部署时，`update_wp_config` 将 `wp-config.php` 的 `DB_HOST` 写成 `HOST:PORT`，避免 WordPress 仍连接默认端口；`DB_PORT` 同时用于 `mysql` 客户端连接与部署前连通性检查。
 - `mysql` 客户端调用(含部署前 `check_mysql` 检查)通过 `MYSQL_PWD` 传递密码，密码不进入命令行参数；`update_wp_config` 通过环境变量向 `awk` 传值并转义 PHP 单引号字符串，密码包含 `/`、`&`、引号或反斜杠时可正常写入 `wp-config.php`。

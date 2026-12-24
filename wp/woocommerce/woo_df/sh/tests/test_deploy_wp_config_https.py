@@ -326,6 +326,33 @@ class DeployWpConfigHttpsTest(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(config.read_bytes(), first_bytes)
 
+    def test_update_wp_config_preserves_password_when_not_provided(self) -> None:
+        config = self.write_config(
+            "<?php\n"
+            "define('DB_NAME', 'old_db');\n"
+            'define("DB_USER", "old_user");\n'
+            "define( 'DB_PASSWORD', 'keep_pass' );\n"
+            "define( 'DB_HOST', 'old_host' );\n"
+            '/* Add any custom values between this line and the "stop editing" line. */\n'
+            "require_once ABSPATH . 'wp-settings.php';\n"
+        )
+        body = (
+            'DB_HOST="db.internal"\n'
+            'DB_PORT="3306"\n'
+            'DB_USER="new_user"\n'
+            "DB_PASSWORD=''\n"
+            'db_name="user_site"\n'
+            f'update_wp_config "{config}"\n'
+        )
+        result = self.run_function(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = config.read_text(encoding="utf-8")
+        self.assertIn("define( 'DB_HOST', 'db.internal' );", text)
+        self.assertIn("define( 'DB_USER', 'new_user' );", text)
+        self.assertIn("define( 'DB_PASSWORD', 'keep_pass' );", text)
+        self.assertIn("保留 wp-config.php 中原有 DB_PASSWORD", result.stdout)
+        self.assert_php_lint_ok(config)
+
     def test_update_wp_config_appends_non_default_port_and_escapes_values(self) -> None:
         config = self.write_config(
             "<?php\n"

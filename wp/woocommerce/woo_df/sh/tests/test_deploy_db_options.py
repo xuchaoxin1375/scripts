@@ -63,6 +63,11 @@ class DeployDbOptionsTest(unittest.TestCase):
         parse_end = script_text.index("# === 函数：校验数据库连接参数 ===", parse_start)
         cls.parse_body = script_text[parse_start:parse_end].rstrip() + "\n"
 
+        mysql_start = script_text.index("mysql_cmd() {")
+        mysql_end = script_text.index("export -f mysql_cmd", mysql_start)
+        mysql_end = script_text.index("\n", mysql_end) + 1
+        cls.mysql_cmd_body = script_text[mysql_start:mysql_end]
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="deploy-db-options-"))
 
@@ -207,6 +212,51 @@ class DeployDbOptionsTest(unittest.TestCase):
         result = self.run_parser([], env=env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("1-65535", result.stderr)
+
+    def run_mysql_cmd(
+        self,
+        *,
+        password: str,
+        env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        helper = self.tmp / "mysql_helper.sh"
+        script = (
+            "#!/usr/bin/env bash\n"
+            "set -u\n"
+            "mysql() {\n"
+            "    printf 'ENV_MYSQL_PWD=%s\\n' \"${MYSQL_PWD-<unset>}\"\n"
+            "    printf 'ARGS=%s\\n' \"$*\"\n"
+            "}\n"
+            "DB_HOST='localhost'\n"
+            "DB_USER='root'\n"
+            "DB_PORT='3306'\n"
+            f"DB_PASSWORD={shlex.quote(password)}\n"
+            + self.mysql_cmd_body
+            + "\n"
+            + "mysql_cmd 'user_site' -e 'SELECT 1'\n"
+        )
+        helper.write_text(script, encoding="utf-8", newline="\n")
+        return run_bash([str(helper)], env=env)
+
+    def test_mysql_cmd_preserves_passwordless_client_configuration(self) -> None:
+        env = self.clean_env()
+        env.pop("MYSQL_PWD", None)
+        result = self.run_mysql_cmd(password="", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ENV_MYSQL_PWD=<unset>", result.stdout)
+        self.assertIn("ARGS=-h localhost -u root -P 3306 user_site -e SELECT 1", result.stdout)
+        self.assertNotIn("ENV_MYSQL_PWD=\n", result.stdout)
+
+        env["MYSQL_PWD"] = "client-secret"
+        result = self.run_mysql_cmd(password="", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ENV_MYSQL_PWD=client-secret", result.stdout)
+
+        result = self.run_mysql_cmd(password="db-secret", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ENV_MYSQL_PWD=db-secret", result.stdout)
+        self.assertNotIn("client-secret", result.stdout)
+        self.assertNotIn(" -p", result.stdout)
 
     def test_mysql_calls_do_not_pass_password_on_command_line(self) -> None:
         self.assertNotIn('-p"$DB_PASSWORD"', self.script_text)

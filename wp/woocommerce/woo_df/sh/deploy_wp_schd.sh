@@ -27,7 +27,8 @@ eof
 
 LOG_FILE="/srv/uploads/uploader/files/$(date +%Y-%m-%d).log"
 
-# 本脚本以定时任务方式无参数调用 /deploy.sh，数据库密码通过环境变量继承。
-# 请在 crontab 或服务器专属脚本中提供 DB_USER/DB_PASSWORD/DB_HOST/DB_PORT，不要在仓库脚本中写入密码。
+# 本脚本以定时任务方式无参数调用 /deploy.sh，数据库连接信息通过环境变量继承：
+# 提供 DB_USER/DB_PASSWORD/DB_HOST/DB_PORT，或沿用 ~/.my.cnf 等 MySQL 客户端免密配置。
+# 不要在仓库脚本中写入密码；未提供 DB_PASSWORD 时部署脚本会保留 wp-config.php 原有数据库密码。
 bash /deploy.sh >> "$LOG_FILE" 2>&1
 # bash /deploy.sh -r /wwwdata/wwwroot >> "$LOG_FILE" 2>&1

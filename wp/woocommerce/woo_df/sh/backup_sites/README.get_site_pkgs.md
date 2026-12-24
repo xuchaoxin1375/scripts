@@ -358,7 +358,7 @@ shop.example.net shop.example.com
 | `-j, --jobs <n>` | `4`（范围 `1-16`） | 固定 worker 数 |
 | `--only <domains>` | 空 | 仅处理逗号分隔的指定源域名；未命中计划时报错 |
 | `--db-user <user>` | 未指定 | 传给 `deploy_wp_full.sh --db-user`；未指定时使用部署脚本的环境变量或默认值 |
-| `--db-pass, --db-password <pass>` | 未指定 | 数据库密码；包装脚本导出为 `DB_PASSWORD` 传给部署脚本，不进入子进程参数、日志与续跑命令；未指定时继承已有环境变量 |
+| `--db-pass, --db-password <pass>` | 未指定 | 数据库密码；包装脚本导出为 `DB_PASSWORD` 传给部署脚本，不进入子进程参数、日志与续跑命令；未指定时继承已有环境变量，仍未提供时部署脚本沿用 `.my.cnf` 等免密配置并保留 `wp-config.php` 原有密码 |
 | `--db-host <host>` | 未指定 | 传给 `deploy_wp_full.sh --db-host`；未指定时使用部署脚本的环境变量或默认值 |
 | `--db-port <port>` | 未指定 | 数据库端口，范围 `1-65535`；传给 `deploy_wp_full.sh --db-port` |
 | `--remove-after-deploy` | 关闭 | 部署成功后删除该站两个包；默认保留原包 |

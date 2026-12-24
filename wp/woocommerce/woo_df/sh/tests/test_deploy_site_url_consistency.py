@@ -17,6 +17,7 @@ SH_DIR = Path(__file__).resolve().parent.parent
 DEPLOY_SCRIPT = SH_DIR / "deploy_wp_full.sh"
 FUNCTIONS = (
     "wp_site_url_consistency_issues",
+    "mysql_cmd",
     "audit_site_url_consistency",
 )
 
