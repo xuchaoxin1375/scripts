@@ -5,8 +5,9 @@
 --------------
 1. **stdout 只放数据**,stderr 只放诊断。所有进度/警告走 ``logging``,
    因此 ``... > out.json`` / ``| jq`` 拿到的永远是干净数据。
-   默认级别为 ``NOTICE``:正常执行只有结果摘要(含输出文件的绝对路径)、
-   警告与长任务进度(批量导出每 5 秒一行),``-v`` 看阶段细节,``-vv`` 看请求明细。
+   默认级别为 ``INFO``:正常执行输出过程日志与结果摘要(含输出文件的绝对路径)、
+   警告与长任务进度(批量导出每 5 秒一行),``-q`` 只保留警告及以上,
+   ``-v`` / ``-vv`` 看请求明细(DEBUG),也可用 ``--log-level`` 显式指定。
 2. **库不打印、不交互、不退出**。模块导入无副作用;需要交互的选择逻辑
    只在显式传入 CLI 参数时启用(且非 TTY 时报错而不是卡住)。
 3. **错误是类型化的**。网络/鉴权/权限/限流/未找到分别抛不同异常,并携带
@@ -418,6 +419,58 @@ class DomainNotFoundError(SpaceshipError):
     """域名不在任何已配置账号下(本地判定,非 HTTP 404)。"""
 
 
+def _select_probe_failure(
+    failed: Sequence[tuple[str, SpaceshipError]],
+) -> SpaceshipError:
+    """从探测失败中选一个代表性异常,决定最终退出码(鉴权 > 网络 > 其他)。"""
+    for kind in (SpaceshipAuthError, SpaceshipForbiddenError):
+        for _name, exc in failed:
+            if isinstance(exc, kind):
+                return exc
+    for _name, exc in failed:
+        if isinstance(exc, SpaceshipConnectionError):
+            return exc
+    for _name, exc in failed:
+        if isinstance(exc, SpaceshipAPIError):
+            return exc
+    return failed[0][1]
+
+
+def _probe_failure_error(
+    domain: str,
+    failed: Sequence[tuple[str, SpaceshipError]],
+    not_found: int,
+) -> SpaceshipError:
+    """把多账号探测失败汇总成与主失败类型一致的异常。"""
+    details = "; ".join(f"{name}: {exc}" for name, exc in failed)
+    suffix = f"; 其余 {not_found} 个账号未找到" if not_found else ""
+    message = (
+        f"无法确认域名 {domain} 的归属: "
+        f"{len(failed)} 个账号探测失败({details}){suffix}"
+    )
+    primary = _select_probe_failure(failed)
+    if isinstance(primary, (SpaceshipAuthError, SpaceshipForbiddenError)):
+        return type(primary)(primary.status_code, message)
+    if isinstance(primary, SpaceshipConnectionError):
+        return SpaceshipConnectionError(
+            message, endpoint=primary.endpoint, cause=primary
+        )
+    if isinstance(primary, SpaceshipAPIError):
+        return type(primary)(
+            primary.status_code,
+            message,
+            code=primary.code,
+            method=primary.method,
+            endpoint=primary.endpoint,
+            request_id=primary.request_id,
+            retry_after=primary.retry_after,
+            payload=primary.payload,
+        )
+    if isinstance(primary, ConfigError):
+        return ConfigError(message)
+    return primary
+
+
 # ---------------------------------------------------------------- 账号健康
 
 
@@ -720,13 +773,13 @@ def setup_logging(
     """配置本模块的日志输出(幂等)。
 
     级别优先级:``level`` 参数 > ``verbose`` / ``quiet`` > 环境变量 ``SP_LOG_LEVEL``
-    > 默认 ``NOTICE``(只输出结果摘要、长任务进度与警告)。
+    > 默认 ``INFO``(过程日志、结果摘要、长任务进度与警告)。
 
     Args:
         level: 显式级别(名称或数值);None 表示按下面规则推断
         log_file: 滚动日志文件路径(空则只输出到终端);默认也会读 ``SP_LOG_FILE``
         quiet: 只保留 WARNING 及以上
-        verbose: 0=默认;1=INFO(过程);2+=DEBUG(请求明细)
+        verbose: 0=默认(INFO);1+=DEBUG(请求明细)
         json_logs: 终端输出改为一行一个 JSON
         no_color: 关闭 ANSI 颜色(非 TTY 时本来就不上色)
         max_bytes: 单个日志文件大小上限,超出后滚动
@@ -744,16 +797,13 @@ def setup_logging(
     verbosity = int(verbose or 0)
     if explicit is not None:
         effective = explicit
-    elif verbosity >= 2:
+    elif verbosity >= 1:
         effective = logging.DEBUG
-    elif verbosity == 1:
-        effective = logging.INFO
     elif quiet:
         effective = logging.WARNING
     else:
-        effective = (
-            parse_level(os.environ.get("SP_LOG_LEVEL"), default=None) or NOTICE_LEVEL
-        )
+        env_level = parse_level(os.environ.get("SP_LOG_LEVEL"), default=None)
+        effective = env_level if env_level is not None else logging.INFO
 
     _clear_handlers()
     _reset_child_levels()
@@ -2591,9 +2641,9 @@ class APIClient:
         try:
             result = self._request("GET", f"/domains/{domain}")
         except SpaceshipNotFoundError:
-            LOG.debug("账号 %s 中不存在域名 %s", self.account or "-", domain)
+            LOG.info("账号 %s 中不存在域名 %s", self.account or "-", domain)
             return None
-        LOG.debug("账号 %s 命中域名 %s", self.account or "-", domain)
+        LOG.info("账号 %s 命中域名 %s", self.account or "-", domain)
         return result if isinstance(result, dict) else None
 
     def get_domain_from_all_accounts(
@@ -2601,53 +2651,91 @@ class APIClient:
     ) -> dict[str, Any] | None:
         """在所有已配置账号中查找域名。
 
+        逐账号探测并输出结果(INFO);探测失败(401/403/429/5xx/网络等)记录
+        WARNING 并计入失败账号。只有所有可查询账号都确认不存在时才返回 None;
+        若未找到但部分账号探测失败,无法确认归属,按主失败类型抛出异常。
+
         Returns:
-            ``{"account": ..., "domain_info": {...}}`` 或 None
+            ``{"account": ..., "domain_info": {...}}`` 或 None(所有账号均 404)
+
+        Raises:
+            ConfigError: 没有可用账号或凭证
+            SpaceshipAuthError / SpaceshipForbiddenError: 未找到且存在鉴权/权限失败
+            SpaceshipConnectionError: 未找到且存在网络失败
+            SpaceshipAPIError: 未找到且存在其他账号级失败(429/5xx 等)
         """
         auth = auth or self.auth or {}
         accounts = _normalize_accounts(auth.get("accounts"))
         if not accounts and not (self.api_key and self.api_secret):
             raise ConfigError("没有可用账号,无法查询域名归属")
 
+        failed: list[tuple[str, SpaceshipError]] = []
+        found: dict[str, Any] | None = None
+        not_found = 0
+
         # 1) 先用当前凭证(命中率最高)
         if self.api_key and self.api_secret:
+            probe_failed = False
             try:
                 info = self.get_domain(domain)
             except SpaceshipError as exc:
-                LOG.debug("当前账号探测 %s 失败: %s", domain, exc)
+                probe_failed = True
+                failed.append((self.account or "-", exc))
+                LOG.warning(
+                    "账号 %s 探测 %s 失败: %s", self.account or "-", domain, exc
+                )
                 info = None
             if info:
-                LOG.debug("域名 %s 属于当前账号 %s", domain, self.account or "-")
-                return {"account": self.account, "domain_info": info}
+                found = {"account": self.account, "domain_info": info}
+            elif not probe_failed:
+                not_found += 1
 
-        # 2) 并发遍历其余账号(跳过已探测过的当前账号)
+        # 2) 并发遍历其余账号(跳过已探测过的当前账号);收集全部结果,
+        #    这样即使命中也能提示失败的账号,未命中时才能按失败类型报错。
         targets = [
             entry for entry in accounts
             if str(entry.get("account") or "") != self.account
         ]
-        if not targets:
-            return None
+        if targets:
+            def probe(
+                entry: Mapping[str, Any],
+            ) -> tuple[str, dict[str, Any] | None, SpaceshipError | None]:
+                name = str(entry.get("account") or "")
+                try:
+                    client = self.for_account(name) if name in self.accounts else APIClient(
+                        entry.get("api_key", ""), entry.get("api_secret", ""),
+                        account=name, auth=self.auth, timeout=self.timeout,
+                        max_retries=self.max_retries, base_url=self.base_url,
+                    )
+                    return name, client.get_domain(domain), None
+                except SpaceshipError as exc:
+                    return name, None, exc
 
-        def probe(entry: Mapping[str, Any]) -> dict[str, Any] | None:
-            name = str(entry.get("account") or "")
-            try:
-                client = self.for_account(name) if name in self.accounts else APIClient(
-                    entry.get("api_key", ""), entry.get("api_secret", ""),
-                    account=name, auth=self.auth, timeout=self.timeout,
-                    max_retries=self.max_retries, base_url=self.base_url,
+            with ThreadPoolExecutor(max_workers=max(1, min(16, len(targets)))) as pool:
+                futures = [pool.submit(probe, entry) for entry in targets]
+                for future in as_completed(futures):
+                    name, info, exc = future.result()
+                    if exc is not None:
+                        failed.append((name, exc))
+                        LOG.warning("账号 %s 探测 %s 失败: %s", name, domain, exc)
+                    elif info:
+                        if found is None:
+                            found = {"account": name, "domain_info": info}
+                    else:
+                        not_found += 1
+
+        if found is not None:
+            if failed:
+                LOG.warning(
+                    "域名 %s 已在账号 %s 找到;另有 %d 个账号探测失败: %s",
+                    domain,
+                    found.get("account") or "-",
+                    len(failed),
+                    ", ".join(name for name, _exc in failed),
                 )
-                info = client.get_domain(domain)
-                return {"account": name, "domain_info": info} if info else None
-            except SpaceshipError as exc:
-                LOG.debug("账号 %s 探测 %s 失败: %s", name, domain, exc)
-                return None
-
-        with ThreadPoolExecutor(max_workers=max(1, min(16, len(targets)))) as pool:
-            futures = [pool.submit(probe, entry) for entry in targets]
-            for future in as_completed(futures):
-                found = future.result()
-                if found:
-                    return found
+            return found
+        if failed:
+            raise _probe_failure_error(domain, failed, not_found)
         return None
 
     # -- nameservers ----------------------------------------------
@@ -2669,15 +2757,14 @@ class APIClient:
         默认先定位域名所属账号,再用**该账号的独立客户端**提交,不修改 self 的凭证,
         因此可安全地在多线程中共享同一个 client 调用。
         调用方已知归属账号时传 ``account``,可跳过全账号归属扫描。
+        归属扫描中部分账号鉴权/网络失败时,按失败类型抛出对应异常,不误报为域名不存在。
         """
         if account:
             owner_account = account
         else:
             owner = self.get_domain_from_all_accounts(domain, auth)
             if not owner:
-                raise DomainNotFoundError(
-                    f"域名 {domain} 不在任何已配置账号下(检查账号配置或代理设置)"
-                )
+                raise DomainNotFoundError(f"域名 {domain} 不在任何已配置账号下")
             owner_account = str(owner.get("account") or "")
         return self.update_nameservers_in_account(domain, provider, hosts, owner_account)
 
@@ -4805,7 +4892,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  3) 某域名在哪个账号下\n"
             "       spaceship_api.py get-domain --all-accounts --domain example.com\n\n"
             "输出约定:数据写 stdout,诊断写 stderr(可安全重定向)。\n"
-            "默认只输出结果摘要(含文件绝对路径)、警告与长任务进度;加 -v 看过程,-vv 看请求明细。\n"
+            "默认输出过程日志与结果摘要(含文件绝对路径)、警告与长任务进度;"
+            "加 -v/-vv 看请求明细(DEBUG),-q 只保留警告。\n"
             "退出码:0 成功 / 1 业务失败 / 2 配置错误 / 3 不存在 / 4 鉴权 / 5 网络。\n"
             "完整说明见 README.md。"
         ),
@@ -4833,7 +4921,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose",
         action="count",
         default=0,
-        help="增加日志详细度:-v 看过程(INFO),-vv 看请求明细(DEBUG)",
+        help="增加日志详细度:默认 INFO(过程),-v/-vv 输出请求明细(DEBUG)",
     )
     verbosity.add_argument(
         "-q", "--quiet", action="store_true", help="只输出 WARNING 及以上(连结果摘要也不显示)"
@@ -4843,7 +4931,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="LEVEL|LOGGER=LEVEL",
-        help="日志级别,可重复;默认 NOTICE(只显示结果摘要)。"
+        help="日志级别,可重复;默认 INFO(过程日志与结果摘要)。"
         "支持 --log-level http=DEBUG 按子模块设置(http/health)",
     )
     parser.add_argument(

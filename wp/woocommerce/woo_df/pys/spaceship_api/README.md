@@ -30,7 +30,7 @@
 | 项目 | 旧行为 | 现在 |
 |------|--------|------|
 | 输出 | 进度、警告、数据全混在 stdout | **stdout 只放数据**,诊断全部走 stderr;`> out.json` / `\| jq` 永远干净 |
-| 默认输出 | 每条命令 2~4 行进度 | 默认只 1 行结论(**含文件绝对路径**);批量拉取/导出额外输出阶段进度,`-v` / `-vv` 逐级展开 |
+| 默认输出 | 每条命令 2~4 行进度 | 默认 `INFO`:过程日志与结果摘要(**含文件绝对路径**)、批量阶段进度可见;`-v` / `-vv` 看请求明细(DEBUG),`-q` 只保留警告 |
 | 日志 | 零散 `print`,无法分级/落盘 | 标准 `logging`:分级、按模块(`http`/`health`)、JSON、滚动文件、TTY 彩色 |
 | 错误 | `请求失败` 无信息量,异常被吞 | 类型化异常(401/403/404/429/网络),带 `detail`、`requestId`、HTTP 状态码 |
 | 重试 | 无 | 幂等请求遇 429/5xx/连接错误按指数退避重试,遵守 `Retry-After`;**POST 不重试** |
@@ -152,7 +152,7 @@ python spaceship_api.py [子命令] [参数]
 ```
 
 - 进度行按时间节流（约 2 秒），并保证首页/末页、首个/末个账号一定输出；拉取很快时可能只看到开始和结束。
-- 简单的 `list-domains`（默认 `--take 12`）仍保持安静，只在结束时给一行结论。
+- 简单的 `list-domains`（默认 `--take 12`）只多一行 INFO 拉取日志，不会刷屏；请求明细仍只在 DEBUG 输出。
 - 所有进度都在 stderr；stdout 仍只放数据，`> out.json`、`| jq` 不受影响。
 
 ### 全量分页的排序与完整性
@@ -405,6 +405,10 @@ python spaceship_api.py check-account-health --all-accounts --deep --json --stri
 python C:\repos\scripts\wp\woocommerce\woo_df\pys\spaceship_api\spaceship_api.py get-domain --all-accounts --domain example.com
 ```
 
+默认 `INFO` 会逐账号输出搜索结果（命中 / 404 未找到 / 探测失败原因），可用 `-q` 或 `--log-level` 调整。
+只有所有可查询账号都返回 404 才报「不在任何已配置账号下」（退出码 3）；若部分账号鉴权或网络失败，
+不会误报为域名不存在，而是列出失败账号并按失败类型返回退出码（鉴权 4 / 网络 5 / 其他 1）。
+
 
 
 ### 2. 查询某域名详情
@@ -461,7 +465,7 @@ python spaceship_api.py export-transfer-codes --all-accounts --unlock
 - **账号范围**：`--accounts` 支持逗号分隔或重复传参；`--all-accounts` 使用配置中的全部账号；都不写时使用 `-a` 或配置默认账号。
 - **重复域名去重**：同一账号内同名域名只处理一次（分页期间状态变化可能产生重复行）。
 - **并发处理**：所有账号的域名任务进入同一个全局线程池，`--workers` 控制总并发（默认 8）；`--account-workers` 控制单账号并发（默认 4），避免单个账号域名多时触发限流。任务按账号轮转提交，不会让某个大账号堵住其他账号。
-- **进度可见**：默认每 5 秒向 stderr 输出一行进度，包含完成数、百分比、成功/失败/跳过、速率和预计剩余时间；`-q` 可关闭，`-v` 额外显示逐账号细节。
+- **进度可见**：默认每 5 秒向 stderr 输出一行进度，包含完成数、百分比、成功/失败/跳过、速率和预计剩余时间；默认 `INFO` 已显示过程细节，`-q` 只保留警告，`-v` 额外输出请求明细（DEBUG）。
 - **并发汇总**：启动和开始取码时打印生效的并发参数；结束时再输出一行汇总，包含账号拉取并发、取码并发（及上限）、单账号并发、耗时和平均速率，并提示可用 `--workers` / `--account-workers` 调整。
 - **单条失败不中断**：401/403/429/网络/5xx 视为账号级失败，停止该账号并把未处理的域名标记为 `skipped`；其他域名级错误写入 `error` 列。并发时已在途的同账号请求可能同时失败，表格只保留最早一条账号级错误，其余改为 `skipped`。
 - **接口权限**：API Key 需要 `domains:transfer` scope；缺失时该账号会返回 403，表格中记为 `error` / `skipped`。
@@ -567,9 +571,9 @@ jq '.items | length' domains.json
 
 | 选项 | 说明 |
 |------|------|
-| `-v/--verbose` | 加一级详细度:`-v` = 过程(INFO),`-vv` = 请求明细(DEBUG) |
+| `-v/--verbose` | 增加详细度:默认 `INFO`(过程),`-v` / `-vv` 输出请求明细(DEBUG) |
 | `-q/--quiet` | 只输出 WARNING 及以上(连结果摘要也不显示) |
-| `--log-level LEVEL` | 显式指定级别(`NOTICE/INFO/DEBUG/WARNING/ERROR` 或数字),默认 `NOTICE` |
+| `--log-level LEVEL` | 显式指定级别(`NOTICE/INFO/DEBUG/WARNING/ERROR` 或数字),默认 `INFO` |
 | `--log-level LOGGER=LEVEL` | 按子模块设置级别,可重复,如 `--log-level http=DEBUG` |
 | `--log-json` | 日志改为一行一个 JSON,便于 `jq` / 采集 |
 | `--no-color` | 禁用 ANSI 颜色(非 TTY 时本来就不上色) |
@@ -585,30 +589,30 @@ jq '.items | length' domains.json
 
 日志用标准 `logging`,固定写 stderr(和可选的滚动文件),**永不写 stdout**。
 
-级别设计(默认只显示 `NOTICE`,所以正常执行基本只有 1 行结论):
+级别设计(默认显示 `INFO` 及以上:过程日志、结果摘要、警告与错误;请求明细需 `-v`/`-vv` 或 `--log-level DEBUG`):
 
 | 级别 | 内容 | 默认 |
 |------|------|------|
-| `DEBUG` | 每条 HTTP 请求、逐账号进度、翻页细节 | `-vv` |
-| `INFO` | 阶段级进度(开始查 N 个账号 / 拉取域名 / 按原因过滤) | `-v` |
+| `DEBUG` | 每条 HTTP 请求、翻页细节、健康判断细节 | `-v` / `-vv` |
+| `INFO` | 阶段级进度(开始查 N 个账号 / 拉取域名 / 按原因过滤 / 逐账号搜索结果) | ✅ 默认 |
 | `NOTICE` | **最终结论**:导出了多少条、文件绝对路径、账号是否可用 | ✅ 默认 |
 | `WARNING` | 部分账号失败、重试、被停用 | ✅ 默认 |
 | `ERROR` | 鉴权/网络/配置错误 | ✅ 默认 |
 
 ```bash
-# 默认:只有结论
+# 默认:过程 + 结论
 $ spaceship_api.py list-domains --all --suspension-reason abuse --export-csv abuse.csv
-10:13:16 NOTICE  已导出 7 个域名(状态=suspended) → C:\repos\configs\deploy_configs\abuse.csv
-
-# -v:加过程
-$ spaceship_api.py -v list-domains --all --suspension-reason abuse
 10:13:20 INFO    按停用原因过滤: abuse
 10:13:20 INFO    账号 MENBO:拉取域名(take=0, skip=0)
+10:13:16 NOTICE  已导出 7 个域名(状态=suspended) → C:\repos\configs\deploy_configs\abuse.csv
 
-# -vv:再加请求明细
+# -v / -vv:再加请求明细(DEBUG)
 $ spaceship_api.py -vv list-domains --all --take 1
 10:13:27 DEBUG   GET /domains -> 200 (3072ms, 第 1/4 次) params={'take': 100, ...}
 10:13:27 DEBUG   账号 MENBO:取得 94 个域名
+
+# 只看警告及以上(静默过程与结论)
+$ spaceship_api.py -q list-domains --all --suspension-reason abuse --export-csv abuse.csv
 
 # 只要某一块的细节
 python spaceship_api.py --log-level http=DEBUG list-domains
@@ -630,7 +634,7 @@ python spaceship_api.py --log-file logs/ss.log --log-json -vv list-domains > out
 - **降噪**:`urllib3` / `requests` / `charset_normalizer` 固定压到 WARNING,
   `-v` 不会被连接池刷屏。
 - **环境变量**:`SP_LOG_LEVEL`、`SP_LOG_FILE` 可作为默认值(命令行优先),`NO_COLOR` 关颜色。
-- **未预期异常**:默认只打一行摘要并提示加 `-v`;加 `-v` 后输出完整堆栈。
+- **未预期异常**:默认只打一行摘要并提示加 `-v`;加 `-v`(DEBUG)后输出完整堆栈。
 
 ## 六、进阶说明
 - 支持批量操作（如列出全部域名）。
@@ -798,13 +802,13 @@ python spaceship_api.py list-dns --domain example.com
 
 ## 输出
 - 数据 → stdout;诊断 → stderr,重定向互不干扰。
-- **默认只输出 1 行结果摘要**;写文件时给出**绝对路径**,可直接复制打开:
+- **默认 `INFO` 输出过程日志与结果摘要**;写文件时给出**绝对路径**,可直接复制打开:
   ```
   NOTICE  已导出 7 个域名(状态=suspended) → C:\repos\configs\deploy_configs\abuse.csv
   ```
 - `--output/-o` 存 JSON,`--export-csv` 导 CSV,`check-account-health --csv` 导健康报告。
 - 相对路径、`~`、`..` 都会先规范成绝对路径再写入,父目录不存在会自动创建。
-- 想恢复详细过程:`-v`(阶段)/ `-vv`(请求明细);想彻底静默:`-q`。
+- 想看请求明细:`-v` / `-vv`(DEBUG);想只看警告及以上:`-q`。
 
 ## 测试
 
@@ -819,8 +823,8 @@ python -m pytest tests/test_spaceship_api.py -q
 停用原因过滤(子串/大小写/多原因/CSV 原因列)、生命周期过滤(grace1/grace2/redemption)、
 配置优先级与旧格式兼容、`update_nameservers` 不污染自身凭证、CSV 导出(含派生状态列与
 API 原始字段补充、同次导出时间戳一致)、CLI 退出码、
-日志子系统(幂等、级别过滤、NOTICE 默认级别、`-v`/`-vv` 阶梯、按模块覆盖、JSON、
-颜色、滚动文件、降噪)、写文件后的绝对路径提示。
+日志子系统(幂等、级别过滤、INFO 默认级别、`-v`/`-vv` DEBUG 阶梯、按模块覆盖、JSON、
+颜色、滚动文件、降噪)、多账号域名探测的失败分类、写文件后的绝对路径提示。
 
 ## 更多命令和参数
 请运行：

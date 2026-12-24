@@ -757,6 +757,20 @@ class TestDomainOps(unittest.TestCase):
         with self.assertRaises(ss.DomainNotFoundError):
             client.update_nameservers("nope.com", "basic")
 
+    def test_update_nameservers_propagates_auth_error_from_owner_scan(self):
+        auth = {
+            "account": "a",
+            "accounts": [{"account": "a", "api_key": "ka", "api_secret": "sa"}],
+        }
+        router = lambda m, u, k: FakeResponse(401, {"detail": "bad key"})
+        client = ss.APIClient(
+            "ka", "sa", account="a", auth=auth,
+            session=FakeSession(router), max_retries=0,
+        )
+        with self.assertRaises(ss.SpaceshipAuthError) as ctx:
+            client.update_nameservers("nope.com", "basic")
+        self.assertIn("无法确认域名 nope.com 的归属", str(ctx.exception))
+
     def test_get_domain_returns_none_on_404(self):
         client = _client(lambda m, u, k: FakeResponse(404, {}), max_retries=0)
         self.assertIsNone(client.get_domain("nope.com"))
@@ -1106,11 +1120,105 @@ class TestCliContract(unittest.TestCase):
 
     def test_get_domain_all_accounts(self):
         router = lambda m, u, k: _ok({"name": "x.com"})
-        code, out, _ = self._run(
+        code, out, err = self._run(
             ["get-domain", "--all-accounts", "--domain", "x.com"], router
         )
         self.assertEqual(code, ss.EXIT_OK)
         self.assertEqual(json.loads(out)["domain_info"]["name"], "x.com")
+        self.assertIn("命中域名 x.com", err)
+
+    def _multi_account_config(self):
+        config = os.path.join(self.tmpdir, "multi_accounts.json")
+        with open(config, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "account": "good1",
+                    "accounts": [
+                        {"account": "good1", "api_key": "k1", "api_secret": "s1"},
+                        {"account": "bad", "api_key": "k2", "api_secret": "s2"},
+                        {"account": "good2", "api_key": "k3", "api_secret": "s3"},
+                    ],
+                },
+                fh,
+            )
+        return config
+
+    def test_get_domain_all_accounts_auth_failure_is_not_masked(self):
+        config = self._multi_account_config()
+
+        def router(method, url, kwargs):
+            key = kwargs["headers"]["X-API-Key"]
+            if key == "k2":
+                return FakeResponse(401, {"detail": "unauthorized"})
+            return FakeResponse(404, {"detail": "not found"})
+
+        code, out, err = self._run(
+            ["get-domain", "--all-accounts", "--domain", "x.com"],
+            router,
+            config=config,
+        )
+        self.assertEqual(code, ss.EXIT_AUTH)
+        self.assertEqual(out.strip(), "")
+        self.assertIn("无法确认域名 x.com 的归属", err)
+        self.assertIn("bad", err)
+        self.assertIn("401", err)
+        self.assertNotIn("不在任何已配置账号下", err)
+        # 默认 INFO 就能看到逐账号搜索细节
+        self.assertIn("账号 good1 中不存在域名 x.com", err)
+        self.assertIn("账号 good2 中不存在域名 x.com", err)
+        self.assertIn("账号 bad 探测 x.com 失败", err)
+
+    def test_get_domain_all_accounts_network_failure_returns_unreachable(self):
+        config = self._multi_account_config()
+
+        def router(method, url, kwargs):
+            key = kwargs["headers"]["X-API-Key"]
+            if key == "k2":
+                return requests.ConnectionError("boom")
+            return FakeResponse(404, {"detail": "not found"})
+
+        code, _, err = self._run(
+            ["--retries", "0", "get-domain", "--all-accounts", "--domain", "x.com"],
+            router,
+            config=config,
+        )
+        self.assertEqual(code, ss.EXIT_UNREACHABLE)
+        self.assertIn("无法确认域名 x.com 的归属", err)
+        self.assertIn("bad", err)
+
+    def test_get_domain_all_accounts_found_still_warns_failed_accounts(self):
+        config = self._multi_account_config()
+
+        def router(method, url, kwargs):
+            key = kwargs["headers"]["X-API-Key"]
+            if key == "k2":
+                return FakeResponse(401, {"detail": "unauthorized"})
+            if key == "k3":
+                return _ok({"name": "x.com"})
+            return FakeResponse(404, {"detail": "not found"})
+
+        code, out, err = self._run(
+            ["get-domain", "--all-accounts", "--domain", "x.com"],
+            router,
+            config=config,
+        )
+        self.assertEqual(code, ss.EXIT_OK)
+        payload = json.loads(out)
+        self.assertEqual(payload["account"], "good2")
+        self.assertEqual(payload["domain_info"]["name"], "x.com")
+        self.assertIn("账号 bad 探测 x.com 失败", err)
+        self.assertIn("另有 1 个账号探测失败", err)
+
+    def test_get_domain_all_accounts_all_404_returns_not_found(self):
+        config = self._multi_account_config()
+        router = lambda m, u, k: FakeResponse(404, {"detail": "not found"})
+        code, _, err = self._run(
+            ["get-domain", "--all-accounts", "--domain", "x.com"],
+            router,
+            config=config,
+        )
+        self.assertEqual(code, ss.EXIT_NOT_FOUND)
+        self.assertIn("不在任何已配置账号下", err)
 
     def test_export_transfer_codes_cli_unlocks_and_writes_csv(self):
         csv_path = os.path.join(self.tmpdir, "codes.csv")
@@ -2171,19 +2279,19 @@ class TestLogging(unittest.TestCase):
         ss.LOG.debug("debug-shown")
         self.assertIn("debug-shown", stream.getvalue())
 
-    def test_single_verbose_is_info(self):
-        self.assertEqual(ss.setup_logging(verbose=1, stream=self._stream()), logging.INFO)
+    def test_single_verbose_is_debug(self):
+        self.assertEqual(ss.setup_logging(verbose=1, stream=self._stream()), logging.DEBUG)
 
-    def test_default_level_is_notice(self):
-        """默认只显示结果摘要,不显示过程。"""
+    def test_default_level_is_info(self):
+        """默认显示过程与结果摘要,不显示请求明细。"""
         stream = self._stream()
         level = ss.setup_logging(stream=stream)
-        self.assertEqual(level, ss.NOTICE_LEVEL)
-        ss.LOG.info("info-hidden")
+        self.assertEqual(level, logging.INFO)
+        ss.LOG.info("info-shown")
         ss.LOG.debug("debug-hidden")
         ss.notice("notice-shown")
         output = stream.getvalue()
-        self.assertNotIn("info-hidden", output)
+        self.assertIn("info-shown", output)
         self.assertNotIn("debug-hidden", output)
         self.assertIn("notice-shown", output)
 
@@ -2351,12 +2459,13 @@ class TestLoggingCli(unittest.TestCase):
         self.assertEqual(code, ss.EXIT_OK)
         self.assertNotIn("-> 200", err)
 
-    def test_default_output_is_silent_for_plain_listing(self):
-        """默认级别下,只输出数据的命令不应有任何进度噪音。"""
+    def test_default_output_shows_progress_but_not_http_for_plain_listing(self):
+        """默认 INFO:过程日志可见,请求明细(DEBUG)仍隐藏。"""
         code, out, err = self._run(["list-domains", "--names-only"], self._router())
         self.assertEqual(code, ss.EXIT_OK)
         self.assertEqual(out.strip(), "a.com")
-        self.assertEqual(err.strip(), "")
+        self.assertIn("拉取域名", err)
+        self.assertNotIn("-> 200", err)
 
     def test_bulk_listing_shows_stage_progress_by_default(self):
         code, _, err = self._run(
@@ -2376,11 +2485,11 @@ class TestLoggingCli(unittest.TestCase):
         self.assertIn("拉取完成:1/1 个账号", err)
         self.assertIn("最近完成:a(1 个)", err)
 
-    def test_v_shows_progress_but_not_http(self):
+    def test_v_shows_http_detail(self):
         code, _, err = self._run(["-v", "list-domains", "--all"], self._router())
         self.assertEqual(code, ss.EXIT_OK)
-        self.assertIn("拉取域名", err)  # INFO
-        self.assertNotIn("-> 200", err)  # 仍是 DEBUG
+        self.assertIn("拉取域名", err)
+        self.assertIn("-> 200", err)  # -v 提升到 DEBUG
 
     def test_vv_shows_http_detail(self):
         code, _, err = self._run(["-vv", "list-domains", "--all"], self._router())
