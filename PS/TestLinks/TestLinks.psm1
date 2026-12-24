@@ -411,40 +411,76 @@ function Test-GitRemoteUrl
     用 git ls-remote 探测加速前缀的 git 传输是否可用,带超时。
     .DESCRIPTION
     镜像首页或 raw 可用不代表 git 传输可用;这里直接请求目标仓库的 refs。
-    超时或非零退出都返回 $false,不抛。
+    超时或非零退出都返回 $false,不抛。指定 -Detailed 时返回 Ok/ExitCode/TimedOut/
+    Redirected/Error 对象,供调用方区分 429、跨域重定向与网络错误。
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Url,
-        [int]$TimeoutSec = 5
+        [int]$TimeoutSec = 5,
+        [switch]$Detailed
     )
     $out = [System.IO.Path]::GetTempFileName()
     $err = [System.IO.Path]::GetTempFileName()
     $oldPrompt = $env:GIT_TERMINAL_PROMPT
+    $result = [pscustomobject]@{
+        Ok         = $false
+        ExitCode   = $null
+        TimedOut   = $false
+        Redirected = $false
+        Url        = $Url
+        Error      = ''
+    }
     try
     {
         $env:GIT_TERMINAL_PROMPT = '0'
         $p = Start-Process -FilePath 'git' -ArgumentList @('ls-remote', '--heads', $Url) -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
         if (-not $p.WaitForExit($TimeoutSec * 1000))
         {
+            $result.TimedOut = $true
+            $result.Error = "timeout after ${TimeoutSec}s"
             try { $p.Kill() } catch { Write-Verbose "结束超时的 git 进程失败：$($_.Exception.Message)" }
+            if ($Detailed) { return $result }
             return $false
         }
-        if ($p.ExitCode -ne 0 -or -not ((Get-Item -LiteralPath $out -ErrorAction SilentlyContinue).Length -gt 0)) { return $false }
+        $result.ExitCode = $p.ExitCode
+        $errText = [string](Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue)
+        $result.Error = $errText.Trim()
+        $outItem = Get-Item -LiteralPath $out -ErrorAction SilentlyContinue
+        $outLength = if ($outItem) { [long]$outItem.Length } else { 0L }
+        if ($p.ExitCode -ne 0 -or $outLength -le 0)
+        {
+            if ($Detailed) { return $result }
+            return $false
+        }
         # 跨域重定向不当作可用:目标仓库路径会被转到未核验的第三方域名
-        $errText = Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue
         if ($errText -match 'redirecting to (\S+)')
         {
             try
             {
-                if (([uri]$matches[1]).Host -ne ([uri]$Url).Host) { return $false }
+                if (([uri]$matches[1]).Host -ne ([uri]$Url).Host)
+                {
+                    $result.Redirected = $true
+                    $result.Error = ("cross-origin redirect: $($matches[1])`n" + $result.Error).Trim()
+                    if ($Detailed) { return $result }
+                    return $false
+                }
             }
-            catch { return $false }
+            catch
+            {
+                $result.Error = ("invalid redirect target: $($matches[1])`n" + $result.Error).Trim()
+                if ($Detailed) { return $result }
+                return $false
+            }
         }
+        $result.Ok = $true
+        if ($Detailed) { return $result }
         return $true
     }
     catch
     {
+        $result.Error = $_.Exception.Message
+        if ($Detailed) { return $result }
         return $false
     }
     finally
@@ -514,9 +550,17 @@ function Get-FastestGithubMirror
         if (-not $mirror) { continue }
         $url = "$mirror/$ProbeRepo"
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $ok = Test-GitRemoteUrl -Url $url -TimeoutSec $TimeoutSec
+        $probe = Test-GitRemoteUrl -Url $url -TimeoutSec $TimeoutSec -Detailed
         $sw.Stop()
-        [pscustomobject]@{ Mirror = $mirror; Ok = [bool]$ok; Milliseconds = $sw.ElapsedMilliseconds }
+        [pscustomobject]@{
+            Mirror      = $mirror
+            Ok          = [bool]$probe.Ok
+            Milliseconds = $sw.ElapsedMilliseconds
+            TimedOut    = [bool]$probe.TimedOut
+            Redirected  = [bool]$probe.Redirected
+            ExitCode    = $probe.ExitCode
+            Error       = [string]$probe.Error
+        }
     }
     $best = $results | Where-Object { $_.Ok } | Sort-Object Milliseconds | Select-Object -First 1
     $mirror = if ($best) { $best.Mirror } else { '' }

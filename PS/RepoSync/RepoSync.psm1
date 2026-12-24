@@ -190,6 +190,7 @@ function Invoke-GitCaptureUtf8
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $psi.WorkingDirectory = $WorkingDirectory
     if ($PSVersionTable.PSVersion.Major -ge 6)
     {
@@ -229,6 +230,185 @@ function Invoke-GitCaptureUtf8
     }
 }
 
+function Get-RepoSyncMirrorSources
+{
+    <#
+    .SYNOPSIS
+    生成一次仓库网络操作的候选源:可用镜像依次排列,最后追加直连(内部函数)。
+    .DESCRIPTION
+    镜像列表会过滤仍在冷却期的前缀;GitHub 直连地址使用 https://github.com:443/
+    绕过 includeIf 的嗅探改写,避免与候选路由叠加。clone/fetch/pull 均显式传源 URL。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$DirectUrl,
+        [string[]]$MirrorPrefixes = @(),
+        [string]$RepoSourceName = 'github'
+    )
+    $sources = New-Object System.Collections.ArrayList
+    if ($RepoSourceName -eq 'github' -and @($MirrorPrefixes).Count -gt 0 -and (Get-Command Get-GitMirrorCandidates -ErrorAction Ignore))
+    {
+        $available = @(Get-GitMirrorCandidates -Prefixes $MirrorPrefixes)
+        foreach ($prefix in $available)
+        {
+            [void]$sources.Add([pscustomobject]@{
+                Prefix   = [string]$prefix
+                Url      = "$prefix/$DirectUrl"
+                IsMirror = $true
+                Label    = [string]$prefix
+            })
+        }
+    }
+    $directFetchUrl = $DirectUrl
+    if ($DirectUrl -match '^https://github\.com/')
+    {
+        $directFetchUrl = $DirectUrl -replace '^https://github\.com/', 'https://github.com:443/'
+    }
+    [void]$sources.Add([pscustomobject]@{
+        Prefix   = ''
+        Url      = $directFetchUrl
+        IsMirror = $false
+        Label    = 'direct'
+    })
+    return @($sources.ToArray())
+}
+
+function Invoke-RepoSyncGitNetwork
+{
+    <#
+    .SYNOPSIS
+    执行 clone/fetch/pull 并按镜像候选与冷却状态回退(内部函数)。
+    .DESCRIPTION
+    每个镜像候选失败时分类:429/403/5xx/网络故障记录冷却并试下一候选;鉴权/404/
+    未知错误跳过剩余镜像改为直连;冲突与本地错误立即返回。clone 失败清理本次半成品目录。
+    返回最终 ExitCode/Source/Output/Error/Info,退出码 0 即成功。
+    #>
+    param(
+        [Parameter(Mandatory)][ValidateSet('clone', 'fetch', 'pull')][string]$Mode,
+        [Parameter(Mandatory)][string]$DirectUrl,
+        [string[]]$MirrorPrefixes = @(),
+        [string]$RepoSourceName = 'github',
+        [string]$Branch = '',
+        [string]$WorkingDirectory = '',
+        [string]$ClonePath = '',
+        [string[]]$BaseArguments = @()
+    )
+    $sources = @(Get-RepoSyncMirrorSources -DirectUrl $DirectUrl -MirrorPrefixes $MirrorPrefixes -RepoSourceName $RepoSourceName)
+    $cloneExisted = $false
+    if ($Mode -eq 'clone' -and $ClonePath)
+    {
+        $cloneExisted = Test-Path -LiteralPath $ClonePath
+    }
+    $lastResult = $null
+    $lastInfo = $null
+    $lastSource = $null
+    $forceDirect = $false
+    foreach ($source in $sources)
+    {
+        if ($forceDirect -and $source.IsMirror) { continue }
+        if ($Mode -eq 'clone')
+        {
+            $arguments = @($BaseArguments) + @('clone', '--depth=1', $source.Url, $ClonePath)
+        }
+        elseif ($Mode -eq 'fetch')
+        {
+            $arguments = @($BaseArguments) + @('fetch', $source.Url, "refs/heads/${Branch}:refs/remotes/origin/${Branch}")
+        }
+        else
+        {
+            $arguments = @($BaseArguments) + @('pull', $source.Url, $Branch)
+        }
+        $oldPrompt = $env:GIT_TERMINAL_PROMPT
+        if ($source.IsMirror -or $RepoSourceName -eq 'gitee')
+        {
+            $env:GIT_TERMINAL_PROMPT = '0'
+        }
+        try
+        {
+            $proc = Invoke-GitCaptureUtf8 -Arguments $arguments -WorkingDirectory $WorkingDirectory
+        }
+        finally
+        {
+            $env:GIT_TERMINAL_PROMPT = $oldPrompt
+        }
+        $lastResult = $proc
+        $lastSource = $source
+        if ($proc.ExitCode -eq 0)
+        {
+            if ($source.IsMirror -and (Get-Command Clear-GitMirrorCooldown -ErrorAction Ignore))
+            {
+                try { Clear-GitMirrorCooldown -Prefix $source.Prefix | Out-Null } catch { }
+            }
+            return [pscustomobject]@{
+                ExitCode = 0
+                Source   = $source
+                Output   = [string]$proc.Output
+                Error    = [string]$proc.Error
+                Info     = $null
+            }
+        }
+        $errorText = (([string]$proc.Output + "`n" + [string]$proc.Error).Trim())
+        if (Get-Command Get-GitMirrorFailureInfo -ErrorAction Ignore)
+        {
+            $info = Get-GitMirrorFailureInfo -Text $errorText -ExitCode ([int]$proc.ExitCode)
+        }
+        else
+        {
+            $info = [pscustomobject]@{
+                IsFailure       = $true
+                IsMirrorFailure = $false
+                CanFailover     = $true
+                IsAuthFailure   = $false
+                IsConflict      = $false
+                IsLocalFailure  = $false
+                Reason          = 'unknown'
+                StatusCode      = $null
+                RetryAfterSec   = 0
+                Summary         = $errorText
+                ExitCode        = [int]$proc.ExitCode
+            }
+        }
+        $lastInfo = $info
+        if ($Mode -eq 'clone' -and -not $cloneExisted -and (Test-Path -LiteralPath $ClonePath))
+        {
+            Remove-Item -LiteralPath $ClonePath -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (-not $source.IsMirror -or -not $info.CanFailover)
+        {
+            return [pscustomobject]@{
+                ExitCode = [int]$proc.ExitCode
+                Source   = $source
+                Output   = [string]$proc.Output
+                Error    = [string]$proc.Error
+                Info     = $info
+            }
+        }
+        if ($info.IsMirrorFailure)
+        {
+            if (Get-Command Register-GitMirrorFailure -ErrorAction Ignore)
+            {
+                $record = Register-GitMirrorFailure -Prefix $source.Prefix -Info $info
+                $coolText = if ($record -and $record.CooldownSec -gt 0) { "，冷却 $($record.CooldownSec)s" } else { '' }
+                Write-Warning ("经镜像 $($source.Prefix) 失败（$($info.Reason)$coolText）：$($info.Summary)；尝试下一线路。")
+            }
+            else
+            {
+                Write-Warning ("经镜像 $($source.Prefix) 失败（$($info.Reason)）：$($info.Summary)；尝试下一线路。")
+            }
+            continue
+        }
+        Write-Warning ("经镜像 $($source.Prefix) 获取失败（$($info.Reason)）：$($info.Summary)；改为直连重试。")
+        $forceDirect = $true
+    }
+    $exitCode = if ($lastResult) { [int]$lastResult.ExitCode } else { 1 }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Source   = $lastSource
+        Output   = if ($lastResult) { [string]$lastResult.Output } else { '' }
+        Error    = if ($lastResult) { [string]$lastResult.Error } else { '' }
+        Info     = $lastInfo
+    }
+}
+
 function Update-ReposesConfiged
 {
     <#
@@ -260,8 +440,12 @@ function Update-ReposesConfiged
     - -NoMirror 或 -GithubMirror '' :直连 https://github.com。
     - -GithubMirror <前缀> :使用指定加速前缀。
     - 未指定时读 $env:PsGithubMirror。
-    - 以上都没有时使用默认前缀 https://gh-proxy.org。
-    加速镜像只能代理公开仓库,私有仓库经镜像会得到 401;镜像失败后自动改为直连重试。
+    - -GithubMirrorCandidates <前缀数组> / $env:PsGithubMirrorCandidates :候选列表依次回退。
+    - 以上都没有时使用默认候选(gh-proxy.org 起始),镜像失败才切下一候选或直连。
+    加速镜像只能代理公开仓库,私有仓库经镜像会得到 401;镜像失败按 429/403/5xx/网络错误
+    记录冷却退避并自动改用下一候选或直连重试,冲突与本地错误不重试。
+    remote.origin.url 与推送地址保持原站(https://github.com/...),不再写入镜像前缀;
+    镜像选择通过显式拉取地址或 Git 模块 includeIf 单点配置完成。
     私有仓库名单优先级:
     - -PrivateRepos <名称> :本次指定名单(别名 -DirectRepos)。
     - $env:PsPrivateRepos :以逗号、分号或空白分隔的仓库名。
@@ -284,10 +468,14 @@ function Update-ReposesConfiged
     加速前缀只对 github 生效,且只用于公开仓库。
 
     .PARAMETER GithubMirror
-    GitHub 加速前缀,例如 https://gh-proxy.org。默认读 $env:PsGithubMirror,未设置或为空时用
-    https://gh-proxy.org;传空字符串表示直连。仅对按名单走 github 的仓库生效。已存在仓库的
-    origin 若指向本账号同名仓库,会改为当前前缀对应的地址,使后续拉取沿用同一配置;镜像仅用于
-    公开仓库下载,推送地址设为直连 GitHub(保留 gitee 等其他推送地址),不影响 Push-ReposesConfiged。
+    GitHub 加速前缀,例如 https://gh-proxy.org。默认读 $env:PsGithubMirror,未设置或为空时
+    使用默认候选;传空字符串表示直连。仅对按名单走 github 的仓库生效。remote origin 保持
+    原站地址,不再写入镜像前缀;镜像仅用于网络操作并随失败冷却自动切换。
+
+    .PARAMETER GithubMirrorCandidates
+    GitHub 加速候选前缀列表,按顺序尝试并在失败时冷却切换;省略时读
+    $env:PsGithubMirrorCandidates,再回退内置候选列表。与 -GithubMirror 互斥优先级:
+    显式 -GithubMirror > $env:PsGithubMirror > -GithubMirrorCandidates > 环境候选 > 默认候选。
 
     .PARAMETER NoMirror
     强制直连 GitHub,忽略 -GithubMirror 与 $env:PsGithubMirror。
@@ -330,6 +518,10 @@ function Update-ReposesConfiged
     使用指定加速镜像,并通过本地代理访问。
 
     .EXAMPLE
+    Update-ReposesConfiged -GithubMirrorCandidates 'https://gh-proxy.org','https://ghfast.top'
+    按候选顺序回退:镜像限流或失败会写入冷却并切换下一候选或直连。
+
+    .EXAMPLE
     Update-ReposesConfiged -RepoDirs 'scripts' -Force
     只更新 scripts 仓库,并丢弃该仓库已跟踪文件的本地未提交改动。
 
@@ -345,6 +537,8 @@ function Update-ReposesConfiged
         [string]$RepoSource = 'auto',
         [Alias('Mirror')]
         [string]$GithubMirror,
+        [Alias('MirrorCandidates')]
+        [string[]]$GithubMirrorCandidates = @(),
         [switch]$NoMirror,
         [Alias('DirectRepos')]
         [string[]]$PrivateRepos = @(),
@@ -383,31 +577,66 @@ function Update-ReposesConfiged
             New-Item -ItemType Directory -Path $repos -Force | Out-Null
         }
 
-        # 解析加速前缀:显式参数优先,-NoMirror 优先级最高;是否使用由各仓库的源域名决定
-        $mirrorPrefix = ''
+        # 镜像冷却/分类/候选辅助来自 Git 模块;缺失时按目录加载,保证单模块导入也可用。
+        if (-not (Get-Command Get-GitMirrorFailureInfo -ErrorAction Ignore))
+        {
+            $gitManifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'Git/Git.psd1'
+            if (Test-Path -LiteralPath $gitManifest)
+            {
+                Import-Module $gitManifest -ErrorAction SilentlyContinue
+            }
+        }
+
+        # 解析加速候选:显式参数 > 环境固定镜像 > 显式/环境候选 > 内置候选列表;是否使用由源域名决定
+        $mirrorPrefixes = @()
+        $mirrorSource = 'default'
         if (-not $NoMirror)
         {
             if ($PSBoundParameters.ContainsKey('GithubMirror'))
             {
-                $mirrorPrefix = [string]$GithubMirror
+                $mirrorSource = 'param'
+                $value = ([string]$GithubMirror).Trim().TrimEnd('/')
+                if ($value -and $value -notmatch '^(off|none|false|0|no)$') { $mirrorPrefixes = @($value) }
             }
             elseif (-not [string]::IsNullOrWhiteSpace($env:PsGithubMirror))
             {
-                $mirrorPrefix = [string]$env:PsGithubMirror
+                $mirrorSource = 'env'
+                $value = ([string]$env:PsGithubMirror).Trim().TrimEnd('/')
+                if ($value -and $value -notmatch '^(off|none|false|0|no)$') { $mirrorPrefixes = @($value) }
+            }
+            elseif ($PSBoundParameters.ContainsKey('GithubMirrorCandidates'))
+            {
+                $mirrorSource = 'param-candidates'
+                $mirrorPrefixes = @($GithubMirrorCandidates)
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($env:PsGithubMirrorCandidates))
+            {
+                $mirrorSource = 'env-candidates'
+                $mirrorPrefixes = @([string]$env:PsGithubMirrorCandidates -split '[,;\s]+')
+            }
+            elseif (Get-Command Get-GitMirrorCandidates -ErrorAction Ignore)
+            {
+                $mirrorSource = 'default'
+                $mirrorPrefixes = @(Get-GitMirrorCandidates -IncludeCooling)
             }
             else
             {
-                $mirrorPrefix = 'https://gh-proxy.org'
-            }
-            if ([string]::IsNullOrWhiteSpace($mirrorPrefix))
-            {
-                $mirrorPrefix = ''
-            }
-            else
-            {
-                $mirrorPrefix = ([string]$mirrorPrefix).Trim().TrimEnd('/')
+                $mirrorSource = 'default'
+                $mirrorPrefixes = @(
+                    'https://gh-proxy.org',
+                    'https://ghfast.top',
+                    'https://ghfile.geekertao.top',
+                    'https://ghproxy.net',
+                    'https://v4.gh-proxy.org',
+                    'https://cors.isteed.cc'
+                )
             }
         }
+        $mirrorPrefixes = @($mirrorPrefixes |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            ForEach-Object { ([string]$_).Trim().TrimEnd('/') } |
+            Where-Object { $_ -and $_ -notmatch '^(off|none|false|0|no)$' } |
+            Select-Object -Unique)
 
         # 解析 GitHub 优先名单:auto 模式下 $CommonRepos 内的仓库走 github,其余走 gitee
         # 注意:Get-Variable -ValueOnly 会把数组作为单个对象输出,须先存入变量再 @() 展开
@@ -517,12 +746,12 @@ function Update-ReposesConfiged
             return
         }
 
-        $mirrorDisplay = if ($mirrorPrefix) { $mirrorPrefix } else { '直连' }
+        $mirrorDisplay = if ($mirrorPrefixes.Count -gt 0) { ($mirrorPrefixes -join ' → ') + '（回退直连）' } else { '直连' }
         $proxyDisplay = if ($proxyUrl) { $proxyUrl } else { '未指定' }
         $privateDisplay = if ($privateNames.Count -gt 0) { $privateNames -join '、' } else { '无' }
         $githubDisplay = if ($githubNames.Count -gt 0) { $githubNames -join '、' } else { '无' }
         $sourceDisplay = if ($RepoSource -eq 'auto') { 'auto(CommonRepos→github,其余→gitee)' } else { $RepoSource }
-        Write-Verbose "仓库源:$sourceDisplay;GitHub 名单:$githubDisplay;加速镜像:$mirrorDisplay;私有仓库:$privateDisplay;代理:$proxyDisplay"
+        Write-Verbose "仓库源:$sourceDisplay;GitHub 名单:$githubDisplay;加速镜像($mirrorSource):$mirrorDisplay;私有仓库:$privateDisplay;代理:$proxyDisplay"
 
         foreach ($repoName in $targetNames)
         {
@@ -551,46 +780,19 @@ function Update-ReposesConfiged
 
             $directUrl = "https://$repoSourceName.com/xuchaoxin1375/$repoName.git"
             # 私有仓库无法经公开镜像拉取,镜像只用于公开的 github 仓库
-            $repoMirrorPrefix = if ($mirrorPrefix -and $repoSourceName -eq 'github' -and -not $isPrivate) { $mirrorPrefix } else { '' }
-            $targetUrl = if ($repoMirrorPrefix) { "$repoMirrorPrefix/$directUrl" } else { $directUrl }
-            # 镜像与 gitee 源关闭交互式凭据询问,避免批量更新停在输入处
-            $noPrompt = [bool]$repoMirrorPrefix -or ($repoSourceName -eq 'gitee')
+            $repoMirrorPrefixes = if ($repoSourceName -eq 'github' -and -not $isPrivate) { @($mirrorPrefixes) } else { @() }
 
             Write-Host "==> $repoName" -ForegroundColor Cyan
 
             if (-not (Test-Path -LiteralPath $repoPath))
             {
-                Write-Host "克隆:$targetUrl"
-                $previousPrompt = $env:GIT_TERMINAL_PROMPT
-                if ($noPrompt)
+                Write-Host "克隆:$repoName"
+                $cloneResult = Invoke-RepoSyncGitNetwork -Mode clone -DirectUrl $directUrl -MirrorPrefixes $repoMirrorPrefixes -RepoSourceName $repoSourceName -WorkingDirectory $repos -ClonePath $repoPath -BaseArguments $gitNetworkArgs
+                if ($cloneResult.ExitCode -eq 0)
                 {
-                    $env:GIT_TERMINAL_PROMPT = '0'
-                }
-                try
-                {
-                    & git @gitNetworkArgs clone --depth=1 $targetUrl $repoPath
-                }
-                finally
-                {
-                    $env:GIT_TERMINAL_PROMPT = $previousPrompt
-                }
-                $clonedWithMirror = ($LASTEXITCODE -eq 0 -and $repoMirrorPrefix)
-                if ($LASTEXITCODE -ne 0 -and $repoMirrorPrefix)
-                {
-                    Write-Warning ("经镜像克隆 $repoName 失败(退出码 $LASTEXITCODE),改为直连重试。" +
-                        "若确认其为私有仓库,请加入 `$PrivateRepos 或 -PrivateRepos。")
-                    # 克隆失败可能残留半成品目录,清理后再试直连
-                    if (Test-Path -LiteralPath $repoPath)
-                    {
-                        Remove-Item -LiteralPath $repoPath -Recurse -Force
-                    }
-                    & git @gitNetworkArgs clone --depth=1 $directUrl $repoPath
-                    $clonedWithMirror = $false
-                }
-                if ($LASTEXITCODE -eq 0)
-                {
-                    # 加速镜像只用于下载:推送地址改回直连,避免 Push-ReposesConfiged 走只读镜像失败
-                    if ($clonedWithMirror)
+                    # remote 统一保存原站地址,镜像只在本次传输使用;推送地址保持直连 GitHub
+                    & git -C $repoPath remote set-url origin $directUrl
+                    if ($repoSourceName -eq 'github' -and $cloneResult.Source -and $cloneResult.Source.IsMirror)
                     {
                         & git -C $repoPath remote set-url --push origin $directUrl
                     }
@@ -599,9 +801,12 @@ function Update-ReposesConfiged
                 }
                 else
                 {
-                    $failureReason = if ($repoSourceName -eq 'gitee') { 'auth' } else { 'network' }
-                    $failures += [pscustomobject]@{ Name = $repoName; Reason = $failureReason }
-                    Write-Warning "[$repoName] 克隆失败(退出码 $LASTEXITCODE)。"
+                    $cloneReason = if ($cloneResult.Info -and $cloneResult.Info.IsConflict) { 'conflict' }
+                        elseif ($cloneResult.Info -and $cloneResult.Info.IsAuthFailure) { 'auth' }
+                        elseif ($repoSourceName -eq 'gitee') { 'auth' }
+                        else { 'network' }
+                    $failures += [pscustomobject]@{ Name = $repoName; Reason = $cloneReason }
+                    Write-Warning "[$repoName] 克隆失败(退出码 $($cloneResult.ExitCode))。"
                 }
                 continue
             }
@@ -616,36 +821,51 @@ function Update-ReposesConfiged
             Push-Location -LiteralPath $repoPath
             try
             {
-                # 校正 origin:仅改写指向本账号同名仓库的 http(s) 地址,SSH 与自定义远端不动
-                $originUrl = [string](& git remote get-url origin 2>$null)
+                # 校正 origin:仅改写指向本账号同名仓库的 http(s) 地址,SSH 与自定义远端不动。
+                # 使用原始 git config 值,避免 git remote get-url 的 insteadOf 改写造成误判；
+                # 旧 remote 若嵌入了镜像前缀,归一到 canonical 原站 URL。
+                $originUrl = ([string](& git config --get remote.origin.url 2>$null)).Trim()
                 $originMatches = $originUrl -match '^https?://' -and
                     $originUrl -match ('xuchaoxin1375/' + [regex]::Escape($repoName) + '(?:\.git)?/?$')
-                if ($LASTEXITCODE -eq 0 -and $originMatches)
+                if ($originMatches)
                 {
-                    if ($originUrl.TrimEnd('/') -ne $targetUrl)
+                    if ($originUrl -ne $directUrl)
                     {
-                        & git remote set-url origin $targetUrl
-                        Write-Verbose "已更新 origin:$originUrl -> $targetUrl"
+                        & git remote set-url origin $directUrl
+                        Write-Verbose "已规范化 origin:$originUrl -> $directUrl"
                     }
-                    # github 源:镜像只用于下载,推送地址统一为直连 GitHub(保留 gitee 等其他推送地址);
-                    # gitee 源不动 pushurl,避免清掉有意配置的多路推送
+                    # github 源:推送地址统一为直连 GitHub(保留 gitee 等其他推送地址);
+                    # 若旧配置把镜像写进了 pushurl,也一并清理。gitee 源不动 pushurl。
                     if ($repoSourceName -eq 'github')
                     {
-                        $pushUrls = @(& git remote get-url --push --all origin 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-                        $mirrorPushUrls = @($pushUrls | Where-Object { $_ -match '/https?://github\.com/' })
-                        if ($mirrorPushUrls.Count -gt 0)
+                        $pushUrls = @(& git config --get-all remote.origin.pushurl 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                        if ($pushUrls.Count -gt 0)
                         {
-                            $keepPushUrls = @($pushUrls | Where-Object { $_ -notmatch '/https?://github\.com/' })
-                            if ($keepPushUrls -notcontains $directUrl)
+                            $keepPushUrls = @()
+                            $hasGithubPushUrl = $false
+                            foreach ($pushUrl in $pushUrls)
                             {
-                                $keepPushUrls = @($directUrl) + $keepPushUrls
+                                $text = ([string]$pushUrl).Trim()
+                                if ($text -match '^(?i:https?://github\.com(?::\d+)?/)' -or $text -match '^(?i:https?://[^/]+/https?://github\.com/)')
+                                {
+                                    $hasGithubPushUrl = $true
+                                }
+                                elseif ($text -and ($keepPushUrls -notcontains $text))
+                                {
+                                    $keepPushUrls += $text
+                                }
                             }
-                            # 先清空 pushurl 再重建,避免 set-url 只替换首项而留下重复项
-                            & git config --unset-all remote.origin.pushurl 2>$null
-                            & git remote set-url --push origin $keepPushUrls[0]
-                            for ($i = 1; $i -lt $keepPushUrls.Count; $i++)
+                            if ($hasGithubPushUrl)
                             {
-                                & git remote set-url --add --push origin $keepPushUrls[$i]
+                                $desiredPushUrls = @($directUrl) + @($keepPushUrls | Where-Object { $_ -ne $directUrl })
+                                if (($pushUrls -join "`n") -ne ($desiredPushUrls -join "`n"))
+                                {
+                                    & git config --unset-all remote.origin.pushurl 2>$null
+                                    foreach ($pushUrl in $desiredPushUrls)
+                                    {
+                                        & git config --add remote.origin.pushurl $pushUrl
+                                    }
+                                }
                             }
                         }
                     }
@@ -664,36 +884,17 @@ function Update-ReposesConfiged
                 if ($Force)
                 {
                     Write-Host "强制对齐:origin/$branch"
-                    $previousPrompt = $env:GIT_TERMINAL_PROMPT
-                    if ($noPrompt)
-                    {
-                        $env:GIT_TERMINAL_PROMPT = '0'
-                    }
-                    try
-                    {
-                        & git @gitUpdateArgs fetch origin $branch
-                        $exitCode = $LASTEXITCODE
-                    }
-                    finally
-                    {
-                        $env:GIT_TERMINAL_PROMPT = $previousPrompt
-                    }
-                    $fetchRef = "origin/$branch"
-                    if ($exitCode -ne 0 -and $repoMirrorPrefix)
-                    {
-                        Write-Warning ("经镜像获取 $repoName 更新失败(退出码 $exitCode),改为直连重试。" +
-                            '镜像只代理公开仓库;若确认其为私有仓库,请加入 $PrivateRepos 或 -PrivateRepos。')
-                        & git @gitUpdateArgs fetch $directUrl $branch
-                        $exitCode = $LASTEXITCODE
-                        $fetchRef = 'FETCH_HEAD'
-                    }
+                    $fetchResult = Invoke-RepoSyncGitNetwork -Mode fetch -DirectUrl $directUrl -MirrorPrefixes $repoMirrorPrefixes -RepoSourceName $repoSourceName -Branch $branch -WorkingDirectory $repoPath -BaseArguments $gitUpdateArgs
+                    $exitCode = $fetchResult.ExitCode
                     if ($exitCode -ne 0)
                     {
-                        $failureReason = 'network'
+                        $failureReason = if ($fetchResult.Info -and $fetchResult.Info.IsConflict) { 'conflict' }
+                            elseif ($repoSourceName -eq 'gitee') { 'auth' }
+                            else { 'network' }
                     }
                     if ($exitCode -eq 0)
                     {
-                        & git @gitNetworkArgs reset --hard $fetchRef
+                        & git @gitNetworkArgs reset --hard "origin/$branch"
                         $exitCode = $LASTEXITCODE
                         if ($exitCode -ne 0)
                         {
@@ -723,32 +924,15 @@ function Update-ReposesConfiged
                             'pull --rebase 会被拒绝,改为先核对远端是否有新提交。') -ForegroundColor Yellow
 
                         # 改动不参与拉取,只 fetch 判断是否落后;有落后才算真正漏掉一次更新
+                        $fetchResult = Invoke-RepoSyncGitNetwork -Mode fetch -DirectUrl $directUrl -MirrorPrefixes $repoMirrorPrefixes -RepoSourceName $repoSourceName -Branch $branch -WorkingDirectory $repoPath -BaseArguments $gitUpdateArgs
+                        $exitCode = $fetchResult.ExitCode
                         $fetchRef = "origin/$branch"
-                        $previousPrompt = $env:GIT_TERMINAL_PROMPT
-                        if ($noPrompt)
-                        {
-                            $env:GIT_TERMINAL_PROMPT = '0'
-                        }
-                        try
-                        {
-                            & git @gitUpdateArgs fetch origin $branch
-                            $exitCode = $LASTEXITCODE
-                        }
-                        finally
-                        {
-                            $env:GIT_TERMINAL_PROMPT = $previousPrompt
-                        }
-                        if ($exitCode -ne 0 -and $repoMirrorPrefix)
-                        {
-                            Write-Warning ("经镜像获取 $repoName 更新失败(退出码 $exitCode),改为直连重试。" +
-                                '镜像只代理公开仓库;若确认其为私有仓库,请加入 $PrivateRepos 或 -PrivateRepos。')
-                            & git @gitUpdateArgs fetch $directUrl $branch
-                            $exitCode = $LASTEXITCODE
-                            $fetchRef = 'FETCH_HEAD'
-                        }
                         if ($exitCode -ne 0)
                         {
-                            $failures += [pscustomobject]@{ Name = $repoName; Reason = 'network' }
+                            $fetchReason = if ($fetchResult.Info -and $fetchResult.Info.IsConflict) { 'conflict' }
+                                elseif ($fetchResult.Info -and $fetchResult.Info.IsAuthFailure) { 'auth' }
+                                else { 'network' }
+                            $failures += [pscustomobject]@{ Name = $repoName; Reason = $fetchReason }
                             Write-Warning "[$repoName] 获取远端更新失败(退出码 $exitCode)。"
                             continue
                         }
@@ -773,27 +957,11 @@ function Update-ReposesConfiged
                     }
 
                     Write-Host "拉取:origin/$branch"
-                    $previousPrompt = $env:GIT_TERMINAL_PROMPT
-                    if ($noPrompt)
+                    $pullResult = Invoke-RepoSyncGitNetwork -Mode pull -DirectUrl $directUrl -MirrorPrefixes $repoMirrorPrefixes -RepoSourceName $repoSourceName -Branch $branch -WorkingDirectory $repoPath -BaseArguments $gitUpdateArgs
+                    $exitCode = $pullResult.ExitCode
+                    if ($exitCode -ne 0 -and $pullResult.Info -and $pullResult.Info.IsConflict)
                     {
-                        $env:GIT_TERMINAL_PROMPT = '0'
-                    }
-                    try
-                    {
-                        & git @gitUpdateArgs pull origin $branch
-                        $exitCode = $LASTEXITCODE
-                    }
-                    finally
-                    {
-                        $env:GIT_TERMINAL_PROMPT = $previousPrompt
-                    }
-                    # rebase 冲突时换直连再拉一次没有意义,还会覆盖需要保留的中间状态
-                    if ($exitCode -ne 0 -and $repoMirrorPrefix -and -not (Test-GitRebaseInProgress -RepoPath $repoPath))
-                    {
-                        Write-Warning ("经镜像拉取 $repoName 失败(退出码 $exitCode),改为直连重试。" +
-                            '镜像只代理公开仓库;若确认其为私有仓库,请加入 $PrivateRepos 或 -PrivateRepos。')
-                        & git @gitUpdateArgs pull $directUrl $branch
-                        $exitCode = $LASTEXITCODE
+                        $failureReason = 'conflict'
                     }
                 }
 
@@ -832,7 +1000,7 @@ function Update-ReposesConfiged
             $reasonHints = @(
                 @{ Key = 'conflict'; Hint = '本地 rebase 未完成:在仓库目录解决冲突后执行 git rebase --continue,或执行 git rebase --abort 放弃本次更新,然后重跑。' },
                 @{ Key = 'auth'; Hint = '凭据或权限不足:先确认 gitee 凭据可用、仓库名正确;私有仓库需加入 $PrivateRepos 或 -PrivateRepos(不走加速镜像)。' },
-                @{ Key = 'network'; Hint = '网络或镜像不可用:改用 -NoMirror 或 -GithubMirror <其他镜像>;网络受限时加 -Proxy <代理地址>;仓库实际不在 GitHub 时用 -RepoSource github|gitee 覆盖本次源。' },
+                @{ Key = 'network'; Hint = '网络或镜像不可用:已按冷却跳过限流/失效镜像并回退直连;可用 Get-GitMirrorStatus 查看冷却,或改用 -GithubMirrorCandidates / -NoMirror / -Proxy <代理地址>;仓库实际不在 GitHub 时用 -RepoSource github|gitee 覆盖本次源。' },
                 @{ Key = 'other'; Hint = '查看上方 git 输出定位原因;需要直连时加 -NoMirror。' }
             )
             foreach ($reason in $reasonHints)

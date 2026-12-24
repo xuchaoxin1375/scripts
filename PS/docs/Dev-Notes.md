@@ -48,9 +48,12 @@
 
 ## 部署与网络
 
-- 国内默认 GitHub + 镜像前缀 `https://gh-proxy.org`；可用 `-GithubMirror` 或
-  `$env:PsGithubMirror` 覆盖。单文件下载优先 `aria2c`（多连接分片，`-NoAria2` 关闭），
-  并打印原始链接、实际链接、来源与执行命令；镜像可用 `-NoGithubMirror` 或 `-GithubMirror ''` 关闭。
+- 国内默认 GitHub + 镜像前缀 `https://gh-proxy.org`；可用 `-GithubMirror`、
+  `$env:PsGithubMirror`、候选列表或 `-NoMirror` 覆盖。单文件下载优先 `aria2c`（多连接分片，
+  `-NoAria2` 关闭），并打印原始链接、实际链接、来源与执行命令；镜像可用 `-NoGithubMirror` 或
+  `-GithubMirror ''` 关闭。
+- Git 镜像按失败分类写入冷却并用指数退避/`Retry-After` 跳过；`gitm` 与 `Update-ReposesConfiged`
+  自动切换候选或直连，remote origin/pushurl 保持 canonical 原站地址，不写入镜像前缀。
 - 一键部署默认不安装 PowerShell 7；需要时显式 `-InstallPwsh7`。已有 git/pwsh 时跳过安装，
   不重复覆盖。
 - 克隆优先镜像，失败回退直连，再失败回退离线包。下载后校验 zip/PE 签名，不能只看文件非空。

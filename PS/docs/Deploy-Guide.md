@@ -454,7 +454,12 @@ zoxide 缓存（`~/.zoxide_init_cache.ps1`）都是“二进制更新才重建�
 - **git 仓库单点**：`Update-GitMirrorConfig` 把当前前缀写进 `~/.config/git/github-mirror.inc`，
   并在全局 gitconfig 加 `includeIf "gitdir/i:C:/repos/"`；fetch 走 `insteadOf`，push 用
   `pushInsteadOf` 指回 `https://github.com:443/`（不能写成同值 no-op，否则 push 会回退到镜像）。
-  `gitm fetch|pull|clone` 在缓存超过 10 分钟或上次失败时先测速刷新；普通 `git` 读缓存。
+  选择顺序：显式 `-Prefix` > `$env:PsGithubMirror` > 未过期缓存 > `-Candidates`/`$env:PsGithubMirrorCandidates`/内置候选测速 > 直连；
+  `-MaxCandidates` 控制探测数量，全部在冷却或不可用时直连。
+  `gitm fetch|pull|clone` 在缓存超过 10 分钟或上次失败时先刷新；执行失败会分类 429（遵守 `Retry-After`）、
+  403、5xx/网络/超时并写入 `github-mirror.json` 的 `cooldowns`，按指数退避冷却该镜像后自动切换下一候选或直连重试
+  （默认最多 3 次，`$env:PsGithubMirrorMaxAttempts` 可调；冲突/本地错误不重试；clone 清理本次半成品目录）。
+  `Get-GitMirrorStatus` 展示冷却；`Clear-GitMirrorCooldown` 提前解除；`Repair-GitMirrorRemoteUrls` 清理旧 remote 的嵌套镜像前缀（origin 与 pushurl）。
 - **一键部署的镜像**：`Deploy-CxxuPsModules -GithubMirror 'https://gh-proxy.org'` 显式指定，
   同一前缀用于 git clone、raw 脚本与离线包下载；克隆失败会自动回退离线包，直连失败不再让部署中断。
 - **统一出口**：模块内拼 raw 地址一律 `Get-RepoRawUrl -Path 'PS/...'`（自动套前缀），
@@ -471,7 +476,7 @@ Sync-CxxuPredictor            # 单点操作（首次安装生成/手动修复/�
 
 - 直接重跑部署脚本也会更新已有部署：git 部署默认 `fetch` + `reset --hard`，保留本地改动用 `-SafeUpdate`；离线包部署先备份旧目录再重新下载。部署脚本只提示 dll 变更，不自动同步活件；需要同步时用 `Update-ReposesConfiged` 或重开终端后运行 `Deploy-CompletionStack`。
 - 入口 loader 只静默装载（旧版照常使用，无警告）：版本检查使用 `Test-PsEnvReadiness` 备注列。活件并排版本存放（只新增版本目录，从不覆盖），同步不受锁限制，任何会话都可执行。
-- 源域名与镜像：`Update-ReposesConfiged` 默认按名单选源——`$CommonRepos` 内的仓库走 GitHub（固定默认经 `https://gh-proxy.org` 加速），其余仓库（含 `$CxxuRepos`）走 gitee；`-RepoSource github|gitee` 本次强制统一源，`$PrivateRepos` 名单内仓库始终按 gitee 处理。镜像不做会话测速；未显式传参时读 `$env:PsGithubMirror`，该变量为空时仍用默认值。`-GithubMirror '<前缀>'` 临时换镜像，`-NoMirror` 或 `-GithubMirror ''` 直连。代理默认依次读 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`（兼容小写形式），也可用 `-Proxy '<地址>'` 指定、用 `-NoProxy` 忽略环境变量。命令会把指向 `xuchaoxin1375/<仓库>` 的 http(s) `origin` 改为名单对应主机，使后续拉取沿用本次选择；GitHub 源的推送地址设为直连 GitHub（保留 gitee 等其他推送地址），`Push-ReposesConfiged` 不受影响；SSH 与自定义远端不改写。gitee 源在凭据缺失时快速失败，不会停在交互式输入。
+- 源域名与镜像：`Update-ReposesConfiged` 默认按名单选源——`$CommonRepos` 内的仓库走 GitHub，其余仓库（含 `$CxxuRepos`）走 gitee；`-RepoSource github|gitee` 本次强制统一源，`$PrivateRepos` 名单内仓库始终按 gitee 处理。GitHub 镜像候选顺序：显式 `-GithubMirror` > `$env:PsGithubMirror` > `-GithubMirrorCandidates` > `$env:PsGithubMirrorCandidates` > 内置候选列表（gh-proxy.org 起始）；镜像失败按 429/403/5xx/网络错误写入共享冷却并自动切换下一候选或直连，冲突与本地错误不重试。`-NoMirror` 或 `-GithubMirror ''` 直连。代理默认依次读 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`（兼容小写形式），也可用 `-Proxy <地址>` 指定、用 `-NoProxy` 忽略环境变量。命令会把指向 `xuchaoxin1375/<仓库>` 的 http(s) `origin` 归一为 canonical 原站地址（不再把镜像前缀写进 remote），并清理旧 pushurl 中的镜像前缀、保留 gitee 等其他推送地址；SSH 与自定义远端不改写。gitee 源在凭据缺失时快速失败，不会停在交互式输入。
 - 更新范围：默认处理 `$CommonRepos`，本机在 `CxxuComputers` 名单内时追加 `$CxxuRepos`；`-RepoDirs 'blogs','scripts'` 只处理列出的仓库。`-Force` 先执行 `fetch`，再执行 `reset --hard origin/<当前分支>`，会丢弃该仓库已跟踪文件的本地未提交改动；未跟踪文件不受影响。
 - 未提交改动：常规拉取前检查已跟踪文件的未提交改动，因为 `pull --rebase` 遇到这类改动会直接失败。命令改为先 `fetch` 核对远端：远端无新提交时报告“已是远端最新”并保留改动；有新提交时跳过该仓库并提示先提交或执行 `git stash`。需要丢弃这些改动时改用 `-Force`。拉取失败后按原因分别给出处理建议（本地 rebase 未完成、gitee 凭据、网络或镜像）。
 - 拉取期间的 pack 维护：`fetch`/`pull` 带 `gc.auto=0` 与 `maintenance.auto=false`，不触发自动 gc/repack。原因是 repack 要删除被替换的旧 pack，Windows 上该文件被其他进程（并发 git、编辑器集成、杀毒扫描）占用时，git 会停在 `Unlink of file ... failed. Should I try again?` 的交互询问，阻塞批量更新；`-Force` 走同一条 `fetch`，不能规避。需要压缩时，在没有其他 git 操作的情况下进仓库目录执行 `git gc`。

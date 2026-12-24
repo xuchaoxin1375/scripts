@@ -549,13 +549,34 @@ function gctm
 
 function Get-GitMirrorConfigPaths
 {
-    # 单点配置:inc 是 git 读取的缓存,state 记录最近一次选择与探测结果。
-    $dir = Join-Path $HOME '.config/git'
+    # 单点配置:inc 是 git 读取的缓存,state 记录最近一次选择、探测结果与镜像冷却。
+    $dir = if (-not [string]::IsNullOrWhiteSpace($env:PSGITMIRROR_CONFIG_DIR))
+    {
+        [string]$env:PSGITMIRROR_CONFIG_DIR
+    }
+    else
+    {
+        Join-Path $HOME '.config/git'
+    }
     [pscustomobject]@{
         Directory = $dir
         Inc       = Join-Path $dir 'github-mirror.inc'
         State     = Join-Path $dir 'github-mirror.json'
     }
+}
+
+function Get-GitMirrorStateValue
+{
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary])
+    {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return $property.Value }
+    return $null
 }
 
 function Read-GitMirrorState
@@ -570,20 +591,468 @@ function Read-GitMirrorState
     catch { return $null }
 }
 
+function Get-GitMirrorCooldownMap
+{
+    # 返回仍在冷却期内的镜像条目(prefix -> hashtable),过期条目在读取时自动忽略。
+    param($State)
+    $map = @{}
+    $raw = Get-GitMirrorStateValue $State 'cooldowns'
+    if ($null -eq $raw) { return $map }
+    $pairs = @()
+    if ($raw -is [System.Collections.IDictionary])
+    {
+        foreach ($key in @($raw.Keys))
+        {
+            $pairs += ,@($key, $raw[$key])
+        }
+    }
+    else
+    {
+        foreach ($property in $raw.PSObject.Properties)
+        {
+            $pairs += ,@($property.Name, $property.Value)
+        }
+    }
+    $now = Get-Date
+    foreach ($pair in $pairs)
+    {
+        $prefix = ([string]$pair[0]).Trim().TrimEnd('/')
+        $entry = $pair[1]
+        if ([string]::IsNullOrWhiteSpace($prefix) -or $null -eq $entry) { continue }
+        $untilText = [string](Get-GitMirrorStateValue $entry 'until')
+        if ([string]::IsNullOrWhiteSpace($untilText)) { continue }
+        try { $until = [datetime]::Parse($untilText, [System.Globalization.CultureInfo]::InvariantCulture) }
+        catch { continue }
+        if ($until -le $now) { continue }
+        $map[$prefix] = @{
+            prefix        = $prefix
+            until         = $until.ToString('o')
+            untilDateTime = $until
+            failures      = [int](Get-GitMirrorStateValue $entry 'failures')
+            reason        = [string](Get-GitMirrorStateValue $entry 'reason')
+            status        = Get-GitMirrorStateValue $entry 'status'
+            retryAfterSec = [int](Get-GitMirrorStateValue $entry 'retryAfterSec')
+            lastError     = [string](Get-GitMirrorStateValue $entry 'lastError')
+        }
+    }
+    return $map
+}
+
 function Write-GitMirrorState
 {
-    param($Prefix, $Source, $Results, $RepoRoot, [bool]$Failed = $false)
+    param(
+        $Prefix,
+        $Source,
+        $Results,
+        $RepoRoot,
+        [bool]$Failed = $false,
+        [hashtable]$Cooldowns = $null,
+        $Candidates = $null
+    )
     $paths = Get-GitMirrorConfigPaths
     if (-not (Test-Path -LiteralPath $paths.Directory)) { New-Item -ItemType Directory -Path $paths.Directory -Force | Out-Null }
-    [pscustomobject]@{
-        prefix   = [string]$Prefix
-        source   = [string]$Source
-        checked  = (Get-Date).ToString('o')
-        repoRoot = [string]$RepoRoot
-        inc      = [string]$paths.Inc
-        failed   = $Failed
-        results  = @($Results)
-    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $paths.State -Encoding UTF8
+    $cooldownObject = @{}
+    if ($null -ne $Cooldowns)
+    {
+        foreach ($key in @($Cooldowns.Keys))
+        {
+            $entry = $Cooldowns[$key]
+            if ($null -eq $entry) { continue }
+            $cooldownObject[[string]$key] = @{
+                until         = [string](Get-GitMirrorStateValue $entry 'until')
+                failures      = [int](Get-GitMirrorStateValue $entry 'failures')
+                reason        = [string](Get-GitMirrorStateValue $entry 'reason')
+                status        = Get-GitMirrorStateValue $entry 'status'
+                retryAfterSec = [int](Get-GitMirrorStateValue $entry 'retryAfterSec')
+                lastError     = [string](Get-GitMirrorStateValue $entry 'lastError')
+            }
+        }
+    }
+    $state = [pscustomobject]@{
+        prefix     = [string]$Prefix
+        source     = [string]$Source
+        checked    = (Get-Date).ToString('o')
+        repoRoot   = [string]$RepoRoot
+        inc        = [string]$paths.Inc
+        failed     = [bool]$Failed
+        candidates = @($Candidates | Where-Object { $null -ne $_ })
+        results    = @($Results)
+        cooldowns  = $cooldownObject
+    }
+    $json = $state | ConvertTo-Json -Depth 8
+    $utf8NoBom = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
+    $temp = $paths.State + '.tmp'
+    [System.IO.File]::WriteAllText($temp, $json, $utf8NoBom)
+    Move-Item -LiteralPath $temp -Destination $paths.State -Force
+}
+
+function Get-GitMirrorFailureInfo
+{
+    <#
+    .SYNOPSIS
+    分类 git/镜像错误文本,判断是否镜像故障、可回退与建议冷却原因。
+    .DESCRIPTION
+    区分限流(429 及 Retry-After)、镜像禁止访问(403)、鉴权失败、404、5xx、
+    网络/TLS/超时、本地冲突与工作区错误;默认对未知非零错误允许一次回退但不直接冷却。
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][string]$Text = '',
+        [int]$ExitCode = 0
+    )
+    $info = [ordered]@{
+        IsFailure       = $true
+        IsMirrorFailure = $false
+        CanFailover     = $true
+        IsAuthFailure   = $false
+        IsConflict      = $false
+        IsLocalFailure  = $false
+        Reason          = 'unknown'
+        StatusCode      = $null
+        RetryAfterSec   = 0
+        Summary         = ''
+        ExitCode        = $ExitCode
+    }
+    $text = [string]$Text
+    if ([string]::IsNullOrWhiteSpace($text) -and $ExitCode -eq 0)
+    {
+        $info.IsFailure = $false
+        $info.Reason = 'success'
+        return [pscustomobject]$info
+    }
+    $lines = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -First 3)
+    $summary = ($lines -join ' ')
+    if ($summary.Length -gt 400) { $summary = $summary.Substring(0, 400) }
+    $info.Summary = $summary
+
+    if ($text -match '(?i)retry[-_\s]?after\s*[:=]?\s*(\d+)') { $info.RetryAfterSec = [int]$Matches[1] }
+    elseif ($text -match '(?i)retry after\s+(\d+)') { $info.RetryAfterSec = [int]$Matches[1] }
+    if ([int]$info.RetryAfterSec -gt 86400) { $info.RetryAfterSec = 86400 }
+
+    if ($text -match '(?i)CONFLICT \(|Automatic merge failed|fix conflicts|Resolve all conflicts|You have not concluded your merge|could not apply|rebase in progress|already exists.*rebase|Your local changes to the following files would be overwritten|Please commit your changes or stash them|divergent branches')
+    {
+        $info.Reason = 'conflict'
+        $info.IsConflict = $true
+        $info.IsLocalFailure = $true
+        $info.CanFailover = $false
+        return [pscustomobject]$info
+    }
+    if ($text -match '(?i)index\.lock|Unable to create .*index\.lock|Permission denied|cannot lock ref|not a git repository|no such remote|non-fast-forward|pre-receive hook declined|update were rejected|refusing to merge unrelated histories|untracked working tree files would be overwritten')
+    {
+        $info.Reason = 'local'
+        $info.IsLocalFailure = $true
+        $info.CanFailover = $false
+        return [pscustomobject]$info
+    }
+    if ($text -match '(?i)(^|[^\d])429([^\d]|$)|too many requests|rate[-_\s]?limit|secondary rate limit|abuse detection')
+    {
+        $info.Reason = 'rate-limit'
+        $info.IsMirrorFailure = $true
+        $info.StatusCode = 429
+        $info.CanFailover = $true
+        return [pscustomobject]$info
+    }
+    if ($text -match '(?i)(^|[^\d])403([^\d]|$)|access to proxy rules is forbidden|proxy rules is forbidden|forbidden on this hostname|hostname.*forbidden')
+    {
+        $info.Reason = 'forbidden'
+        $info.IsMirrorFailure = $true
+        $info.StatusCode = 403
+        $info.CanFailover = $true
+        return [pscustomobject]$info
+    }
+    if ($text -match '(?i)authentication failed|terminal prompts disabled|could not read Username|could not read Password|Invalid username or password|HTTP Basic: Access denied|401 Unauthorized|(^|[^\d])401([^\d]|$)|support for password authentication was removed')
+    {
+        $info.Reason = 'auth'
+        $info.IsAuthFailure = $true
+        $info.IsMirrorFailure = $false
+        $info.CanFailover = $true
+        return [pscustomobject]$info
+    }
+    if ($text -match '(?i)repository not found|returned error: 404|404 Not Found|(^|[^\d])404([^\d]|$)')
+    {
+        $info.Reason = 'not-found'
+        $info.IsMirrorFailure = $false
+        $info.CanFailover = $true
+        return [pscustomobject]$info
+    }
+    if ($text -match '(?i)(^|[^\d])5\d\d([^\d]|$)|bad gateway|service unavailable|gateway timeout|internal server error|remote end hung up unexpectedly|early eof|RPC failed|curl 56|HTTP/2 stream')
+    {
+        $info.Reason = 'server-error'
+        $info.IsMirrorFailure = $true
+        $info.CanFailover = $true
+        return [pscustomobject]$info
+    }
+    if ($text -match '(?i)could not resolve host|failed to connect|connection (reset|refused|timed out)|timed out|timeout|operation timed out|ssl|schannel|tls|gnutls|unable to access|empty reply|connection closed|proxy connect|recv failure|send failure|network is unreachable|no route to host|unexpected eof|failed to receive handshake')
+    {
+        $info.Reason = 'network'
+        $info.IsMirrorFailure = $true
+        $info.CanFailover = $true
+        return [pscustomobject]$info
+    }
+    return [pscustomobject]$info
+}
+
+function Get-GitMirrorCooldownSetting
+{
+    param([string]$Name, [int]$DefaultValue)
+    $raw = [Environment]::GetEnvironmentVariable($Name)
+    if (-not [string]::IsNullOrWhiteSpace($raw))
+    {
+        $number = 0
+        if ([int]::TryParse(([string]$raw).Trim(), [ref]$number) -and $number -gt 0)
+        {
+            return $number
+        }
+    }
+    return $DefaultValue
+}
+
+function New-GitMirrorCooldownEntry
+{
+    param(
+        [string]$Prefix,
+        $Info,
+        $ExistingEntry = $null,
+        [int]$BaseCooldownSec = 0,
+        [int]$MaxCooldownSec = 0
+    )
+    if ($null -eq $Info -or -not [bool](Get-GitMirrorStateValue $Info 'IsMirrorFailure')) { return $null }
+    $previousFailures = 0
+    if ($null -ne $ExistingEntry)
+    {
+        $previousFailures = [int](Get-GitMirrorStateValue $ExistingEntry 'failures')
+    }
+    if ($BaseCooldownSec -le 0)
+    {
+        $BaseCooldownSec = Get-GitMirrorCooldownSetting -Name 'PsGithubMirrorCooldownSec' -DefaultValue 0
+    }
+    if ($BaseCooldownSec -le 0)
+    {
+        $reason = [string](Get-GitMirrorStateValue $Info 'Reason')
+        $BaseCooldownSec = switch ($reason)
+        {
+            'rate-limit' { 60 }
+            'forbidden' { 300 }
+            'server-error' { 30 }
+            'network' { 30 }
+            default { 60 }
+        }
+    }
+    if ($MaxCooldownSec -le 0)
+    {
+        $MaxCooldownSec = Get-GitMirrorCooldownSetting -Name 'PsGithubMirrorMaxCooldownSec' -DefaultValue 1800
+    }
+    if ($MaxCooldownSec -lt $BaseCooldownSec) { $MaxCooldownSec = $BaseCooldownSec }
+    $failures = $previousFailures + 1
+    $delay = [double]$BaseCooldownSec * [Math]::Pow(2, [Math]::Min(10, $failures - 1))
+    if ($delay -gt $MaxCooldownSec) { $delay = [double]$MaxCooldownSec }
+    $retryAfter = [int](Get-GitMirrorStateValue $Info 'RetryAfterSec')
+    if ($retryAfter -gt 86400) { $retryAfter = 86400 }
+    if ($retryAfter -gt 0 -and $delay -lt $retryAfter) { $delay = [double]$retryAfter }
+    $until = (Get-Date).AddSeconds([Math]::Ceiling($delay))
+    return @{
+        prefix        = $Prefix
+        until         = $until.ToString('o')
+        untilDateTime = $until
+        failures      = $failures
+        reason        = [string](Get-GitMirrorStateValue $Info 'Reason')
+        status        = Get-GitMirrorStateValue $Info 'StatusCode'
+        retryAfterSec = $retryAfter
+        lastError     = [string](Get-GitMirrorStateValue $Info 'Summary')
+    }
+}
+
+function Register-GitMirrorFailure
+{
+    <#
+    .SYNOPSIS
+    为镜像记录一次失败并写入指数退避冷却;429 遵守 Retry-After。
+    .DESCRIPTION
+    仅镜像相关故障(限流、403、5xx、网络/TLS/超时)写入冷却;鉴权、404 与本地错误只返回
+    Recorded=$false,不会错误地拉黑镜像。冷却时长 = min(max, base * 2^(failures-1)),
+    可用环境变量 PsGithubMirrorCooldownSec / PsGithubMirrorMaxCooldownSec 覆盖。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Prefix,
+        [Parameter(Mandatory)]$Info,
+        [int]$BaseCooldownSec = 0,
+        [int]$MaxCooldownSec = 0
+    )
+    if ($Info -is [string])
+    {
+        $Info = Get-GitMirrorFailureInfo -Text ([string]$Info) -ExitCode 1
+    }
+    $normalizedPrefix = ([string]$Prefix).Trim().TrimEnd('/')
+    if ([string]::IsNullOrWhiteSpace($normalizedPrefix)) { throw 'Register-GitMirrorFailure 需要非空的镜像前缀。' }
+    if ($null -eq $Info -or -not [bool](Get-GitMirrorStateValue $Info 'IsMirrorFailure'))
+    {
+        return [pscustomobject]@{
+            Recorded = $false
+            Prefix = $normalizedPrefix
+            Reason = if ($Info) { [string](Get-GitMirrorStateValue $Info 'Reason') } else { '' }
+            Failures = 0
+            CooldownSec = 0
+            CooldownUntil = $null
+            Info = $Info
+        }
+    }
+    $paths = Get-GitMirrorConfigPaths
+    if (-not (Test-Path -LiteralPath $paths.Directory)) { New-Item -ItemType Directory -Path $paths.Directory -Force | Out-Null }
+    $state = Read-GitMirrorState
+    $cooldowns = Get-GitMirrorCooldownMap -State $state
+    $existing = if ($cooldowns.ContainsKey($normalizedPrefix)) { $cooldowns[$normalizedPrefix] } else { $null }
+    $entry = New-GitMirrorCooldownEntry -Prefix $normalizedPrefix -Info $Info -ExistingEntry $existing -BaseCooldownSec $BaseCooldownSec -MaxCooldownSec $MaxCooldownSec
+    $cooldowns[$normalizedPrefix] = $entry
+    $prefix = if ($state) { [string](Get-GitMirrorStateValue $state 'prefix') } else { $normalizedPrefix }
+    $source = if ($state) { [string](Get-GitMirrorStateValue $state 'source') } else { 'cooldown' }
+    $repoRoot = if ($state) { [string](Get-GitMirrorStateValue $state 'repoRoot') } else { '' }
+    $results = if ($state) { @(Get-GitMirrorStateValue $state 'results') } else { @() }
+    $candidates = if ($state) { @(Get-GitMirrorStateValue $state 'candidates') } else { @() }
+    Write-GitMirrorState -Prefix $prefix -Source $source -Results $results -RepoRoot $repoRoot -Failed $true -Cooldowns $cooldowns -Candidates $candidates
+    $until = [datetime]::Parse([string]$entry.until, [System.Globalization.CultureInfo]::InvariantCulture)
+    return [pscustomobject]@{
+        Recorded = $true
+        Prefix = $normalizedPrefix
+        Reason = [string]$entry.reason
+        StatusCode = $entry.status
+        RetryAfterSec = [int]$entry.retryAfterSec
+        Failures = [int]$entry.failures
+        CooldownSec = [int][Math]::Max(0, [Math]::Ceiling(($until - (Get-Date)).TotalSeconds))
+        CooldownUntil = $until
+        Info = $Info
+    }
+}
+
+function Clear-GitMirrorCooldown
+{
+    <#
+    .SYNOPSIS
+    清除指定镜像（或全部）的冷却状态,用于镜像恢复后提前解除退避。
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Prefix,
+        [switch]$All
+    )
+    $state = Read-GitMirrorState
+    if ($null -eq $state) { return [pscustomobject]@{ Changed = $false; Cleared = @() } }
+    $cooldowns = Get-GitMirrorCooldownMap -State $state
+    $normalizedPrefix = ([string]$Prefix).Trim().TrimEnd('/')
+    $cleared = @()
+    if ($All)
+    {
+        $cleared = @($cooldowns.Keys)
+        $cooldowns = @{}
+    }
+    elseif ($normalizedPrefix -and $cooldowns.ContainsKey($normalizedPrefix))
+    {
+        $cooldowns.Remove($normalizedPrefix)
+        $cleared = @($normalizedPrefix)
+    }
+    if ($cleared.Count -eq 0) { return [pscustomobject]@{ Changed = $false; Cleared = @() } }
+    $prefix = [string](Get-GitMirrorStateValue $state 'prefix')
+    $source = [string](Get-GitMirrorStateValue $state 'source')
+    $repoRoot = [string](Get-GitMirrorStateValue $state 'repoRoot')
+    $results = @(Get-GitMirrorStateValue $state 'results')
+    $candidates = @(Get-GitMirrorStateValue $state 'candidates')
+    $failed = [bool](Get-GitMirrorStateValue $state 'failed')
+    if ($All -or ($normalizedPrefix -and $prefix.TrimEnd('/') -eq $normalizedPrefix)) { $failed = $false }
+    Write-GitMirrorState -Prefix $prefix -Source $source -Results $results -RepoRoot $repoRoot -Failed $failed -Cooldowns $cooldowns -Candidates $candidates
+    return [pscustomobject]@{ Changed = $true; Cleared = $cleared }
+}
+
+function Set-GitMirrorStateFailed
+{
+    param([bool]$Failed)
+    $state = Read-GitMirrorState
+    if ($null -eq $state) { return }
+    $cooldowns = Get-GitMirrorCooldownMap -State $state
+    Write-GitMirrorState `
+        -Prefix ([string](Get-GitMirrorStateValue $state 'prefix')) `
+        -Source ([string](Get-GitMirrorStateValue $state 'source')) `
+        -Results @(Get-GitMirrorStateValue $state 'results') `
+        -RepoRoot ([string](Get-GitMirrorStateValue $state 'repoRoot')) `
+        -Failed $Failed `
+        -Cooldowns $cooldowns `
+        -Candidates @(Get-GitMirrorStateValue $state 'candidates')
+}
+
+function Get-GitMirrorCandidates
+{
+    <#
+    .SYNOPSIS
+    返回候选镜像前缀列表(已归一化去重),默认过滤仍在冷却期的镜像。
+    .DESCRIPTION
+    来源优先级:显式 -Prefixes > $env:PsGithubMirrorCandidates > TestLinks 内置列表。
+    传 -Prefixes @() 表示明确不使用镜像(空列表)。-IncludeCooling 时包含冷却中的镜像;
+    -MaxCandidates 限制过滤后的数量(0 表示全部)。
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][string[]]$Prefixes,
+        [switch]$IncludeCooling,
+        [int]$MaxCandidates = 0
+    )
+    $raw = @()
+    if ($PSBoundParameters.ContainsKey('Prefixes'))
+    {
+        $raw = @($Prefixes)
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:PsGithubMirrorCandidates))
+    {
+        $raw = @([string]$env:PsGithubMirrorCandidates -split '[,;\s]+')
+    }
+    else
+    {
+        if (-not (Get-Command Get-GithubMirrorCandidates -ErrorAction Ignore))
+        {
+            $testLinksPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'TestLinks/TestLinks.psd1'
+            if (Test-Path -LiteralPath $testLinksPath)
+            {
+                Import-Module $testLinksPath -ErrorAction SilentlyContinue
+            }
+        }
+        if (Get-Command Get-GithubMirrorCandidates -ErrorAction Ignore)
+        {
+            $raw = @(Get-GithubMirrorCandidates)
+        }
+        else
+        {
+            $raw = @(
+                'https://gh-proxy.org',
+                'https://ghfast.top',
+                'https://ghfile.geekertao.top',
+                'https://ghproxy.net',
+                'https://v4.gh-proxy.org',
+                'https://cors.isteed.cc'
+            )
+        }
+    }
+    $cooling = @{}
+    if (-not $IncludeCooling)
+    {
+        $cooldowns = Get-GitMirrorCooldownMap -State (Read-GitMirrorState)
+        foreach ($key in $cooldowns.Keys)
+        {
+            $cooling[([string]$key).TrimEnd('/').ToLowerInvariant()] = $true
+        }
+    }
+    $result = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($candidate in @($raw))
+    {
+        $prefix = ([string]$candidate).Trim().TrimEnd('/')
+        if ([string]::IsNullOrWhiteSpace($prefix)) { continue }
+        if ($prefix -match '^(off|none|false|0|no)$') { continue }
+        $key = $prefix.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if (-not $IncludeCooling -and $cooling.ContainsKey($key)) { continue }
+        [void]$result.Add($prefix)
+        if ($MaxCandidates -gt 0 -and $result.Count -ge $MaxCandidates) { break }
+    }
+    return @($result.ToArray())
 }
 
 function Update-GitMirrorConfig
@@ -592,67 +1061,183 @@ function Update-GitMirrorConfig
     .SYNOPSIS
     选择镜像前缀并写入 includeIf 单点配置:fetch 走镜像,push 仍走原站。
     .DESCRIPTION
-    前缀来源优先级:显式 -Prefix > $env:PsGithubMirror > 未过期的 state 缓存 >
-    TestLinks 的 Get-FastestGithubMirror(git ls-remote 计时)> Get-SelectedMirror -Silent。
+    前缀来源优先级:显式 -Prefix > $env:PsGithubMirror > 未过期且未失败的 state 缓存 >
+    候选测速(排除冷却中的镜像) > 全部不可用/冷却时直连。
+    候选来自 -Candidates > $env:PsGithubMirrorCandidates > TestLinks 内置列表;
+    探测失败也会写入冷却退避。显式 -Prefix 不受冷却限制,传空字符串强制直连。
     写入 ~/.config/git/github-mirror.inc(insteadOf + pushInsteadOf),并在全局
     gitconfig 中确保 includeIf "gitdir/i:<RepoRoot>/" 指向它。前缀为空表示直连。
+    .PARAMETER Candidates
+    本次探测的镜像候选;省略时读 $env:PsGithubMirrorCandidates 或 TestLinks 内置列表。
+    .PARAMETER MaxCandidates
+    最多探测的候选数量,默认 4;设为 0 表示全部。
+    .PARAMETER IgnoreCooldown
+    忽略已有冷却记录(用于手动复测被限流的镜像),仍会记录新的失败。
     .EXAMPLE
     Update-GitMirrorConfig -Force -Quiet
     .EXAMPLE
     Update-GitMirrorConfig -Prefix https://ghfast.top
+    .EXAMPLE
+    Update-GitMirrorConfig -Candidates 'https://gh-proxy.org','https://ghfast.top' -MaxCandidates 2
     #>
     [CmdletBinding()]
     param(
-        [string]$Prefix,
+        [AllowEmptyString()][string]$Prefix,
         [string]$RepoRoot = 'C:\repos',
+        [AllowEmptyCollection()][string[]]$Candidates = @(),
+        [int]$MaxCandidates = 4,
         [int]$CacheMinutes = 10,
         [int]$ProbeTimeoutSec = 5,
+        [switch]$IgnoreCooldown,
         [switch]$Force,
         [switch]$Quiet
     )
     $paths = Get-GitMirrorConfigPaths
     if (-not (Test-Path -LiteralPath $paths.Directory)) { New-Item -ItemType Directory -Path $paths.Directory -Force | Out-Null }
+    $state = Read-GitMirrorState
+    $cooldowns = Get-GitMirrorCooldownMap -State $state
     $source = 'explicit'
     $probeResults = @()
-    if (-not $PSBoundParameters.ContainsKey('Prefix'))
+    if ($state)
     {
-        if (-not [string]::IsNullOrWhiteSpace($env:PsGithubMirror))
+        $probeResults = @(Get-GitMirrorStateValue $state 'results')
+    }
+    $candidateList = @()
+    if ($state)
+    {
+        $candidateList = @(Get-GitMirrorStateValue $state 'candidates')
+    }
+    $resolved = $false
+    if ($PSBoundParameters.ContainsKey('Prefix'))
+    {
+        $Prefix = ([string]$Prefix).Trim().TrimEnd('/')
+        if ($Prefix -match '^(off|none|false|0|no)$') { $Prefix = '' }
+        $source = 'explicit'
+        $resolved = $true
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:PsGithubMirror))
+    {
+        $Prefix = ([string]$env:PsGithubMirror).Trim().TrimEnd('/')
+        if ($Prefix -match '^(off|none|false|0|no)$') { $Prefix = '' }
+        $source = 'env'
+        if ($Prefix -and -not $IgnoreCooldown -and $cooldowns.ContainsKey($Prefix))
         {
-            $Prefix = $env:PsGithubMirror
-            $source = 'env'
+            $Prefix = ''
+            $source = 'env-cooldown'
+        }
+        $resolved = $true
+    }
+    else
+    {
+        $cacheFresh = $false
+        if ($state -and (Get-GitMirrorStateValue $state 'checked') -and -not [bool](Get-GitMirrorStateValue $state 'failed'))
+        {
+            try
+            {
+                $checkedAt = [datetime](Get-GitMirrorStateValue $state 'checked')
+                $cacheFresh = $checkedAt.AddMinutes($CacheMinutes) -gt (Get-Date)
+            }
+            catch { $cacheFresh = $false }
+        }
+        $cachedPrefix = if ($state) { ([string](Get-GitMirrorStateValue $state 'prefix')).TrimEnd('/') } else { '' }
+        $cachedCooling = $cachedPrefix -and -not $IgnoreCooldown -and $cooldowns.ContainsKey($cachedPrefix)
+        if (-not $Force -and $cacheFresh -and -not $cachedCooling)
+        {
+            $Prefix = $cachedPrefix
+            $source = 'cache'
+            $resolved = $true
+        }
+    }
+
+    if (-not $resolved)
+    {
+        $rawCandidates = @()
+        if ($PSBoundParameters.ContainsKey('Candidates'))
+        {
+            $rawCandidates = @($Candidates)
         }
         else
         {
-            $state = Read-GitMirrorState
-            if (-not $Force -and $state -and $state.checked -and ([datetime]$state.checked).AddMinutes($CacheMinutes) -gt (Get-Date) -and -not $state.failed)
+            $rawCandidates = @(Get-GitMirrorCandidates -IncludeCooling:$IgnoreCooldown)
+        }
+        $candidateList = if ($rawCandidates.Count -gt 0)
+        {
+            @(Get-GitMirrorCandidates -Prefixes $rawCandidates -IncludeCooling)
+        }
+        else
+        {
+            @()
+        }
+        $available = if ($candidateList.Count -gt 0)
+        {
+            @(Get-GitMirrorCandidates -Prefixes $candidateList -IncludeCooling:$IgnoreCooldown)
+        }
+        else
+        {
+            @()
+        }
+        if ($MaxCandidates -gt 0 -and $available.Count -gt $MaxCandidates)
+        {
+            $available = @($available | Select-Object -First $MaxCandidates)
+        }
+        if ($available.Count -eq 0)
+        {
+            $Prefix = ''
+            $source = if ($candidateList.Count -gt 0 -and -not $IgnoreCooldown) { 'cooldown' } else { 'direct' }
+            $probeResults = @()
+        }
+        elseif (-not (Get-Command Get-FastestGithubMirror -ErrorAction Ignore))
+        {
+            Import-Module TestLinks -ErrorAction SilentlyContinue
+        }
+        if ($available.Count -gt 0 -and (Get-Command Get-FastestGithubMirror -ErrorAction Ignore))
+        {
+            $detail = Get-FastestGithubMirror -Mirrors $available -Force -TimeoutSec $ProbeTimeoutSec -CacheMinutes 0 -MaxCandidates $available.Count -Detailed
+            $Prefix = ([string]$detail.Mirror).TrimEnd('/')
+            $probeResults = @($detail.Results)
+            $source = 'probe'
+            foreach ($probeResult in $probeResults)
             {
-                $Prefix = [string]$state.prefix
-                $source = 'cache'
+                if ([bool](Get-GitMirrorStateValue $probeResult 'Ok')) { continue }
+                $probeMirror = ([string](Get-GitMirrorStateValue $probeResult 'Mirror')).TrimEnd('/')
+                if ([string]::IsNullOrWhiteSpace($probeMirror)) { continue }
+                $probeError = [string](Get-GitMirrorStateValue $probeResult 'Error')
+                if ([bool](Get-GitMirrorStateValue $probeResult 'TimedOut') -and [string]::IsNullOrWhiteSpace($probeError))
+                {
+                    $probeError = 'timeout'
+                }
+                if ([string]::IsNullOrWhiteSpace($probeError)) { $probeError = 'mirror probe failed' }
+                $info = Get-GitMirrorFailureInfo -Text $probeError -ExitCode 1
+                if (-not $info.IsMirrorFailure)
+                {
+                    $info = [pscustomobject]@{
+                        IsFailure = $true
+                        IsMirrorFailure = $true
+                        CanFailover = $true
+                        IsAuthFailure = $false
+                        IsConflict = $false
+                        IsLocalFailure = $false
+                        Reason = 'network'
+                        StatusCode = $null
+                        RetryAfterSec = 0
+                        Summary = $info.Summary
+                        ExitCode = 1
+                    }
+                }
+                $existing = if ($cooldowns.ContainsKey($probeMirror)) { $cooldowns[$probeMirror] } else { $null }
+                $entry = New-GitMirrorCooldownEntry -Prefix $probeMirror -Info $info -ExistingEntry $existing
+                if ($null -ne $entry) { $cooldowns[$probeMirror] = $entry }
             }
-            else
-            {
-                if (-not (Get-Command Get-FastestGithubMirror -ErrorAction Ignore))
-                {
-                    Import-Module TestLinks -ErrorAction SilentlyContinue
-                }
-                if (Get-Command Get-FastestGithubMirror -ErrorAction Ignore)
-                {
-                    $detail = Get-FastestGithubMirror -Force -TimeoutSec $ProbeTimeoutSec -CacheMinutes 0 -Detailed
-                    $Prefix = [string]$detail.Mirror
-                    $probeResults = @($detail.Results)
-                    $source = 'probe'
-                }
-                elseif (Get-Command Get-SelectedMirror -ErrorAction Ignore)
-                {
-                    $Prefix = [string](Get-SelectedMirror -Silent | Select-Object -First 1)
-                    $source = 'selected'
-                }
-                else
-                {
-                    $Prefix = 'https://gh-proxy.org'
-                    $source = 'default'
-                }
-            }
+        }
+        elseif ($available.Count -gt 0 -and (Get-Command Get-SelectedMirror -ErrorAction Ignore))
+        {
+            $Prefix = ([string](Get-SelectedMirror -Silent | Select-Object -First 1)).TrimEnd('/')
+            $source = 'selected'
+        }
+        elseif ($available.Count -gt 0)
+        {
+            $Prefix = ''
+            $source = 'direct'
         }
     }
     $Prefix = ([string]$Prefix).TrimEnd('/')
@@ -671,29 +1256,33 @@ function Update-GitMirrorConfig
     {
         $lines += '# No mirror selected; fetch stays on the original URL.'
     }
+    $utf8NoBom = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
     $tmp = $paths.Inc + '.tmp'
-    Set-Content -LiteralPath $tmp -Value $lines -Encoding UTF8
+    [System.IO.File]::WriteAllText($tmp, (($lines -join "`n") + "`n"), $utf8NoBom)
     Move-Item -LiteralPath $tmp -Destination $paths.Inc -Force
 
     $root = ($RepoRoot.TrimEnd('\', '/')) -replace '\\', '/'
     $key = "includeIf.gitdir/i:$root/.path"
+    $defaultInc = Join-Path $HOME '.config/git/github-mirror.inc'
+    $includeTarget = if ($paths.Inc -eq $defaultInc) { '~/.config/git/github-mirror.inc' } else { $paths.Inc -replace '\\', '/' }
     $existing = @(& git config --global --get-all $key 2>$null)
-    if ($existing -notcontains '~/.config/git/github-mirror.inc')
+    if ($existing -notcontains $includeTarget)
     {
-        & git config --global --add $key '~/.config/git/github-mirror.inc'
+        & git config --global --add $key $includeTarget
     }
 
-    Write-GitMirrorState -Prefix $Prefix -Source $source -Results $probeResults -RepoRoot $RepoRoot
+    Write-GitMirrorState -Prefix $Prefix -Source $source -Results $probeResults -RepoRoot $RepoRoot -Failed $false -Cooldowns $cooldowns -Candidates $candidateList
     if (-not $Quiet)
     {
         $shown = if ($Prefix) { $Prefix } else { '(direct)' }
         Write-Host "Git mirror: $shown ($source)" -ForegroundColor Cyan
     }
     return [pscustomobject]@{
-        Prefix = $Prefix
-        Source = $source
-        Inc    = $paths.Inc
-        State  = $paths.State
+        Prefix    = $Prefix
+        Source    = $source
+        Inc       = $paths.Inc
+        State     = $paths.State
+        Cooldowns = $cooldowns
     }
 }
 
@@ -701,26 +1290,51 @@ function Get-GitMirrorStatus
 {
     <#
     .SYNOPSIS
-    只读查看当前 git 镜像前缀、缓存年龄、includeIf 与最近探测结果。
+    只读查看当前 git 镜像前缀、缓存年龄、includeIf、最近探测结果与冷却中的镜像。
     #>
     [CmdletBinding()]
     param()
     $paths = Get-GitMirrorConfigPaths
     $state = Read-GitMirrorState
-    $root = if ($state -and $state.repoRoot) { [string]$state.repoRoot } else { 'C:\repos' }
+    $root = if ($state -and (Get-GitMirrorStateValue $state 'repoRoot')) { [string](Get-GitMirrorStateValue $state 'repoRoot') } else { 'C:\repos' }
     $root = ($root.TrimEnd('\', '/')) -replace '\\', '/'
     $key = "includeIf.gitdir/i:$root/.path"
     $include = @(& git config --global --get-all $key 2>$null)
+    $defaultInc = Join-Path $HOME '.config/git/github-mirror.inc'
+    $includeTarget = if ($paths.Inc -eq $defaultInc) { '~/.config/git/github-mirror.inc' } else { $paths.Inc -replace '\\', '/' }
+    $ageMinutes = $null
+    if ($state -and (Get-GitMirrorStateValue $state 'checked'))
+    {
+        try { $ageMinutes = [math]::Round(((Get-Date) - [datetime](Get-GitMirrorStateValue $state 'checked')).TotalMinutes, 1) } catch { $ageMinutes = $null }
+    }
+    $now = Get-Date
+    $cooldownItems = @()
+    $cooldownMap = Get-GitMirrorCooldownMap -State $state
+    foreach ($entry in ($cooldownMap.Values | Sort-Object { $_.prefix }))
+    {
+        $until = [datetime]::Parse([string]$entry.until, [System.Globalization.CultureInfo]::InvariantCulture)
+        $cooldownItems += [pscustomobject]@{
+            Prefix       = [string]$entry.prefix
+            Until        = $until
+            RemainingSec = [int][math]::Max(0, [math]::Ceiling(($until - $now).TotalSeconds))
+            Failures     = [int]$entry.failures
+            Reason       = [string]$entry.reason
+            StatusCode   = $entry.status
+            LastError    = [string]$entry.lastError
+        }
+    }
     [pscustomobject]@{
-        Prefix      = if ($state) { [string]$state.prefix } else { $null }
-        Source      = if ($state) { [string]$state.source } else { $null }
-        AgeMinutes  = if ($state -and $state.checked) { [math]::Round(((Get-Date) - [datetime]$state.checked).TotalMinutes, 1) } else { $null }
-        Failed      = if ($state) { [bool]$state.failed } else { $false }
+        Prefix      = if ($state) { [string](Get-GitMirrorStateValue $state 'prefix') } else { $null }
+        Source      = if ($state) { [string](Get-GitMirrorStateValue $state 'source') } else { $null }
+        AgeMinutes  = $ageMinutes
+        Failed      = if ($state) { [bool](Get-GitMirrorStateValue $state 'failed') } else { $false }
         IncPath     = $paths.Inc
         IncExists   = Test-Path -LiteralPath $paths.Inc
-        IncludeIf   = ($include -contains '~/.config/git/github-mirror.inc')
+        IncludeIf   = ($include -contains $includeTarget)
         RepoRoot    = $root
-        Results     = if ($state) { @($state.results) } else { @() }
+        Results     = if ($state) { @(Get-GitMirrorStateValue $state 'results') } else { @() }
+        Candidates  = if ($state) { @(Get-GitMirrorStateValue $state 'candidates') } else { @() }
+        Cooldowns   = @($cooldownItems)
     }
 }
 
@@ -728,58 +1342,204 @@ function Repair-GitMirrorRemoteUrls
 {
     <#
     .SYNOPSIS
-    把 C:\repos 下仓库 origin 里的镜像前缀移除,恢复为 https://github.com/...。
+    把 C:\repos 下仓库 origin 及其 pushurl 中的镜像前缀移除,恢复为原站 URL。
     .DESCRIPTION
     一次性迁移用:旧 remote 形如 https://<镜像>/https://github.com/<owner>/<repo>.git,
-    归一到原站 URL 后,后续 fetch 由 includeIf 的 insteadOf 统一改写。
+    读取原始 git config(不受 insteadOf 显示改写影响),归一到原站 URL 后由 includeIf 统一改写。
+    除 origin fetch URL 外也清理 origin.pushurl 中的镜像前缀;保留非 GitHub 推送地址。
     .EXAMPLE
     Repair-GitMirrorRemoteUrls -WhatIf
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
-        [string]$Root = 'C:\repos',
-        [string[]]$Mirrors = @(
-            'https://gh-proxy.org',
-            'https://cdn.crashmc.com',
-            'https://ghfast.top',
-            'https://ghfile.geekertao.top',
-            'https://ghproxy.net',
-            'https://v4.gh-proxy.org',
-            'https://cors.isteed.cc',
-            'https://gh-proxy.com'
-        )
+        [string]$Root = 'C:\repos'
     )
+    $stripMirror = {
+        param([string]$Url)
+        $text = ([string]$Url).Trim()
+        if ($text -match '^(?i:https?://[^/]+)/(?<target>https?://github\.com/.+)$')
+        {
+            return $Matches['target']
+        }
+        return $text
+    }
     $repos = Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue |
         Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.git') }
     foreach ($repo in $repos)
     {
-        $url = (& git -C $repo.FullName remote get-url origin 2>$null)
-        if ([string]::IsNullOrWhiteSpace($url)) { continue }
-        $url = ([string]$url).Trim()
-        foreach ($mirror in $Mirrors)
+        $url = ([string](& git -C $repo.FullName config --get remote.origin.url 2>$null)).Trim()
+        if ($url)
         {
-            $prefix = ([string]$mirror).TrimEnd('/')
-            if ($url.StartsWith("$prefix/https://github.com/", [System.StringComparison]::OrdinalIgnoreCase))
+            $newUrl = & $stripMirror $url
+            if ($newUrl -ne $url -and $PSCmdlet.ShouldProcess("$($repo.Name) origin", "set-url $newUrl"))
             {
-                $newUrl = $url.Substring($prefix.Length + 1)
-                if ($PSCmdlet.ShouldProcess("$($repo.Name) origin", "set-url $newUrl"))
+                & git -C $repo.FullName remote set-url origin $newUrl
+            }
+        }
+        $pushUrls = @(& git -C $repo.FullName config --get-all remote.origin.pushurl 2>$null)
+        if ($pushUrls.Count -gt 0)
+        {
+            $newPushUrls = @()
+            $changed = $false
+            foreach ($pushUrl in $pushUrls)
+            {
+                $rawPush = ([string]$pushUrl).Trim()
+                if (-not $rawPush) { continue }
+                $fixedPush = & $stripMirror $rawPush
+                if ($fixedPush -ne $rawPush) { $changed = $true }
+                $newPushUrls += $fixedPush
+            }
+            if ($changed -and $PSCmdlet.ShouldProcess("$($repo.Name) origin.pushurl", 'remove mirror prefix'))
+            {
+                & git -C $repo.FullName config --unset-all remote.origin.pushurl 2>$null
+                foreach ($pushUrl in ($newPushUrls | Select-Object -Unique))
                 {
-                    & git -C $repo.FullName remote set-url origin $newUrl
+                    & git -C $repo.FullName config --add remote.origin.pushurl $pushUrl
                 }
-                break
             }
         }
     }
+}
+
+function Invoke-GitMirrorProcess
+{
+    # 运行 git 并捕获 UTF-8 stdout/stderr,供镜像失败分类、回放与回退。
+    param([string[]]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $gitCommand = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $gitPath = if ($gitCommand) { $gitCommand.Source } else { 'git' }
+    $psi.FileName = $gitPath
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = (Get-Location).ProviderPath
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    if ($PSVersionTable.PSVersion.Major -ge 6)
+    {
+        foreach ($arg in $Arguments) { $psi.ArgumentList.Add([string]$arg) }
+    }
+    else
+    {
+        $quoted = foreach ($arg in $Arguments)
+        {
+            $text = [string]$arg
+            if ($text.Length -eq 0) { '""'; continue }
+            if ($text -notmatch '[\s"]') { $text; continue }
+            $escaped = [regex]::Replace($text, '(\\*)"', '$1$1\"')
+            $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+            '"' + $escaped + '"'
+        }
+        $psi.Arguments = $quoted -join ' '
+    }
+    $process = [System.Diagnostics.Process]::Start($psi)
+    try
+    {
+        $errTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $stderr = $errTask.Result
+        return [pscustomobject]@{
+            Output = $stdout
+            Error = $stderr
+            ExitCode = $process.ExitCode
+        }
+    }
+    finally
+    {
+        $process.Dispose()
+    }
+}
+
+function Write-GitMirrorCapturedOutput
+{
+    param([string]$Output, [string]$ErrorText)
+    if (-not [string]::IsNullOrEmpty($Output)) { Write-Output ($Output.TrimEnd("`r", "`n")) }
+    if (-not [string]::IsNullOrEmpty($ErrorText)) { [Console]::Error.Write($ErrorText) }
+}
+
+function Get-GitCloneDestination
+{
+    param([string[]]$GitArgs)
+    $list = @($GitArgs)
+    $workDir = (Get-Location).ProviderPath
+    $cloneIndex = -1
+    for ($i = 0; $i -lt $list.Count; $i++)
+    {
+        $arg = [string]$list[$i]
+        if ($arg -eq '-C' -and ($i + 1) -lt $list.Count)
+        {
+            $workDir = [string]$list[$i + 1]
+            $i++
+            continue
+        }
+        if ($arg -in @('-c', '--git-dir', '--work-tree', '--namespace', '--config-env'))
+        {
+            $i++
+            continue
+        }
+        if ($arg -eq 'clone') { $cloneIndex = $i; break }
+    }
+    if ($cloneIndex -lt 0) { return $null }
+    $valueOptions = @(
+        '--depth', '--branch', '-b', '--config', '-c', '--origin', '-o', '--template',
+        '--reference', '--reference-if-able', '--separate-git-dir', '--filter', '--jobs', '-j',
+        '--server-option', '--upload-pack', '-u', '--shallow-since', '--shallow-exclude',
+        '--recurse-submodules', '--bundle-uri', '--ref-format', '--revision'
+    )
+    $positional = @()
+    for ($i = $cloneIndex + 1; $i -lt $list.Count; $i++)
+    {
+        $arg = [string]$list[$i]
+        if ($arg -eq '--')
+        {
+            for ($j = $i + 1; $j -lt $list.Count; $j++) { $positional += [string]$list[$j] }
+            break
+        }
+        if ($arg -match '^--[a-z0-9-]+=')
+        {
+            continue
+        }
+        if ($arg -in $valueOptions)
+        {
+            $i++
+            continue
+        }
+        if ($arg.StartsWith('-')) { continue }
+        $positional += $arg
+    }
+    if ($positional.Count -lt 1) { return $null }
+    if ($positional.Count -ge 2)
+    {
+        $destination = $positional[1]
+    }
+    else
+    {
+        $source = $positional[0].TrimEnd('/')
+        $leaf = ($source -split '[/\\]')[-1]
+        $leaf = $leaf -replace '\.git$', ''
+        if ([string]::IsNullOrWhiteSpace($leaf)) { return $null }
+        $destination = $leaf
+    }
+    if (-not [System.IO.Path]::IsPathRooted($destination))
+    {
+        $destination = Join-Path $workDir $destination
+    }
+    try { return [System.IO.Path]::GetFullPath($destination) }
+    catch { return $null }
 }
 
 function gitm
 {
     <#
     .SYNOPSIS
-    git 包装:fetch/pull/clone 前按 TTL 检查镜像缓存,过期或上次失败时先刷新。
+    git 包装:fetch/pull/clone 前按 TTL 检查镜像缓存,失败时按退避状态自动切换候选或直连。
     .DESCRIPTION
-    普通 git 命令读 includeIf 缓存,零额外延迟;本函数只在网络型子命令前补一次
-    有界测速。上次调用失败时把 failed 记进 state,下一次调用会强制刷新。
+    普通 git 命令读 includeIf 缓存;本函数在网络型子命令前补一次有界测速刷新。
+    镜像失败(429/403/5xx/网络/超时)会记录冷却并按指数退避跳过,随后自动换下一候选或直连重试
+    (默认最多 3 次尝试,可用 $env:PsGithubMirrorMaxAttempts 调整);冲突与本地错误不重试。
+    clone 失败会清理本次新建的半成品目录;fetch/pull 不改写 remote URL。
     .EXAMPLE
     gitm fetch origin
     .EXAMPLE
@@ -791,29 +1551,120 @@ function gitm
     )
     $sub = $null
     $i = 0
-    while ($i -lt @($GitArgs).Count)
+    $argCount = @($GitArgs).Count
+    while ($i -lt $argCount)
     {
-        $arg = $GitArgs[$i]
-        if ($arg -in @('-C', '-c', '--git-dir', '--work-tree')) { $i += 2; continue }
-        if ($arg -notmatch '^-') { $sub = $arg; break }
+        $arg = [string]$GitArgs[$i]
+        if ($arg -in @('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env')) { $i += 2; continue }
+        if ($arg -match '^--(git-dir|work-tree|namespace|config-env)=')
+        {
+            $i += 1
+            continue
+        }
+        if ($arg -eq '--')
+        {
+            if (($i + 1) -lt $argCount) { $sub = [string]$GitArgs[$i + 1] }
+            break
+        }
+        if ($arg -notmatch '^-')
+        {
+            $sub = $arg
+            break
+        }
         $i++
     }
-    if ($sub -in @('fetch', 'pull', 'clone'))
+    if ($sub -notin @('fetch', 'pull', 'clone'))
     {
-        $state = Read-GitMirrorState
-        $stale = (-not $state) -or (-not $state.checked) -or
-            ([datetime]$state.checked).AddMinutes(10) -lt (Get-Date) -or [bool]$state.failed
-        if ($stale) { Update-GitMirrorConfig -Force -Quiet | Out-Null }
+        & git @GitArgs
+        return
     }
-    & git @GitArgs
-    $code = $LASTEXITCODE
-    if ($code -ne 0 -and $sub -in @('fetch', 'pull', 'clone'))
+
+    $maxAttempts = Get-GitMirrorCooldownSetting -Name 'PsGithubMirrorMaxAttempts' -DefaultValue 3
+    if ($maxAttempts -lt 1) { $maxAttempts = 1 }
+    $paths = Get-GitMirrorConfigPaths
+    $state = Read-GitMirrorState
+    $stale = $true
+    if ($state -and (Get-GitMirrorStateValue $state 'checked'))
     {
-        $state = Read-GitMirrorState
-        if ($state)
+        try
         {
-            $state | Add-Member -NotePropertyName failed -NotePropertyValue $true -Force
-            $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Get-GitMirrorConfigPaths).State -Encoding UTF8
+            $stale = ([datetime](Get-GitMirrorStateValue $state 'checked')).AddMinutes(10) -lt (Get-Date) -or [bool](Get-GitMirrorStateValue $state 'failed')
+        }
+        catch { $stale = $true }
+    }
+    if ($stale -or -not (Test-Path -LiteralPath $paths.Inc))
+    {
+        Update-GitMirrorConfig -Force -Quiet | Out-Null
+    }
+
+    $cloneDest = $null
+    $cloneDestExisted = $false
+    if ($sub -eq 'clone')
+    {
+        $cloneDest = Get-GitCloneDestination -GitArgs $GitArgs
+        if ($cloneDest) { $cloneDestExisted = Test-Path -LiteralPath $cloneDest }
+    }
+
+    $attempt = 0
+    while ($true)
+    {
+        $attempt++
+        $state = Read-GitMirrorState
+        $activePrefix = if ($state) { ([string](Get-GitMirrorStateValue $state 'prefix')).TrimEnd('/') } else { '' }
+        $oldPrompt = $env:GIT_TERMINAL_PROMPT
+        if ($activePrefix) { $env:GIT_TERMINAL_PROMPT = '0' }
+        try
+        {
+            $result = Invoke-GitMirrorProcess -Arguments $GitArgs
+        }
+        finally
+        {
+            $env:GIT_TERMINAL_PROMPT = $oldPrompt
+        }
+        $code = [int]$result.ExitCode
+        if ($code -eq 0)
+        {
+            if ($state -and [bool](Get-GitMirrorStateValue $state 'failed')) { Set-GitMirrorStateFailed -Failed $false }
+            if ($activePrefix -and (Get-Command Clear-GitMirrorCooldown -ErrorAction Ignore)) { Clear-GitMirrorCooldown -Prefix $activePrefix | Out-Null }
+            Write-GitMirrorCapturedOutput -Output ([string]$result.Output) -ErrorText ([string]$result.Error)
+            $global:LASTEXITCODE = 0
+            return
+        }
+        $errorText = (([string]$result.Output + "`n" + [string]$result.Error).Trim())
+        $info = Get-GitMirrorFailureInfo -Text $errorText -ExitCode $code
+        if ($sub -eq 'clone' -and $cloneDest -and -not $cloneDestExisted -and (Test-Path -LiteralPath $cloneDest))
+        {
+            Remove-Item -LiteralPath $cloneDest -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $canRetry = ($attempt -lt $maxAttempts) -and $activePrefix -and [bool]$info.CanFailover
+        if ($sub -eq 'clone' -and (-not $cloneDest -or $cloneDestExisted)) { $canRetry = $false }
+        if (-not $canRetry)
+        {
+            if (-not $info.IsConflict -and -not $info.IsLocalFailure) { Set-GitMirrorStateFailed -Failed $true }
+            Write-GitMirrorCapturedOutput -Output ([string]$result.Output) -ErrorText ([string]$result.Error)
+            $global:LASTEXITCODE = $code
+            return
+        }
+        if ($info.IsMirrorFailure)
+        {
+            $record = Register-GitMirrorFailure -Prefix $activePrefix -Info $info
+            $coolText = if ($record -and $record.CooldownSec -gt 0) { "，冷却 $($record.CooldownSec)s 至 $($record.CooldownUntil.ToString('HH:mm:ss'))" } else { '' }
+            Write-Warning ("镜像 $activePrefix 请求失败（$($info.Reason)$coolText）：$($info.Summary)；切换备用线路重试。")
+            Update-GitMirrorConfig -Force -Quiet | Out-Null
+        }
+        else
+        {
+            Write-Warning ("经镜像 $activePrefix 获取失败（$($info.Reason)）：$($info.Summary)；改为直连重试。")
+            Update-GitMirrorConfig -Prefix '' -Quiet | Out-Null
+        }
+        $newState = Read-GitMirrorState
+        $newPrefix = if ($newState) { ([string](Get-GitMirrorStateValue $newState 'prefix')).TrimEnd('/') } else { '' }
+        if ($newPrefix -eq $activePrefix)
+        {
+            Set-GitMirrorStateFailed -Failed $true
+            Write-GitMirrorCapturedOutput -Output ([string]$result.Output) -ErrorText ([string]$result.Error)
+            $global:LASTEXITCODE = $code
+            return
         }
     }
 }
