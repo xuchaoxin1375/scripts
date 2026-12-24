@@ -413,7 +413,7 @@ def _resolve_explicit_reverse_target(
         if len(unique_ips) > 1:
             raise ConfigError(
                 f"域名 {domain} 的反代服务器条目 {vps.name} 包含多个 IP"
-                f"（{'、'.join(unique_ips)}）；请在「反代服务器」列填写具体 IP。"
+                f"（{'、'.join(unique_ips)}）；请在 reverse_server（反代服务器）列填写具体 IP。"
             )
         ip = unique_ips[0]
         if ip == server_ip:
@@ -491,7 +491,7 @@ def validate_reverse_record_types(
         except ValueError as exc:
             raise ConfigError(
                 f"反代 IP 不是合法 IP：{candidate}；请检查 server_config.json 的 "
-                "ip_reverse 或主表「反代服务器」列。"
+                "ip_reverse 或主表 reverse_server（反代服务器）列。"
             ) from exc
         if requested == "A" and address.version == 6:
             raise ConfigError("--record-type A 不能用于 IPv6 反代 IP。")

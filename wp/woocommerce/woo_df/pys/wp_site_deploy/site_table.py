@@ -1,7 +1,8 @@
-"""统一中文建站表的表头别名、分隔符识别与逐行校验。
+"""统一建站表的表头别名、分隔符识别与逐行校验。
 
-主表允许 Tab 或逗号分隔、UTF-8（可带 BOM）或 GB18030 编码；表头先做
-空白与换行归一化，再通过内置别名与可选 JSON 配置映射到固定逻辑列。
+应用默认使用英文表头（``domain``、``registrar`` 等），同时兼容中文表头别名；
+允许 Tab 或逗号分隔、UTF-8（可带 BOM）或 GB18030 编码。列顺序不影响解析，
+未识别列与空表头列会被忽略并给出警告。
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import io
 import ipaddress
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,29 +44,20 @@ CANONICAL_DISPLAY = {
     "server": "服务器",
     "reverse_server": "反代服务器",
 }
-# 旧英文建站 CSV 与旧 --provision CSV 的列名；仅用于识别旧表并给出明确拒绝信息。
-LEGACY_ENGLISH_COLUMNS = frozenset(
-    {
-        "domain",
-        "user",
-        "template",
-        "backend_ip",
-        "notes",
-        "ip",
-        "forward",
-        "security",
-        "ssl",
-        "note",
-    }
-)
 _PROVIDER_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 _SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_IPV4_TOKEN_PATTERN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+_IPV6_TOKEN_PATTERN = re.compile(
+    r"(?<![0-9A-Fa-f:.])([0-9A-Fa-f]*:[0-9A-Fa-f:.]*)(?![0-9A-Fa-f:.])"
+)
+_BRACKET_CONTENT_PATTERN = re.compile(r"[\[(]([^\[\]()]+)[\])]")
 
 
 def normalize_header(value: object) -> str:
-    """用于匹配的归一化表头 key：去掉 BOM 与全部空白并小写化。"""
+    """用于匹配的表头 key：全角转半角，去掉 BOM、空白、下划线与连字符并小写。"""
     text = str(value or "").replace("\ufeff", "")
-    return re.sub(r"\s+", "", text).strip().lower()
+    text = unicodedata.normalize("NFKC", text)
+    return re.sub(r"[\s_\-]+", "", text).strip().lower()
 
 
 def display_header(value: object) -> str:
@@ -183,7 +176,7 @@ class SiteTableConfig:
 
 @dataclass(frozen=True)
 class TableDetection:
-    mode: str  # unified | legacy_english_csv | legacy_text
+    mode: str  # unified | legacy_text
     delimiter: str = ""
     header: tuple[str, ...] = ()
 
@@ -297,17 +290,6 @@ def detect_table_format(
 ) -> TableDetection:
     """根据首个有效记录识别统一主表或旧格式表（旧格式供严格入口拒绝）。"""
     suffix = path.suffix.lower()
-    if suffix == ".csv":
-        try:
-            comma_header = _first_csv_row(text, ",")
-        except csv.Error:
-            comma_header = []
-        if comma_header and all(
-            display_header(cell).lower() in LEGACY_ENGLISH_COLUMNS
-            for cell in comma_header
-        ):
-            return TableDetection(mode="legacy_english_csv")
-
     candidates: list[tuple[int, str, list[str]]] = []
     for delimiter in ("\t", ","):
         try:
@@ -345,60 +327,119 @@ def _validate_header(
     line_no: int,
     header: list[str],
     config: SiteTableConfig,
-) -> dict[str, int]:
+) -> tuple[dict[str, int], list[str]]:
+    """把表头映射到逻辑列；未识别或空表头列返回给调用方记为警告。"""
     displays = [display_header(cell) for cell in header]
-    if any(not name for name in displays):
-        raise ConfigError(f"{path} 第 {line_no} 行表头存在空列名。")
     mapped: dict[str, int] = {}
-    duplicate_raw: dict[str, int] = {}
+    ignored: list[str] = []
     for index, raw in enumerate(header):
-        key = normalize_header(raw)
-        if key in duplicate_raw:
-            raise ConfigError(
-                f"{path} 第 {line_no} 行表头存在重复列：{displays[index]}"
-            )
-        duplicate_raw[key] = index
         canonical = config.resolve_column(raw)
         if canonical is None:
+            ignored.append(displays[index] or "(空列名)")
             continue
         if canonical in mapped:
             raise ConfigError(
                 f"{path} 第 {line_no} 行表头存在重复语义列："
                 f"{displays[mapped[canonical]]} 与 {displays[index]} "
-                f"都对应 {CANONICAL_DISPLAY[canonical]}"
+                f"都对应 {canonical}({CANONICAL_DISPLAY[canonical]})"
             )
         mapped[canonical] = index
 
-    unknown = [
-        displays[index]
-        for index, raw in enumerate(header)
-        if config.resolve_column(raw) is None
-    ]
-    if unknown:
-        allowed = "、".join(
-            f"{CANONICAL_DISPLAY[field]}({field})" for field in CANONICAL_COLUMNS
-        )
+    allowed = "、".join(
+        f"{field}({CANONICAL_DISPLAY[field]})" for field in CANONICAL_COLUMNS
+    )
+    if not mapped:
         raise ConfigError(
-            f"{path} 第 {line_no} 行包含未知列：{'、'.join(unknown)}；"
+            f"{path} 第 {line_no} 行表头没有可识别的列；默认使用英文表头"
+            f"（{', '.join(CANONICAL_COLUMNS)}），兼容中文别名；"
             f"允许的列：{allowed}；也可在 site_table.json 的 columns 中配置别名"
         )
     if "domain" not in mapped:
-        raise ConfigError(f"{path} 第 {line_no} 行缺少必需列：域名(domain)")
-    return mapped
+        raise ConfigError(
+            f"{path} 第 {line_no} 行缺少必需列：domain(域名)；"
+            f"默认使用英文表头（{', '.join(CANONICAL_COLUMNS)}），兼容中文别名"
+        )
+    return mapped, ignored
+
+
+def _extract_ip_values(
+    text: str,
+    *,
+    label: str,
+    original: str,
+) -> list[str]:
+    """从带修饰噪音的文本中提取去重后的 IP；存在非法 IPv4 形态时直接报错。"""
+    values: list[str] = []
+    invalid: list[str] = []
+
+    def add(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        normalized = str(address)
+        if normalized not in values:
+            values.append(normalized)
+
+    for match in _IPV4_TOKEN_PATTERN.finditer(text):
+        token = match.group(0)
+        try:
+            add(ipaddress.ip_address(token))
+        except ValueError:
+            if token not in invalid:
+                invalid.append(token)
+
+    for match in _IPV6_TOKEN_PATTERN.finditer(text):
+        token = match.group(1)
+        if ":" not in token:
+            continue
+        try:
+            add(ipaddress.ip_address(token))
+        except ValueError:
+            continue
+
+    for match in _BRACKET_CONTENT_PATTERN.finditer(text):
+        candidate = match.group(1).strip()
+        try:
+            add(ipaddress.ip_address(candidate))
+        except ValueError:
+            continue
+
+    if invalid:
+        raise ConfigError(
+            f"{label}取值包含非法 IP：{'、'.join(invalid)}：{original}"
+        )
+    return values
 
 
 def _normalize_server_value(value: str, *, label: str = "服务器") -> tuple[str, str]:
-    """返回 (规范化值, 是否为 IP)；非 IP 时要求是合理服务器名称。"""
-    text = str(value or "").strip()
-    if not text:
+    """返回 (规范化值, 类型)；类型为 ``ip`` 或 ``name``。
+
+    - 纯 IP、``[IPv6]`` 直接归一化为标准 IP 文本；
+    - 带修饰噪音的值（如 ``A(192.0.2.20)``、``A192.0.2.20``、
+      ``1(192.0.2.20)``）提取其中唯一 IP 并去掉噪音；
+    - 存在多个不同 IP、非法 IP 形态或既非 IP 也非服务器名称时报错。
+    """
+    original = str(value or "").replace("\ufeff", "").strip()
+    if not original:
         return "", ""
-    candidate = text.strip("[]")
+    text = unicodedata.normalize("NFKC", original).strip()
     try:
-        return str(ipaddress.ip_address(candidate)), "ip"
+        return str(ipaddress.ip_address(text.strip("[]"))), "ip"
     except ValueError:
         pass
+
+    ips = _extract_ip_values(text, label=label, original=original)
+    if len(ips) > 1:
+        raise ConfigError(
+            f"{label}取值包含多个 IP（{'、'.join(ips)}）：{original}；"
+            "每行只能填写一个服务器地址"
+        )
+    if ips:
+        return ips[0], "ip"
+
+    if "." in text and re.fullmatch(r"[0-9.]+", text):
+        raise ConfigError(f"{label}取值不是合法 IP：{original}")
     if not _SERVER_NAME_PATTERN.fullmatch(text):
-        raise ConfigError(f"{label}取值既不是合法 IP 也不是服务器名称：{text}")
+        raise ConfigError(
+            f"{label}取值既不是合法 IP 也不是服务器名称：{original}"
+        )
     return text.lower(), "name"
 
 
@@ -424,14 +465,24 @@ def _parse_unified_text(
                 continue
             if header is None:
                 header = [str(cell) for cell in raw_row]
-                mapped = _validate_header(path, line_no, header, config)
+                mapped, ignored = _validate_header(path, line_no, header, config)
+                if ignored:
+                    shown = "、".join(ignored[:10])
+                    more = f" 等 {len(ignored)} 个" if len(ignored) > 10 else ""
+                    warnings.append(
+                        f"{path} 第 {line_no} 行已忽略未识别或空白表头列："
+                        f"{shown}{more}（按列名映射，列顺序与多余列不影响读取）"
+                    )
                 continue
             if len(raw_row) > len(header):
-                errors.append(
-                    f"第 {line_no} 行字段数({len(raw_row)})多于表头列数"
-                    f"({len(header)})，请检查分隔符或引号"
-                )
-                continue
+                extra = [str(cell).strip() for cell in raw_row[len(header):]]
+                if any(extra):
+                    errors.append(
+                        f"第 {line_no} 行字段数({len(raw_row)})多于表头列数"
+                        f"({len(header)})，请检查分隔符或引号"
+                    )
+                    continue
+                raw_row = raw_row[: len(header)]
             values = {
                 field: (str(raw_row[index]).strip() if index < len(raw_row) else "")
                 for field, index in mapped.items()
@@ -547,14 +598,14 @@ def parse_site_table_file(
     *,
     config: str | Path | SiteTableConfig | None = None,
 ) -> tuple[list[DomainRow], list[str]]:
-    """解析统一中文主表；检测到旧格式时直接抛出 ConfigError。"""
+    """解析统一建站主表；检测到旧格式时直接抛出 ConfigError。"""
     table_config = load_site_table_config(config)
     text, warnings = read_table_text_file(path)
     detection = detect_table_format(path, text, table_config)
     if detection.mode != "unified":
         raise ConfigError(
-            f"不支持的旧格式建站表：{path}；仅支持统一中文表头主表"
-            "（CSV/TSV，参考 sites_template.csv 表头）。"
+            f"不支持的旧格式建站表：{path}；仅支持统一建站主表"
+            "（CSV/TSV，默认英文表头并兼容中文别名，参考 sites_template.csv 表头）。"
         )
     return _parse_unified_text(path, text, detection.delimiter, table_config, warnings)
 

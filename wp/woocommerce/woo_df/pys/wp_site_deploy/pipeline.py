@@ -203,7 +203,7 @@ class Deployment:
                 else:
                     self.main.warning(
                         "反代 IP %s 未出现在 vps.vps_set 中；若该批应直连后端，"
-                        "请在「反代服务器」列填写与「服务器」相同的取值，"
+                        "请在 reverse_server（反代服务器）列填写与 server（服务器）相同的取值，"
                         "或将服务器 ip_reverse 设为自身 IP；若需独立反代请配置 "
                         "vps.vps_set，或用 --reverse-nginx-conf-dir 指定。",
                         target.ip,

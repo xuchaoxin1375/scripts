@@ -217,6 +217,38 @@ def test_table_cli_validate_and_export_cf_account_column(
     assert "account1" in captured.err
 
 
+def test_table_cli_validate_english_headers_reordered_and_decorated_server(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "extra,server,domain,user,template,title,remove_mall,registrar\n"
+        "ignored,A(192.0.2.20),example.com,张三,1.fr,,0,spaceship\n"
+        "ignored,A192.0.2.20,example.org,李四,2.uk,Demo,1,ultahost\n",
+        encoding="utf-8-sig",
+    )
+    server_config, team_json, templates = _write_context(tmp_path)
+    code = wp_site_table.main(
+        [
+            "validate",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--team-json",
+            str(team_json),
+            "--templates-dir",
+            str(templates),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "解析行数：2" in captured.out
+    assert "服务器：server2" in captured.out
+    assert "统一建站主表" in captured.out
+    assert "extra" in captured.err and "已忽略" in captured.err
+
+
 def test_table_cli_validate_missing_explicit_server_config(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

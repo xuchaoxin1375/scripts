@@ -120,7 +120,7 @@ def make_options(domains_path, **overrides):
 
 
 def write_domains(text: str) -> str:
-    """把每行域名写入统一中文表头 CSV 主表，供批量流程测试使用。"""
+    """把每行域名写入统一主表 CSV，供批量流程测试使用。"""
     lines = [
         line.strip()
         for line in text.splitlines()
@@ -192,30 +192,31 @@ class TestDomainLoading(unittest.TestCase):
         finally:
             os.unlink(path)
 
-    def test_load_rejects_legacy_site_tables(self):
-        cases = {
-            "old.conf": "https://www.example.com\t张三\t7.es\n",
-            "old-english.csv": (
-                "domain,user,template,backend_ip,notes\n"
-                "example.com,张三,7.es,192.0.2.10,主站\n"
-            ),
-            "old-provision.csv": (
-                "domain,ip,forward,security,ssl,Note\nexample.com,192.0.2.10,,,,note\n"
-            ),
-        }
-        for filename, content in cases.items():
-            with self.subTest(filename=filename):
-                suffix = "." + filename.rsplit(".", 1)[1]
-                with tempfile.NamedTemporaryFile(
-                    "w", suffix=suffix, delete=False, encoding="utf-8"
-                ) as handle:
-                    handle.write(content)
-                    path = handle.name
-                try:
-                    with self.assertRaisesRegex(ValueError, "旧格式建站表"):
-                        batch.load_domains(path)
-                finally:
-                    os.unlink(path)
+    def test_load_rejects_headerless_legacy_site_tables(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".conf", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write("https://www.example.com\t张三\t7.es\n")
+            path = handle.name
+        try:
+            with self.assertRaisesRegex(ValueError, "旧格式建站表"):
+                batch.load_domains(path)
+        finally:
+            os.unlink(path)
+
+    def test_load_english_table_with_extra_columns(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "note,server,domain,user,template,notes\n"
+                "x, A(192.0.2.10), https://www.example.com,张三,7.es,主站\n"
+            )
+            path = handle.name
+        try:
+            self.assertEqual(batch.load_domains(path), ["example.com"])
+        finally:
+            os.unlink(path)
 
 
 class TestNameserverComparison(unittest.TestCase):

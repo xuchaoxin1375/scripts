@@ -843,16 +843,16 @@ function Get-DomainUserDictFromTableLite
 {
     <#
     .SYNOPSIS
-    读取统一中文建站主表，返回规范化记录列表。
+    读取统一建站主表，返回规范化记录列表。
 
     .DESCRIPTION
     实际解析由 Python 适配层的 wp_site_table.py export 命令完成：
-    仅支持统一中文表头主表 CSV/TSV、Tab/逗号自动识别、表头别名与注册商别名；
-    旧无表头 table.conf、旧英文表头 CSV 与旧 provision CSV 会被拒绝。结果字段包含
+    支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名）、Tab/逗号自动识别、表头别名与注册商别名；
+    列顺序调整、额外列与空表头列不影响读取，未识别列忽略并警告；无表头 table.conf 会被拒绝。结果字段包含
     domain、user、template、title、ip、registrar、server 与 removeMall；不修改输入表。
 
     .PARAMETER Table
-    建站主表路径；调用方应显式传入统一中文主表。默认桌面 table.conf 仅为旧辅助命令的参数兼容，该文件也必须使用统一中文主表格式。
+    建站主表路径；调用方应显式传入统一建站主表。默认桌面 table.conf 仅为旧辅助命令的参数兼容，该文件也必须使用统一建站主表格式（默认英文表头并兼容中文别名）。
 
     .EXAMPLE
     $rows = Get-DomainUserDictFromTableLite -Table /path/to/table.csv

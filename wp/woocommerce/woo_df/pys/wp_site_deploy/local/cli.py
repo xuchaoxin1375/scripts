@@ -65,7 +65,7 @@ def _add_table_option(parser: argparse.ArgumentParser, *, required: bool = False
         "--table",
         required=required,
         default="",
-        help="统一中文建站主表路径（CSV/TSV）；省略时读取部署默认参数 table 字段。",
+        help="统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名）；省略时读取部署默认参数 table 字段。",
     )
 
 

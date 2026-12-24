@@ -11,7 +11,7 @@ function Remove-WpSitesLocal
     清理指向不存在目录的 nginx vhost 与 hosts 记录。默认按 ShouldProcess 确认后
     传入 --execute；-WhatIf 只预览清理计划。
     .PARAMETER Table
-    建站主表路径，必须显式传入；仅支持统一中文表头 CSV/TSV。
+    建站主表路径，必须显式传入；支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名）。
     .PARAMETER SitesDir
     本地站点总目录；省略时使用 Python 配置或环境变量 MY_WP_SITES_DIR。
     .PARAMETER NginxVhostsDir
@@ -637,7 +637,7 @@ function Deploy-WpSitesLocal
     nginx_vhosts_dir、nginx_conf_dir、NGINX_HOME、CgiPort 等）与部署默认参数
     deploy_defaults.json 的 local 节解析；本包装只透传显式参数。
     .PARAMETER Table
-    建站主表路径，必须显式传入；仅支持统一中文表头 CSV/TSV。网站标题空白时以
+    建站主表路径，必须显式传入；支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名）。网站标题空白时以
     域名作为标题；限制品类等级为 1 时移除 mallpay 与 xpaid_pay。
     .PARAMETER WpSitesTemplatesDir
     本地 WordPress 模板总目录；省略时使用配置/环境变量/默认 C:/sites/wp_sites。
@@ -701,7 +701,7 @@ function Deploy-WpSitesLocal
     )
     if ([string]::IsNullOrWhiteSpace($Table))
     {
-        throw '请通过 -Table 显式指定建站主表路径（统一中文表头 CSV/TSV）。'
+        throw '请通过 -Table 显式指定建站主表路径（统一建站主表 CSV/TSV，默认英文表头并兼容中文别名）。'
     }
     $arguments = @('build', '--table', [string]$Table)
     $envOverrides = @{}

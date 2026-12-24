@@ -90,6 +90,15 @@ def test_parse_chinese_comma_csv_and_gb18030(tmp_path: Path) -> None:
     assert rows[0].registrar == "spaceship"
     assert warnings and "GB18030" in warnings[0]
 
+    english_gbk = tmp_path / "english_gbk.csv"
+    english_gbk.write_bytes(
+        ("domain,user,server\nexample.com,张三,A(192.0.2.20)\n").encode("gb18030")
+    )
+    rows, warnings = tables.parse_domain_table(english_gbk)
+    assert rows[0].user == "张三"
+    assert rows[0].server == "192.0.2.20"
+    assert warnings and "GB18030" in warnings[0]
+
 
 def test_table_config_adds_column_and_registrar_aliases(tmp_path: Path) -> None:
     cfg = tmp_path / "site_table.json"
@@ -115,13 +124,153 @@ def test_table_config_adds_column_and_registrar_aliases(tmp_path: Path) -> None:
     assert rows[0].remove_mall is True
 
 
+def test_parse_default_english_headers_reordered_and_extra_columns(
+    tmp_path: Path,
+) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "note,reverse_server,server,remove_mall,title,template,user,cf_account,"
+        "registrar,domain,extra\n"
+        "ignore me,198.51.100.30,192.0.2.20,1,Demo Title,7.es,张三,account2,"
+        "spaceship,https://www.Example.co.uk/path,anything\n",
+        encoding="utf-8-sig",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert warnings and "已忽略" in warnings[0]
+    assert "note" in warnings[0] and "extra" in warnings[0]
+    row = rows[0]
+    assert row.domain == "example.co.uk"
+    assert row.registrar == "spaceship"
+    assert row.cf_account == "account2"
+    assert row.user == "张三"
+    assert row.template == "7.es"
+    assert row.title == "Demo Title"
+    assert row.remove_mall is True
+    assert row.server == "192.0.2.20"
+    assert row.ip == "192.0.2.20"
+    assert row.reverse_server == "198.51.100.30"
+    assert row.has_reverse_server_column is True
+
+
+def test_parse_english_header_variants_ignore_case_and_separators(
+    tmp_path: Path,
+) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "Domain,CF-Account,User,Template,Site Title,RemoveMall,Server IP,Reverse Server\n"
+        "example.com,account1,张三,1.fr,Title,0,192.0.2.20,server2\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert warnings == []
+    assert rows[0].cf_account == "account1"
+    assert rows[0].title == "Title"
+    assert rows[0].remove_mall is False
+    assert rows[0].ip == "192.0.2.20"
+    assert rows[0].reverse_server == "server2"
+
+
+def test_parse_blank_header_column_ignored_with_warning(tmp_path: Path) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,,server\n"
+        "example.com,junk,192.0.2.20\n"
+        "example.org,junk,192.0.2.20\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert len(rows) == 2
+    assert rows[0].server == "192.0.2.20"
+    assert warnings and "(空列名)" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "server_value",
+    [
+        "192.0.2.20",
+        "A(192.0.2.20)",
+        "A192.0.2.20",
+        "1(192.0.2.20)",
+        "Ａ（192.0.2.20）",
+        " node-A (192.0.2.20) ",
+        "[192.0.2.20]",
+    ],
+)
+def test_server_value_extracts_ip_from_decorations(
+    tmp_path: Path, server_value: str
+) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,server,reverse_server\n"
+        f"example.com,A({server_value}),1(198.51.100.30)\n"
+        f"example.org,A{server_value},A198.51.100.30\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert warnings == []
+    assert all(row.server == "192.0.2.20" for row in rows)
+    assert all(row.ip == "192.0.2.20" for row in rows)
+    assert all(row.reverse_server == "198.51.100.30" for row in rows)
+
+
+def test_server_value_extracts_decorated_ipv6_and_leaves_server_name(
+    tmp_path: Path,
+) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,server,reverse_server\n"
+        "example.com,A(2001:db8::1),server2\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert warnings == []
+    assert rows[0].server == "2001:db8::1"
+    assert rows[0].ip == "2001:db8::1"
+    assert rows[0].reverse_server == "server2"
+
+
+def test_csv_without_recognized_header_columns_reports_clear_error(
+    tmp_path: Path,
+) -> None:
+    table = tmp_path / "bad.csv"
+    table.write_text(
+        "foo,bar\nexample.com,192.0.2.20\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="没有可识别的列"):
+        tables.parse_domain_table(table)
+
+
+def test_legacy_english_header_csv_is_read_by_unified_mapping(tmp_path: Path) -> None:
+    table = tmp_path / "legacy.csv"
+    table.write_text(
+        "domain,user,template,backend_ip,notes\n"
+        "example.com,张三,7.es,192.0.2.10,主站\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert rows[0].domain == "example.com"
+    assert rows[0].user == "张三"
+    assert rows[0].template == "7.es"
+    assert rows[0].server == "192.0.2.10"
+    assert warnings and "notes" in warnings[0]
+
+
+def test_row_with_trailing_empty_extra_fields_is_tolerated(tmp_path: Path) -> None:
+    table = tmp_path / "sites.csv"
+    table.write_text(
+        "domain,server\n"
+        "example.com,192.0.2.20,,\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert warnings == []
+    assert rows[0].server == "192.0.2.20"
+
+
 @pytest.mark.parametrize(
     ("content", "message"),
     [
-        (
-            "域名\t未知列\t服务器\nexample.com\tx\t192.0.2.20\n",
-            "未知列",
-        ),
         (
             "域名\tdomain\t服务器\nexample.com\texample.org\t192.0.2.20\n",
             "重复语义列",
@@ -132,12 +281,17 @@ def test_table_config_adds_column_and_registrar_aliases(tmp_path: Path) -> None:
         ("域名\t限制品类等级\t服务器\nexample.com\t2\t192.0.2.20\n", "限制品类等级"),
         ("域名\t注册商\t服务器\nexample.com\t未知商\t192.0.2.20\n", "注册商无法识别"),
         ("域名\t服务器\nexample.com\tnot an ip!\n", "服务器取值"),
+        ("域名\t服务器\nexample.com\tA(999.1.1.1)\n", "非法 IP"),
+        ("域名\t服务器\nexample.com\t1.2.3.4.5\n", "不是合法 IP"),
+        (
+            "域名\t服务器\nexample.com\tA(192.0.2.20)/192.0.2.21\n",
+            "多个 IP",
+        ),
         (
             "域名\t服务器\nexample.com\t192.0.2.20\nexample.org\t192.0.2.21\n",
             "多个取值",
         ),
         ("域名\t服务器\nexample.com\t192.0.2.20\textra\n", "字段数"),
-        ("域名\t\t服务器\nexample.com\t\t192.0.2.20\n", "空列名"),
     ],
 )
 def test_unified_table_rejects_invalid_content(

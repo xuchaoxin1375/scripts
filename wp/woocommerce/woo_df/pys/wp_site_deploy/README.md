@@ -65,7 +65,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv --local-debug
 ```
 
-统一中文主表路径通过 `--table` 显式传入，或在统一部署默认参数 `deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `服务器` 列映射到 `server_config.json`，`--server` 可省略，显式提供时必须与主表推导结果一致；可选的 `反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”。
+统一建站主表路径通过 `--table` 显式传入，或在统一部署默认参数 `deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `server`/`服务器` 列映射到 `server_config.json`，`--server` 可省略，显式提供时必须与主表推导结果一致；可选的 `reverse_server`/`反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”。
 
 只重跑某个环节时，使用同一目录下的独立阶段入口：
 
@@ -117,7 +117,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | Cloudflare 默认参数配置 | 显式 `--cf-defaults` 优先；否则账号配置为 CSV/Excel 时查找同目录 `cf_config.json`，账号配置为旧版 JSON 时读取其自身顶层字段 |
 | API 域名商配置 | 显式 `--registrar-config NAME=PATH` 优先；未指定时按已注册适配器的 `default_config_candidates()` 自动发现，默认先 Spaceship 再按名称排序。内置域名商优先复用 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 JSON 与 `registrars/<name>_config.*`；Spaceship 兼容 `SP_CONFIG_PATH` 与 CSV 优先顺序：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` |
 | 人员映射 | `WP_TEAM_JSON`；否则 `C:/sites/wp_sites/SpiderTeam.json`、`~/sites/wp_sites/SpiderTeam.json` |
-| 域名表 | 通过 `--table` 指定中文主表路径，或使用部署默认参数的 `table` 字段；代码内置不设固定默认文件；可选 `CF账号` 与 `反代服务器` 列逐行指定账号与入口目标 |
+| 域名表 | 通过 `--table` 指定统一建站主表路径，或使用部署默认参数的 `table` 字段；代码内置不设固定默认文件；默认英文表头并兼容中文别名，可选 `cf_account`/`CF账号` 与 `reverse_server`/`反代服务器` 列逐行指定账号与入口目标 |
 | 部署记录 | 桌面 `deploy_results/<主表名>.deploy-ledger.json`；`DEPLOY_RESULTS_DIR` 可覆盖根目录，`--deploy-ledger`/`--ledger`/`-L` 可指定完整路径 |
 | 建站表别名配置 | 可选；`--table-config` 优先，否则查找 `deploy_configs/site_table.json` |
 | NS 结果表 | 桌面 `domains_nameservers.csv` |
@@ -158,7 +158,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 | 分组 | 字段 | 对应行为 |
 | --- | --- | --- |
-| 顶层 | `version`、`table` | `version` 当前为 `1`；`table` 为默认统一中文主表路径，省略 `--table` 时使用 |
+| 顶层 | `version`、`table` | `version` 当前为 `1`；`table` 为默认统一建站主表路径，省略 `--table` 时使用 |
 | `paths` | `table_config`、`ns_table`、`routes_map`、`server_config`、`cf_config`、`cf_defaults`、`spaceship_config`、`team_json`、`ledger` | 各配置文件与部署记录路径；未配置的项继续按原规则自动发现 |
 | `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`php_version`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值、并发与等待、宝塔 PHP 版本偏好（如 `"8.5"`）、建站目录与反代参数 |
 | `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；存在时覆盖 `cf_config.json` 中同名字段；`default_forward_email` 仅作账号无注册邮箱时的旧全局兜底 |
@@ -296,26 +296,26 @@ flowchart TD
 
 ### 域名表格式与 IP 语义
 
-`--table`（或部署默认参数 `table`）必须提供统一中文表头主表；新工作流只接受这一种格式，检测到旧无表头 `table.conf`、旧 `table-old.conf` 或旧英文表头 CSV 时会直接报错并给出提示。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符与表头别名；规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
+`--table`（或部署默认参数 `table`）必须提供统一建站主表；主表默认使用英文表头并兼容中文别名与历史英文别名，无表头旧 `table.conf`、`table-old.conf` 或 `.txt` 会被拒绝。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符与表头别名；按表头名映射，列顺序调整、额外列与空表头列不影响读取（额外列忽略并警告）。规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
 
 ```csv
-域名,注册商,CF账号,数据采集员,模板,网站标题,限制品类等级,服务器,反代服务器
-https://www.example.com/path,飞船,account1,张三,7.es,,0,192.0.2.20,server2
-https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,192.0.2.20,198.51.100.30
+domain,registrar,cf_account,user,template,title,remove_mall,server,reverse_server
+https://www.example.com/path,spaceship,account1,张三,7.es,,0,A(192.0.2.20),server2
+https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20,198.51.100.30
 ```
 
 列语义与校验规则：
 
-- `域名`：必需；兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀（如 `example.co.uk`）；
-- `注册商`：可空；按别名映射为 API 域名商标识，如 `飞船` 映射为 `spaceship`，`ultahost` 映射为 `ultahost`；未识别别名在预检阶段报错；配置文件见 [deploy_configs_templates/site_table.json](../deploy_configs_templates/site_table.json)；
-- `CF账号`：可选列，也可整列缺省；填 Cloudflare 配置中的账号名，非空时该行查询与写入使用此账号，优先于 `--cf-account`；空白或没有该列的行使用默认账号（部署/阶段为 `--cf-account`，默认 `account1`；`cf-status` 未指定时还可使用环境变量凭据）；只接受配置账号名，不接受邮箱/序号；未知账号名在阶段预检或联网前报错；可用 `wp_site_table.py validate --table ... --cf-config ...` 提前校验；
-- `数据采集员`：人员名，用于人员映射与宝塔站点目录；
-- `模板`、`网站标题`、`限制品类等级`：本地建站字段；线上部署不使用；网站标题空白时本地建站视图以域名替代；限制品类等级仅允许空白、`0`、`1`；
-- `服务器`：批次后端服务器地址或 `server_config.json` 中的服务器名；全表必须指向同一个服务器，解析后的服务器 `ip` 用于宝塔与目标机 nginx，并在增强反代时写入 `routes.map` 作为后端目标；
-- `反代服务器`：可选列，也可整列缺省；每行可留空（沿用该服务器 `ip_reverse`，缺省回退 `ip`）或填写 `servers` 中的服务器名/IP、`vps.vps_set` 条目名或其 `ips` 中的 IP；填写与 `服务器` 相同的取值表示基础方案（覆盖服务器默认 `ip_reverse`），填写独立反代表示增强方案；同一张表可按行混用基础方案与不同反代；格式非法、无法匹配配置、显式独立反代未在 `vps.vps_set` 配置或 `vps.vps_set` 条目名含多个 IP 时在预检报错；
-- 缺少 `域名` 列、未知列、空列名、重复列名、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、非法反代服务器地址、同表多服务器或字段数多于表头时，均在联网写入前报错并给出行号或域名；
-- `CF账号` 非空值必须存在于账号配置（CSV/Excel 的 `account` 列或旧版 JSON 的 `accounts`）中，由 CF 阶段在联网写入/查询前校验；`wp_site_table.py validate --cf-config` 可在本地预检阶段提前校验；账号列仅支持账号名，空白表示使用默认账号；
-- 线上部署需要的阶段要求主表存在 `服务器` 列且每行非空；显式 `--server` 与主表推导结果不一致时在写入前中止；`反代服务器` 列可整列缺省，旧表行为不变；
+- `domain`（兼容 `域名`）：必需；兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀（如 `example.co.uk`）；
+- `registrar`（兼容 `注册商`）：可空；按别名映射为 API 域名商标识，如 `飞船` 映射为 `spaceship`，`ultahost` 映射为 `ultahost`；未识别别名在预检阶段报错；配置文件见 [deploy_configs_templates/site_table.json](../deploy_configs_templates/site_table.json)；
+- `cf_account`（兼容 `CF账号`）：可选列，也可整列缺省；填 Cloudflare 配置中的账号名，非空时该行查询与写入使用此账号，优先于 `--cf-account`；空白或没有该列的行使用默认账号（部署/阶段为 `--cf-account`，默认 `account1`；`cf-status` 未指定时还可使用环境变量凭据）；只接受配置账号名，不接受邮箱/序号；未知账号名在阶段预检或联网前报错；可用 `wp_site_table.py validate --table ... --cf-config ...` 提前校验；
+- `user`（兼容 `数据采集员`）：人员名，用于人员映射与宝塔站点目录；
+- `template`、`title`、`remove_mall`（兼容 `模板`、`网站标题`、`限制品类等级`）：本地建站字段；线上部署不使用；网站标题空白时本地建站视图以域名替代；限制品类等级仅允许空白、`0`、`1`；
+- `server`（兼容 `服务器`、`server_ip`、`backend_ip`、`ip`）：批次后端服务器地址或 `server_config.json` 中的服务器名；支持纯 IP 与带修饰噪音的写法（如 `A(192.0.2.20)`、`A192.0.2.20`、`1(192.0.2.20)`），解析时提取唯一 IP 并去掉噪音；同一表内解析结果必须指向同一后端服务器，解析后的服务器 `ip` 用于宝塔与目标机 nginx，并在增强反代时写入 `routes.map` 作为后端目标；
+- `reverse_server`（兼容 `反代服务器`）：可选列，也可整列缺省；每行可留空（沿用该服务器 `ip_reverse`，缺省回退 `ip`）或填写 `servers` 中的服务器名/IP、`vps.vps_set` 条目名或其 `ips` 中的 IP，同样支持带修饰噪音的 IP 值；填写与 `server` 相同的取值表示基础方案（覆盖服务器默认 `ip_reverse`），填写独立反代表示增强方案；同一张表可按行混用基础方案与不同反代；格式非法、多个不同 IP、无法匹配配置、显式独立反代未在 `vps.vps_set` 配置或 `vps.vps_set` 条目名含多个 IP 时在预检报错；
+- 缺少 `domain` 列、重复语义列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、非法反代服务器地址、同表多服务器或数据行存在非空额外字段时，均在联网写入前报错并给出行号或域名；未识别列与空表头列只产生警告；
+- `cf_account` 非空值必须存在于账号配置（CSV/Excel 的 `account` 列或旧版 JSON 的 `accounts`）中，由 CF 阶段在联网写入/查询前校验；`wp_site_table.py validate --cf-config` 可在本地预检阶段提前校验；账号列仅支持账号名，空白表示使用默认账号；
+- 线上部署需要的阶段要求主表存在 `server` 列且每行非空；显式 `--server` 与主表推导结果不一致时在写入前中止；`reverse_server` 列可整列缺省，旧表行为不变；
 - 目标机站点表上传前由已解析域名重新生成每行一个根域名的兼容文件，不直接上传原始主表；
 - `wp_site_table.py validate` 会输出 `服务器` 与 `反代目标` 摘要（基础方案与各独立反代 IP/vps 条目及行数），并校验显式反代配置与 `vps.vps_set`；`export` 的 JSON 记录包含 `reverse_server`（表列规范化后的取值，不解析为 IP）。
 
@@ -339,9 +339,9 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--server` | 由主表服务器列推导 | `server_config.json` 中的服务器名称，例如 `server2`；显式提供时必须与主表推导结果一致 |
-| `--cf-account` | `account1`，可被部署默认参数覆盖 | 主表 `CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `CF账号` 非空的行按表列账号执行 |
-| `--table` | 必填，可在部署默认参数中配置 `table` | 统一中文表头主表路径（CSV/TSV）；旧格式表会被拒绝 |
+| `--server` | 由主表 `server` 列推导 | `server_config.json` 中的服务器名称，例如 `server2`；显式提供时必须与主表推导结果一致 |
+| `--cf-account` | `account1`，可被部署默认参数覆盖 | 主表 `cf_account`/`CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `cf_account` 非空的行按表列账号执行 |
+| `--table` | 必填，可在部署默认参数中配置 `table` | 统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列不影响读取）；无表头旧表会被拒绝 |
 | `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON；默认查找 `deploy_configs/site_table.json` |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |
 | `--routes-map` | 桌面 `routes.map.conf` | 本地生成的 map 文件；单独立反代目标沿用该路径，多目标在同目录派生 `<基名>.<反代IP>.conf`，基础方案行不生成路由 |
@@ -507,11 +507,11 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 
 ### CF 只读批量状态检查
 
-`cf-status` 按统一中文建站主表逐域名核对，**不创建 zone、不修改 DNS/SSL/安全/加速/邮箱，也不触发激活检查**。它复用 `cloudflare_dns_tool.py` 的只读接口与已有域名商适配器，适合批量建站后核对实际状态，或排查“zone 已激活但配置未生效”。终端默认逐域名打印检查明细（NS、DNS 记录、邮箱转发、功能开关与警告/错误）并输出汇总，同时写结果 CSV；只需要汇总时加 `--summary-only`，不需要文件时加 `--no-result-csv`，`--quiet` 则只保留警告与错误。
+`cf-status` 按统一建站主表逐域名核对，**不创建 zone、不修改 DNS/SSL/安全/加速/邮箱，也不触发激活检查**。它复用 `cloudflare_dns_tool.py` 的只读接口与已有域名商适配器，适合批量建站后核对实际状态，或排查“zone 已激活但配置未生效”。终端默认逐域名打印检查明细（NS、DNS 记录、邮箱转发、功能开关与警告/错误）并输出汇总，同时写结果 CSV；只需要汇总时加 `--summary-only`，不需要文件时加 `--no-result-csv`，`--quiet` 则只保留警告与错误。
 
 ```mermaid
 flowchart LR
-    A["统一中文建站主表"] --> B["解析主账号与<br/>可选回退账号"]
+    A["统一建站主表<br/>默认英文表头，兼容中文别名"] --> B["解析主账号与<br/>可选回退账号"]
     B --> C["CF API 只读查询<br/>zone/NS/DNS/设置/邮箱"]
     B --> D["公共 DNS / 域名商 API<br/>查询实际与注册商 NS"]
     C --> E["逐域名结果 CSV<br/>与控制台汇总"]
@@ -711,7 +711,7 @@ Deploy-WpSitesOnline -ShowEffectiveConfig
 | --- | --- |
 | `deploy_wpsitesonline.py` | 跨平台完整流程入口，可从任意工作目录运行 |
 | `wp_site_stage.py`、`wp_site_deploy/stage_cli.py` | 独立阶段入口与各阶段子命令实现 |
-| `wp_site_table.py`、`wp_site_deploy/site_table.py` | 统一中文主表预检、规范化导出、表头与注册商别名解析 |
+| `wp_site_table.py`、`wp_site_deploy/site_table.py` | 统一建站主表预检、规范化导出、表头别名、多余列忽略与服务器 IP 提取 |
 | `wp_site_local.py`、`wp_site_deploy/local/` | 本地批量建站阶段（preflight/build/clean/package/robots/db-url/db-title），说明见 [本地建站阶段](local/README.md) |
 | `wp_site_deploy/__main__.py`、`cli.py`、`options.py` | `python -m wp_site_deploy` 入口、参数解析与选项模型 |
 | `wp_site_deploy/pipeline.py`、`stage_cli.py`、`paths.py`、`config.py`、`defaults.py` | 阶段编排、独立阶段入口、默认路径发现、配置解析、统一部署默认参数加载与优先级合并 |
@@ -740,7 +740,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一中文主表解析（TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器解析、CF账号预检与导出）、行级反代目标解析（留空继承 `ip_reverse`、显式与后端同值的基础方案、独立反代与 `vps.vps_set` 校验、按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁、部署记录参数指纹/原子写回/损坏备份/强制阶段、历史结果导入与完整流程跳过，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
+现有离线测试覆盖统一建站主表解析（默认英文表头、列顺序与多余列忽略、中文别名兼容、带修饰噪音的服务器值 IP 提取、TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器解析、CF账号预检与导出）、行级反代目标解析（留空继承 `ip_reverse`、显式与后端同值的基础方案、独立反代与 `vps.vps_set` 校验、按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁、部署记录参数指纹/原子写回/损坏备份/强制阶段、历史结果导入与完整流程跳过，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
 
 ## 相关文档
 

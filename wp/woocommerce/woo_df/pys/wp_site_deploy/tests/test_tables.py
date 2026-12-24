@@ -75,25 +75,36 @@ def test_parse_domain_table_optional_cf_account_column(tmp_path: Path) -> None:
             ),
         ),
         (
-            "legacy.csv",
-            (
-                "domain,user,template,backend_ip,notes\n"
-                "example.com,张三,7.es,192.0.2.10,主站\n"
-            ),
-        ),
-        (
-            "legacy-provision.csv",
-            "domain,ip,forward,security,ssl,Note\nexample.com,192.0.2.10,,,,\n",
+            "table-old.txt",
+            "example.com\t张三\t7.es\t192.0.2.10\n",
         ),
     ],
 )
-def test_parse_domain_table_rejects_legacy_formats(
+def test_parse_domain_table_rejects_headerless_legacy_formats(
     tmp_path: Path, filename: str, content: str
 ) -> None:
     table = tmp_path / filename
     table.write_text(content, encoding="utf-8")
     with pytest.raises(ConfigError, match="旧格式建站表"):
         parse_domain_table(table)
+
+
+def test_parse_domain_table_accepts_english_headers_with_extra_columns(
+    tmp_path: Path,
+) -> None:
+    table = tmp_path / "legacy.csv"
+    table.write_text(
+        "domain,notes,backend_ip,user,template\n"
+        "example.com,主站,A(192.0.2.10),张三,7.es\n",
+        encoding="utf-8",
+    )
+    rows, warnings = parse_domain_table(table)
+    assert rows[0].domain == "example.com"
+    assert rows[0].user == "张三"
+    assert rows[0].template == "7.es"
+    assert rows[0].server == "192.0.2.10"
+    assert rows[0].ip == "192.0.2.10"
+    assert warnings and "notes" in warnings[0]
 
 
 def test_parse_domain_table_empty_csv(tmp_path: Path) -> None:
@@ -218,6 +229,21 @@ def test_write_nameservers_csv(tmp_path: Path) -> None:
             "nameserver2": "ns2.example.net",
         }
     ]
+
+
+def test_read_nameservers_csv_ignores_extra_and_blank_columns_in_any_order(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "result.csv"
+    source.write_text(
+        ",ns_action,nameserver2,extra,domain,nameserver1\n"
+        ",manual,ns2.example.net,foo,example.com,ns1.example.net\n",
+        encoding="utf-8-sig",
+    )
+    states, warnings = read_nameservers_csv(source)
+    assert warnings == []
+    assert states[0].domain == "example.com"
+    assert states[0].nameservers == ("ns1.example.net", "ns2.example.net")
 
 
 def test_read_nameservers_csv_preserves_result_registrar_and_user(

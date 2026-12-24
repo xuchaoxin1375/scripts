@@ -6,8 +6,8 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、统一中文主表规范、配置与常见问题 |
-| [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一中文主表规范、表头别名、服务器与反代服务器语义、预检与模块边界 |
+| [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、统一建站主表规范（默认英文表头）、配置与常见问题 |
+| [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一建站主表规范、默认英文表头与中文兼容、多余列忽略、服务器值提取与反代语义、预检与模块边界 |
 | [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
 | [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
 | [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
@@ -53,7 +53,7 @@ flowchart TB
 | CF zone/DNS | 按行目标账号创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启）；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account`；DNS 目标 IP 按主表 `反代服务器` 列与服务器配置逐行解析 | 域名表、CF 配置、逐行入口目标 IP（由主表与 `server_config.json` 解析） | `domains_nameservers.csv`、结果 CSV（含 `cf_account`） | `wp_site_stage.py cf-zone-dns` |
 | CF moved zone 清理 | 删除指定 CF 账号中 `status=moved` 的旧 zone，释放 zone 名额；默认只预览，`--execute` 才删除 | CF 配置、`--cf-account`（必须显式指定单个账号）、可选 `--offset/--limit` | 结果 CSV（`zone_action=would-remove/removed/skipped-not-moved/error`） | `wp_site_stage.py cf-remove-moved` |
 | DNSSEC 检查/关闭 | 检查域名 DNSSEC 状态；显式 `--disable` 时关闭已开启或状态未知的域名并回读确认（当前仅 OpenProvider） | 与 `ns` 相同的 NS 表、域名商配置 | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | `wp_site_stage.py dnssec` |
-| 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一中文主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |
+| 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一建站主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |
 | CF provision | 对已有 zone 逐行补齐 DNS、SSL 模式、基础安全、加速与邮箱转发；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、逐行入口目标 IP | 结果 CSV 的 `provision_*` 字段与 `cf_account` | `wp_site_stage.py cf-provision` |
 | 宝塔建站 | 在后端服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
 | 反代路由 | 按独立反代目标分组生成并上传 `routes.map`，分别合并后 reload 各反代 nginx；基础方案行不参与，全表基础方案时跳过 | 域名表（含 `反代服务器` 列）、`server_config.json` | 各反代远端 `routes.map`、本地分组 map、结果 CSV | `wp_site_stage.py routes` |

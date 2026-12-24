@@ -6,8 +6,8 @@
     python wp_site_table.py export --table /path/to/table.csv \
         --format json --output /path/to/table.normalized.json
 
-完整中文主表规范见 ``wp_site_deploy/site_table.py`` 与
-``../Readme@统一建站表适配与工作流设计.md``。
+完整主表规范见 ``wp_site_deploy/site_table.py`` 与
+``../Readme@统一建站表适配与工作流设计.md``；默认英文表头，兼容中文别名。
 """
 
 from __future__ import annotations
@@ -34,8 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wp_site_table",
         description=(
-            "统一建站表工具：读取中文表头主表，完成表头别名映射、分隔符/编码识别、"
-            "逐行校验与规范化 JSON 导出；不修改主表，不访问任何网络或部署接口。"
+            "统一建站表工具：读取统一主表（默认英文表头，兼容中文别名），"
+            "完成表头映射、分隔符/编码识别、多余列忽略、逐行校验与规范化 JSON 导出；"
+            "不修改主表，不访问任何网络或部署接口。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -65,7 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--templates-dir 时检查模板目录。"
         ),
     )
-    validate.add_argument("--table", required=True, help="中文主表路径（CSV 或 TSV）。")
+    validate.add_argument(
+        "--table",
+        required=True,
+        help="统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名；多余列忽略）。",
+    )
     validate.add_argument(
         "--table-config",
         default="",
@@ -102,7 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="导出规范化 JSON 记录",
         description="解析主表并导出规范化字段，供 PowerShell 本地建站等调用方读取；不修改主表。",
     )
-    export.add_argument("--table", required=True, help="中文主表路径（CSV 或 TSV）。")
+    export.add_argument(
+        "--table",
+        required=True,
+        help="统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名；多余列忽略）。",
+    )
     export.add_argument(
         "--table-config",
         default="",
@@ -215,7 +224,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
     _print_warnings(warning_messages)
     print(f"建站表：{Path(args.table).expanduser()}")
-    print("格式：统一中文主表")
+    print("格式：统一建站主表（默认英文表头，兼容中文别名）")
     print(f"解析行数：{len(rows)}")
     if server is not None:
         print(

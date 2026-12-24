@@ -1,7 +1,8 @@
-"""统一中文建站表解析、routes.map 与结果文件输出。
+"""统一建站表解析、routes.map 与结果文件输出。
 
-输入只接受统一中文表头主表（CSV/TSV）；旧无表头 table.conf 与旧英文表头 CSV
-直接报错拒绝。旧格式检测仅用于给出明确错误信息，不提供兼容解析。
+输入只接受统一建站主表（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列
+不影响读取）；旧无表头 table.conf 直接报错拒绝。旧格式检测仅用于给出明确错误
+信息，不提供无表头旧格式解析。
 """
 
 from __future__ import annotations
@@ -73,10 +74,10 @@ def parse_domain_table(
     *,
     table_config: str | Path | SiteTableConfig | None = None,
 ) -> tuple[list[DomainRow], list[str]]:
-    """解析统一中文建站主表；返回去重后的行与警告列表。
+    """解析统一建站主表；返回去重后的行与警告列表。
 
-    仅接受统一中文表头主表（CSV/TSV）；旧无表头 table.conf 与旧英文表头
-    CSV 会直接抛出 ConfigError。
+    主表默认使用英文表头并兼容中文别名（CSV/TSV）；列顺序与多余列不影响读取，
+    未识别列与空表头列会给出警告；旧无表头 table.conf 会直接抛出 ConfigError。
     """
     # 注：表头别名、分隔符与逐行校验实现位于 site_table.py。
     candidate = Path(str(source)).expanduser()
@@ -178,8 +179,8 @@ def read_nameservers_csv(
                     continue
                 if header is None:
                     header = [str(cell).strip().lower() for cell in raw_row]
-                    if not header or any(not name for name in header):
-                        raise ConfigError(f"{path} 第 {line_no} 行表头存在空列名。")
+                    if not any(header):
+                        raise ConfigError(f"{path} 第 {line_no} 行表头为空。")
                     missing = [name for name in required if name not in header]
                     if missing:
                         raise ConfigError(

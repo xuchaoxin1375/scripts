@@ -60,7 +60,7 @@ account1,your_account@example.com,,your_global_api_key,true,,可选备注
 - 显式指定的 `--cf-defaults` 文件必须存在且为合法 JSON 对象；文件缺失或 JSON 格式错误会直接报错，而不是静默跳过默认参数。
 - 旧版把 `accounts` 与顶层默认字段放在同一个 `cf_config.json` 的写法仍兼容；新版建议把账号分离到 CSV/Excel，把默认参数放在独立的 `cf_config.json`，两者通过同目录自动配对或分别用 `--cf-config` 与 `--cf-defaults` 指定。
 
-`--provision` 的域名表格支持 `domain,ip,forward,security,ssl,Note` 列，其中 `ip`、`forward`、`security`、`ssl` 可按域名覆盖默认值；`.conf`/`.txt` 表格只读取每行第一个域名。`wp_site_deploy` 的统一中文主表不使用这些 provision 覆盖列，provision 默认值由配置与命令行参数决定。
+`--provision` 的域名表格支持 `domain,ip,forward,security,ssl,Note` 列，其中 `ip`、`forward`、`security`、`ssl` 可按域名覆盖默认值；`.conf`/`.txt` 表格只读取每行第一个域名。`wp_site_deploy` 的统一建站主表不使用这些 provision 覆盖列，provision 默认值由配置与命令行参数决定。
 
 ## 实际配置内容
 

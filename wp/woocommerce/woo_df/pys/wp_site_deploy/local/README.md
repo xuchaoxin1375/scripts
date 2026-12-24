@@ -93,7 +93,7 @@ Confirm-WpEnvironment
 | `WP_HOSTS_FILE` | `hosts_file` | 自定义 hosts 文件（测试或隔离环境） |
 | `WP_ARCHIVE_MODE` / `WP_ARCHIVE_THREADS` / `WP_ARCHIVE_LEVEL` | 打包默认值 | `package` 默认模式、线程数与压缩级别 |
 
-主表沿用统一中文建站主表解析（`wp_site_table.py` / `site_table.py`），本地建站
+主表沿用统一建站主表解析（`wp_site_table.py` / `site_table.py`，默认英文表头并兼容中文别名），本地建站
 使用 `domain`、`template`、`title`、`remove_mall` 等字段，忽略线上专用列。
 
 ## 各步骤行为

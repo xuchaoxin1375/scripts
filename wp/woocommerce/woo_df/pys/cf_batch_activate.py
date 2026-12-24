@@ -17,8 +17,9 @@
         --ss-account dezhe \
         --output C:/path/to/result.csv
 
---domains 只接受统一中文表头主表（CSV/TSV）；旧无表头 table.conf 与旧英文
-表头 CSV 会在读取阶段直接报错。
+--domains 只接受统一主表（CSV/TSV，默认英文表头并兼容中文别名，多余列忽略）；
+旧无表头 table.conf 会在读取阶段直接报错；
+旧英文表头 CSV 按统一表头映射读取，未识别列忽略并警告。
 
 Spaceship 配置默认按 CSV 优先查找：spaceship_config.csv → domain_accounts/spaceship.csv →
 spaceship_config.json；也可用 --ss-config 显式指定。加 --wait 才轮询到 active；默认只查询
@@ -796,8 +797,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--domains",
         required=True,
         help=(
-            "统一中文表头主表路径（CSV/TSV）；"
-            "旧无表头 table.conf 与旧英文表头 CSV 会直接报错拒绝"
+            "统一主表路径（CSV/TSV，默认英文表头并兼容中文别名，多余列忽略）；"
+            "旧无表头 table.conf 会直接报错拒绝"
         ),
     )
     parser.add_argument(

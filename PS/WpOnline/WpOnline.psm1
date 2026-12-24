@@ -21,14 +21,14 @@ function Deploy-WpSitesOnline
     退出码：0=完成；1=存在失败项；3=激活等待超时；130=用户中断。
     .PARAMETER HostName
     可选；服务器名称，例如 server1、server2（对应 server_config.json 的 servers）。
-    省略时由主表服务器列推导，显式提供时必须与主表一致。
+    省略时由主表 server/服务器 列推导，显式提供时必须与主表一致。
     .PARAMETER CfAccount
     Cloudflare 账号名称或序号；未指定时读取部署默认参数中的 deploy.cf_account，
     再回退 account1。
     .PARAMETER SitesHome
     宝塔站点总目录；未指定时读取部署默认参数，再回退 /www/wwwroot。
     .PARAMETER FromTable
-    本批次建站主表路径；支持统一中文表头 CSV/TSV。可省略，此时必须存在
+    本批次建站主表路径；支持统一建站主表 CSV/TSV（默认英文表头并兼容中文别名，多余列忽略）。可省略，此时必须存在
     部署默认参数 JSON 且其中的 table 字段配置了默认主表。
     .PARAMETER TableConfig
     可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。

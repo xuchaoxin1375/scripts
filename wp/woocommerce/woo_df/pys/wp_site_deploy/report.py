@@ -60,7 +60,7 @@ def _next_step_commands(
 ) -> tuple[str, str]:
     account = str(cf_account or "").strip() or "<CF账号>"
     config = str(cf_config or "").strip() or "<CF配置>"
-    table = str(table_path or "").strip() or "<统一中文主表>"
+    table = str(table_path or "").strip() or "<统一建站主表>"
     activation_cmd = (
         f"python wp_site_stage.py activation --cf-config {config} "
         f"--cf-account {account} --table {table} --trigger-check"

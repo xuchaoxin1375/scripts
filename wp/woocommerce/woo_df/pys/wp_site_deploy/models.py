@@ -11,12 +11,11 @@ from dataclasses import dataclass, field
 
 @dataclass
 class DomainRow:
-    """统一中文建站表中的一行。
+    """统一建站表中的一行。
 
-    字段对应主表列：``domain``（域名）、``registrar``（注册商）、``user``
-    （数据采集员）、``template``（模板）、``title``（网站标题）、
-    ``remove_mall``（限制品类等级）、``server``（服务器）与
-    ``reverse_server``（反代服务器，可选）。
+    默认英文表头字段为 ``domain``、``registrar``、``cf_account``、``user``、
+    ``template``、``title``、``remove_mall``、``server`` 与 ``reverse_server``
+    （兼容中文表头别名）。
 
     ``ip`` 保存线上部署使用的后端目标 IP（服务器列解析后的值），
     ``reverse_ip`` 保存该行 Cloudflare 入口目标 IP（反代服务器列解析后的值），

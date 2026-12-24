@@ -179,14 +179,14 @@ Deploy-WpSitesLocal -Table /path/to/table.csv
 
 #### 统一建站主表
 
-本地建站与线上部署共用同一份统一中文表头主表，Python 入口通过 `--table`（PowerShell 包装通过 `-Table`）显式指定；旧无表头 `my_table.conf`/`table.conf` 不再支持，检测到旧格式会报错。表格解析由 Python 适配层完成，不修改输入主表；`模板`、`网站标题` 与 `限制品类等级` 在本地产物中使用，`网站标题` 空白时以域名作为标题，`限制品类等级` 为 `1` 时删除站点中的 `mallpay` 与 `xpaid_pay` 插件；主表可选的 `CF账号` 与 `反代服务器` 列仅供线上 Cloudflare 查询、入口解析与部署使用，本地建站忽略这两列。字段规范见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
+本地建站与线上部署共用同一份统一建站主表，默认使用英文表头并兼容中文别名，Python 入口通过 `--table`（PowerShell 包装通过 `-Table`）显式指定；列顺序调整、额外列与空表头列不影响读取，旧无表头 `my_table.conf`/`table.conf` 不再支持，检测到旧格式会报错。表格解析由 Python 适配层完成，不修改输入主表；`template`、`title` 与 `remove_mall`（兼容中文表头 `模板`、`网站标题` 与 `限制品类等级`）在本地产物中使用，`title` 空白时以域名作为标题，`remove_mall` 为 `1` 时删除站点中的 `mallpay` 与 `xpaid_pay` 插件；主表可选的 `cf_account` 与 `reverse_server` 列仅供线上 Cloudflare 查询、入口解析与部署使用，本地建站忽略这两列。字段规范与 `server` 值中提取 IP 的规则见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
 
 主表内容示例：
 
 ```csv
-域名,注册商,数据采集员,模板,网站标题,限制品类等级,服务器
-https://www.example.com,飞船,张三,2.de,,0,192.0.2.20
-https://www.example.org,ultahost,李四,7.de,Example Site,1,192.0.2.20
+domain,registrar,user,template,title,remove_mall,server
+https://www.example.com,spaceship,张三,2.de,,0,A(192.0.2.20)
+https://www.example.org,ultahost,李四,7.de,Example Site,1,A192.0.2.20
 ```
 
 预检本地模板与字段可使用：

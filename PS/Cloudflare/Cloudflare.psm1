@@ -778,7 +778,7 @@ function Invoke-CFBatchActivate
     本命令只处理 zone、NS 与激活，不写 DNS 记录、不在宝塔建站、不配置 SSL/邮箱/安全。
 
     .PARAMETER Domains
-    统一中文表头主表路径（CSV/TSV）；旧无表头 conf/txt 与旧英文表头 CSV 会直接报错拒绝。
+    统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，多余列忽略）；无表头 conf/txt 会直接报错拒绝。
 
     .PARAMETER CfAccount
     目标 CF 账号名、邮箱或序号（cf_config 中的 accounts 键）。
@@ -834,7 +834,7 @@ function Invoke-CFBatchActivate
     输出每个域名的处理结果。
 
     .EXAMPLE
-    # 只读预览：cf10、统一中文主表、默认 Spaceship 账号
+    # 只读预览：cf10、统一建站主表、默认 Spaceship 账号
     Invoke-CFBatchActivate -CfAccount cf10 -Domains C:/path/to/table.csv -SsAccount dezhe -WhatIf
 
     .EXAMPLE

@@ -116,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="account1",
         help=(
             "Cloudflare 配置中的账号名/邮箱/序号；默认 account1。"
-            "主表 CF账号 列非空的行按表列账号执行，本参数仅作为表列为空的行的默认账号。"
+            "主表 cf_account（CF账号）列非空的行按表列账号执行，本参数仅作为表列为空的行的默认账号。"
         ),
     )
     parser.add_argument(
@@ -125,9 +125,10 @@ def build_parser() -> argparse.ArgumentParser:
         dest="table",
         required=True,
         help=(
-            "统一中文建站主表路径（CSV/TSV）；未指定时可使用部署默认参数的 table 字段；"
-            "支持可选「反代服务器」列按行指定入口目标（留空沿用服务器配置 ip_reverse）；"
-            "旧格式建站表会被拒绝。"
+            "统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列不影响读取）；"
+            "未指定时可使用部署默认参数的 table 字段；"
+            "支持可选 reverse_server/反代服务器 列按行指定入口目标（留空沿用服务器配置 ip_reverse）；"
+            "旧无表头建站表会被拒绝。"
         ),
     )
     parser.add_argument(

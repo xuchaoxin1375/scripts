@@ -101,8 +101,8 @@ def _add_table_options(parser: argparse.ArgumentParser) -> None:
         "--table",
         required=True,
         help=(
-            "统一中文建站主表路径（CSV/TSV）；未指定时可使用部署默认参数的 table 字段；"
-            "旧格式建站表会被拒绝。"
+            "统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列不影响读取）；"
+            "未指定时可使用部署默认参数的 table 字段；旧无表头建站表会被拒绝。"
         ),
     )
     parser.add_argument(
@@ -128,7 +128,7 @@ def _add_cf_identity_options(parser: argparse.ArgumentParser) -> None:
         default="account1",
         help=(
             "Cloudflare 账号名、邮箱或序号；默认 account1。"
-            "主表 CF账号 列非空的行按表列账号执行，本参数仅作为表列为空的行的默认账号。"
+            "主表 cf_account（CF账号）列非空的行按表列账号执行，本参数仅作为表列为空的行的默认账号。"
         ),
     )
 
@@ -392,7 +392,7 @@ def _resolve_reverse_plan(
             raise ConfigError(
                 f"--reverse-ip {explicit} 不能用于存在多个反代目标的批次"
                 f"（当前目标：{'、'.join(target_ips)}）；请删除 --reverse-ip，"
-                "由主表「反代服务器」列逐行决定"
+                "由主表 reverse_server（反代服务器）列逐行决定"
             )
         if target_ips and explicit_ip != target_ips[0]:
             raise ConfigError(
@@ -414,7 +414,7 @@ def _resolve_reverse_ip(
         raise ConfigError(
             "主表存在多个反代目标（"
             + "、".join(ips)
-            + "）；请使用「反代服务器」列逐行指定并按目标拆表处理"
+            + "）；请使用 reverse_server（反代服务器）列逐行指定并按目标拆表处理"
         )
     return ips[0]
 
@@ -1921,7 +1921,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ns.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
-    ns.add_argument("--table", default="", help="可选统一中文主表，用于按域名补充注册商提示以优先调用对应适配器，并写入 manual 原因与待办清单。")
+    ns.add_argument("--table", default="", help="可选统一建站主表（默认英文表头，兼容中文别名），用于按域名补充注册商提示以优先调用对应适配器，并写入 manual 原因与待办清单。")
     ns.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；仅在传入 --table 时使用。")
     _add_registrar_options(ns)
     ns.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
@@ -1951,7 +1951,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     dnssec.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 表路径；默认桌面 domains_nameservers.csv。")
-    dnssec.add_argument("--table", default="", help="可选统一中文主表，用于按域名补充注册商提示以优先调用对应适配器。")
+    dnssec.add_argument("--table", default="", help="可选统一建站主表（默认英文表头，兼容中文别名），用于按域名补充注册商提示以优先调用对应适配器。")
     dnssec.add_argument("--table-config", default="", help="可选建站表别名配置 JSON；仅在传入 --table 时使用。")
     _add_registrar_options(dnssec)
     dnssec.add_argument("--workers", type=int, default=5, help="并发数（1-20），默认 5。")
@@ -2014,7 +2014,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=(
             "显式核对全表统一的入口 IP；必须与按主表解析出的各域名目标一致，"
-            "存在多个反代目标时不适用（请用「反代服务器」列逐行指定）。"
+            "存在多个反代目标时不适用（请用 reverse_server（反代服务器）列逐行指定）。"
         ),
     )
     zone.add_argument("--ns-table", default=str(default_ns_table_path()), help="NS 输出表路径；默认桌面 domains_nameservers.csv。")
@@ -2064,7 +2064,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=(
             "显式核对全表统一的入口 IP；必须与按主表解析出的各域名目标一致，"
-            "存在多个反代目标时不适用（请用「反代服务器」列逐行指定）。"
+            "存在多个反代目标时不适用（请用 reverse_server（反代服务器）列逐行指定）。"
         ),
     )
     prov.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
@@ -2117,7 +2117,7 @@ def build_parser() -> argparse.ArgumentParser:
         "cf-status",
         help="按建站表只读批量核对 CF zone、NS、DNS、邮箱转发与功能开关",
         description=(
-            "读取统一中文建站主表，对每个域名只读查询：Cloudflare zone 状态与分配 NS、"
+            "读取统一建站主表（默认英文表头，兼容中文别名），对每个域名只读查询：Cloudflare zone 状态与分配 NS、"
             "公共 DNS 实际 NS、注册商账号当前 NS、DNS 记录、邮箱转发与目标验证、"
             "SSL/基础安全/免费加速等功能开关；终端默认逐域名打印检查明细并输出汇总，"
             "同时写结果 CSV（可用 --summary-only 只显示汇总，或用 --no-result-csv 不写文件）。"
@@ -2244,7 +2244,7 @@ def build_parser() -> argparse.ArgumentParser:
         "routes",
         help="只生成并推送反代 routes.map，reload 反代 nginx",
         description=(
-            "根据域名表与「反代服务器」列解析各行的入口目标：基础方案（反代=后端自身）"
+            "根据域名表与 reverse_server（反代服务器）列解析各行的入口目标：基础方案（反代=后端自身）"
             "不生成路由；每个独立反代生成只含其域名的 routes.map 并上传合并、reload nginx。"
         ),
     )
@@ -2303,7 +2303,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ledger_parser.add_argument(
-        "--table", required=True, help="统一中文建站主表路径（CSV/TSV，显式必填）。"
+        "--table", required=True, help="统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，显式必填）。"
     )
     ledger_parser.add_argument(
         "--table-config", default="", help="可选建站表别名配置 JSON；默认查找 deploy_configs/site_table.json。"

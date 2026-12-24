@@ -1,17 +1,17 @@
 {
   "columns": {
-    "域名": "domain",
-    "注册商": "registrar",
-    "CF账号": "cf_account",
-    "数据采集员": "user",
-    "模板": "template",
-    "网站标题": "title",
-    "限制品类等级": "remove_mall",
-    "服务器": "server",
-    "反代服务器": "reverse_server"
+    "domain": "domain",
+    "registrar": "registrar",
+    "cf_account": "cf_account",
+    "user": "user",
+    "template": "template",
+    "title": "title",
+    "remove_mall": "remove_mall",
+    "server": "server",
+    "reverse_server": "reverse_server"
   },
   "registrars": {
-    "飞船": "spaceship",
+    "spaceship": "spaceship",
     "ultahost": "ultahost"
   }
 }
