@@ -172,6 +172,7 @@ def run_ssh_command(
     logger: StageLogger,
     *,
     timeout: float = DEFAULT_TIMEOUT,
+    check: bool = True,
 ) -> CommandResult:
     require_command("ssh")
     result = _run_streaming(
@@ -186,7 +187,7 @@ def run_ssh_command(
         logger=logger,
         timeout=timeout,
     )
-    if result.code != 0:
+    if check and result.code != 0:
         detail = result.output_text or f"退出码 {result.code}"
         raise StageError(f"SSH 命令失败（{target.label}）：{detail}")
     return result
@@ -198,6 +199,7 @@ def run_ssh_script(
     logger: StageLogger,
     *,
     timeout: float = DEFAULT_TIMEOUT,
+    check: bool = True,
 ) -> CommandResult:
     """把脚本通过 stdin 交给远端 ``bash -s``，避免多层引号问题。"""
     require_command("ssh")
@@ -218,7 +220,7 @@ def run_ssh_script(
         input_bytes=normalized.encode("utf-8"),
         timeout=timeout,
     )
-    if result.code != 0:
+    if check and result.code != 0:
         detail = result.output_text or f"退出码 {result.code}"
         raise StageError(f"远端脚本失败（{target.label}）：{detail}")
     return result
@@ -256,3 +258,38 @@ def upload_file(
         detail = result.output_text or f"退出码 {result.code}"
         raise StageError(f"SCP 上传失败（{target.label}）：{detail}")
     logger.info("上传完成：%s:%s", target.address, remote_path)
+
+
+def download_file(
+    target: SshTarget,
+    remote_path: str,
+    local_path: str | Path,
+    logger: StageLogger,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> Path:
+    require_command("scp")
+    destination = Path(local_path).expanduser()
+    if destination.parent and str(destination.parent) not in ("", "."):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    logger.info("下载 %s:%s -> %s", target.address, remote_path, destination)
+    result = _run_streaming(
+        [
+            "scp",
+            "-q",
+            *SSH_OPTIONS,
+            "-P",
+            str(target.port),
+            f"{target.address}:{remote_path}",
+            str(destination),
+        ],
+        logger=logger,
+        timeout=timeout,
+        log_stdout=False,
+        log_stderr=True,
+    )
+    if result.code != 0:
+        detail = result.output_text or f"退出码 {result.code}"
+        raise StageError(f"SCP 下载失败（{target.label}）：{detail}")
+    logger.info("下载完成：%s", destination)
+    return destination

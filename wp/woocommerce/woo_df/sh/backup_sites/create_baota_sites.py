@@ -6,8 +6,11 @@
     /usr/bin/btpython create_baota_sites.py --batch-file <sites.txt> [选项]
 
 工作模式:
-    默认创建       单写者锁定状态目录 -> 逐站预检 -> 调用 panelSite.AddSite(multiple=1)
-                   创建站点并立即恢复 rewrite、补齐 .user.ini；全部结束后 nginx -t 并重载一次
+    默认创建       迁移模式：要求站点目录与 wp-config.php 已部署；单写者锁定状态目录
+                   -> 逐站预检 -> 调用 panelSite.AddSite(multiple=1) 创建站点并立即恢复
+                   迁移 rewrite、补齐 .user.ini；全部结束后 nginx -t 并重载一次
+    --new-site     普通新建网站模式：不要求站点目录或 wp-config.php 存在；创建后写入
+                   WordPress 伪静态并保留已有 .user.ini 条目，空站保持宝塔默认
     --dry-run      只读预检与批处理预览：stdout 输出待创建站点的宝塔批量格式行，不修改站点/状态
     --report       只读对账：stdout 输出每站状态 TSV，stderr 输出汇总；不修改任何状态或文件
 
@@ -16,7 +19,7 @@
     --batch-file    宝塔批量文本，每行: 域名|根目录|FTP|数据库|PHP版本；域名可逗号分隔多个，
                     首个为主域，其余为附加域名；FTP/数据库仅支持 0；仅支持 80 端口；
                     PHP 使用每行第 5 列的已安装两位版本；根目录 0/1 按宝塔语义解析为
-                    <wwwroot>/<首个域名>，否则需为包含 wp-config.php 的绝对路径
+                    <wwwroot>/<首个域名>，否则需为绝对路径（默认迁移模式还需包含 wp-config.php）
 
 退出码: 0 全部成功/跳过/修复；1 存在失败/冲突或 nginx 重载失败；2 参数或输入错误；130/143 被中断
 """
@@ -51,6 +54,15 @@ DEFAULT_REWRITE_TEMPLATE = Path("/www/sh/nginx_conf/RewriteRules.LF.conf")
 DEFAULT_REWRITE_DIR = Path("/www/server/panel/vhost/rewrite")
 DEFAULT_NGINX_CONF_DIR = Path("/www/server/panel/vhost/nginx")
 DEFAULT_OPEN_BASEDIR_EXTRA = "/www"
+DEFAULT_WP_REWRITE_CONTENT = r"""
+location /
+{
+	 try_files $uri $uri/ /index.php?$args;
+}
+
+rewrite /wp-admin$ $scheme://$host$uri/ permanent;
+
+"""
 PLAN_HEADER = (
     "source_domain\ttarget_domain\tuser\tlayer\tsite_path\tsql_path\tsite_size\tsql_size"
 )
@@ -641,16 +653,25 @@ class SiteClassifier:
         self,
         backend: PanelBackend,
         state_dir: Path,
-        rewrite_template: Path,
+        rewrite_template: Optional[Path],
         open_basedir_extra: str,
         logger: Logger,
+        *,
+        new_site: bool = False,
+        rewrite_bytes: Optional[bytes] = None,
     ) -> None:
         self.backend = backend
         self.state_dir = state_dir
         self.rewrite_template = rewrite_template
         self.open_basedir_extra = open_basedir_extra
         self.logger = logger
-        self.template_bytes = rewrite_template.read_bytes()
+        self.new_site = new_site
+        if rewrite_bytes is not None:
+            self.template_bytes = rewrite_bytes
+        elif rewrite_template is not None:
+            self.template_bytes = rewrite_template.read_bytes()
+        else:
+            self.template_bytes = DEFAULT_WP_REWRITE_CONTENT.encode("utf-8")
 
     def _vhost_issues(self, site: SitePlan, site_id: str, php: str) -> List[str]:
         issues: List[str] = []
@@ -690,6 +711,12 @@ class SiteClassifier:
         if not rewrite.is_file():
             return ["rewrite_missing"]
         try:
+            if self.new_site:
+                if not rewrite.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip():
+                    return ["rewrite_empty"]
+                return []
             if rewrite.read_bytes() != self.template_bytes:
                 return ["rewrite_mismatch"]
         except OSError:
@@ -697,6 +724,8 @@ class SiteClassifier:
         return []
 
     def _user_ini_issues(self, site: SitePlan) -> List[str]:
+        if self.new_site:
+            return []
         ini = site.root / ".user.ini"
         if not ini.is_file():
             return ["user_ini_missing"]
@@ -718,10 +747,11 @@ class SiteClassifier:
 
     def classify(self, site: SitePlan, php: str) -> Classification:
         issues: List[str] = []
-        if not site.root.is_dir():
-            issues.append("site_root_missing")
-        if not (site.root / "wp-config.php").is_file():
-            issues.append("wp_config_missing")
+        if not self.new_site:
+            if not site.root.is_dir():
+                issues.append("site_root_missing")
+            if not (site.root / "wp-config.php").is_file():
+                issues.append("wp_config_missing")
         if issues:
             return Classification(
                 site=site,
@@ -844,24 +874,137 @@ class SiteClassifier:
         return issues
 
 
+@dataclass(frozen=True)
+class UserIniSnapshot:
+    content: bytes
+    mode: int
+    uid: int
+    gid: int
+    immutable: bool
+
+
+def path_is_immutable(path: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            ["lsattr", "-d", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    parts = proc.stdout.strip().split()
+    return bool(parts) and "i" in parts[0]
+
+
+def merge_user_ini_content(original: str, current: str) -> str:
+    original_lines = original.splitlines()
+    has_open_original = any(
+        line.strip().startswith("open_basedir=") for line in original_lines
+    )
+    current_open = next(
+        (
+            line.strip()
+            for line in current.splitlines()
+            if line.strip().startswith("open_basedir=")
+        ),
+        "",
+    )
+    lines = list(original_lines)
+    if not has_open_original and current_open:
+        lines.insert(0, current_open)
+    text = "\n".join(lines)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
 class SiteCreator:
     def __init__(
         self,
         backend: PanelBackend,
         classifier: SiteClassifier,
-        rewrite_template: Path,
+        rewrite_template: Optional[Path],
         open_basedir_extra: str,
         logger: Logger,
+        *,
+        new_site: bool = False,
+        rewrite_bytes: Optional[bytes] = None,
     ) -> None:
         self.backend = backend
         self.classifier = classifier
         self.rewrite_template = rewrite_template
         self.open_basedir_extra = open_basedir_extra
         self.logger = logger
+        self.new_site = new_site
+        if rewrite_bytes is not None:
+            self.rewrite_bytes = rewrite_bytes
+        elif rewrite_template is not None:
+            self.rewrite_bytes = rewrite_template.read_bytes()
+        else:
+            self.rewrite_bytes = DEFAULT_WP_REWRITE_CONTENT.encode("utf-8")
 
     def restore_rewrite(self, site: SitePlan) -> None:
-        data = self.rewrite_template.read_bytes()
-        atomic_write_bytes(DEFAULT_REWRITE_DIR / f"{site.target}.conf", data, 0o644)
+        atomic_write_bytes(
+            DEFAULT_REWRITE_DIR / f"{site.target}.conf",
+            self.rewrite_bytes,
+            0o644,
+        )
+
+    def snapshot_user_ini(self, site: SitePlan) -> Optional[UserIniSnapshot]:
+        ini = site.root / ".user.ini"
+        if not ini.is_file():
+            return None
+        try:
+            stat = ini.stat()
+            content = ini.read_bytes()
+        except OSError:
+            return None
+        return UserIniSnapshot(
+            content=content,
+            mode=stat.st_mode & 0o7777 or 0o644,
+            uid=stat.st_uid,
+            gid=stat.st_gid,
+            immutable=path_is_immutable(ini),
+        )
+
+    def restore_user_ini(
+        self, site: SitePlan, snapshot: Optional[UserIniSnapshot]
+    ) -> None:
+        if snapshot is None:
+            return
+        ini = site.root / ".user.ini"
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                ["chattr", "-i", str(ini)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        current = ""
+        if ini.is_file():
+            try:
+                current = ini.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                current = ""
+        original = snapshot.content.decode("utf-8", errors="replace")
+        merged = merge_user_ini_content(original, current)
+        atomic_write_text(ini, merged, snapshot.mode)
+        chown = getattr(os, "chown", None)
+        if callable(chown):
+            with contextlib.suppress(OSError):
+                chown(ini, snapshot.uid, snapshot.gid)
+        if snapshot.immutable:
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    ["chattr", "+i", str(ini)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
 
     def fix_user_ini(self, site: SitePlan) -> None:
         ini = site.root / ".user.ini"
@@ -950,15 +1093,18 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "按 deploy_recovery_sites.sh 生成的计划 TSV 或宝塔批量文本，在本机通过宝塔面板内部\n"
             "panelSite 批量创建站点。计划模式固定绑定 <target> 与 www.<target>，根目录由部署布局推导；\n"
-            "批量文件模式按每行指定主域、附加域名、根目录与 PHP 版本；两者均 FTP=0、数据库=0，\n"
-            "每站创建后立即恢复 rewrite 与补齐 .user.ini。"
+            "批量文件模式按每行指定主域、附加域名、根目录与 PHP 版本；两者均 FTP=0、数据库=0。\n"
+            "默认迁移模式要求目标站点目录与 wp-config.php 已部署，每站创建后恢复 rewrite 模板与\n"
+            "补齐 .user.ini 的 /www；--new-site 为普通新建网站模式，不要求站点已部署，创建后写入\n"
+            "WordPress 伪静态并保留已有 .user.ini 条目。"
         ),
         epilog=(
             "前置条件:\n"
             "  - 仅可在本机宝塔 Linux 环境通过 /usr/bin/btpython 运行\n"
             "  - 输入使用 --plan（deploy_recovery_sites.sh 生成的计划 TSV）或 --batch-file\n"
             "    （宝塔批量格式，每行: 域名|根目录|FTP|数据库|PHP版本）二选一\n"
-            "  - 目标站点根目录与 wp-config.php 已部署；rewrite 模板存在\n"
+            "  - 迁移模式要求目标站点根目录与 wp-config.php 已部署、rewrite 模板存在；\n"
+            "    --new-site 不要求站点目录存在，默认写入内置 WordPress 伪静态\n"
             "  - --batch-file 的 FTP/数据库字段仅支持 0；不支持带端口域名；PHP 版本取每行第 5 列\n"
             "  - 以 root 执行；状态目录单写者锁；不创建 FTP/数据库，不删除 WordPress 数据\n\n"
             "示例:\n"
@@ -966,13 +1112,14 @@ def build_parser() -> argparse.ArgumentParser:
             "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --dry-run\n"
             "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --dry-run\n\n"
             "  # 单站冒烟创建\n"
-            "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --only target.example.com\n\n"
+            "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --only target.example.com\n"
+            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --new-site --only target.example.com\n\n"
             "  # 续跑全量（已完成的站点自动跳过）\n"
             "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv\n"
-            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt\n\n"
+            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --new-site\n\n"
             "  # 只读对账\n"
             "  btpython /path/to/create_baota_sites.py --plan /path/to/plan.tsv --report\n"
-            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --report\n"
+            "  btpython /path/to/create_baota_sites.py --batch-file /path/to/sites.txt --new-site --report\n"
         ),
     )
     input_group = parser.add_mutually_exclusive_group(required=True)
@@ -1033,16 +1180,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="单站处理心跳间隔秒数（默认: 30）",
     )
     parser.add_argument(
+        "--new-site",
+        action="store_true",
+        help=(
+            "普通新建网站模式：不要求站点目录或 wp-config.php 已存在，"
+            "创建后写入 WordPress 伪静态；已有 .user.ini 时保留原条目，空站保持宝塔默认"
+        ),
+    )
+    parser.add_argument(
         "--rewrite-template",
-        default=str(DEFAULT_REWRITE_TEMPLATE),
-        help=f"伪静态模板文件（默认: {DEFAULT_REWRITE_TEMPLATE}）",
+        default="",
+        help=(
+            "伪静态模板文件；迁移模式默认使用 "
+            f"{DEFAULT_REWRITE_TEMPLATE}；--new-site 未指定时使用内置 WordPress 规则"
+        ),
     )
     parser.add_argument(
         "--open-basedir-extra",
         default=DEFAULT_OPEN_BASEDIR_EXTRA,
-        help=f"追加到 .user.ini open_basedir 的共享目录（默认: {DEFAULT_OPEN_BASEDIR_EXTRA}）",
+        help=f"迁移模式追加到 .user.ini open_basedir 的共享目录（默认: {DEFAULT_OPEN_BASEDIR_EXTRA}）",
     )
     return parser
+
+
+def resolve_rewrite_config(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> Tuple[Optional[Path], Optional[bytes]]:
+    explicit = str(args.rewrite_template or "").strip()
+    if args.new_site:
+        if explicit:
+            path = Path(explicit)
+            if not path.is_file() or not os.access(path, os.R_OK):
+                parser.error(f"rewrite 模板不存在或不可读: {path}")
+            return path, None
+        return None, DEFAULT_WP_REWRITE_CONTENT.encode("utf-8")
+    path = Path(explicit) if explicit else DEFAULT_REWRITE_TEMPLATE
+    if not path.is_file() or not os.access(path, os.R_OK):
+        parser.error(f"rewrite 模板不存在或不可读: {path}")
+    return path, None
 
 
 def validate_common(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -1069,11 +1244,16 @@ def validate_common(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     if not input_path.is_file() or not os.access(input_path, os.R_OK):
         parser.error(f"{input_label}不存在或不可读: {input_path}")
     wwwroot = Path(args.wwwroot)
-    if not args.dry_run and not args.report and not wwwroot.is_dir():
+    if (
+        not args.new_site
+        and not args.dry_run
+        and not args.report
+        and not wwwroot.is_dir()
+    ):
         parser.error(f"站点根目录不存在: {wwwroot}")
-    rewrite_template = Path(args.rewrite_template)
-    if not rewrite_template.is_file() or not os.access(rewrite_template, os.R_OK):
-        parser.error(f"rewrite 模板不存在或不可读: {rewrite_template}")
+    rewrite_template, rewrite_bytes = resolve_rewrite_config(args, parser)
+    args._rewrite_template_path = rewrite_template
+    args._rewrite_bytes = rewrite_bytes
     if not args.dry_run and not args.report:
         if os.geteuid() != 0:
             parser.error("创建模式需要 root 权限")
@@ -1095,7 +1275,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     input_format = "baota" if args.batch_file is not None else "plan"
     default_php = args.php if args.php is not None else DEFAULT_PHP
     wwwroot = Path(args.wwwroot)
-    rewrite_template = Path(args.rewrite_template)
+    rewrite_template = args._rewrite_template_path
+    rewrite_bytes = args._rewrite_bytes
     state_dir = (
         Path(args.state_dir)
         if args.state_dir
@@ -1130,6 +1311,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rewrite_template=rewrite_template,
         open_basedir_extra=args.open_basedir_extra,
         logger=logger,
+        new_site=args.new_site,
+        rewrite_bytes=rewrite_bytes,
     )
 
     if args.report:
@@ -1230,7 +1413,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             php_label = default_php if input_format == "plan" else "per-line"
             domains_label = "main+www" if input_format == "plan" else "per-line"
             logger.info(
-                f"[启动] run_id={run_id} format={input_format} plan_total={len(all_sites)} "
+                f"[启动] run_id={run_id} format={input_format} "
+                f"mode={'new-site' if args.new_site else 'migration'} "
+                f"plan_total={len(all_sites)} "
                 f"selected={len(sites)} pending_create={counts_actions['create']} "
                 f"pending_repair={counts_actions['repair']} skipped={counts_actions['skip']} "
                 f"php={php_label} domains={domains_label} concurrency=1 "
@@ -1248,6 +1433,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 rewrite_template=rewrite_template,
                 open_basedir_extra=args.open_basedir_extra,
                 logger=logger,
+                new_site=args.new_site,
+                rewrite_bytes=rewrite_bytes,
             )
             heartbeat = Heartbeat(args.heartbeat_interval, logger)
             heartbeat.start()
@@ -1280,6 +1467,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 site_id = item.site_id
                 note = ""
                 log_file_path = ""
+                user_ini_snapshot: Optional[UserIniSnapshot] = None
                 log_lines = [
                     f"[{timestamp()}] run_id={run_id} task={index}/{total} "
                     f"source={site.source} target={site.target} action={item.action} "
@@ -1293,7 +1481,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         site_id = item.site_id
                     elif item.action == "repair":
                         creator.restore_rewrite(site)
-                        creator.fix_user_ini(site)
+                        if not args.new_site:
+                            creator.fix_user_ini(site)
                         verify_issues = creator.verify(site, php)
                         if verify_issues:
                             raise RuntimeError(";".join(verify_issues))
@@ -1301,6 +1490,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         note = item.note or "rewrite_user_ini_repaired"
                         log_lines.append(f"[{timestamp()}] repair_done={note}")
                     else:
+                        if args.new_site:
+                            user_ini_snapshot = creator.snapshot_user_ini(site)
+                            log_lines.append(
+                                f"[{timestamp()}] user_ini_snapshot="
+                                f"{'present' if user_ini_snapshot else 'none'}"
+                            )
                         try:
                             result = backend.add_site(site, php)
                             logger.debug(f"AddSite 返回: {sanitize_field(result)}")
@@ -1308,9 +1503,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             log_lines.append(f"[{timestamp()}] AddSite OK site_id={site_id}")
                         finally:
                             creator.restore_rewrite(site)
-                            log_lines.append(f"[{timestamp()}] rewrite_restored={site.target}.conf")
-                        creator.fix_user_ini(site)
-                        log_lines.append(f"[{timestamp()}] user_ini_updated={site.root}/.user.ini")
+                            log_lines.append(f"[{timestamp()}] rewrite_written={site.target}.conf")
+                        if args.new_site:
+                            creator.restore_user_ini(site, user_ini_snapshot)
+                            log_lines.append(
+                                f"[{timestamp()}] user_ini="
+                                f"{'restored' if user_ini_snapshot else 'kept_default'}"
+                            )
+                        else:
+                            creator.fix_user_ini(site)
+                            log_lines.append(f"[{timestamp()}] user_ini_updated={site.root}/.user.ini")
                         verify_issues = creator.verify(site, php)
                         if verify_issues:
                             raise RuntimeError(";".join(verify_issues))
@@ -1324,6 +1526,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if item.action == "create":
                         with contextlib.suppress(Exception):
                             creator.restore_rewrite(site)
+                        if args.new_site and user_ini_snapshot is not None:
+                            with contextlib.suppress(Exception):
+                                creator.restore_user_ini(site, user_ini_snapshot)
                 heartbeat.clear_task()
                 elapsed = max(0.0, time.time() - task_started)
                 log_file_path = str(log_dir / f"{site.target}.log")
@@ -1476,6 +1681,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         f"btpython {Path(__file__).resolve()} --plan {input_path} "
                         f"--php {default_php} --state-dir {state_dir}"
                     )
+                if args.new_site:
+                    rerun_cmd += " --new-site"
                 if args.only:
                     rerun_cmd += f" --only {args.only}"
                 logger.notice(f"[汇总] 续跑命令: {rerun_cmd}")

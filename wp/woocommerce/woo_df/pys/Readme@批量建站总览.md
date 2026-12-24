@@ -9,7 +9,7 @@
 | [建站命令行说明](Readme@建站命令行说明.md) | 批量建站命令行入口、统一建站主表规范（默认英文表头）、配置与常见问题 |
 | [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一建站主表规范、默认英文表头与中文兼容、多余列忽略、服务器值提取与反代语义、预检与模块边界 |
 | [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
-| [服务器端宝塔建站设计（bt-server，草案）](wp_site_deploy/DESIGN.bt-server.md) | 本地生成批次、上传服务器并通过 btpython 新建宝塔站点的设计草案 |
+| [服务器端宝塔建站设计（bt-server）](wp_site_deploy/DESIGN.bt-server.md) | 本地生成批次、上传服务器并通过 btpython 新建宝塔站点的设计、实现与验收边界 |
 | [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
 | [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
 | [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) | DNS、SSL、基础安全、免费加速、免费套餐安全与爬虫防护建议、安全配置只读审计、邮箱转发与投诉邮件区别 |
@@ -57,6 +57,7 @@ flowchart TB
 | 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一建站主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |
 | CF provision | 对已有 zone 逐行补齐 DNS、SSL 模式、基础安全、加速与邮箱转发；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、逐行入口目标 IP | 结果 CSV 的 `provision_*` 字段与 `cf_account` | `wp_site_stage.py cf-provision` |
 | 宝塔建站 | 在后端服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
+| 服务器端宝塔建站 | 上传宝塔五列批次与脚本到后端服务器，用 `btpython create_baota_sites.py --new-site` 新建站点；不走 HTTP API，不要求站点文件已部署 | 统一建站主表（单后端服务器）、`server_config.json`、人员映射、SSH/SCP | 远端稳定运行目录（批次、状态、日志、脚本）、本地结果 CSV | `wp_site_stage.py bt-server`；支持 `--dry-run`、`--report`、`--only` |
 | 反代路由 | 按独立反代目标分组生成并上传 `routes.map`，分别合并后 reload 各反代 nginx；基础方案行不参与，全表基础方案时跳过 | 域名表（含 `反代服务器` 列）、`server_config.json` | 各反代远端 `routes.map`、本地分组 map、结果 CSV | `wp_site_stage.py routes` |
 | 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、`server_config.json` | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
 | 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置 | 结果 CSV（`activation`、`cf_account`） | `wp_site_stage.py activation` |

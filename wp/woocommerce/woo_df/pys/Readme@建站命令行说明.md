@@ -15,7 +15,7 @@
 
 当前推荐使用 Python 主实现 `deploy_wpsitesonline.py` 与 `wp_site_deploy` 包：不依赖 PowerShell，支持并发、阶段跳过、日志文件与结果 CSV。PowerShell 命令 `Deploy-WpSitesOnline` 当前是转发到同一个 Python 入口的薄包装，保留原命令名与部分参数；完整能力请直接使用 Python 入口。
 
-只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-status`、`cf-zone-dns`、`cf-remove-moved`、`cf-provision`、`bt`、`routes`、`nginx`、`ledger`）。完整部署与独立阶段默认读写桌面 `deploy_results/<主表名>.deploy-ledger.json` 部署记录，参数一致的成功阶段再次执行时跳过；可用 `--no-deploy-ledger` 关闭或 `-F/--force-stages` 强制重跑，详见下文“部署记录与二次执行”。
+只需要重跑单个环节时使用 `wp_site_stage.py`（如 `wp_site_stage.py dnssec`、`ns`、`activation`、`cf-status`、`cf-zone-dns`、`cf-remove-moved`、`cf-provision`、`bt`、`bt-server`、`routes`、`nginx`、`ledger`）。完整部署与独立阶段默认读写桌面 `deploy_results/<主表名>.deploy-ledger.json` 部署记录，参数一致的成功阶段再次执行时跳过；可用 `--no-deploy-ledger` 关闭或 `-F/--force-stages` 强制重跑，详见下文“部署记录与二次执行”。
 
 本流程不包含：网站数据上传、解压与部署（通常通过 SFTP 传输到服务器合适位置，再由服务器侧脚本定时或手动解压部署），以及 Cloudflare 证书签发状态查询和跨账号迁移自动化。
 
@@ -420,6 +420,27 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 - `cf_batch_activate.py` 只创建 zone、更新 NS 并检查激活，不写 DNS/SSL/安全/邮箱；已有 `active` zone 不代表已完成配置。修复或补配存量域名时，应对完整表运行 `wp_site_stage.py cf-zone-dns` / `cf-provision`（或幂等重跑完整部署），不要只对“缺失 zone”子集运行后即认定全部域名已配置。
 - 缺少人员列或人员未映射的行会跳过宝塔建站并输出警告；缺少人员列不记为失败项，请关注日志与结果 CSV 的 `bt_status=skipped`。
 - 站点数据是否上传并解压/部署不在本流程范围内；本流程只创建空站点、维护路由与 nginx，默认显示宝塔“站点创建成功”提示页不代表站点数据已上传。
+
+### 服务器端新建网站（bt-server）
+
+当站点数量较大、希望绕过宝塔 HTTP API 的逐站请求与调用间隔时，可以使用 `wp_site_stage.py bt-server`：本地读取统一建站主表，生成宝塔五列批次文件并上传到目标服务器，在服务器本机通过 `/usr/bin/btpython` 执行 `create_baota_sites.py --new-site` 新建站点。它不要求站点文件或 `wp-config.php` 已部署，创建后写入 WordPress 伪静态，并保留已有 `.user.ini` 条目；不创建 FTP/数据库，不修改 SSL/DNS，也不自动删除站点或文件。
+
+```powershell
+# 只读预检：本地校验并执行远端建站环境预检，不写站点、状态或本地结果 CSV
+python $pys/wp_site_stage.py bt-server --table /path/to/table.csv --dry-run
+
+# 上传批次并新建网站；重跑同一张表复用远端稳定运行目录中的状态以续跑
+python $pys/wp_site_stage.py bt-server --table /path/to/table.csv
+
+# 只读对账远端面板站点、vhost、域名绑定、伪静态与状态标记
+python $pys/wp_site_stage.py bt-server --table /path/to/table.csv --report
+```
+
+- 主表所有有效行必须指向同一台后端服务器，别名固定为 `主域` 与 `www.<主域>`（不含 API 路径的 `*.<主域>` 通配别名）；缺少人员列的行跳过并记 `bt_status=skipped`。
+- PHP 版本优先使用 `--php-version` 或 `deploy_defaults.json` 的 `deploy.php_version`，服务器未安装时回退到已安装的最高版本；`--sites-home` 默认 `/www/wwwroot`。
+- 默认上传当前仓库服务端脚本到远端运行目录（默认 `/www/bt_server/<表名>-<短哈希>`，可用 `--remote-run-dir` 覆盖；可用 `--remote-script` 指定服务器上已安装且支持 `--new-site` 的脚本），远端需要 `/usr/bin/btpython`、面板目录、已安装 PHP 与创建模式的 root 权限；`--offset`/`--limit`、`--only` 可用于分批与单站冒烟。
+- 本地结果 CSV 字段为 `source_domain,target_domain,user,layer,bt_status,site_id,php,path,note,log_file`；`bt_status` 为 `created`、`exists`、`skipped` 或 `error`。`--remote-timeout` 默认 3600 秒。完整设计见 [服务器端宝塔建站阶段（bt-server）设计](wp_site_deploy/DESIGN.bt-server.md)。
+- 与 API 阶段 `bt` 的差异：`bt` 仍通过宝塔 HTTP API 建站（带预查、`--bt-interval` 与 `--bt-workers` 保护）并绑定 `www` 与 `*.` 别名；`bt-server` 不走 API、不参与部署记录 ledger；两者可并行存在，按场景选用。
 
 ## 流程与操作建议
 

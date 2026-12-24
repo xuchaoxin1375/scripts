@@ -43,7 +43,8 @@ from .registrars import engine as registrar_engine
 from .registrars.base import RegistrarConfigError, RegistrarProvider
 from .registrars.options import specs_from_options
 from .registrars.registry import build_providers, close_providers
-from .stages import activation, bt, cf_status, cloudflare, nginx, routes
+from .remote import SshTarget
+from .stages import activation, bt, bt_server, cf_status, cloudflare, nginx, routes
 
 
 # ---------------------------------------------------------------- 通用参数
@@ -1526,6 +1527,94 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
             ledger.flush()
 
 
+def _run_bt_server(args: argparse.Namespace, logger: logging.Logger) -> int:
+    started = time.monotonic()
+    _validate_common_numbers(args)
+    if args.remote_timeout <= 0:
+        raise ConfigError("--remote-timeout 必须大于 0。")
+    stage_log = _logger_for(logger, "BT-SERVER")
+    rows = _load_rows(args, stage_log)
+    if getattr(args, "only", ""):
+        rows = bt_server.filter_rows_by_only(rows, args.only)
+    server, _ = _load_server_context(args, rows)
+    team_mapping = _load_team_mapping(args)
+    try:
+        php_preference = normalize_php_version(
+            getattr(args, "php_version", DEFAULT_PHP_VERSION)
+        )
+    except ValueError as exc:
+        raise ConfigError(f"--php-version：{exc}") from exc
+    prepared, warnings = bt_server.build_prepared_sites(
+        rows,
+        sites_home=args.sites_home,
+        team_mapping=team_mapping,
+        php=php_preference,
+    )
+    for message in warnings:
+        stage_log.warning("%s", message)
+    active = [item for item in prepared if item.active]
+    result_csv: Path | None
+    if args.no_result_csv or args.dry_run:
+        result_csv = None
+    elif args.result_csv:
+        result_csv = Path(args.result_csv).expanduser()
+    else:
+        result_csv = default_stage_result_csv(
+            Path(args.table),
+            "bt-server",
+            getattr(args, "_defaults_results_dir", "") or None,
+        )
+    if not active:
+        if result_csv is not None:
+            written = bt_server.write_result_csv(result_csv, prepared)
+            stage_log.info("结果 CSV：%s", written)
+        bt_server.log_summary(
+            prepared,
+            stage_log,
+            mode="report" if args.report else "dry-run" if args.dry_run else "create",
+        )
+        return 0
+    target = SshTarget(
+        host=server.ip, user=server.ssh_user, port=server.ssh_port
+    )
+    require_root = not (args.dry_run or args.report)
+    installed_php = bt_server.preflight_remote(
+        target, stage_log, require_root=require_root
+    )
+    chosen_php = bt_server.resolve_remote_php(
+        installed_php, php_preference, stage_log
+    )
+    for item in active:
+        item.php = chosen_php
+        item.result.php = chosen_php
+    mode = "dry-run" if args.dry_run else "report" if args.report else "create"
+    stage_log.info(
+        "服务器=%s（%s），待处理=%d，跳过=%d，PHP=%s，模式=%s",
+        server.name,
+        server.ip,
+        len(active),
+        len(prepared) - len(active),
+        format_php_version(chosen_php),
+        mode,
+    )
+    code = bt_server.execute_stage(
+        prepared=prepared,
+        server=server,
+        table_path=Path(args.table),
+        php=chosen_php,
+        sites_home=args.sites_home,
+        remote_run_dir=args.remote_run_dir,
+        remote_script=args.remote_script,
+        dry_run=args.dry_run,
+        report=args.report,
+        result_csv=result_csv,
+        timeout=args.remote_timeout,
+        logger=stage_log,
+    )
+    stage_log.info("耗时 %.1f 秒，退出码 %d", time.monotonic() - started, code)
+    return code
+
+
 def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
     started = time.monotonic()
     _validate_common_numbers(args)
@@ -1875,7 +1964,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "批量建站独立阶段执行器：按需单独运行 DNSSEC 检查/关闭、NS 更新、"
             "CF 只读状态检查、CF zone/DNS、CF moved zone 清理、CF provision、"
-            "宝塔建站、routes.map、目标机 nginx 与激活等待。"
+            "宝塔建站、服务器端建站、routes.map、目标机 nginx 与激活等待。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -1907,6 +1996,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--cf-defaults /path/to/defaults.json --table /path/to/table.csv\n\n"
             "  # 只在宝塔建站（服务器由主表推导）\n"
             "  python wp_site_stage.py bt --table /path/to/table.csv\n\n"
+            "  # 上传建站批次并在目标宝塔服务器本机新建网站（不走 HTTP API）\n"
+            "  python wp_site_stage.py bt-server --table /path/to/table.csv "
+            "--dry-run\n"
+            "  python wp_site_stage.py bt-server --table /path/to/table.csv\n"
+            "  python wp_site_stage.py bt-server --table /path/to/table.csv --report\n\n"
             "  # 查看部署记录，或从历史结果 CSV 预览导入成功状态\n"
             "  python wp_site_stage.py ledger --table /path/to/table.csv\n"
             "  python wp_site_stage.py ledger --table /path/to/table.csv "
@@ -2247,6 +2341,73 @@ def build_parser() -> argparse.ArgumentParser:
     _add_logging_options(bt_parser)
     bt_parser.add_argument("--progress-interval", type=float, default=2.0, help="进度输出最小间隔（秒），默认 2.0。")
     bt_parser.set_defaults(handler=_run_bt)
+
+    # bt-server
+    bt_server_parser = sub.add_parser(
+        "bt-server",
+        help="上传建站批次并在目标宝塔服务器本机新建网站（btpython，不走 HTTP API）",
+        description=(
+            "读取统一建站主表，生成宝塔五列批量文件并上传到目标服务器，通过 "
+            "/usr/bin/btpython 执行 create_baota_sites.py --new-site 新建站点；"
+            "单后端服务器、主域与 www 别名，不要求站点文件已部署，创建后写入 "
+            "WordPress 伪静态并保留已有 .user.ini 条目，不创建 FTP/数据库，"
+            "不修改 SSL/DNS。--dry-run 做远端只读预检，--report 做远端只读对账；"
+            "默认上传当前仓库服务端脚本到稳定运行目录以支持续跑。"
+        ),
+    )
+    bt_server_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
+    bt_server_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    _add_table_options(bt_server_parser)
+    bt_server_parser.add_argument("--team-json", default="", help="人员到目录名映射 JSON；默认自动发现。")
+    bt_server_parser.add_argument("--sites-home", default="/www/wwwroot", help="宝塔站点总目录；默认 /www/wwwroot。")
+    bt_server_parser.add_argument(
+        "--php-version",
+        type=_php_version,
+        default=DEFAULT_PHP_VERSION,
+        metavar="VERSION",
+        help=(
+            f"期望的 PHP 版本（如 8.5 或 85），默认 {format_php_version(DEFAULT_PHP_VERSION)}；"
+            "服务器未安装时回退到已安装的最高版本。"
+        ),
+    )
+    bt_server_parser.add_argument(
+        "--only",
+        default="",
+        help="只处理指定主域，逗号分隔；用于单站冒烟或定向补建。",
+    )
+    bt_server_mode = bt_server_parser.add_mutually_exclusive_group()
+    bt_server_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="本地校验并执行远端只读预检，不创建或修改站点与状态，不写本地结果 CSV。",
+    )
+    bt_server_mode.add_argument(
+        "--report",
+        action="store_true",
+        help="只读对账远端面板站点、vhost、域名绑定、伪静态与状态标记，并写本地结果 CSV。",
+    )
+    bt_server_parser.add_argument(
+        "--remote-run-dir",
+        default="",
+        help=(
+            "远端批次运行目录；默认按主表路径派生稳定目录 /www/bt_server/<表名>-<短哈希>，"
+            "重跑同一张表时复用状态与结果。"
+        ),
+    )
+    bt_server_parser.add_argument(
+        "--remote-script",
+        default="",
+        help="使用服务器上已安装且支持 --new-site 的服务端脚本路径；默认上传当前仓库脚本。",
+    )
+    bt_server_parser.add_argument(
+        "--remote-timeout",
+        type=float,
+        default=3600.0,
+        help="远端执行超时秒数，默认 3600；超时会终止本地 SSH 并返回失败。",
+    )
+    _add_output_options(bt_server_parser)
+    _add_logging_options(bt_server_parser)
+    bt_server_parser.set_defaults(handler=_run_bt_server)
 
     # routes
     routes_parser = sub.add_parser(

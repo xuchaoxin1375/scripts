@@ -465,6 +465,7 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 | `cf-remove-moved` | 预览或删除 CF 账号中 `status=moved` 的 zone，释放 zone 名额 | `--cf-account`（必须显式指定单个账号）、`--cf-config`、可选 `--offset/--limit` | 默认只读预览并写结果 CSV；加 `--execute` 才逐个回读确认 `moved` 后删除 | 不触碰 `active`/`pending` 等其它状态；删除前状态变化记 `skipped-not-moved`；仅处理 `moved` 占用名额，待激活 zone 达到上限时需先激活已有 zone 后分批重跑 |
 | `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器与逐行入口目标（由主表推导或 `--server` 校验） | CF 配置、结果 CSV | 支持主表 `CF账号` 列逐行指定账号与 `反代服务器` 列逐行目标；不创建 zone；缺失 zone 记错误；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启；`--reverse-ip` 仅用于全表目标一致时核对 |
 | `bt` | 只在宝塔创建空站并写 WordPress 伪静态 | `--table`、人员映射、服务器（由主表推导） | 宝塔站点、结果 CSV | 预查现有站点；受 `--bt-interval` 与并发控制 |
+| `bt-server` | 上传建站批次并在目标宝塔服务器本机新建网站（`btpython`，不走 HTTP API） | `--table`、`server_config.json`、人员映射、SSH/SCP | 远端运行目录（批次、脚本、状态、日志）、本地结果 CSV | 单后端服务器；别名为主域与 `www.<主域>`；支持 `--dry-run`/`--report`/`--only`、`--remote-run-dir`、`--remote-script`、`--remote-timeout`；不参与部署记录 |
 | `routes` | 按独立反代目标生成并推送 `routes.map`，合并后 reload 各反代 nginx | `--table`、`--admin-id`（tenants 模式）、服务器与反代目标（由主表推导） | 各反代配置、本地分组 map、结果 CSV | 基础方案行不参与；全表基础方案时跳过；多目标按 `<基名>.<反代IP>.conf` 生成本地文件 |
 | `nginx` | 上传站点表并维护目标机 nginx vhost | `--table`、服务器（由主表推导） | 远端站点表与 nginx、结果 CSV | 同完整部署的 nginx 阶段 |
 | `ledger` | 查看部署记录各阶段覆盖数量，或从历史结果 CSV 导入成功记录 | `--table`；导入时需可解析 CF 配置、服务器配置、反代目标与 provision 生效参数；`--import-result`（可重复）、`--dry-run` | 部署记录 JSON | 不带 `--import-result` 时只读；导入只写入参数一致的成功状态；失败状态不会写入或覆盖已有成功记录 |
@@ -506,6 +507,34 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
   --fallback-other-accounts --cf-config /path/to/cf_config.csv
 ```
+
+### 服务器端建站 bt-server
+
+`bt-server` 是宝塔建站的服务器端并行路径：本地读取统一建站主表，生成宝塔五列批量文件（`主域,www.<主域>|根目录|0|0|PHP版本`），上传到目标服务器后通过 `/usr/bin/btpython` 执行 `create_baota_sites.py --new-site` 新建站点；不经过宝塔 HTTP API。它不要求站点文件或 `wp-config.php` 已部署，创建后写入 WordPress 伪静态，并在站点目录已有 `.user.ini` 时快照并保留原条目（空站保持宝塔默认）；不创建 FTP/数据库，不修改 SSL/DNS。
+
+- 主表所有有效行必须指向同一台后端服务器；目录为 `<sites-home>/<映射后人员目录>/<主域>/wordpress`，`sites-home` 默认 `/www/wwwroot`。缺少人员列的行跳过并记 `bt_status=skipped`；人员映射缺失时按原值作目录名并输出警告。
+- PHP 版本优先使用 `--php-version` 或 `deploy_defaults.json` 的 `deploy.php_version`；本地先通过只读 SSH 检查服务器已安装版本，未安装时回退到已安装的最高版本（跳过纯静态 `00`），没有可用版本时预检失败。
+- 默认上传当前仓库的 `sh/backup_sites/create_baota_sites.py` 到远端稳定运行目录（按主表路径派生的 `/www/bt_server/<表名>-<短哈希>`，可用 `--remote-run-dir` 覆盖），重跑同一张表复用远端状态目录、日志与结果以支持续跑；`--remote-script <path>` 可改用服务器上已安装且支持 `--new-site` 的脚本。
+- `--dry-run` 上传到远端临时目录执行只读预检，不写站点或状态，也不写本地结果 CSV；`--report` 同样使用临时目录只读对账远端面板站点、vhost、域名绑定、伪静态与状态标记，并把对账结果写到本地结果 CSV；默认创建模式写本地结果 CSV，失败时仍尽量取回远端结果。
+- 本地结果 CSV 字段为 `source_domain,target_domain,user,layer,bt_status,site_id,php,path,note,log_file`；`bt_status` 取值为 `created`（新建成功）、`exists`（已存在跳过或补齐，`note` 记 `skipped`/`repaired`）、`skipped`（缺少人员等跳过）与 `error`（冲突或失败）。`--report` 将远端 `ok` 映射为 `exists`、`missing` 映射为 `skipped`、`incomplete`/`conflict` 映射为 `error`。
+- 远端脚本继续使用单写者锁、写前预检、逐站进度/心跳、状态标记、`nginx -t` 后统一重载一次，不自动删除站点或文件；`--remote-timeout` 默认 `3600` 秒。目标机需具有 `/usr/bin/btpython`、宝塔面板目录与已安装 PHP；创建模式需要 root。
+
+```powershell
+# 只读预检：本地校验主表并执行远端建站环境预检
+python $pys/wp_site_stage.py bt-server --table /path/to/table.csv --dry-run
+
+# 上传批次并新建网站
+python $pys/wp_site_stage.py bt-server --table /path/to/table.csv
+
+# 只读对账远端站点并写本地结果 CSV
+python $pys/wp_site_stage.py bt-server --table /path/to/table.csv --report
+
+# 单站冒烟或指定远端运行目录
+python $pys/wp_site_stage.py bt-server --table /path/to/table.csv --only example.com `
+  --remote-run-dir /www/bt_server/example-batch
+```
+
+实现与验收边界见 [服务器端宝塔建站阶段（bt-server）设计](DESIGN.bt-server.md)。该阶段不与完整部署共用部署记录（ledger），也不等同于 `bt` API 阶段：`bt` 仍通过 HTTP API 创建站点，并额外绑定 `*.` 通配别名，适合常规线上小批量。
 
 ### CF 只读批量状态检查
 
@@ -720,7 +749,7 @@ Deploy-WpSitesOnline -ShowEffectiveConfig
 | `wp_site_deploy/ledger.py`、`ledger_import.py` | 部署记录读写/参数指纹/跳过规则、历史结果 CSV 导入与进度汇总 |
 | `wp_site_deploy/tables.py`、`models.py`、`report.py` | 域名表/NS 表解析、运行时状态模型、结果 CSV 与汇总 |
 | `wp_site_deploy/remote.py`、`logging_utils.py`、`deps.py` | SSH/SCP 封装、日志与进度、复用现有工具库 |
-| `wp_site_deploy/stages/cloudflare.py`、`spaceship.py`、`bt.py`、`nginx.py`、`routes.py`、`activation.py`、`cf_status.py` | 各阶段实现（`spaceship.py` 现为兼容包装；`cf_status.py` 为只读批量状态检查） |
+| `wp_site_deploy/stages/cloudflare.py`、`spaceship.py`、`bt.py`、`bt_server.py`、`nginx.py`、`routes.py`、`activation.py`、`cf_status.py` | 各阶段实现（`spaceship.py` 现为兼容包装；`cf_status.py` 为只读批量状态检查；`bt_server.py` 为服务器端新建网站） |
 | `wp_site_deploy/registrars/` | API 域名商适配层：契约、引擎、注册表与 `providers/` 下各内置适配器；约定见 [开发约定](registrars/README.md) |
 | `wp_site_deploy/tests/` | 离线测试集，不访问真实 API |
 
@@ -748,7 +777,7 @@ python deploy_wpsitesonline.py --cf-account account2 \
 
 - [建站命令行说明](../Readme@建站命令行说明.md)
 - [批量建站总览：流程、域名商接入与阶段独立执行](../Readme@批量建站总览.md)
-- [服务器端宝塔建站阶段（bt-server）设计（草案）](DESIGN.bt-server.md)
+- [服务器端宝塔建站阶段（bt-server）设计](DESIGN.bt-server.md)
 - [本地建站阶段 wp_site_local](local/README.md)
 - [域名商适配器开发约定](registrars/README.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)

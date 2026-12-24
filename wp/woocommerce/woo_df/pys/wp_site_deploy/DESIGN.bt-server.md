@@ -1,6 +1,6 @@
 [toc]
 
-> **状态**：设计草案，尚未实现；待确认后按本文实现并补验收记录。
+> **状态**：已实现服务端 `--new-site` 模式与本地 `bt-server` 阶段，已通过离线单测与模拟远端测试；真实宝塔环境验收待执行。
 
 ## 背景与目标
 
@@ -116,8 +116,10 @@ sequenceDiagram
 | `--php-version <version>` | 覆盖配置中的 PHP 版本偏好 |
 | `--sites-home <dir>` | 覆盖站点根目录基准，默认 `/www/wwwroot` |
 | `--remote-run-dir <dir>` | 覆盖远端批次运行目录 |
+| `--remote-script <path>` | 使用服务器上已安装且支持 `--new-site` 的服务端脚本，默认上传当前仓库脚本 |
+| `--remote-timeout <seconds>` | 远端执行超时秒数，默认 `3600` |
 
-本地结果 CSV 沿用阶段结果命名与字段风格，每行包含源域名、目标域名、人员、层级、`bt_status`、站点 ID、PHP 版本、站点路径、说明与日志路径。状态映射保持现有 `bt_status` 取值：新创建为 `created`，已存在跳过或仅补齐缺项为 `exists`（说明记录 `skipped` 或 `repaired`），缺少人员跳过为 `skipped`，预检冲突或创建失败为 `error`。
+本地结果 CSV 沿用阶段结果命名与字段风格，每行包含源域名、目标域名、人员、层级、`bt_status`、站点 ID、PHP 版本、站点路径、说明与日志路径。状态映射保持现有 `bt_status` 取值：新创建为 `created`，已存在跳过或仅补齐缺项为 `exists`（说明记录 `skipped` 或 `repaired`），缺少人员跳过为 `skipped`，预检冲突或创建失败为 `error`。`--report` 只读对账将远端 `ok` 记为 `exists`、`missing` 记为 `skipped`、`incomplete` / `conflict` 记为 `error`；`--dry-run` 不写本地结果 CSV。
 
 ## 失败、续跑与安全边界
 
