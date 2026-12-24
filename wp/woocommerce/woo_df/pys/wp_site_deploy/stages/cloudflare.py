@@ -516,6 +516,8 @@ def prepare(
                 prefilled_state.user = row.user
             if not prefilled_state.registrar_hint:
                 prefilled_state.registrar_hint = row.registrar
+            if not prefilled_state.registrar_account:
+                prefilled_state.registrar_account = row.registrar_account
             if not prefilled_state.is_ledger_skipped("cf"):
                 prefilled_state.mark_ledger_skipped("cf")
             states.append(prefilled_state)
@@ -525,6 +527,7 @@ def prepare(
             domain=row.domain,
             user=row.user,
             registrar_hint=row.registrar,
+            registrar_account=row.registrar_account,
             cf_account=assigned_name,
         )
         zone = zones_by_account.get(assigned_name, {}).get(row.domain)

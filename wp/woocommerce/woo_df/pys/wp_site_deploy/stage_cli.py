@@ -545,10 +545,12 @@ def _apply_registrar_hints(
         if row.registrar:
             state.registrar_hint = row.registrar
             matched += 1
+        if row.registrar_account:
+            state.registrar_account = row.registrar_account
         if row.user and not state.user:
             state.user = row.user
     logger.info(
-        "已从主表补充注册商提示与人员信息：%s（匹配 %d/%d）",
+        "已从主表补充注册商提示、账号参考与人员信息：%s（匹配 %d/%d）",
         table_path,
         matched,
         len(states),
@@ -873,6 +875,7 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
                     domain=row.domain,
                     user=row.user,
                     registrar_hint=row.registrar,
+                    registrar_account=row.registrar_account,
                     cf_account=account,
                 )
                 if ledger_module.hydrate_cf_state(state, evidence):
@@ -1033,6 +1036,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
                     domain=row.domain,
                     user=row.user,
                     registrar_hint=row.registrar,
+                    registrar_account=row.registrar_account,
                     cf_account=account,
                 )
                 if not ledger_module.hydrate_cf_state(state, cf_evidence):

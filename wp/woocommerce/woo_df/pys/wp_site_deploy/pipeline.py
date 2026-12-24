@@ -579,6 +579,7 @@ class Deployment:
                     domain=row.domain,
                     user=row.user,
                     registrar_hint=row.registrar,
+                    registrar_account=row.registrar_account,
                     cf_account=self.cf_account_names[row.domain],
                 )
                 if ledger_module.hydrate_cf_state(state, evidence):
@@ -895,6 +896,7 @@ class Deployment:
                     domain=row.domain,
                     user=row.user,
                     registrar_hint=row.registrar,
+                    registrar_account=row.registrar_account,
                     cf_account=row.cf_account,
                 )
                 for row in self.rows
@@ -943,6 +945,7 @@ class Deployment:
                     domain=row.domain,
                     user=row.user,
                     registrar_hint=row.registrar,
+                    registrar_account=row.registrar_account,
                     cf_account=row.cf_account,
                 )
                 for row in self.rows

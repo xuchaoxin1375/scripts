@@ -341,6 +341,34 @@ class NamesiloProvider(RegistrarProvider):
             raw={"status": reply.get("status")},
         )
 
+    def _lookup_direct(
+        self, runtime: _Runtime, domain: str
+    ) -> RegistrarDomain | None:
+        """按账号直接查询域名信息，不先拉取该账号的完整域名列表。"""
+        reply = self._call(
+            runtime,
+            "getDomainInfo",
+            {"domain": domain},
+            not_found_none=True,
+        )
+        if reply is None:
+            return None
+        return RegistrarDomain(
+            domain=domain,
+            account=runtime.name,
+            nameservers=normalize_nameservers(reply.get("nameservers")),
+            raw={"status": reply.get("status")},
+        )
+
+    def _runtime_for_hint(self, account_hint: str) -> _Runtime | None:
+        wanted = str(account_hint or "").strip().casefold()
+        if not wanted:
+            return None
+        for runtime in self._active:
+            if runtime.name.strip().casefold() == wanted:
+                return runtime
+        return None
+
     def find_domain(self, domain: str) -> RegistrarDomain | None:
         return lookup_cached(
             self._active,
@@ -348,6 +376,23 @@ class NamesiloProvider(RegistrarProvider):
             self._lookup_account,
             self._cache,
         )
+
+    def find_domain_with_account_hint(
+        self, domain: str, account_hint: str
+    ) -> RegistrarDomain | None:
+        """优先按主表账号参考直接查询，避免扫描全部账号的域名列表。"""
+        runtime = self._runtime_for_hint(account_hint)
+        if runtime is None:
+            return self.find_domain(domain)
+        key = normalize_domain_key(domain)
+        hit, cached = self._cache.get(key)
+        if hit:
+            return cached
+        info = self._lookup_direct(runtime, key)
+        if info is None:
+            return self.find_domain(domain)
+        self._cache.set(key, info)
+        return info
 
     def _readback(
         self, runtime: _Runtime, domain: str, target: tuple[str, ...]

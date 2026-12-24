@@ -205,6 +205,16 @@ class RegistrarProvider(ABC):
     def find_domain(self, domain: str) -> RegistrarDomain | None:
         """返回域名归属账号与当前 NS；确认不属于本域名商时返回 ``None``。"""
 
+    def find_domain_with_account_hint(
+        self, domain: str, account_hint: str
+    ) -> RegistrarDomain | None:
+        """按主表提供的注册商账号参考优先查找归属。
+
+        默认忽略账号提示并走完整查找；支持账号定位的适配器可覆盖此方法，
+        先查询指定账号，未命中时再回退完整查找。
+        """
+        return self.find_domain(domain)
+
     @abstractmethod
     def update_nameservers(
         self,

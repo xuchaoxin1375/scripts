@@ -6,7 +6,7 @@
 
 为降低 Excel 读写中文表头时的潜在乱码与跨工具识别问题，统一主表改为**默认使用英文表头**，同时保留中文表头兼容，并容忍多余列与列顺序变化：
 
-- 主表默认使用稳定英文列名 `domain`、`registrar`、`cf_account`、`user`、`template`、`title`、`remove_mall`、`server` 与 `reverse_server`，允许从 Excel 复制为 TSV，也允许 Excel 或 VSCode 插件保存为逗号 CSV；
+- 主表默认使用稳定英文列名 `domain`、`registrar`、`registrar_account`、`cf_account`、`user`、`template`、`title`、`remove_mall`、`server` 与 `reverse_server`，允许从 Excel 复制为 TSV，也允许 Excel 或 VSCode 插件保存为逗号 CSV；`registrar_account`（`注册商账号参考`）为可选列，用于在匹配的适配器中优先定位注册商账号；
 - 继续兼容已有中文表头、常见别名与历史英文表头，已有中文主表无需一次性迁移；表格解析、表头匹配、字段校验与服务器地址解析集中在一个统一适配层，Python 线上部署、独立阶段入口和 PowerShell 本地建站共用同一套结果；
 - 按表头名映射逻辑列，列顺序调整、插入额外列或空表头列不影响读取，未识别列忽略并给出警告；
 - `server` 与 `reverse_server` 支持从 `A(192.0.2.20)`、`A192.0.2.20`、`1(192.0.2.20)` 等带修饰噪音的值中提取唯一 IP；
@@ -31,6 +31,7 @@
 | --- | --- | --- | --- |
 | `domain` | `域名`、`站点域名`、`主域名` | `domain` | 必需；兼容 URL 与裸域名，归一化为完整主机名并保留 `co.uk` 等多级后缀；重复域名报错 |
 | `registrar` | `注册商`、`域名商` | `registrar` | 可空；按别名映射为适配器标识，如 `飞船` 与 `spaceship` 映射为 `spaceship`；空值表示无提示，走自动识别 |
+| `registrar_account` | `注册商账号参考`、`注册商账号`、`账号参考` | `registrar_account` | 可空；适配器配置中的账号标签，用于优先定位域名归属账号；当前 NameSilo 会按该账号直接查询域名信息，不先拉取全部账号的域名列表，未命中时回退完整查找；其它适配器暂忽略该提示 |
 | `cf_account` | `CF账号`、`Cloudflare账号`、`CF账户` | `cf_account` | 可空，也可整列缺省；填 `cf_config` 中的账号名，非空时优先于 `--cf-account`，空值使用默认账号（部署/阶段为 `--cf-account`，默认 `account1`；`cf-status` 在未指定时还可使用环境变量凭据）；未知账号名在预检或联网写入前报错 |
 | `user` | `数据采集员`、`采集员`、`人员`、`用户名` | `user` | 人员名；通过人员映射 JSON 转换为站点目录名；空值与未映射人员保持既有警告语义 |
 | `template` | `模板`、`模板名`、`模板代号` | `template` | 本地模板目录名；线上部署不使用；本地建站要求非空且模板存在 |
@@ -54,7 +55,7 @@
 
 | 字段 | 结构 | 规则 |
 | --- | --- | --- |
-| `columns` | `{"表头文本": "规范字段"}` | 键按与表头相同的归一化规则匹配（NFKC、去 BOM/空白/下划线/连字符、小写）；值必须是 `domain`、`registrar`、`cf_account`、`user`、`template`、`title`、`remove_mall`、`server`、`reverse_server` 之一；可覆盖内置别名 |
+| `columns` | `{"表头文本": "规范字段"}` | 键按与表头相同的归一化规则匹配（NFKC、去 BOM/空白/下划线/连字符、小写）；值必须是 `domain`、`registrar`、`registrar_account`、`cf_account`、`user`、`template`、`title`、`remove_mall`、`server`、`reverse_server` 之一；可覆盖内置别名 |
 | `registrars` | `{"注册商别名": "适配器标识"}` | 别名去空白并小写后匹配；值必须匹配 `^[a-z][a-z0-9_-]*$`；可覆盖内置别名，内置常用注册商继续生效 |
 
 配置示例（只写需要补充或覆盖的项，未列出的内置别名继续生效；文件使用 UTF-8，可带 BOM）：
@@ -164,13 +165,13 @@ flowchart LR
 新增 `pys/wp_site_table.py` 作为适配层命令行入口，负责只读预检、导出、剩余差异与分批表生成：
 
 - `validate --table /path/to/table.csv [--server-config /path/to/server_config.json] [--team-json /path/to/SpiderTeam.json] [--templates-dir /path/to/wp_sites_templates] [--cf-config /path/to/cf_config.csv] [--table-config /path/to/site_table.json]`：输出解析后的行数、服务器映射、反代目标摘要（基础方案与各独立反代及行数）、各注册商计数、CF账号计数与警告/逐行错误；校验显式反代配置与 `vps.vps_set` 匹配；表内含 `cf_account` 且未传 `--cf-config` 时尝试自动发现默认配置，找不到仅警告并跳过账号校验；无错误退出码 `0`，有错误退出码 `1`；
-- `export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`：输出统一模型 JSON（含 `cf_account` 与 `reverse_server` 字段），供 PowerShell 本地建站和后续阶段消费；输出路径由调用方决定，不覆盖主表；
-- `diff --table /path/to/table.csv --deployed /path/to/table.conf --output-dir /path/to/waves [--cf-account account2] [--fill-server IP] [--fill-reverse-ip IP] [--batch-size 50] [--manual-account REGISTRAR:ACCOUNT] [--force]`：先校验主表表头（缺少域名列立即报错并列出当前表头），按域名集合对比已部署表，写出剩余表与按 CF账号、可自动改 NS/需手动改 NS 分组的批次表；服务器与反代服务器空值只有显式 `--fill-server`/`--fill-reverse-ip` 才填充，否则保留并提示；输出文件已存在时默认报错且不写任何文件，`--force` 才覆盖；实现位于 [table_diff.py](wp_site_deploy/table_diff.py)；
+- `export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`：输出统一模型 JSON（含 `registrar_account`、`cf_account` 与 `reverse_server` 字段），供 PowerShell 本地建站和后续阶段消费；输出路径由调用方决定，不覆盖主表；
+- `diff --table /path/to/table.csv --deployed /path/to/table.conf --output-dir /path/to/waves [--cf-account account2] [--fill-server IP] [--fill-reverse-ip IP] [--batch-size 50] [--manual-account REGISTRAR:ACCOUNT] [--force]`：先校验主表表头（缺少域名列立即报错并列出当前表头），按域名集合对比已部署表，写出剩余表与按 CF账号、可自动改 NS/需手动改 NS 分组的批次表，并保留 `注册商账号参考` 列供后续适配器定位账号；服务器与反代服务器空值只有显式 `--fill-server`/`--fill-reverse-ip` 才填充，否则保留并提示；输出文件已存在时默认报错且不写任何文件，`--force` 才覆盖；实现位于 [table_diff.py](wp_site_deploy/table_diff.py)；
 - 模块归属放在 `wp_site_deploy` 包内；`parse_domain_table(...)` 作为唯一解析入口，默认英文表头并兼容中文别名；无表头旧格式直接报错，旧英文表头经统一映射读取。
 
 主要触及位置：
 
-- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`cf_account`、`title`、`remove_mall`、`reverse_server`、`reverse_ip`；新增 `ReverseTarget` 表示按入口 IP 聚合的行组（含 `is_direct` 与可选 `VpsInfo`）；`ZoneState` 增加注册商提示、`cf_account`（实际/目标 CF 账号）、NS 手动原因字段；结果 CSV 增加 `registrar`、`cf_account` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Truehost` 等未接入适配器的注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
+- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`registrar_account`、`cf_account`、`title`、`remove_mall`、`reverse_server`、`reverse_ip`；新增 `ReverseTarget` 表示按入口 IP 聚合的行组（含 `is_direct` 与可选 `VpsInfo`）；`ZoneState` 增加注册商提示、`registrar_account`、`cf_account`（实际/目标 CF 账号）、NS 手动原因字段；结果 CSV 增加 `registrar`、`cf_account` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Truehost` 等未接入适配器的注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
 - [wp_site_deploy/site_table.py](wp_site_deploy/site_table.py)、[wp_site_deploy/tables.py](wp_site_deploy/tables.py)：编码与分隔符识别、表头归一化与别名配置、多余列忽略与警告、逐行校验、服务器与反代服务器值 IP 提取；无表头旧格式只做检测并直接拒绝，不保留按位置解析的旧分支；
 - [wp_site_deploy/paths.py](wp_site_deploy/paths.py)、[wp_site_deploy/cli.py](wp_site_deploy/cli.py)、[wp_site_deploy/stage_cli.py](wp_site_deploy/stage_cli.py)、[wp_site_deploy/options.py](wp_site_deploy/options.py)：`--table` 改为必填；`--server` 可省略并由主表推导；表格类阶段统一解析与一致性检查；
 - [wp_site_deploy/config.py](wp_site_deploy/config.py)：根据服务器 IP 或服务器名在 `server_config.json` 中解析唯一后端服务器，并校验显式 `--server` 一致性；新增按行反代目标解析与分组（`resolve_reverse_targets`、`validate_reverse_record_types`、`format_reverse_targets`），按 `vps.vps_set` 与 `servers` 匹配并校验显式独立反代配置；

@@ -127,6 +127,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 | --- | --- | --- | --- |
 | `domain` | `域名`、`站点域名`、`主域名` | 必需 | 域名或 URL，自动归一化为完整主机名并保留多级后缀 |
 | `registrar` | `注册商`、`域名商` | 可选 | 按别名映射为域名商标识，如 `飞船` 映射为 `spaceship`；空白表示无提示；未知别名报错 |
+| `registrar_account` | `注册商账号参考`、`注册商账号`、`账号参考` | 可选 | 注册商配置中的账号标签；匹配时优先在该账号定位域名归属（当前 NameSilo 直接查询该账号，不先拉取全部账号域名列表，未命中再回退完整查找），未匹配的适配器忽略该提示 |
 | `cf_account` | `CF账号`、`Cloudflare账号` | 可选 | `cf_config` 中的账号名，非空时该行 CF 查询与写入优先使用此账号；空白或没有该列时使用默认账号（`--cf-account`，默认 `account1`；`cf-status` 空白行还支持环境变量凭据）；只接受账号名，不接受邮箱/序号；未知账号名在预检或联网前报错 |
 | `user` | `数据采集员`、`采集员`、`人员` | 线上建站需要 | 人员名，用于人员映射和宝塔站点目录 |
 | `template` | `模板`、`模板名` | 本地建站需要 | 模板代号；线上部署不使用 |
@@ -309,7 +310,7 @@ python $pys/wp_site_table.py diff --table /path/to/table.csv `
 
 ### 自动改 NS（API 域名商）
 
-当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；Ultahost 无回读接口、Wix 当前 NS 与 `GET` 回读仍 403（仅支持恰好 2 个 NS），二者写入请求成功且响应回显与目标一致按成功处理（`updated`）；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明或确认不一致时记 `unverified`。NameSilo API 连续出现多次 5xx/超时会熔断本次运行的 NameSilo 请求，后续域名快速失败并提示恢复后重跑，避免逐域重复超时拖住整批；完整部署的激活等待会跳过 NS 状态为 `error` / `blocked` 的域名，修复 NS 后重跑即可。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
+当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先，`注册商账号参考` 命中适配器账号时优先在该账号查找，NameSilo 会直接查询该账号而跳过完整域名列表拉取），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；Ultahost 无回读接口、Wix 当前 NS 与 `GET` 回读仍 403（仅支持恰好 2 个 NS），二者写入请求成功且响应回显与目标一致按成功处理（`updated`）；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明或确认不一致时记 `unverified`。NameSilo API 连续出现多次 5xx/超时会熔断本次运行的 NameSilo 请求，后续域名快速失败并提示恢复后重跑，避免逐域重复超时拖住整批；完整部署的激活等待会跳过 NS 状态为 `error` / `blocked` 的域名，修复 NS 后重跑即可。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
 
 ```powershell
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --dry-run

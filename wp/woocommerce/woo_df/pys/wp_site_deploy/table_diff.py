@@ -21,19 +21,6 @@ from .models import DomainRow
 from .registrars.registry import available_providers
 from .tables import normalize_domain_full
 
-_ACCOUNT_HEADER_ALIASES = {
-    site_table.normalize_header(name)
-    for name in (
-        "注册商账号参考",
-        "注册商账号",
-        "账号参考",
-        "注册商账号(参考)",
-        "registrar_account",
-        "registrar_account_ref",
-        "account_ref",
-    )
-}
-
 
 @dataclass
 class RawRow:
@@ -92,12 +79,8 @@ def _raw_records(
                     canonical = config.resolve_column(raw_name)
                     if canonical is not None:
                         mapped[canonical] = index
-                    elif (
-                        account_index is None
-                        and site_table.normalize_header(raw_name)
-                        in _ACCOUNT_HEADER_ALIASES
-                    ):
-                        account_index = index
+                        if canonical == "registrar_account":
+                            account_index = index
                 if "domain" not in mapped:
                     displays = [
                         site_table.display_header(cell) or "(空列名)"
@@ -334,6 +317,7 @@ def build_remaining_plan(
             remove_raw,
             server,
             reverse,
+            row.registrar_account or account_ref,
         ]
         output_rows.append(line)
         cf_key = cf_value or "(空白)"

@@ -96,6 +96,7 @@ def find_domain_owner(
     providers: Sequence[RegistrarProvider],
     domain: str,
     registrar_hint: str = "",
+    registrar_account: str = "",
 ) -> tuple[RegistrarProvider | None, RegistrarDomain | None, list[str]]:
     """只读查找域名归属与当前 NS（供 cf-status 等只读检查复用）。
 
@@ -103,13 +104,14 @@ def find_domain_owner(
     注册商提示对应适配器优先，未命中或出错时继续尝试其他适配器；
     全部未命中且存在查询错误时由调用方判定为 error，否则判定为未找到。
     """
-    return _find_owner(providers, domain, registrar_hint)
+    return _find_owner(providers, domain, registrar_hint, registrar_account)
 
 
 def _find_owner(
     providers: Sequence[RegistrarProvider],
     domain: str,
     registrar_hint: str = "",
+    registrar_account: str = "",
 ) -> tuple[RegistrarProvider | None, RegistrarDomain | None, list[str]]:
     """按配置顺序尝试所有 API 域名商；表内注册商提示仅用于优先尝试。
 
@@ -119,9 +121,16 @@ def _find_owner(
     - 全部未命中且有错误时由调用方判定为 error，否则判定为 manual。
     """
     errors: list[str] = []
+    account_hint = str(registrar_account or "").strip()
     for provider in _ordered_providers(providers, registrar_hint):
         try:
-            info = provider.find_domain(domain)
+            hinted_finder = getattr(
+                provider, "find_domain_with_account_hint", None
+            )
+            if account_hint and callable(hinted_finder):
+                info = hinted_finder(domain, account_hint)
+            else:
+                info = provider.find_domain(domain)
         except Exception as exc:  # noqa: BLE001 - 单个域名商失败继续尝试其他域名商
             message = str(exc).strip() or exc.__class__.__name__
             errors.append(f"{provider.name}: {message}")
@@ -342,8 +351,11 @@ def update_nameservers(
             state.ns_action = "skipped"
             return True
         hint = str(getattr(state, "registrar_hint", "") or "").strip()
+        account_hint = str(
+            getattr(state, "registrar_account", "") or ""
+        ).strip()
         provider, info, lookup_errors = _find_owner(
-            providers, state.domain, hint
+            providers, state.domain, hint, account_hint
         )
         if provider is None or info is None:
             if lookup_errors:
@@ -571,8 +583,11 @@ def process_dnssec(
 
     def _run(state: ZoneState) -> bool:
         hint = str(getattr(state, "registrar_hint", "") or "").strip()
+        account_hint = str(
+            getattr(state, "registrar_account", "") or ""
+        ).strip()
         provider, info, lookup_errors = _find_owner(
-            providers, state.domain, hint
+            providers, state.domain, hint, account_hint
         )
         if provider is None or info is None:
             if lookup_errors:

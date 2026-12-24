@@ -432,6 +432,82 @@ def test_namesilo_business_codes_update_readback_and_secret_redaction() -> None:
     provider.close()
 
 
+def test_namesilo_account_hint_queries_directly_without_listing_domains() -> None:
+    def handler(call: dict[str, Any]) -> Any:
+        operation = str(call["url"]).rsplit("/", 1)[-1]
+        if operation == "listDomains":
+            raise AssertionError("账号提示命中时不应拉取完整域名列表")
+        if operation == "getDomainInfo":
+            if call["params"].get("key") == "key-a":
+                return _json_result(
+                    {
+                        "reply": {
+                            "code": 300,
+                            "detail": "success",
+                            "nameservers": {
+                                "nameserver": [
+                                    "old1.example.net",
+                                    "old2.example.net",
+                                ]
+                            },
+                        }
+                    }
+                )
+            return _json_result({"reply": {"code": 200, "detail": "not found"}})
+        raise AssertionError(call)
+
+    provider = namesilo.NamesiloProvider(
+        [
+            namesilo.NamesiloAccount("acc-a", "key-a"),
+            namesilo.NamesiloAccount("acc-b", "key-b"),
+        ],
+        transport=FakeTransport(handler),
+        request_interval=0.0,
+    )
+    found = provider.find_domain_with_account_hint("owned.com", "acc-a")
+    assert found is not None
+    assert found.account == "acc-a"
+    assert found.nameservers == ("old1.example.net", "old2.example.net")
+
+
+def test_namesilo_account_hint_unknown_account_falls_back_to_full_lookup() -> None:
+    def handler(call: dict[str, Any]) -> Any:
+        operation = str(call["url"]).rsplit("/", 1)[-1]
+        if operation == "listDomains":
+            return _json_result(
+                {
+                    "reply": {
+                        "code": 300,
+                        "detail": "success",
+                        "domains": [{"domain": "owned.com"}],
+                        "pager": {"total": 1},
+                    }
+                }
+            )
+        if operation == "getDomainInfo":
+            return _json_result(
+                {
+                    "reply": {
+                        "code": 300,
+                        "detail": "success",
+                        "nameservers": {
+                            "nameserver": ["old1.example.net", "old2.example.net"]
+                        },
+                    }
+                }
+            )
+        raise AssertionError(call)
+
+    provider = namesilo.NamesiloProvider(
+        [namesilo.NamesiloAccount("acc-a", "key-a")],
+        transport=FakeTransport(handler),
+        request_interval=0.0,
+    )
+    found = provider.find_domain_with_account_hint("owned.com", "other")
+    assert found is not None
+    assert found.account == "acc-a"
+
+
 def test_namesilo_5xx_circuit_breaker_fast_fails() -> None:
     transport = FakeTransport(
         lambda _call: HttpResult(

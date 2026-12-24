@@ -197,7 +197,8 @@ def test_table_cli_diff_generates_remaining_and_grouped_batches(
     assert "account2=3" in captured.out
     assert "自动改NS=1" in captured.out
     assert "手动/账号未覆盖=2" in captured.out
-    assert "警告" in captured.err  # 主表有未识别列警告
+    assert "警告" in captured.err  # 反代ip 在当前测试配置中未识别
+    assert "注册商账号参考" not in captured.err
 
     remaining = out_dir / "table-remaining.conf"
     assert remaining.exists()
@@ -216,6 +217,7 @@ def test_table_cli_diff_generates_remaining_and_grouped_batches(
     assert auto_row[header.index("CF账号")] == "account2"
     assert auto_row[header.index("服务器")] == "192.0.2.20"
     assert auto_row[header.index("反代服务器")] == "198.51.100.30"
+    assert auto_row[header.index("注册商账号参考")] == "acc-2"
 
     auto_batch = out_dir / "table-account2-auto-01.conf"
     manual_batches = [

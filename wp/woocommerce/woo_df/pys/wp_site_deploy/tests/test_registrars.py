@@ -181,6 +181,40 @@ def test_engine_dry_run_does_not_call_update() -> None:
     assert summary.dry_run is True
 
 
+def test_engine_passes_registrar_account_hint_to_provider() -> None:
+    class HintProvider(FakeProvider):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.hints: list[tuple[str, str]] = []
+
+        def find_domain_with_account_hint(
+            self, domain: str, account_hint: str
+        ) -> RegistrarDomain | None:
+            self.hints.append((domain, account_hint))
+            return super().find_domain(domain)
+
+    provider = HintProvider(
+        domains={"hint.com": ("old1.example.net", "old2.example.net")},
+        account="acc-hint",
+    )
+    state = ZoneState(
+        domain="hint.com",
+        nameservers=("ns1.example.net", "ns2.example.net"),
+        registrar_hint="spaceship",
+        registrar_account="acc-hint",
+    )
+    summary = engine.update_nameservers(
+        providers=[provider],
+        states=[state],
+        workers=1,
+        progress_interval=0,
+        logger=_logger(),
+    )
+    assert summary.updated == 1
+    assert provider.hints == [("hint.com", "acc-hint")]
+    assert state.ns_provider == "fake:acc-hint"
+
+
 def test_engine_manual_when_no_providers_configured() -> None:
     state = ZoneState(
         domain=_DOMAIN,

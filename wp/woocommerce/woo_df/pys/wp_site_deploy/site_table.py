@@ -33,6 +33,7 @@ CANONICAL_COLUMNS = (
     "remove_mall",
     "server",
     "reverse_server",
+    "registrar_account",
 )
 CANONICAL_DISPLAY = {
     "domain": "域名",
@@ -44,6 +45,7 @@ CANONICAL_DISPLAY = {
     "remove_mall": "限制品类等级",
     "server": "服务器",
     "reverse_server": "反代服务器",
+    "registrar_account": "注册商账号参考",
 }
 _PROVIDER_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 _SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -76,6 +78,15 @@ def _build_column_aliases() -> dict[str, str]:
     raw_aliases: dict[str, tuple[str, ...]] = {
         "domain": ("域名", "domain", "站点域名", "主域名"),
         "registrar": ("注册商", "registrar", "域名商"),
+        "registrar_account": (
+            "注册商账号参考",
+            "注册商账号",
+            "账号参考",
+            "注册商账号(参考)",
+            "registrar_account",
+            "registrar_account_ref",
+            "account_ref",
+        ),
         "cf_account": (
             "CF账号",
             "cf账号",
@@ -586,6 +597,7 @@ def _parse_unified_text(
                     ip=server_value if server_kind == "ip" else "",
                     raw=delimiter.join(str(cell).strip() for cell in raw_row),
                     registrar=registrar,
+                    registrar_account=values.get("registrar_account", "").strip(),
                     title=title,
                     remove_mall=remove_mall,
                     server=server_value,
@@ -634,6 +646,7 @@ def export_rows(rows: list[DomainRow]) -> list[dict[str, Any]]:
             {
                 "domain": row.domain,
                 "registrar": row.registrar,
+                "registrar_account": row.registrar_account,
                 "cf_account": row.cf_account,
                 "user": row.user,
                 "template": row.template,

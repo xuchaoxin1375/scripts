@@ -29,6 +29,7 @@ class DomainRow:
     ip: str = ""
     raw: str = ""
     registrar: str = ""
+    registrar_account: str = ""
     title: str = ""
     remove_mall: bool = False
     server: str = ""
@@ -95,6 +96,7 @@ class ZoneState:
     provision: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     registrar_hint: str = ""
+    registrar_account: str = ""
     cf_account: str = ""
     ledger_skipped: list[str] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)

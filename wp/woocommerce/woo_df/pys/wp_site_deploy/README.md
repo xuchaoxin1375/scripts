@@ -310,6 +310,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 
 - `domain`（兼容 `域名`）：必需；兼容 URL 或裸域名，去掉协议、路径、端口、末尾点、`www.` 与 `*.` 前缀并小写化，保留完整后缀（如 `example.co.uk`）；
 - `registrar`（兼容 `注册商`）：可空；按别名映射为 API 域名商标识，如 `飞船` 映射为 `spaceship`，`ultahost` 映射为 `ultahost`；未识别别名在预检阶段报错；配置文件见 [deploy_configs_templates/site_table.json](../../../../../Config/deploy_configs_templates/site_table.json)；
+- `registrar_account`（兼容 `注册商账号参考`、`注册商账号`、`账号参考`）：可选；适配器配置中的账号标签；匹配时优先在该账号定位域名归属，当前 NameSilo 会直接查询该账号而跳过完整域名列表拉取，未命中时回退完整查找；不匹配的适配器忽略该提示；`wp_site_table.py diff` 生成的分批表会保留该列；
 - `cf_account`（兼容 `CF账号`）：可选列，也可整列缺省；填 Cloudflare 配置中的账号名，非空时该行查询与写入使用此账号，优先于 `--cf-account`；空白或没有该列的行使用默认账号（部署/阶段为 `--cf-account`，默认 `account1`；`cf-status` 未指定时还可使用环境变量凭据）；只接受配置账号名，不接受邮箱/序号；未知账号名在阶段预检或联网前报错；可用 `wp_site_table.py validate --table ... --cf-config ...` 提前校验；
 - `user`（兼容 `数据采集员`）：人员名，用于人员映射与宝塔站点目录；
 - `template`、`title`、`remove_mall`（兼容 `模板`、`网站标题`、`限制品类等级`）：本地建站字段；线上部署不使用；网站标题空白时本地建站视图以域名替代；限制品类等级仅允许空白、`0`、`1`；
@@ -319,7 +320,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 - `cf_account` 非空值必须存在于账号配置（CSV/Excel 的 `account` 列或旧版 JSON 的 `accounts`）中，由 CF 阶段在联网写入/查询前校验；`wp_site_table.py validate --cf-config` 可在本地预检阶段提前校验；账号列仅支持账号名，空白表示使用默认账号；
 - 线上部署需要的阶段要求主表存在 `server` 列且每行非空；显式 `--server` 与主表推导结果不一致时在写入前中止；`reverse_server` 列可整列缺省，旧表行为不变；
 - 目标机站点表上传前由已解析域名重新生成每行一个根域名的兼容文件，不直接上传原始主表；
-- `wp_site_table.py validate` 会输出 `服务器` 与 `反代目标` 摘要（基础方案与各独立反代 IP/vps 条目及行数），并校验显式反代配置与 `vps.vps_set`；`export` 的 JSON 记录包含 `reverse_server`（表列规范化后的取值，不解析为 IP）。
+- `wp_site_table.py validate` 会输出 `服务器` 与 `反代目标` 摘要（基础方案与各独立反代 IP/vps 条目及行数），并校验显式反代配置与 `vps.vps_set`；`export` 的 JSON 记录包含 `registrar_account` 与 `reverse_server`（表列规范化后的取值，不解析为 IP）。
 
 只读预检与跨语言导出使用 `pys/wp_site_table.py`：
 
