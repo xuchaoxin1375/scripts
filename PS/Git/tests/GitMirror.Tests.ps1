@@ -124,6 +124,22 @@ try
     $fixedSingle = [string](& git -C $workRepo config --get remote.origin.url)
     Assert-True ($fixedSingle -ceq 'https://github.com/example/demo.git') 'repair single repo root with trailing slash'
 
+    & git -C $workRepo remote set-url origin $repoUrl
+    & git -C $workRepo config --unset-all remote.origin.pushurl 2>$null
+    & git -C $workRepo config --add remote.origin.pushurl $repoUrl
+    & git -C $workRepo config --add remote.origin.pushurl 'https://gitee.com/example/demo.git'
+    Repair-GitMirrorRemoteUrls -Root $workRepo -MirrorPrefix 'https://ghproxy.net/'
+    $updatedOrigin = [string](& git -C $workRepo config --get remote.origin.url)
+    Assert-True ($updatedOrigin -ceq 'https://ghproxy.net/https://github.com/example/demo.git') 'update mirror prefix on origin'
+    $updatedPush = @(& git -C $workRepo config --get-all remote.origin.pushurl)
+    Assert-True ($updatedPush -contains 'https://ghproxy.net/https://github.com/example/demo.git' -and $updatedPush -contains 'https://gitee.com/example/demo.git') 'update mirror prefix on pushurls'
+    Repair-GitMirrorRemoteUrls -Root $workRepo
+    $restoredOrigin = [string](& git -C $workRepo config --get remote.origin.url)
+    Assert-True ($restoredOrigin -ceq 'https://github.com/example/demo.git') 'remove updated mirror prefix'
+    $rejected = $false
+    try { Repair-GitMirrorRemoteUrls -Root $workRepo -MirrorPrefix 'ftp://ghproxy.net' } catch { $rejected = $true }
+    Assert-True $rejected 'reject non-http mirror prefix'
+
     Write-Output 'GitMirror tests passed.'
 }
 finally

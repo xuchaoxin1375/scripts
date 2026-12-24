@@ -1057,6 +1057,15 @@ function Get-GitMirrorCandidates
     return @($result.ToArray())
 }
 
+function Get-DefaultGitRepoRoot
+{
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+    {
+        return 'C:\repos'
+    }
+    return (Join-Path $HOME 'repos')
+}
+
 function Update-GitMirrorConfig
 {
     <#
@@ -1069,6 +1078,8 @@ function Update-GitMirrorConfig
     探测失败也会写入冷却退避。显式 -Prefix 不受冷却限制,传空字符串强制直连。
     写入 ~/.config/git/github-mirror.inc(insteadOf + pushInsteadOf),并在全局
     gitconfig 中确保 includeIf "gitdir/i:<RepoRoot>/" 指向它。前缀为空表示直连。
+    .PARAMETER RepoRoot
+    仓库根目录；默认 Windows 为 C:\repos，Linux/macOS 为 ~/repos。
     .PARAMETER Candidates
     本次探测的镜像候选;省略时读 $env:PsGithubMirrorCandidates 或 TestLinks 内置列表。
     .PARAMETER MaxCandidates
@@ -1085,7 +1096,7 @@ function Update-GitMirrorConfig
     [CmdletBinding()]
     param(
         [AllowEmptyString()][string]$Prefix,
-        [string]$RepoRoot = 'C:\repos',
+        [string]$RepoRoot = '',
         [AllowEmptyCollection()][string[]]$Candidates = @(),
         [int]$MaxCandidates = 4,
         [int]$CacheMinutes = 10,
@@ -1095,6 +1106,7 @@ function Update-GitMirrorConfig
         [switch]$Quiet
     )
     $paths = Get-GitMirrorConfigPaths
+    if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Get-DefaultGitRepoRoot }
     if (-not (Test-Path -LiteralPath $paths.Directory)) { New-Item -ItemType Directory -Path $paths.Directory -Force | Out-Null }
     $state = Read-GitMirrorState
     $cooldowns = Get-GitMirrorCooldownMap -State $state
@@ -1298,7 +1310,7 @@ function Get-GitMirrorStatus
     param()
     $paths = Get-GitMirrorConfigPaths
     $state = Read-GitMirrorState
-    $root = if ($state -and (Get-GitMirrorStateValue $state 'repoRoot')) { [string](Get-GitMirrorStateValue $state 'repoRoot') } else { 'C:\repos' }
+    $root = if ($state -and (Get-GitMirrorStateValue $state 'repoRoot')) { [string](Get-GitMirrorStateValue $state 'repoRoot') } else { Get-DefaultGitRepoRoot }
     $root = ($root.TrimEnd('\', '/')) -replace '\\', '/'
     $key = "includeIf.gitdir/i:$root/.path"
     $include = @(& git config --global --get-all $key 2>$null)
@@ -1344,32 +1356,49 @@ function Repair-GitMirrorRemoteUrls
 {
     <#
     .SYNOPSIS
-    把仓库 origin 及其 pushurl 中的旧镜像前缀移除,恢复为原站 URL。
+    把仓库 origin 及其 pushurl 中的旧镜像前缀移除,恢复为原站 URL;或用 -MirrorPrefix 更新为新镜像前缀。
     .DESCRIPTION
-    一次性迁移用:旧 remote 形如 https://<镜像>/https://github.com/<owner>/<repo>.git[/],
-    读取原始 git config(不受 insteadOf 显示改写影响),归一到原站 URL 后由 includeIf 统一改写。
-    支持 -Root 指向父目录(扫描其一层子目录)或直接指向单个 git 仓库。
-    除 origin fetch URL 外也清理 origin.pushurl 中的镜像前缀;保留非 GitHub 推送地址。
+    读取原始 git config(不受 insteadOf 显示改写影响),旧 remote 形如 https://<镜像>/https://github.com/<owner>/<repo>.git[/]。
+    默认移除嵌套镜像前缀,归一到 https://github.com/...;指定 -MirrorPrefix 时把已有镜像前缀替换为指定前缀(仅临时过渡,
+    已是原站 URL 的不加前缀)。支持 -Root 指向父目录(扫描其一层子目录)或直接指向单个 git 仓库。
+    除 origin fetch URL 外也清理或更新 origin.pushurl;保留非 GitHub 推送地址。
     .PARAMETER Root
-    要处理的父目录或单个 git 仓库目录,默认 C:\repos。
+    要处理的父目录或单个 git 仓库目录。默认 Windows 为 C:\repos，Linux/macOS 为 ~/repos。
+    .PARAMETER MirrorPrefix
+    可选；把已有镜像前缀替换为该 http(s)://host 前缀（用于旧式 remote 的临时迁移）。省略或空字符串时移除前缀。
     .EXAMPLE
     Repair-GitMirrorRemoteUrls -Root C:\repos -WhatIf
     .EXAMPLE
     Repair-GitMirrorRemoteUrls -Root C:\repos\blogs
+    .EXAMPLE
+    Repair-GitMirrorRemoteUrls -Root C:\repos -MirrorPrefix 'https://ghproxy.net' -WhatIf
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [Alias('RepoRoot', 'Path')]
-        [string]$Root = 'C:\repos'
+        [string]$Root = '',
+        [AllowEmptyString()][string]$MirrorPrefix = ''
     )
-    $stripMirror = {
-        param([string]$Url)
+    $MirrorPrefix = ([string]$MirrorPrefix).Trim().TrimEnd('/')
+    if ($MirrorPrefix -and $MirrorPrefix -notmatch '^(?i:https?://[^/\s]+)$')
+    {
+        throw "MirrorPrefix 必须是 http(s)://host 形式: $MirrorPrefix"
+    }
+    if ([string]::IsNullOrWhiteSpace($Root)) { $Root = Get-DefaultGitRepoRoot }
+    $normalizeRemote = {
+        param([string]$Url, [string]$NewPrefix)
         $text = ([string]$Url).Trim()
-        while ($text -match '^(?i:https?://[^/]+)/(?<target>https?://github\.com/.+)$')
+        if (-not $text) { return $text }
+        $target = $null
+        $current = $text
+        while ($current -match '^(?i:https?://[^/]+)/(?<target>https?://github\.com/.+)$')
         {
-            $text = $Matches['target'].TrimEnd('/')
+            $target = $Matches['target'].TrimEnd('/')
+            $current = $target
         }
-        return $text
+        if ($null -eq $target) { return $text }
+        if ([string]::IsNullOrWhiteSpace($NewPrefix)) { return $target }
+        return ($NewPrefix.TrimEnd('/') + '/' + $target)
     }
     $rootPath = Resolve-Path -LiteralPath $Root -ErrorAction SilentlyContinue
     if (-not $rootPath) { return }
@@ -1389,7 +1418,7 @@ function Repair-GitMirrorRemoteUrls
         $url = if ($null -ne $originValue) { ([string]$originValue).Trim() } else { '' }
         if ($url)
         {
-            $newUrl = & $stripMirror $url
+            $newUrl = & $normalizeRemote $url $MirrorPrefix
             if ($newUrl -ne $url -and $PSCmdlet.ShouldProcess("$($repo.Name) origin", "set-url $newUrl"))
             {
                 & git -C $repo.FullName remote set-url origin $newUrl
@@ -1404,11 +1433,11 @@ function Repair-GitMirrorRemoteUrls
             {
                 $rawPush = ([string]$pushUrl).Trim()
                 if (-not $rawPush) { continue }
-                $fixedPush = & $stripMirror $rawPush
+                $fixedPush = & $normalizeRemote $rawPush $MirrorPrefix
                 if ($fixedPush -ne $rawPush) { $changed = $true }
                 $newPushUrls += $fixedPush
             }
-            if ($changed -and $PSCmdlet.ShouldProcess("$($repo.Name) origin.pushurl", 'remove mirror prefix'))
+            if ($changed -and $PSCmdlet.ShouldProcess("$($repo.Name) origin.pushurl", 'update mirror prefix'))
             {
                 & git -C $repo.FullName config --unset-all remote.origin.pushurl 2>$null
                 foreach ($pushUrl in ($newPushUrls | Select-Object -Unique))
