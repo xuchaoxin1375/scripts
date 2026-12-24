@@ -79,25 +79,42 @@ def test_parse_chinese_comma_csv_and_gb18030(tmp_path: Path) -> None:
     assert rows[0].remove_mall is True
     assert rows[0].title == "example.com"
 
-    gbk_table = tmp_path / "gbk.conf"
-    gbk_table.write_bytes(
+    gb2312_table = tmp_path / "gb2312.csv"
+    gb2312_table.write_bytes(
         (HEADER_TSV + "example.com\t飞船\t张三\t1.fr\t\t0\t192.0.2.20\r\n").encode(
-            "gb18030"
+            "gb2312"
         )
     )
-    rows, warnings = tables.parse_domain_table(gbk_table)
+    rows, warnings = tables.parse_domain_table(gb2312_table)
     assert rows[0].domain == "example.com"
     assert rows[0].registrar == "spaceship"
-    assert warnings and "GB18030" in warnings[0]
+    assert rows[0].user == "张三"
+    assert warnings and "GB18030" in warnings[0] and "GB2312" in warnings[0]
 
     english_gbk = tmp_path / "english_gbk.csv"
     english_gbk.write_bytes(
-        ("domain,user,server\nexample.com,张三,A(192.0.2.20)\n").encode("gb18030")
+        ("domain,user,server\nexample.com,张三,A(192.0.2.20)\n").encode("gbk")
     )
     rows, warnings = tables.parse_domain_table(english_gbk)
     assert rows[0].user == "张三"
     assert rows[0].server == "192.0.2.20"
-    assert warnings and "GB18030" in warnings[0]
+    assert warnings and "GB18030" in warnings[0] and "GB2312" in warnings[0]
+
+    utf16_table = tmp_path / "excel_unicode.txt"
+    utf16_table.write_bytes(
+        ("domain\tuser\tserver\r\nexample.com\t张三\tA(192.0.2.20)\r\n").encode(
+            "utf-16"
+        )
+    )
+    rows, warnings = tables.parse_domain_table(utf16_table)
+    assert rows[0].user == "张三"
+    assert rows[0].server == "192.0.2.20"
+    assert warnings and "UTF-16" in warnings[0]
+
+    unknown_encoding = tmp_path / "unknown.csv"
+    unknown_encoding.write_bytes(b"\xff\xff\xff")
+    with pytest.raises(ConfigError, match="编码无法识别"):
+        tables.parse_domain_table(unknown_encoding)
 
 
 def test_table_config_adds_column_and_registrar_aliases(tmp_path: Path) -> None:

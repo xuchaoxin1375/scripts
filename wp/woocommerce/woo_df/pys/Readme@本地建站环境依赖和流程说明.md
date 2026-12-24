@@ -179,7 +179,7 @@ Deploy-WpSitesLocal -Table /path/to/table.csv
 
 #### 统一建站主表
 
-本地建站与线上部署共用同一份统一建站主表，默认使用英文表头并兼容中文别名，Python 入口通过 `--table`（PowerShell 包装通过 `-Table`）显式指定；列顺序调整、额外列与空表头列不影响读取，旧无表头 `my_table.conf`/`table.conf` 不再支持，检测到旧格式会报错。表格解析由 Python 适配层完成，不修改输入主表；`template`、`title` 与 `remove_mall`（兼容中文表头 `模板`、`网站标题` 与 `限制品类等级`）在本地产物中使用，`title` 空白时以域名作为标题，`remove_mall` 为 `1` 时删除站点中的 `mallpay` 与 `xpaid_pay` 插件；主表可选的 `cf_account` 与 `reverse_server` 列仅供线上 Cloudflare 查询、入口解析与部署使用，本地建站忽略这两列。字段规范与 `server` 值中提取 IP 的规则见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
+本地建站与线上部署共用同一份统一建站主表，默认使用英文表头并兼容中文别名，支持 UTF-8（可带 BOM）、UTF-16（带 BOM）与 GB18030（兼容 GB2312/GBK）编码；Python 入口通过 `--table`（PowerShell 包装通过 `-Table`）显式指定；列顺序调整、额外列与空表头列不影响读取，旧无表头 `my_table.conf`/`table.conf` 不再支持，检测到旧格式会报错。表格解析由 Python 适配层完成，不修改输入主表；`template`、`title` 与 `remove_mall`（兼容中文表头 `模板`、`网站标题` 与 `限制品类等级`）在本地产物中使用，`title` 空白时以域名作为标题，`remove_mall` 为 `1` 时删除站点中的 `mallpay` 与 `xpaid_pay` 插件；主表可选的 `cf_account` 与 `reverse_server` 列仅供线上 Cloudflare 查询、入口解析与部署使用，本地建站忽略这两列。字段规范与 `server` 值中提取 IP 的规则见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
 
 主表内容示例：
 

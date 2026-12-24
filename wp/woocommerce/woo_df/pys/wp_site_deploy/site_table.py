@@ -1,8 +1,8 @@
 """统一建站表的表头别名、分隔符识别与逐行校验。
 
 应用默认使用英文表头（``domain``、``registrar`` 等），同时兼容中文表头别名；
-允许 Tab 或逗号分隔、UTF-8（可带 BOM）或 GB18030 编码。列顺序不影响解析，
-未识别列与空表头列会被忽略并给出警告。
+允许 Tab 或逗号分隔、UTF-8（可带 BOM）、UTF-16（带 BOM）或 GB18030
+（兼容 GB2312/GBK）编码。列顺序不影响解析，未识别列与空表头列会被忽略并给出警告。
 """
 
 from __future__ import annotations
@@ -252,23 +252,52 @@ def load_site_table_config(
 
 
 def read_table_text_file(path: Path) -> tuple[str, list[str]]:
-    """读取文件文本；UTF-8 优先，失败时回退 GB18030 并提示。"""
+    """读取表格文本，兼容 Excel 常见编码。
+
+    优先 UTF-8（可带 BOM）；带 UTF-16 BOM 的 Unicode 文本按 UTF-16 解码；
+    严格 UTF-8 解码失败时回退 GB18030（GB2312/GBK 的超集）并提示。
+    """
     try:
         data = path.read_bytes()
     except OSError as exc:
         raise ConfigError(f"读取域名表失败：{path}（{exc}）") from exc
-    try:
-        return data.decode("utf-8-sig"), []
-    except UnicodeDecodeError:
+    if data.startswith(b"\xef\xbb\xbf"):
         try:
-            text = data.decode("gb18030")
+            return data.decode("utf-8-sig"), []
         except UnicodeDecodeError as exc:
             raise ConfigError(
-                f"域名表编码无法识别：{path}；请另存为 UTF-8 CSV"
+                f"域名表编码无法识别：{path}；文件带 UTF-8 BOM 但内容不是有效 UTF-8"
+            ) from exc
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = data.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise ConfigError(
+                f"域名表编码无法识别：{path}；文件带 UTF-16 BOM 但内容不是有效 UTF-16"
             ) from exc
         return text, [
-            f"{path} 不是 UTF-8 编码，已按 GB18030 解码；建议在 Excel 中另存为 CSV UTF-8"
+            (
+                f"{path} 为 UTF-16 编码，已按 UTF-16 解码（兼容 Excel Unicode 文本）；"
+                "建议另存为 CSV UTF-8"
+            )
         ]
+    try:
+        return data.decode("utf-8"), []
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = data.decode("gb18030")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            f"域名表编码无法识别：{path}；已尝试 UTF-8、UTF-16（带 BOM）与 "
+            "GB18030（兼容 GB2312/GBK）；请另存为 CSV UTF-8"
+        ) from exc
+    return text, [
+        (
+            f"{path} 不是 UTF-8 编码，已按 GB18030（兼容 GB2312/GBK）解码；"
+            "建议在 Excel 中另存为 CSV UTF-8"
+        )
+    ]
 
 
 def _first_csv_row(text: str, delimiter: str) -> list[str]:

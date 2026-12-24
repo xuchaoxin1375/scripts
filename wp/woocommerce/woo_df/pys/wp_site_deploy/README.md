@@ -296,7 +296,7 @@ flowchart TD
 
 ### 域名表格式与 IP 语义
 
-`--table`（或部署默认参数 `table`）必须提供统一建站主表；主表默认使用英文表头并兼容中文别名与历史英文别名，无表头旧 `table.conf`、`table-old.conf` 或 `.txt` 会被拒绝。表格支持 UTF-8（可带 BOM）或 GB18030 编码、Tab 或逗号分隔，自动识别分隔符与表头别名；按表头名映射，列顺序调整、额外列与空表头列不影响读取（额外列忽略并警告）。规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
+`--table`（或部署默认参数 `table`）必须提供统一建站主表；主表默认使用英文表头并兼容中文别名与历史英文别名，无表头旧 `table.conf`、`table-old.conf` 或 `.txt` 会被拒绝。表格支持 UTF-8（可带 BOM）、UTF-16（带 BOM，兼容 Excel Unicode 文本）或 GB18030（兼容 GB2312/GBK）编码、Tab 或逗号分隔，自动识别分隔符与表头别名；按表头名映射，列顺序调整、额外列与空表头列不影响读取（额外列忽略并警告）。规范说明与设计取舍见 [统一建站表适配与工作流设计](../Readme@统一建站表适配与工作流设计.md)，模板见 [deploy_configs_templates/sites_template.csv](../deploy_configs_templates/sites_template.csv)：
 
 ```csv
 domain,registrar,cf_account,user,template,title,remove_mall,server,reverse_server
