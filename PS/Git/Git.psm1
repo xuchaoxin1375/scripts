@@ -1344,32 +1344,49 @@ function Repair-GitMirrorRemoteUrls
 {
     <#
     .SYNOPSIS
-    把 C:\repos 下仓库 origin 及其 pushurl 中的镜像前缀移除,恢复为原站 URL。
+    把仓库 origin 及其 pushurl 中的旧镜像前缀移除,恢复为原站 URL。
     .DESCRIPTION
-    一次性迁移用:旧 remote 形如 https://<镜像>/https://github.com/<owner>/<repo>.git,
+    一次性迁移用:旧 remote 形如 https://<镜像>/https://github.com/<owner>/<repo>.git[/],
     读取原始 git config(不受 insteadOf 显示改写影响),归一到原站 URL 后由 includeIf 统一改写。
+    支持 -Root 指向父目录(扫描其一层子目录)或直接指向单个 git 仓库。
     除 origin fetch URL 外也清理 origin.pushurl 中的镜像前缀;保留非 GitHub 推送地址。
+    .PARAMETER Root
+    要处理的父目录或单个 git 仓库目录,默认 C:\repos。
     .EXAMPLE
-    Repair-GitMirrorRemoteUrls -WhatIf
+    Repair-GitMirrorRemoteUrls -Root C:\repos -WhatIf
+    .EXAMPLE
+    Repair-GitMirrorRemoteUrls -Root C:\repos\blogs
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
+        [Alias('RepoRoot', 'Path')]
         [string]$Root = 'C:\repos'
     )
     $stripMirror = {
         param([string]$Url)
         $text = ([string]$Url).Trim()
-        if ($text -match '^(?i:https?://[^/]+)/(?<target>https?://github\.com/.+)$')
+        while ($text -match '^(?i:https?://[^/]+)/(?<target>https?://github\.com/.+)$')
         {
-            return $Matches['target']
+            $text = $Matches['target'].TrimEnd('/')
         }
         return $text
     }
-    $repos = Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.git') }
+    $rootPath = Resolve-Path -LiteralPath $Root -ErrorAction SilentlyContinue
+    if (-not $rootPath) { return }
+    $rootPath = $rootPath.Path
+    $repos = if (Test-Path -LiteralPath (Join-Path $rootPath '.git'))
+    {
+        @(Get-Item -LiteralPath $rootPath)
+    }
+    else
+    {
+        @(Get-ChildItem -LiteralPath $rootPath -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.git') })
+    }
     foreach ($repo in $repos)
     {
-        $url = ([string](& git -C $repo.FullName config --get remote.origin.url 2>$null)).Trim()
+        $originValue = @(& git -C $repo.FullName config --get remote.origin.url 2>$null) | Select-Object -First 1
+        $url = if ($null -ne $originValue) { ([string]$originValue).Trim() } else { '' }
         if ($url)
         {
             $newUrl = & $stripMirror $url

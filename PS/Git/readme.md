@@ -39,7 +39,7 @@ PowerShell 的核心探测是 `TestLinks` 的 `Get-FastestGithubMirror`（逐候
 | `Register-GitMirrorFailure` | 记录一次镜像失败并计算指数退避冷却；仅镜像故障写入，鉴权/404/本地错误不拉黑 |
 | `Clear-GitMirrorCooldown` | 清除指定前缀（或 `-All`）的冷却，用于镜像恢复后提前解除退避 |
 | `gitm fetch/pull/clone` | 包装入口：执行前按 TTL 刷新镜像缓存；镜像失败时记录冷却并自动换下一候选或直连重试 |
-| `Repair-GitMirrorRemoteUrls -WhatIf` | 把旧 remote 的 origin 与 pushurl 中嵌套的镜像前缀移除，恢复为原站 URL |
+| `Repair-GitMirrorRemoteUrls -Root C:/repos -WhatIf` | 把旧 remote 的 origin 与 pushurl 中嵌套的镜像前缀移除，恢复为原站 URL；`-Root` 可指向父目录或单个仓库 |
 
 普通 `git fetch` 不探测，直接读 `.inc` 缓存；网络型命令失败后改用 `gitm`，它会在同一次调用内
 根据冷却状态切换到下一候选或直连重试（默认最多 3 次，可用 `$env:PsGithubMirrorMaxAttempts` 调整；
@@ -58,6 +58,97 @@ PowerShell 的核心探测是 `TestLinks` 的 `Get-FastestGithubMirror`（逐候
 
 候选探测只跑 `git ls-remote --heads` 计时，不测 Release/raw；文件下载仍由各自的下载函数选路。
 跨域重定向的候选按不可用处理，避免把仓库路径转给未核验域名；探测失败会写入冷却退避。
+
+## 旧镜像失效时切换
+
+适用于旧配置把镜像前缀写进 remote 的仓库，例如
+`https://gh-proxy.org/https://github.com/<owner>/<repo>.git/`。这类 URL 不匹配 `.inc` 中的
+`https://github.com/` 改写规则：只改 `.inc` 不会让它切走，旧镜像故障也不会触发该仓库的冷却记录。
+
+1. 查看原始 remote 配置（不要只看会被 `insteadOf` 改写显示的 `git remote -v`）：
+   ```powershell
+   git -C C:/repos/<repo> config --get remote.origin.url
+   git -C C:/repos/<repo> config --get-all remote.origin.pushurl
+   ```
+   输出形如 `https://<旧镜像>/https://github.com/<owner>/<repo>.git[/]` 时，先修 remote。
+2. 检查 `$env:PsGithubMirror`（含持久化环境变量）：它的优先级高于 `.inc` 缓存和候选列表；若仍指向旧镜像，先清除或改为新前缀。只传 `-Candidates` 不会覆盖它，临时直连可用下一步的 `-Prefix ''`。
+3. 清理旧 remote（先预览，再执行）：
+   ```powershell
+   Repair-GitMirrorRemoteUrls -Root C:/repos -WhatIf
+   Repair-GitMirrorRemoteUrls -Root C:/repos
+   Repair-GitMirrorRemoteUrls -Root C:/repos/<repo> -WhatIf   # 只处理单个仓库
+   ```
+   命令把 origin 与 pushurl 中的嵌套镜像前缀移除并归一到 `https://github.com/<owner>/<repo>.git`，保留 gitee 等其他推送地址。
+4. 重新选镜像或回直连：
+   ```powershell
+   Update-GitMirrorConfig -Prefix 'https://gh-proxy.com'   # 本次显式指定，可绕过旧的环境变量
+   Update-GitMirrorConfig -Force -Candidates 'https://gh-proxy.com','https://ghproxy.net'   # 清除固定前缀后按候选测速
+   Update-GitMirrorConfig -Prefix ''        # 强制直连
+   ```
+   不传 `-Candidates` 时使用 `TestLinks` 内置候选并跳过冷却中的前缀；全部不可用会写入空前缀（直连）。
+5. 验证：
+   ```powershell
+   Get-GitMirrorStatus
+   git -C C:/repos/<repo> config --get remote.origin.url   # 应为 https://github.com/...
+   git -C C:/repos/<repo> remote -v                        # 显示当前 .inc 生效后的地址
+   git -C C:/repos/<repo> ls-remote origin refs/heads/main
+   ```
+   后续拉取可用 `gitm -C C:/repos/<repo> fetch origin`，在同一次调用内按失败类型切换下一候选或直连；429 不在原镜像重试。
+
+`Update-ReposesConfiged` 处理范围内（`$CommonRepos` 或显式 `-RepoDirs`）的仓库会自动把指向本账号同名仓库的 http(s) origin 归一到原站地址；
+不在名单内或只需单独修某个仓库时，使用 `Repair-GitMirrorRemoteUrls -Root <仓库目录>`。
+
+### 给其他机器/旧 clone 的快速迁移命令
+
+如果旧 clone 的 `origin` 仍指向旧镜像、且暂时拉不到新版模块，可先在 PowerShell 直接修改 git 配置。
+下面会移除 `C:/repos` 下一层仓库的 origin 与 pushurl 中的镜像头，保留 gitee 等非 GitHub 推送地址
+（等价于 `Repair-GitMirrorRemoteUrls -Root C:/repos`）：
+
+```powershell
+$pattern = '^https?://[^/]+/(?<target>https?://github\.com/.+)$'
+Get-ChildItem 'C:/repos' -Directory -Force | Where-Object { Test-Path (Join-Path $_.FullName '.git') } | ForEach-Object {
+    $repo = $_.FullName
+    $origin = @(& git -C $repo config --get remote.origin.url 2>$null) | Select-Object -First 1
+    if ($origin -and ([string]$origin -match $pattern)) {
+        $fixed = ([string]$Matches['target']).TrimEnd('/')
+        & git -C $repo remote set-url origin $fixed
+    }
+    $pushUrls = @(& git -C $repo config --get-all remote.origin.pushurl 2>$null)
+    $fixedPushUrls = @($pushUrls | ForEach-Object {
+        $value = [string]$_
+        if ($value -match $pattern) { ([string]$Matches['target']).TrimEnd('/') } else { $value }
+    })
+    if (($fixedPushUrls -join "`n") -ne ($pushUrls -join "`n")) {
+        & git -C $repo config --unset-all remote.origin.pushurl 2>$null
+        foreach ($pushUrl in ($fixedPushUrls | Select-Object -Unique)) {
+            & git -C $repo config --add remote.origin.pushurl $pushUrl
+        }
+    }
+}
+```
+
+只修一个仓库的 origin：
+
+```powershell
+$repo = 'C:/repos/<repo>'
+$url = [string](@(& git -C $repo config --get remote.origin.url 2>$null) | Select-Object -First 1)
+if ($url -match '^https?://[^/]+/(?<target>https?://github\.com/.+)$') {
+    & git -C $repo remote set-url origin (([string]$Matches['target']).TrimEnd('/'))
+}
+```
+
+如果暂时仍要保留“镜像前缀写进 remote”的旧方式，只把旧前缀换成当前可用前缀（临时过渡，推荐最终迁移到原站 remote + `Update-GitMirrorConfig`）：
+
+```powershell
+$repo = 'C:/repos/<repo>'
+$newMirror = 'https://ghproxy.net'   # 按当次实测替换为可用前缀
+$url = [string](@(& git -C $repo config --get remote.origin.url 2>$null) | Select-Object -First 1)
+if ($url -match '^https?://[^/]+/(?<target>https?://github\.com/.+)$') {
+    & git -C $repo remote set-url origin ($newMirror.TrimEnd('/') + '/' + ([string]$Matches['target']).TrimEnd('/'))
+}
+```
+
+迁移后拉取一次，再按上面的步骤运行 `Update-GitMirrorConfig`、`Get-GitMirrorStatus` 验证。
 
 ## 冷却与退避
 
@@ -93,7 +184,7 @@ PowerShell 的核心探测是 `TestLinks` 的 `Get-FastestGithubMirror`（逐候
 
 - 私有仓库在 `C:\repos` 下也会应用镜像前缀；镜像无法获取 GitHub 凭据，通常会认证失败，不会把凭据交给第三方。`Update-ReposesConfiged` 的私有仓库名单仍直接走源站。
 - LFS 对象是否随 `.inc` 改写未验证；有 LFS 的仓库先单独测试。
-- 只扫描与改写 `RepoRoot` 一层的仓库；嵌套仓库用 `-RepoRoot` 指向具体目录。
+- `Repair-GitMirrorRemoteUrls` 默认只扫描 `-Root`（默认 `C:\repos`）一层子目录；处理单个仓库或嵌套仓库时把 `-Root`（别名 `-RepoRoot`）指向该仓库目录。
 - 镜像健康只描述当次网络/当次探测；跨平台 Python 探测可用 `network-access` skill 的 `scripts/check_github_mirrors.py`（独立实现，不共享本模块冷却，边界见「实现边界」）。
 
 ## 卸载

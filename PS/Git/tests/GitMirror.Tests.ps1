@@ -104,7 +104,7 @@ try
     $probeCooldown = @($probeStatus.Cooldowns | Where-Object { $_.Prefix -eq 'http://127.0.0.1:1' })
     Assert-True ($probeCooldown.Count -eq 1 -and $probeCooldown[0].Reason -eq 'network') 'probe failure records cooldown'
 
-    $repoUrl = 'https://gh-proxy.org/https://github.com/example/demo.git'
+    $repoUrl = 'https://gh-proxy.org/https://github.com/example/demo.git/'
     $workRepo = Join-Path $tmp 'demo-repo'
     New-Item -ItemType Directory -Path $workRepo -Force | Out-Null
     & git -C $workRepo init -q
@@ -118,6 +118,11 @@ try
     $fixedPush = @(& git -C $workRepo config --get-all remote.origin.pushurl)
     Assert-True ($fixedPush -contains 'https://github.com/example/demo.git' -and $fixedPush -contains 'https://gitee.com/example/demo.git') 'repair push URLs'
     Assert-True (-not (($fixedPush -join ' ') -match 'gh-proxy')) 'mirror removed from push URLs'
+
+    & git -C $workRepo remote set-url origin $repoUrl
+    Repair-GitMirrorRemoteUrls -Root $workRepo
+    $fixedSingle = [string](& git -C $workRepo config --get remote.origin.url)
+    Assert-True ($fixedSingle -ceq 'https://github.com/example/demo.git') 'repair single repo root with trailing slash'
 
     Write-Output 'GitMirror tests passed.'
 }

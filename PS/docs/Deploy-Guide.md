@@ -465,6 +465,7 @@ zoxide 缓存（`~/.zoxide_init_cache.ps1`）都是“二进制更新才重建�
   `Retry-After` 也不在原镜像重试（默认最多 3 次尝试，`$env:PsGithubMirrorMaxAttempts` 可调；冲突/本地错误不重试；
   clone 清理本次半成品目录）。
   `Get-GitMirrorStatus` 展示冷却；`Clear-GitMirrorCooldown` 提前解除；`Repair-GitMirrorRemoteUrls` 清理旧 remote 的嵌套镜像前缀（origin 与 pushurl）。
+- **老镜像失效/旧 remote 带前缀**：先看 `git -C C:/repos/<repo> config --get remote.origin.url` 原值；若为 `https://<旧镜像>/https://github.com/...`，只改 `.inc` 不会生效。先跑 `Repair-GitMirrorRemoteUrls -Root C:/repos -WhatIf` 核对，再去掉 `-WhatIf` 执行（`-Root` 可直接指向单个仓库）；检查 `$env:PsGithubMirror` 是否仍固定旧前缀（优先于候选列表），再按需 `Update-GitMirrorConfig -Force -Candidates ...` 或 `-Prefix ''` 直连，并用 `Get-GitMirrorStatus`、`git ls-remote origin` 验证。完整步骤见 [Git/readme.md](../Git/readme.md) 的「旧镜像失效时切换」。
 - **一键部署的镜像**：`Deploy-CxxuPsModules -GithubMirror 'https://gh-proxy.org'` 显式指定，
   同一前缀用于 git clone、raw 脚本与离线包下载；克隆失败会自动回退离线包，直连失败不再让部署中断。
 - **统一出口**：模块内拼 raw 地址一律 `Get-RepoRawUrl -Path 'PS/...'`（自动套前缀），
