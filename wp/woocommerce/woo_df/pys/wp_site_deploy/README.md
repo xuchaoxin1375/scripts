@@ -120,7 +120,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 | 域名表 | 通过 `--table` 指定统一建站主表路径，或使用部署默认参数的 `table` 字段；代码内置不设固定默认文件；默认英文表头并兼容中文别名，可选 `cf_account`/`CF账号` 与 `reverse_server`/`反代服务器` 列逐行指定账号与入口目标 |
 | 部署记录 | 桌面 `deploy_results/<主表名>.deploy-ledger.json`；`DEPLOY_RESULTS_DIR` 可覆盖根目录，`--deploy-ledger`/`--ledger`/`-L` 可指定完整路径 |
 | 建站表别名配置 | 可选；`--table-config` / `-TableConfig`（显式路径必须存在）优先；其次部署默认参数的 `paths.table_config`；否则查找 `deploy_configs/site_table.json`（存在才加载）；均未配置时使用内置英文/中文别名。`cf_batch_activate.py` 与旧 CF 包装只支持显式参数或默认 `deploy_configs/site_table.json`，不读取 `deploy_defaults.json` |
-| NS 结果表 | 桌面 `domains_nameservers.csv` |
+| NS 结果表 | 桌面 `domains_nameservers.csv`；写入时默认合并保留已有域名行，同域名用本次结果更新 |
 | 本地 routes.map | 桌面 `routes.map.conf` |
 
 **Cloudflare 账号配置与默认参数配置**：
@@ -584,7 +584,7 @@ flowchart LR
 3. 读取 Cloudflare 账号下的现有 zone，同时验证凭据；此时不创建任何资源。
 4. 凭据通过后，后台依次上传并合并各独立反代服务器的 `routes.map`；全表基础方案时跳过。
 5. 并发创建缺失 zone、补齐 `@`/`www` 的 DNS 记录（默认不写泛解析 `*`；加 `--include-wildcard` 时同时写入 `*`），每个域名指向该行解析出的入口 IP（基础方案为后端 IP，增强反代为反代 IP）；记录默认开启代理。
-6. 写 `domains_nameservers.csv` 结果表。
+6. 写 `domains_nameservers.csv` 结果表；默认合并保留已有域名行，同域名行用本次结果更新，分批执行不会丢失之前批次的 NS 记录（已有文件不可读时按新建覆盖写入）。
 7. 并行执行 API 域名商 NS 更新、Cloudflare provision、宝塔建站；各阶段开始前先检查部署记录，参数一致的成功域名跳过。
 8. 等待 routes 后台任务结束，上传由解析结果生成的兼容站点表并维护目标机 nginx（不直接上传 CSV 原文）；routes 按独立反代目标、nginx 按整批参数检查部署记录。
 9. 轮询未激活 zone，按 `--retry-gap` 与 `--max-retries` 等待；默认约 10 分钟窗口（首轮检查 + 最多 20 轮，每轮间隔 30 秒）；部署记录已确认 active 的域名不再轮询。

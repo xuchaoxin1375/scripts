@@ -22,7 +22,7 @@
 ## 建站主流程
 
 1. 准备域名表、服务器配置、Cloudflare 配置、API 域名商配置（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix；自动发现 `domain_accounts` 配置）和人员映射；部署命令会先读取配置与域名表，按 `server`（服务器）与可选 `reverse_server`（反代服务器）列解析每行入口目标，并按独立反代目标生成本地 `routes.map`。
-2. 在 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`。主表 `cf_account`（CF账号）列非空的行使用该账号，空白行使用 `--cf-account` 默认账号；DNS 记录默认开启橙云代理，每个域名的目标 IP 按行解析：`reverse_server`（反代服务器）列留空时取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`），显式填值时以表列为准（基础方案指向后端 IP，增强反代指向反代 IP）。
+2. 在 Cloudflare 账号中创建或复用 zone，写入 `@`、`www` 的 DNS 记录（默认不写泛解析 `*`；需要时显式加 `--include-wildcard`），并写回 `domains_nameservers.csv`；写回时默认合并保留已有域名行，同域名行用本次结果更新，分批执行不会丢失之前批次的 NS 记录。主表 `cf_account`（CF账号）列非空的行使用该账号，空白行使用 `--cf-account` 默认账号；DNS 记录默认开启橙云代理，每个域名的目标 IP 按行解析：`reverse_server`（反代服务器）列留空时取 `server_config.json` 的 `ip_reverse`（缺失时取 `ip`），显式填值时以表列为准（基础方案指向后端 IP，增强反代指向反代 IP）。
 3. 并行执行 API 域名商 NS 更新（内置 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix 适配器；未命中或只读适配器的域名记 `manual` 并记录 `ns_manual_reason`，写入结果不明或确认不一致的记 `unverified`；Ultahost 无回读接口、Wix 当前 NS 与 `GET` 回读仍 403，二者请求成功且响应回显与目标一致时按成功处理并记 `updated`；OpenProvider 的 DNSSEC 为启用/未知时默认记 `blocked` 并阻止改 NS，需先关闭 DNSSEC 或显式 `--allow-dnssec-risk`）、Cloudflare provision（DNS 幂等补齐、SSL 模式、基础安全、免费加速，以及可行时的邮箱转发）和宝塔建站。
 4. 等待后台各独立反代 `routes.map` 上传合并完成，上传站点表并维护目标机 nginx；`routes.map` 在 CF 凭据校验通过后即后台启动，与上一步并行；基础方案行不生成路由，全表基础方案时自动跳过 routes。
 5. 轮询未激活 zone，等待 Cloudflare 判为 `active`；对激活后才满足条件的邮箱转发自动补配一次。

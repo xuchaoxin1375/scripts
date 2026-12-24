@@ -264,12 +264,41 @@ def read_nameservers_csv(
 def write_nameservers_csv(
     path: str | Path,
     states: Sequence[ZoneState],
+    *,
+    merge_existing: bool = True,
 ) -> tuple[int, list[str]]:
-    """写 ``domain,nameserver1,nameserver2``；只写两条 NS 都完整的域名。"""
+    """写 ``domain,nameserver1,nameserver2``；只写两条 NS 都完整的域名。
+
+    默认合并已有 NS 表：同域名行用本次状态更新，其它域名行保留，便于分批
+    部署时不丢失之前批次的 NS 记录。``merge_existing=False`` 时仅覆盖写入
+    本次状态。无法读取的已有文件按不存在处理并覆盖写入。
+    """
     output = Path(path).expanduser()
     if output.parent and str(output.parent) not in ("", "."):
         output.parent.mkdir(parents=True, exist_ok=True)
+    merged: dict[str, tuple[str, str, str]] = {}
+    if merge_existing and output.exists():
+        try:
+            existing_states, _ = read_nameservers_csv(output)
+        except Exception:  # noqa: BLE001 - 已有文件不可读时按新建输出覆盖
+            existing_states = []
+        for existing in existing_states:
+            key = existing.domain.strip().lower()
+            if key and existing.nameservers_ready:
+                merged[key] = (
+                    existing.domain.strip(),
+                    existing.nameservers[0],
+                    existing.nameservers[1],
+                )
     complete = [state for state in states if state.nameservers_ready]
+    for state in complete:
+        key = state.domain.strip().lower()
+        if key:
+            merged[key] = (
+                state.domain.strip(),
+                state.nameservers[0],
+                state.nameservers[1],
+            )
     with output.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(
             handle,
@@ -277,16 +306,16 @@ def write_nameservers_csv(
             lineterminator="\n",
         )
         writer.writeheader()
-        for state in complete:
+        for domain, ns1, ns2 in merged.values():
             writer.writerow(
                 {
-                    "domain": state.domain,
-                    "nameserver1": state.nameservers[0],
-                    "nameserver2": state.nameservers[1],
+                    "domain": domain,
+                    "nameserver1": ns1,
+                    "nameserver2": ns2,
                 }
             )
     missing = [state.domain for state in states if not state.nameservers_ready]
-    return len(complete), missing
+    return len(merged), missing
 
 
 RESULT_FIELDS = [

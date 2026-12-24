@@ -260,6 +260,71 @@ def test_write_nameservers_csv(tmp_path: Path) -> None:
     ]
 
 
+def test_write_nameservers_csv_merges_existing_rows(tmp_path: Path) -> None:
+    output = tmp_path / "ns.csv"
+    output.write_text(
+        "domain,nameserver1,nameserver2\n"
+        "old.example.com,old-ns1.example.net,old-ns2.example.net\n"
+        "updated.example.com,old-ns1.example.net,old-ns2.example.net\n",
+        encoding="utf-8-sig",
+    )
+    states = [
+        ZoneState(
+            domain="updated.example.com",
+            nameservers=("new-ns1.example.net", "new-ns2.example.net"),
+        ),
+        ZoneState(
+            domain="new.example.com",
+            nameservers=("new-ns1.example.net", "new-ns2.example.net"),
+        ),
+    ]
+    count, missing = write_nameservers_csv(output, states)
+    assert count == 3
+    assert missing == []
+    with output.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows == [
+        {
+            "domain": "old.example.com",
+            "nameserver1": "old-ns1.example.net",
+            "nameserver2": "old-ns2.example.net",
+        },
+        {
+            "domain": "updated.example.com",
+            "nameserver1": "new-ns1.example.net",
+            "nameserver2": "new-ns2.example.net",
+        },
+        {
+            "domain": "new.example.com",
+            "nameserver1": "new-ns1.example.net",
+            "nameserver2": "new-ns2.example.net",
+        },
+    ]
+
+
+def test_write_nameservers_csv_can_overwrite_existing_rows(tmp_path: Path) -> None:
+    output = tmp_path / "ns.csv"
+    output.write_text(
+        "domain,nameserver1,nameserver2\n"
+        "old.example.com,old-ns1.example.net,old-ns2.example.net\n",
+        encoding="utf-8-sig",
+    )
+    states = [
+        ZoneState(
+            domain="new.example.com",
+            nameservers=("new-ns1.example.net", "new-ns2.example.net"),
+        )
+    ]
+    count, missing = write_nameservers_csv(
+        output, states, merge_existing=False
+    )
+    assert count == 1
+    assert missing == []
+    with output.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["domain"] for row in rows] == ["new.example.com"]
+
+
 def test_read_nameservers_csv_ignores_extra_and_blank_columns_in_any_order(
     tmp_path: Path,
 ) -> None:
