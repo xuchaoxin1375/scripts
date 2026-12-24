@@ -20,7 +20,7 @@
 
 补充说明：
 
-- Wix 已在 `domain-dashboard` 实现受限适配，但其 `registered-domains` 接口在实测中被 Wix 平台以 403 内部权限阻塞，本工作流暂未接入。
+- Wix 已在 `domain-dashboard` 实现受限适配：通过 Premium Assets V2 自动发现账号域名；NS 写入 `PATCH /domains/v1/registered-domains/{domain}`（恰好 2 个不同 NS）已于 2026-12-24 用真实域名通过 API 验证成功并生效，但当前 NS 读取与写后 `GET` 回读仍因 Wix 平台内部权限返回 403（操作结果保持未确认，可用注册局 RDAP 参考人工核对，非回读），语义上类似 Ultahost 无回读；本工作流暂未接入。
 - DNSSEC 当前只有 OpenProvider 提供 API 读取与关闭能力；其他内置适配器未声明 `dnssec.read` / `dnssec.disable`，`dnssec` 阶段会将其域名记为 `manual`，`ns` 阶段对它们保持原有行为。
 - 凭据字段只读取需要的列：Hostinger、NameSilo、Ultahost 的 `password` 列忽略（OpenProvider 的 `password` 用于登录）；配置中的密钥不会写入日志、错误信息或结果 CSV。
 - 可选的 API 基址覆盖环境变量用于测试或特殊网络：`HOSTINGER_API_BASE`、`NAMESILO_API_BASE`、`OPENPROVIDER_API_BASE`、`ULTAHOST_API_BASE`；Ultahost 专用代理为 `ULTAHOST_PROXY`（未设置时沿用 `requests` 的系统代理环境变量）；Spaceship 节流间隔可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖。
@@ -151,7 +151,7 @@ CLI 指定方式：
 - 全部未命中且没有查询错误 → `manual`；全部未命中且存在查询错误 → `error`；
 - `ns_provider` 记录命中的适配器与账号（如 `hostinger:acc1`），人工兜底固定为 `manual`；
 - `ns_manual_reason` 区分 manual 原因：`registrar-not-integrated`（主表注册商不在已注册适配器中，如 `westcn` 西部数码）、`provider-not-configured`（已注册适配器但本次未加载可用配置）、`account-not-covered`（适配器已配置但当前账号未找到域名）、`no-api-provider`（未配置任何 API 域名商且无注册商提示）、`unmatched-provider`（无注册商提示且未命中任何已配置适配器）、`read-only-provider`（命中适配器但不声明 `nameservers.update`）；
-- 未接入 API 的常见注册商可在统一主表 `注册商` 列直接填写（如 `西部数码`/`west.cn` → `westcn`、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云`）；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识，程序会按 manual 待办处理，不代表新增 API 适配器；
+- 本工作流未接入适配器的常见注册商可在统一主表 `注册商` 列直接填写（如 `西部数码`/`west.cn` → `westcn`、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云`）；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识，程序会按 manual 待办处理，不代表新增 API 适配器；
 - 命中声明 `dnssec.read` 的适配器且 NS 需要变更时，先读取 DNSSEC 状态：`disabled` 才继续，`enabled` / `unknown` 默认记 `blocked`；仅 `--allow-dnssec-risk` 显式放行后才继续更新 NS，并在 `dnssec_status` 记录风险状态。NS 已一致（`unchanged`）时不触发 DNSSEC 检查。
 
 ## DNSSEC 检查与关闭

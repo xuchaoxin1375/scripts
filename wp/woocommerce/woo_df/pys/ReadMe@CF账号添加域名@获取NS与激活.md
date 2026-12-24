@@ -184,7 +184,7 @@ Resolve-DnsName -Name example.com -Type NS -Server 1.1.1.1
 #### 混合批次与手动待办
 
 - 完整部署命令遇到未被任何 API 域名商适配器管理（或当前未配置 API 域名商）的域名时，会把该域名标记为 `ns_action=manual`，不中断其余域名，并在结尾按“手动原因 + 注册商”分组提示；结果 CSV 的 `registrar` 与 `ns_manual_reason` 区分阻碍类型：`registrar-not-integrated`（注册商未接入，如西部数码）、`provider-not-configured`（已有适配器但本次未加载可用配置）、`account-not-covered`（已接入 API 但当前配置账号未找到域名）、`no-api-provider`、`unmatched-provider`、`read-only-provider`。存在 `manual` 行时自动生成 `<结果名>-manual-ns.csv` 待办清单（含两条 NS、注册商、人员、原因与下一步），汇总会打印文件路径与后续 `activation --trigger-check`、`cf-provision` 命令。鉴权/网络/限流类查询错误会记为 `error`，不会误标为 `manual`；写入结果不明、无法确认成功或回读/回显不一致时记为 `unverified`，需要到注册商控制台核对；Ultahost 无回读接口但请求成功且响应回显与目标一致时按成功处理并记 `updated`。OpenProvider 域名 DNSSEC 为 `enabled` / `unknown` 时记 `blocked`，需先运行 `dnssec --disable` 并等待 DS 过期，或显式 `--allow-dnssec-risk` 放行。
-- 主表 `注册商` 可直接填写 `西部数码`/`west.cn`（规范为 `westcn`）、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入注册商，程序会按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。这些别名不代表已接入 API，也不要因为 `manual` 就认为程序出错。
+- 主表 `注册商` 可直接填写 `西部数码`/`west.cn`（规范为 `westcn`）、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入适配器的注册商，程序会按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。这些别名不代表本工作流已接入该注册商的 API 适配器，也不要因为 `manual` 就认为程序出错。
 - 如果整批都没有可用 API 域名商配置，完整部署会在预检阶段报错并列出本表注册商，提示改用 `--skip-ns` 或先运行 `wp_site_stage.py ns` 生成带原因的待办；独立 `ns` 阶段不会中断，会将全部域名标为 `manual`。
 - `cf_batch_activate.py` 遇到同样情况也会在结果 CSV 中记为 `ns_action=manual`。
 - 也可以整体使用 `--skip-ns`（`deploy_wpsitesonline.py` 或 `cf_batch_activate.py`）跳过自动改 NS，只生成 zone 与 NS 表；只跑单个环节时可用 `wp_site_stage.py cf-zone-dns` 生成 NS 表，再用 `wp_site_stage.py ns --ns-table ... --table ...` 生成带原因的 `manual` 待办结果 CSV 与 `<结果名>-manual-ns.csv`。使用 `--no-wait` 时仍有 manual/pending 也可能退出码为 0，请同时核对汇总与结果 CSV。

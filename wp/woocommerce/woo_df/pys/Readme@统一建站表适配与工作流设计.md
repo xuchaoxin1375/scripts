@@ -169,7 +169,7 @@ flowchart LR
 
 主要触及位置：
 
-- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`cf_account`、`title`、`remove_mall`、`reverse_server`、`reverse_ip`；新增 `ReverseTarget` 表示按入口 IP 聚合的行组（含 `is_direct` 与可选 `VpsInfo`）；`ZoneState` 增加注册商提示、`cf_account`（实际/目标 CF 账号）、NS 手动原因字段；结果 CSV 增加 `registrar`、`cf_account` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Wix`/`Truehost` 等未接入注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
+- [wp_site_deploy/models.py](wp_site_deploy/models.py)：`DomainRow` 增加 `registrar`、`cf_account`、`title`、`remove_mall`、`reverse_server`、`reverse_ip`；新增 `ReverseTarget` 表示按入口 IP 聚合的行组（含 `is_direct` 与可选 `VpsInfo`）；`ZoneState` 增加注册商提示、`cf_account`（实际/目标 CF 账号）、NS 手动原因字段；结果 CSV 增加 `registrar`、`cf_account` 与 `ns_manual_reason`，存在 manual 行时自动生成 `<结果名>-manual-ns.csv` 待办；主表内置 `西部数码`/`Wix`/`Truehost` 等未接入适配器的注册商别名（仅用于 manual 待办，不代表接入 API），未知名称仍可在 `site_table.json` 的 `registrars` 中映射；
 - [wp_site_deploy/site_table.py](wp_site_deploy/site_table.py)、[wp_site_deploy/tables.py](wp_site_deploy/tables.py)：编码与分隔符识别、表头归一化与别名配置、多余列忽略与警告、逐行校验、服务器与反代服务器值 IP 提取；无表头旧格式只做检测并直接拒绝，不保留按位置解析的旧分支；
 - [wp_site_deploy/paths.py](wp_site_deploy/paths.py)、[wp_site_deploy/cli.py](wp_site_deploy/cli.py)、[wp_site_deploy/stage_cli.py](wp_site_deploy/stage_cli.py)、[wp_site_deploy/options.py](wp_site_deploy/options.py)：`--table` 改为必填；`--server` 可省略并由主表推导；表格类阶段统一解析与一致性检查；
 - [wp_site_deploy/config.py](wp_site_deploy/config.py)：根据服务器 IP 或服务器名在 `server_config.json` 中解析唯一后端服务器，并校验显式 `--server` 一致性；新增按行反代目标解析与分组（`resolve_reverse_targets`、`validate_reverse_record_types`、`format_reverse_targets`），按 `vps.vps_set` 与 `servers` 匹配并校验显式独立反代配置；

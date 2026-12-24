@@ -141,7 +141,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.csv --cf-
 
 ## 已接入的域名商与平台
 
-当前批量建站内置以下 API 域名商适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost。Cloudflare 是 DNS/代理与域名配置平台，不等同于这里的注册商 NS 修改 API；Wix 在 `domain-dashboard` 调研中受平台权限（403）阻塞，Truehost 缺少可用凭据/经销商前提，西部数码需要经销商资质，本轮均暂未接入；其他未接入域名商按无 API 流程人工处理，除非先按下一节约定新增适配器。
+当前批量建站内置以下 API 域名商适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost。Cloudflare 是 DNS/代理与域名配置平台，不等同于这里的注册商 NS 修改 API；Wix 的 NS 写入 `PATCH /domains/v1/registered-domains/{domain}` 已于 2026-12-24 用真实域名通过 API 验证成功并生效，但当前 NS 读取与写后 `GET` 回读仍因 Wix 平台内部权限返回 403，且仅支持恰好 2 个 NS，本工作流尚未实现 Wix 适配器（Wix 域名仍按 manual 待办）；Truehost 缺少可用凭据/经销商前提，西部数码需要经销商资质，本轮均暂未接入；其他未接入域名商按无 API 流程人工处理，除非先按下一节约定新增适配器。
 
 | 名称 | 接入角色与能力 | 配置与入口 | 边界与说明 |
 | --- | --- | --- | --- |
@@ -158,6 +158,7 @@ python $pys/wp_site_stage.py activation --cf-config /path/to/cf_config.csv --cf-
 - **归属与错误**：所有内置适配器都区分“确认不属于本域名商”与“鉴权/网络/限流错误”；前者返回未命中并继续尝试其他适配器或转人工，后者记为 `ns_action=error` 并写入 `errors`，不会静默当成手动待办。
 - **配置复用**：Hostinger、NameSilo、OpenProvider、Ultahost 的默认发现兼容 `domain_accounts` 下的同名 CSV（Hostinger 兼容 `hostiginer.csv`），可直接复用 `domain-dashboard` 使用的账号目录，无需复制凭据；也支持 JSON 配置与 `--registrar-account NAME=ACCOUNT` 指定单个账号。高频部署参数（默认表、CF 账号、并发等待、Cloudflare 默认值、域名商代理等）可收拢在统一部署默认参数 `deploy_defaults.json`，命令行显式参数覆盖默认值，详见 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
 - **自动改 NS 的顺序与节流**：显式 `--registrar-config` 先按指定顺序；自动发现默认先 Spaceship、再按名称排序其余适配器。适配器按账号串行限速（Spaceship 1.0 秒/请求、Hostinger 0.8 秒、NameSilo 1.0 秒且同配置账号共享、OpenProvider 0.5 秒、Ultahost 1.0 秒）；主表 `注册商` 提示对应适配器优先。Hostinger、NameSilo、OpenProvider、Ultahost 首次查询会按账号缓存域名列表或集合，Spaceship 首次查询用 3 个线程拉取允许账号的域名列表并建立本地索引，后续域名不再逐个对全部账号请求详情。
+- **Wix 当前能力（本工作流尚未接入）**：`domain-dashboard` 通过 Premium Assets V2 自动发现账号域名并同步到期、自动续费与隐私；NS 写入 `PATCH /domains/v1/registered-domains/{domain}` 已于 2026-12-24 用真实域名通过 API 验证成功并生效，但当前 NS 读取与写后 `GET` 回读仍因 Wix 平台内部权限返回 403，仅支持恰好 2 个不同 NS；写入操作结果保持未确认，可用注册局 RDAP 参考人工核对（可能有延迟，非注册商回读）。后续可在核对写请求响应确认规则后，按类似 Ultahost 的无回读语义评估受限接入。
 - **读请求重试与写请求对账**：遵循参考项目 `domain-dashboard` 的原则——只对幂等读请求在连接错误/429 时做最多 2 次有界重试并遵守 `Retry-After`（等待超过 10 秒或重试耗尽即失败并熔断）；写请求不自动重发，超时/5xx/422 等结果不明时先回读核对，回读与目标一致才确认 `updated`，否则记 `unverified`；Ultahost 无回读接口，通常以更新请求是否成功返回并校验收货回显为准：请求成功且响应 `domainid`/`ns1..ns5` 与目标一致即记 `updated`，只有请求异常、结果不明或回显不一致才记 `unverified`。401/403/429 会触发账号级熔断，本次运行内不再请求该账号；其他账号与域名商继续执行。
 - **配置缺失与输出细节**：自动发现到但缺少密钥/格式无效的域名商配置会输出警告并跳过，显式指定的配置仍严格报错；未配置对应 API 的域名转 `manual`。NS 阶段结果 CSV 新增 `registrar` 与 `ns_manual_reason`：`registrar-not-integrated`（注册商未接入，如西部数码）、`provider-not-configured`（已有适配器但未加载配置）、`account-not-covered`（已接入 API 但当前账号未找到域名）、`no-api-provider`（无可用 API 配置）、`unmatched-provider`（无注册商提示且未命中）、`read-only-provider`（适配器只读）；存在 manual 行时自动生成 `<结果名>-manual-ns.csv`，汇总按“手动原因 + 注册商”分组并打印待办文件与下一步 `activation --trigger-check`、`cf-provision` 命令。NS/DNSSEC 阶段启动日志会列出各域名商账号数、节流间隔与能力（如 `ultahost[账号=1/1，间隔=1.00s，无回读]`），结束汇总显示 `NS 处理来源`/`DNSSEC 处理来源` 分布；`--log-file` 保留第三方库 DEBUG，控制台默认隐藏库的 INFO 日志，`--verbose` 才显示。
 - **CF zone 名额限制（1118）与 moved zone 清理**：Cloudflare 创建新 zone 返回 `429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）有两类常见原因。待激活 zone 数量达到上限时（新账号常见），需先完成已有 zone 的 NS 更新并等待激活，再按每批不超过可用名额分批重跑剩余域名；完整部署与 `cf-zone-dns` 会在该账号首次遇到 1118 后停止继续创建，未尝试创建的域名记为 `zone_action=skipped-zone-limit`，已成功部分由部署记录跳过。若账号内积累了大量 `status=moved` 的旧 zone 占用名额，可用 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 默认只读取并预览 `moved` zone、写结果 CSV，不发送删除请求；显式加 `--execute` 才逐个回读确认仍为 `moved` 后删除，回读状态已变化记 `skipped-not-moved` 并跳过，删除失败记 `error` 并继续其它项。只处理 `moved`，不会删除 `active`/`pending`；支持 `--offset/--limit` 先验证少量条目，`--workers` 与 `--cf-rate-interval` 控制并发和请求间隔。
@@ -241,7 +242,7 @@ flowchart TD
    python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --result-csv /path/to/manual_tasks.csv
    ```
 
-   同时自动生成 `manual_tasks-manual-ns.csv`（列含域名、两条 NS、注册商标识与展示名、人员、原因代码与说明、下一步），汇总会打印该文件路径与后续命令。若主表含 `西部数码`、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入注册商，可直接解析并按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。
+   同时自动生成 `manual_tasks-manual-ns.csv`（列含域名、两条 NS、注册商标识与展示名、人员、原因代码与说明、下一步），汇总会打印该文件路径与后续命令。若主表含 `西部数码`、`Wix`、`Truehost`、`GoDaddy`、`Namecheap`、`阿里云`、`腾讯云` 等未接入适配器的注册商，可直接解析并按 manual 处理；其他未接入名称可在 `site_table.json` 的 `registrars` 中映射为自定义标识。
 
 3. 按自动生成的 `manual-ns.csv` 或结果 CSV 中 `ns_action=manual` 的行，登录各注册商控制台，把每个域名的 nameservers 改为该行对应的 `nameserver1`、`nameserver2`，移除旧 NS 后保存。结果 CSV 的 `ns_provider=manual` 与 `registrar`、`ns_manual_reason` 可辅助筛选；不要把手动原因当成 API 故障。
 
@@ -277,8 +278,8 @@ flowchart TD
 | 维度 | 原有设计与限制 | 本次梳理与改进 | 仍然存在的边界 |
 | --- | --- | --- | --- |
 | 阶段拆分 | `pipeline.py` 按完整流程编排，用 `--skip-*` 跳过阶段；部分阶段依赖前序上下文（如激活等待需要 CF 上下文） | 新增 `wp_site_stage.py`，提供 `cf-zone-dns`、`cf-remove-moved`、`ns`、`cf-provision`、`bt`、`routes`、`nginx`、`activation` 独立子命令，只要求本阶段输入 | 完整部署入口仍保留原编排；某些配置校验仍偏保守；旧独立脚本未合并 |
-| 域名商接入 | NS 阶段硬编码 Spaceship，未配置 Spaceship 时需 `--skip-ns`；只读/多域名商场景没有统一入口 | 新增 `registrars` 适配层与内置适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；支持配置复用 `domain_accounts`、账号级限速/熔断、当前 NS 未知与写后回读/未确认语义；未接入域名商可解析为 manual 并区分子类原因 | Wix、Truehost、西部数码暂缓接入；GoDaddy、Namecheap、阿里云等其他域名商需按约定新增适配器 |
-| NS 阶段输入输出 | 只能消费 CF 内存状态；手动任务与自动更新混在一起 | `ns` 子命令支持 NS 表与结果 CSV 回灌、`--dry-run`、`--offset/--limit`；结果新增 `registrar`、`ns_provider`、`ns_manual_reason`；自动生成 `<结果名>-manual-ns.csv` 并在汇总输出原因分组与后续命令；区分 `updated`/`unchanged`/`would-update`/`blocked`/`unverified`/`manual`/`error` | 旧 `spaceship_api/update_nameservers.py` 未修改，仍不跳过一致 NS；Wix、Truehost、西部数码暂未接入 API，仅按 manual 处理 |
+| 域名商接入 | NS 阶段硬编码 Spaceship，未配置 Spaceship 时需 `--skip-ns`；只读/多域名商场景没有统一入口 | 新增 `registrars` 适配层与内置适配器：Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost；支持配置复用 `domain_accounts`、账号级限速/熔断、当前 NS 未知与写后回读/未确认语义；未接入域名商可解析为 manual 并区分子类原因 | Wix 的 `PATCH` NS 写入已通过 API 实测生效，但当前 NS 与 `GET` 回读仍 403 且仅支持恰好 2 个 NS，暂未实现适配器；Truehost、西部数码暂缓接入；GoDaddy、Namecheap、阿里云等其他域名商需按约定新增适配器 |
+| NS 阶段输入输出 | 只能消费 CF 内存状态；手动任务与自动更新混在一起 | `ns` 子命令支持 NS 表与结果 CSV 回灌、`--dry-run`、`--offset/--limit`；结果新增 `registrar`、`ns_provider`、`ns_manual_reason`；自动生成 `<结果名>-manual-ns.csv` 并在汇总输出原因分组与后续命令；区分 `updated`/`unchanged`/`would-update`/`blocked`/`unverified`/`manual`/`error` | 旧 `spaceship_api/update_nameservers.py` 未修改，仍不跳过一致 NS；Wix、Truehost、西部数码尚未接入适配器，仅按 manual 处理 |
 | DNSSEC 处理 | 仅文档提示人工先关闭 DNSSEC，无 API 操作 | 新增 `dnssec` 独立阶段与 OpenProvider 读取/幂等关闭/回读；`ns` 阶段门禁阻止未知或启用状态，支持 `--allow-dnssec-risk` 显式放行；结果 CSV 新增 `dnssec_*` 字段 | 仅 OpenProvider 支持；不重新开启或编辑 DNSKEY；关闭后等待 DS 缓存过期需人工/另行安排；真实写入未实测 |
 | 幂等与失败处理 | CF zone/DNS 与宝塔已做复用/预查；单域名失败不阻断批次 | 适配器查询错误不再被当成“未归属”从而误标手动；只读能力与错误分别处理 | 证书签发状态仍需人工等待；跨 CF 账号迁移未自动化 |
 | 日志、并发、结果 | 完整部署支持分阶段线程池、日志文件与结果 CSV | 独立阶段复用同一日志、进度、结果 CSV 与退出码约定；NS 更新可单独 `--dry-run` 预览；部署记录可在完整部署与独立阶段间共享成功状态 | 阶段之间仍以 NS 表/结果 CSV 交接输入输出；部署记录只缓存本机成功状态与参数指纹，不替代远端状态核对；日志文件建议放 `deploy_results/logs/` 等专门目录 |
@@ -286,7 +287,7 @@ flowchart TD
 
 后续可按收益排序考虑的改进：
 
-- 在 Wix 平台权限可用后评估受限接入 Wix；按实际使用情况为更多域名商补充适配器；
+- 按类似 Ultahost 的无回读语义评估 Wix 受限接入：`PATCH` 已用真实域名通过 API 验证生效，但当前 NS 与 `GET` 回读仍 403、仅支持恰好 2 个 NS，需先核对写请求响应确认规则；按实际使用情况为更多域名商补充适配器；
 - 将旧独立脚本的脚本级功能差异标注弃用条件或在确认后统一到新入口（需用户确认后再决定去留）；
 - 为独立阶段提供从结果 CSV 恢复上下文的便捷参数，减少手工拼接多个阶段输出；
 - 增加证书签发状态查询与长期延迟场景的辅助诊断（当前不在自动化范围内）。
