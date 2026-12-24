@@ -113,7 +113,7 @@ setx PsModulePath C:/repos/scripts/PS
 
 ### 统一建站主表（默认英文表头）
 
-建站主表通过 `--table` 显式传入，或在统一部署默认参数 `deploy_configs/deploy_defaults.json` 的 `table` 字段配置默认主表；代码不再内置桌面固定文件名。主表默认使用英文表头以降低 Excel/CSV 读写中文表头时的乱码风险，同时兼容中文表头与历史英文表头别名；无表头的旧 `table.conf`（如桌面 `table-old.conf`）会被拒绝。表格支持 UTF-8（可带 BOM）、UTF-16（带 BOM，兼容 Excel Unicode 文本）或 GB18030（兼容 GB2312/GBK）编码、Tab 或逗号分隔，自动识别分隔符、表头别名与换行；按表头名映射，列顺序调整、额外列与空表头列不影响读取（额外列忽略并警告）。规范与字段说明见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
+建站主表通过 `--table` 显式传入，或在统一部署默认参数 `deploy_configs/deploy_defaults.json` 的 `table` 字段配置默认主表；代码不再内置桌面固定文件名。主表默认使用英文表头以降低 Excel/CSV 读写中文表头时的乱码风险，同时兼容中文表头与历史英文表头别名；无表头的旧 `table.conf`（如桌面 `table-old.conf`）会被拒绝。表格支持 UTF-8（可带 BOM）、UTF-16/UTF-32（带 BOM，兼容 Excel Unicode 文本）或 GB18030（兼容 GB2312/GBK）编码、Tab 或逗号分隔，自动识别分隔符、表头别名与换行；按表头名映射，列顺序调整、额外列与空表头列不影响读取（额外列忽略并警告）；NS/结果 CSV 与部署 JSON 配置、账号 CSV 也按同一编码策略回退。规范与字段说明见 [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)。
 
 示例：
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from ..errors import ConfigError, StageError
 from ..logging_utils import StageLogger
 from ..models import DomainRow
+from ..text_codec import TextDecodeError, decode_text_bytes
 from .config import LocalSettings
 from .mysql import MySQLClient, mysql_available
 from .robots import update_robots_file
@@ -97,12 +98,24 @@ def _php_escape(value: object) -> str:
     return str(value).replace("\\", "\\\\").replace("'", "\\'")
 
 
+def _read_build_text(path: Path, *, label: str = "文件") -> str:
+    try:
+        return decode_text_bytes(path.read_bytes()).text
+    except OSError as exc:
+        raise ConfigError(f"读取{label}失败：{path}（{exc}）") from exc
+    except TextDecodeError as exc:
+        raise ConfigError(f"{label}编码无法识别：{path}；{exc}") from exc
+
+
 def update_wp_config_file(path: str | Path, domain: str, db_key: str) -> bool:
     """更新 wp-config.php 的 DB_NAME/DB_PASSWORD；返回是否有修改。"""
     target = Path(path).expanduser()
     raw = target.read_bytes()
     had_bom = raw.startswith(b"\xef\xbb\xbf")
-    text = raw.decode("utf-8-sig")
+    try:
+        text = decode_text_bytes(raw).text
+    except TextDecodeError as exc:
+        raise ConfigError(f"wp-config 编码无法识别：{target}；{exc}") from exc
     changed = False
     for name, value in (("DB_NAME", domain), ("DB_PASSWORD", db_key)):
         pattern = re.compile(_WP_DEFINE.format(name=name), re.IGNORECASE)
@@ -159,7 +172,7 @@ def _append_script_snippet(
     logger: StageLogger,
 ) -> bool:
     text = (
-        script_path.read_text(encoding="utf-8-sig")
+        _read_build_text(script_path, label="配套脚本")
         if script_path.is_file()
         else ""
     )
@@ -225,7 +238,7 @@ def _validate_build_inputs(
                 f"nginx.htaccess 模板不存在：{settings.nginx_htaccess_template}"
             )
         template_text = (
-            settings.nginx_vhost_template.read_text(encoding="utf-8-sig")
+            _read_build_text(settings.nginx_vhost_template, label="nginx vhost 模板")
             if settings.nginx_vhost_template.is_file()
             else ""
         )
@@ -409,7 +422,9 @@ def _do_web_step(
         settings.nginx_htaccess_template,
         destination / "nginx.htaccess",
     )
-    template_text = settings.nginx_vhost_template.read_text(encoding="utf-8-sig")
+    template_text = _read_build_text(
+        settings.nginx_vhost_template, label="nginx vhost 模板"
+    )
     content = render_vhost(template_text, domain, settings.cgi_port)
     vhost = settings.nginx_vhosts_dir / f"{domain}_80.conf"
     vhost.write_bytes(content.encode("utf-8"))

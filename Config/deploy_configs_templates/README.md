@@ -6,7 +6,7 @@
 
 | 文件 | 用途 | 必填与说明 |
 | --- | --- | --- |
-| `sites_template.csv` | 统一建站主表 | 英文表头 UTF-8 BOM 示例；也可从 Excel 保存为 CSV UTF-8 或 GB2312/GBK/GB18030 |
+| `sites_template.csv` | 统一建站主表 | 英文表头 UTF-8 BOM 示例；也可从 Excel 保存为 CSV UTF-8 或 GB2312/GBK/GB18030，或带 BOM 的 UTF-16/UTF-32 Unicode 文本 |
 | `deploy_defaults.json` | 统一部署默认参数 | 默认表路径、CF 账号、并发、代理、结果/日志目录与本地建站参数；相对路径按本文件所在目录解析 |
 | `site_table.json` | 表头与域名商别名配置 | `columns` 把自定义表头映射到 9 个规范字段；`registrars` 把注册商别名映射到适配器标识；可选，只需保留要补充或覆盖的项 |
 | `cf_config.csv` | Cloudflare 账号配置 | 兼容 `.xlsx`/`.xls` 与旧版 `cf_config.json`；此目录中的模板文件名为 `cf_config_accounts.csv`，复制时改名为 `cf_config.csv` |

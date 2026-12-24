@@ -33,6 +33,7 @@ from .registrars.options import (
     parse_registrar_config_args,
     parse_registrar_proxy_args,
 )
+from .text_codec import TextDecodeError, decode_text_bytes
 
 PROFILE_FILENAME = "deploy_defaults.json"
 PROFILE_VERSION = 1
@@ -439,8 +440,8 @@ def load_deploy_defaults(
         return DeployDefaults()
     source = "explicit" if explicit not in (None, "") else "auto"
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = json.loads(decode_text_bytes(path.read_bytes()).text)
+    except (OSError, TextDecodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"读取部署默认参数失败：{path}（{exc}）") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"部署默认参数顶层必须是 JSON 对象：{path}")

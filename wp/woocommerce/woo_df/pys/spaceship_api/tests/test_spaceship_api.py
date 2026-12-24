@@ -478,6 +478,36 @@ class TestConfig(unittest.TestCase):
             with mock.patch.object(ss, "DEPLOY_CONFIGS", tmp):
                 self.assertEqual(ss.resolve_default_config_path(), csv_path)
 
+    def test_config_accepts_gbk_csv_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "spaceship_config.csv")
+            with open(csv_path, "wb") as handle:
+                handle.write(
+                    (
+                        "account,api_key,api_secret\n"
+                        "账号1,key-1,secret-1\n"
+                    ).encode("gbk")
+                )
+            csv_config = ss.load_config(csv_path)
+            self.assertEqual(csv_config["account"], "账号1")
+            self.assertEqual(csv_config["api_key"], "key-1")
+
+            json_path = os.path.join(tmp, "spaceship_config.json")
+            with open(json_path, "wb") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "account": "账号2",
+                            "api_key": "key-2",
+                            "api_secret": "secret-2",
+                        },
+                        ensure_ascii=False,
+                    ).encode("gbk")
+                )
+            json_config = ss.load_config(json_path)
+            self.assertEqual(json_config["account"], "账号2")
+            self.assertEqual(json_config["api_secret"], "secret-2")
+
     def test_default_config_falls_back_to_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             json_path = os.path.join(tmp, "spaceship_config.json")

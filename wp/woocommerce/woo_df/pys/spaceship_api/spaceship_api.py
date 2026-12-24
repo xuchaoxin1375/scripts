@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import io
 import json
 import logging
 import math
@@ -3122,17 +3123,58 @@ def _config_cell_text(value: Any) -> str:
     return str(value).strip()
 
 
-def _read_csv_config_rows(config_path: str) -> list[tuple[Any, ...]]:
-    """读取 CSV 配置的原始行(UTF-8-SIG,兼容 Excel 导出)。"""
+_UTF8_BOM = b"\xef\xbb\xbf"
+_UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+
+
+def _decode_text_bytes(raw: bytes) -> tuple[str, str]:
+    """按 BOM/UTF-8/GB18030 解码文本，返回 (文本, 编码)。"""
+    if raw.startswith(_UTF8_BOM):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError as exc:
+            raise ValueError("文件带 UTF-8 BOM 但内容不是有效 UTF-8") from exc
+    if raw.startswith(_UTF32_BOMS):
+        try:
+            return raw.decode("utf-32"), "utf-32"
+        except UnicodeDecodeError as exc:
+            raise ValueError("文件带 UTF-32 BOM 但内容不是有效 UTF-32") from exc
+    if raw.startswith(_UTF16_BOMS):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError as exc:
+            raise ValueError("文件带 UTF-16 BOM 但内容不是有效 UTF-16") from exc
     try:
-        with open(config_path, "r", encoding="utf-8-sig", newline="") as fh:
-            return [tuple(row) for row in csv.reader(fh)]
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gb18030"), "gb18030"
     except UnicodeDecodeError as exc:
-        raise ConfigError(f"配置文件不是 UTF-8 编码: {config_path} ({exc})") from exc
-    except csv.Error as exc:
-        raise ConfigError(f"配置文件不是合法 CSV: {config_path} ({exc})") from exc
+        raise ValueError(
+            "编码无法识别（已尝试 UTF-8、UTF-16/UTF-32 与 GB18030/GB2312/GBK）"
+        ) from exc
+
+
+def _read_text_compat(path: str) -> tuple[str, str]:
+    """读取用户文本文件，UTF-8 失败时回退 GB18030。"""
+    with open(path, "rb") as fh:
+        return _decode_text_bytes(fh.read())
+
+
+def _read_csv_config_rows(config_path: str) -> list[tuple[Any, ...]]:
+    """读取 CSV 配置的原始行(UTF-8/GB18030 等编码,兼容 Excel 导出)。"""
+    try:
+        text, _encoding = _read_text_compat(config_path)
     except OSError as exc:
         raise ConfigError(f"配置文件读取失败: {config_path} ({exc})") from exc
+    except ValueError as exc:
+        raise ConfigError(f"配置文件编码无法识别: {config_path} ({exc})") from exc
+    try:
+        return [tuple(row) for row in csv.reader(io.StringIO(text, newline=""))]
+    except csv.Error as exc:
+        raise ConfigError(f"配置文件不是合法 CSV: {config_path} ({exc})") from exc
 
 
 def _read_xlsx_config_rows(config_path: str) -> list[tuple[Any, ...]]:
@@ -3228,14 +3270,15 @@ def _table_config_from_rows(
 def _load_json_config(config_path: str) -> dict[str, Any]:
     """读取 JSON 配置,失败抛出带路径的 ConfigError。"""
     try:
-        with open(config_path, "r", encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"配置文件不是合法 JSON: {config_path} ({exc})") from exc
-    except UnicodeDecodeError as exc:
-        raise ConfigError(f"配置文件不是 UTF-8 编码: {config_path} ({exc})") from exc
+        text, _encoding = _read_text_compat(config_path)
     except OSError as exc:
         raise ConfigError(f"配置文件读取失败: {config_path} ({exc})") from exc
+    except ValueError as exc:
+        raise ConfigError(f"配置文件编码无法识别: {config_path} ({exc})") from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"配置文件不是合法 JSON: {config_path} ({exc})") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"配置文件顶层必须是对象: {config_path}")
     return data
@@ -4285,27 +4328,32 @@ def _read_unlock_csv(path: str) -> list[dict[str, str]]:
     if not os.path.exists(target):
         raise ConfigError(f"CSV 文件不存在: {target}")
     try:
-        with open(target, "r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.DictReader(fh)
-            fieldnames = [
-                str(name).strip().lower()
-                for name in (reader.fieldnames or [])
-                if name is not None
-            ]
-            if "name" not in fieldnames:
-                raise ValueError(f"CSV 缺少 name 列: {target}")
-            records: list[dict[str, str]] = []
-            for line_no, raw in enumerate(reader, start=2):
-                record = {
-                    str(key).strip().lower(): str(value or "").strip()
-                    for key, value in raw.items()
-                    if key is not None
-                }
-                if not record.get("name"):
-                    raise ValueError(f"CSV 第 {line_no} 行缺少 name: {target}")
-                records.append(record)
+        text, _encoding = _read_text_compat(target)
     except OSError as exc:
         raise ConfigError(f"CSV 读取失败: {target} ({exc})") from exc
+    except ValueError as exc:
+        raise ConfigError(f"CSV 编码无法识别: {target} ({exc})") from exc
+    try:
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        fieldnames = [
+            str(name).strip().lower()
+            for name in (reader.fieldnames or [])
+            if name is not None
+        ]
+        if "name" not in fieldnames:
+            raise ValueError(f"CSV 缺少 name 列: {target}")
+        records: list[dict[str, str]] = []
+        for line_no, raw in enumerate(reader, start=2):
+            record = {
+                str(key).strip().lower(): str(value or "").strip()
+                for key, value in raw.items()
+                if key is not None
+            }
+            if not record.get("name"):
+                raise ValueError(f"CSV 第 {line_no} 行缺少 name: {target}")
+            records.append(record)
+    except csv.Error as exc:
+        raise ConfigError(f"CSV 解析失败: {target} ({exc})") from exc
     if not records:
         raise ValueError(f"CSV 没有数据行: {target}")
     return records

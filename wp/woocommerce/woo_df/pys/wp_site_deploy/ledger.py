@@ -20,6 +20,7 @@ from typing import Any
 
 from .errors import ConfigError
 from .models import ZoneState
+from .text_codec import TextDecodeError, decode_text_bytes
 
 LEDGER_VERSION = 1
 PER_DOMAIN_STAGES = ("cf", "ns", "provision", "bt", "activation")
@@ -471,8 +472,8 @@ class DeployLedger:
         if not self.path.exists():
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw = json.loads(decode_text_bytes(self.path.read_bytes()).text)
+        except (OSError, TextDecodeError, json.JSONDecodeError) as exc:
             self._quarantine(f"读取部署记录失败：{exc}")
             return
         if not isinstance(raw, dict):

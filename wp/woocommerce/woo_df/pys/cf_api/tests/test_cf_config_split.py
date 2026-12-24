@@ -130,6 +130,61 @@ class CloudflareConfigSplitTest(unittest.TestCase):
                     defaults_json, os.path.join(tmp, "defaults.txt")
                 )
 
+    def test_gbk_csv_json_and_provision_table_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts_csv = os.path.join(tmp, "cf_config_gbk.csv")
+            defaults_json = os.path.join(tmp, "cf_config_gbk.json")
+            with open(accounts_csv, "wb") as handle:
+                handle.write(
+                    (
+                        "account,cf_api_email,cf_api_key,forward_email\n"
+                        "账号1,user1@example.com,key-1,转发@example.com\n"
+                    ).encode("gbk")
+                )
+            with open(defaults_json, "wb") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "ssl_mode": "strict",
+                            "default_forward_email": "转发@example.com",
+                        },
+                        ensure_ascii=False,
+                    ).encode("gbk")
+                )
+
+            accounts = cf.get_cf_accounts(accounts_csv)
+            self.assertEqual(len(accounts), 1)
+            self.assertEqual(accounts[0]["name"], "账号1")
+            self.assertEqual(
+                cf.load_cf_globals(defaults_json),
+                {
+                    "ssl_mode": "strict",
+                    "default_forward_email": "转发@example.com",
+                },
+            )
+
+            provision = os.path.join(tmp, "provision_gbk.csv")
+            with open(provision, "wb") as handle:
+                handle.write(
+                    (
+                        "domain,ip,forward\n"
+                        "example.com,192.0.2.10,转发@example.com\n"
+                    ).encode("gbk")
+                )
+            parsed = cf.load_provision_table(provision)
+            self.assertEqual(parsed["example.com"]["ip"], "192.0.2.10")
+            self.assertEqual(parsed["example.com"]["forward"], "转发@example.com")
+
+            resume = os.path.join(tmp, "resume_gbk.csv")
+            with open(resume, "wb") as handle:
+                handle.write("account,zone\n账号1,Example.COM\n".encode("gbk"))
+            self.assertEqual(cf.load_resume_entries(resume), [("账号1", "example.com")])
+
+            # 精确复现 0xd3 位于文件首字节的 GBK 中文表头。
+            text, encoding = cf._decode_text_bytes("域名,ip\n".encode("gbk"))
+            self.assertEqual(text, "域名,ip\n")
+            self.assertEqual(encoding, "gb18030")
+
 
 if __name__ == "__main__":
     unittest.main()

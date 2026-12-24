@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import ipaddress
 import re
 from collections.abc import Iterable, Sequence
@@ -21,6 +22,7 @@ from .registrars.labels import (
     manual_reason_text,
     registrar_display_name,
 )
+from .text_codec import TextDecodeError, decode_text_bytes, encoding_warning
 
 if TYPE_CHECKING:
     from .site_table import SiteTableConfig
@@ -156,8 +158,10 @@ def read_nameservers_csv(
 ) -> tuple[list[ZoneState], list[str]]:
     """读取 ``domain,nameserver1,nameserver2`` 表（兼容结果 CSV 的额外列）。
 
-    返回 ``(states, warnings)``；缺少必需列、重复/非法域名、字段数多于表头时
-    抛出 ``ConfigError``。NS 不完整的行会输出警告并跳过。
+    支持 UTF-8（可带 BOM）、UTF-16/UTF-32（带 BOM）与 GB18030（兼容
+    GB2312/GBK）编码；非 UTF-8 回退时给出警告。返回 ``(states, warnings)``；
+    缺少必需列、重复/非法域名、字段数多于表头时抛出 ``ConfigError``。
+    NS 不完整的行会输出警告并跳过。
     """
     path = Path(str(source)).expanduser()
     if not path.exists() or not path.is_file():
@@ -169,72 +173,80 @@ def read_nameservers_csv(
     errors: list[str] = []
     seen: dict[str, int] = {}
     header: list[str] | None = None
-
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.reader(handle, strict=True)
-            for raw_row in reader:
-                line_no = reader.line_num
-                if not any(str(cell).strip() for cell in raw_row):
-                    continue
-                if header is None:
-                    header = [str(cell).strip().lower() for cell in raw_row]
-                    if not any(header):
-                        raise ConfigError(f"{path} 第 {line_no} 行表头为空。")
-                    missing = [name for name in required if name not in header]
-                    if missing:
-                        raise ConfigError(
-                            f"{path} 第 {line_no} 行缺少必需列："
-                            f"{'、'.join(missing)}；需要 {','.join(required)}"
-                        )
-                    continue
-
-                if len(raw_row) > len(header):
-                    errors.append(
-                        f"第 {line_no} 行字段数({len(raw_row)})多于表头列数"
-                        f"({len(header)})，请检查逗号或引号"
-                    )
-                    continue
-                values = {
-                    header[index]: (
-                        str(raw_row[index]).strip() if index < len(raw_row) else ""
-                    )
-                    for index in range(len(header))
-                }
-                raw_domain = values.get("domain", "")
-                if not raw_domain:
-                    errors.append(f"第 {line_no} 行 domain 为空")
-                    continue
-                domain = normalize_domain_full(raw_domain)
-                if not domain:
-                    errors.append(
-                        f"第 {line_no} 行 domain 无法解析为有效域名：{raw_domain}"
-                    )
-                    continue
-                if domain in seen:
-                    errors.append(
-                        f"第 {line_no} 行 domain 重复：{domain}"
-                        f"（首次出现在第 {seen[domain]} 行）"
-                    )
-                    continue
-                seen[domain] = line_no
-                ns1 = values.get("nameserver1", "").lower().rstrip(".")
-                ns2 = values.get("nameserver2", "").lower().rstrip(".")
-                if not ns1 or not ns2:
-                    warnings.append(
-                        f"{path} 第 {line_no} 行 NS 不完整，已跳过：{domain}"
-                    )
-                    continue
-                states.append(
-                    ZoneState(
-                        domain=domain,
-                        user=values.get("user", ""),
-                        nameservers=(ns1, ns2),
-                        registrar_hint=values.get("registrar", "").strip().lower(),
-                    )
-                )
+        decoded = decode_text_bytes(path.read_bytes())
     except OSError as exc:
         raise ConfigError(f"读取 NS 表失败：{path}（{exc}）") from exc
+    except TextDecodeError as exc:
+        raise ConfigError(f"NS 表编码无法识别：{path}；{exc}") from exc
+    warning = encoding_warning(
+        path, decoded, hint="建议在 Excel 中另存为 CSV UTF-8"
+    )
+    if warning:
+        warnings.append(warning)
+
+    try:
+        reader = csv.reader(io.StringIO(decoded.text), strict=True)
+        for raw_row in reader:
+            line_no = reader.line_num
+            if not any(str(cell).strip() for cell in raw_row):
+                continue
+            if header is None:
+                header = [str(cell).strip().lower() for cell in raw_row]
+                if not any(header):
+                    raise ConfigError(f"{path} 第 {line_no} 行表头为空。")
+                missing = [name for name in required if name not in header]
+                if missing:
+                    raise ConfigError(
+                        f"{path} 第 {line_no} 行缺少必需列："
+                        f"{'、'.join(missing)}；需要 {','.join(required)}"
+                    )
+                continue
+
+            if len(raw_row) > len(header):
+                errors.append(
+                    f"第 {line_no} 行字段数({len(raw_row)})多于表头列数"
+                    f"({len(header)})，请检查逗号或引号"
+                )
+                continue
+            values = {
+                header[index]: (
+                    str(raw_row[index]).strip() if index < len(raw_row) else ""
+                )
+                for index in range(len(header))
+            }
+            raw_domain = values.get("domain", "")
+            if not raw_domain:
+                errors.append(f"第 {line_no} 行 domain 为空")
+                continue
+            domain = normalize_domain_full(raw_domain)
+            if not domain:
+                errors.append(
+                    f"第 {line_no} 行 domain 无法解析为有效域名：{raw_domain}"
+                )
+                continue
+            if domain in seen:
+                errors.append(
+                    f"第 {line_no} 行 domain 重复：{domain}"
+                    f"（首次出现在第 {seen[domain]} 行）"
+                )
+                continue
+            seen[domain] = line_no
+            ns1 = values.get("nameserver1", "").lower().rstrip(".")
+            ns2 = values.get("nameserver2", "").lower().rstrip(".")
+            if not ns1 or not ns2:
+                warnings.append(
+                    f"{path} 第 {line_no} 行 NS 不完整，已跳过：{domain}"
+                )
+                continue
+            states.append(
+                ZoneState(
+                    domain=domain,
+                    user=values.get("user", ""),
+                    nameservers=(ns1, ns2),
+                    registrar_hint=values.get("registrar", "").strip().lower(),
+                )
+            )
     except csv.Error as exc:
         raise ConfigError(f"解析 NS 表失败（{path}）：{exc}") from exc
 

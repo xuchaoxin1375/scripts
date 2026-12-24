@@ -88,3 +88,11 @@ def test_load_team_mapping(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert load_team_mapping(path) == {"张三": "zs"}
+
+
+def test_load_team_mapping_accepts_gbk_json(tmp_path: Path) -> None:
+    path = tmp_path / "team_gbk.json"
+    path.write_bytes(
+        json.dumps({"张三": "zs"}, ensure_ascii=False).encode("gbk")
+    )
+    assert load_team_mapping(path) == {"张三": "zs"}

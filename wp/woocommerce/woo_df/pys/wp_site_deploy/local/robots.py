@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..errors import ConfigError
 from ..paths import REPO_ROOT
+from ..text_codec import TextDecodeError, decode_text_bytes
 
 SITEMAP_FILES = (
     "sitemap_index.xml",
@@ -64,6 +65,15 @@ def rewrite_robots_content(content: str, domain: str) -> str:
     return "\n".join(output) + "\n"
 
 
+def _read_robots_text(path: Path) -> str:
+    try:
+        return decode_text_bytes(path.read_bytes()).text
+    except OSError as exc:
+        raise ConfigError(f"读取 robots.txt 失败：{path}（{exc}）") from exc
+    except TextDecodeError as exc:
+        raise ConfigError(f"robots.txt 编码无法识别：{path}；{exc}") from exc
+
+
 def update_robots_file(
     path: str | Path,
     domain: str,
@@ -78,7 +88,7 @@ def update_robots_file(
 
     content = ""
     if target.is_file():
-        content = target.read_text(encoding="utf-8-sig")
+        content = _read_robots_text(target)
     else:
         candidate = (
             Path(template_path).expanduser()
@@ -86,7 +96,7 @@ def update_robots_file(
             else default_robots_template()
         )
         if candidate.is_file():
-            content = candidate.read_text(encoding="utf-8-sig")
+            content = _read_robots_text(candidate)
 
     new_content = rewrite_robots_content(content, domain)
     tmp = parent / f".robots.txt.tmp.{uuid.uuid4().hex}"

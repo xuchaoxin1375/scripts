@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import io
 import ipaddress
 import json
 import logging
@@ -113,6 +114,46 @@ from urllib.parse import urlparse
 import requests
 
 VERSION = "20260929"
+
+_UTF8_BOM = b"\xef\xbb\xbf"
+_UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+
+
+def _decode_text_bytes(raw: bytes) -> tuple[str, str]:
+    """按 BOM/UTF-8/GB18030 解码文本，返回 (文本, 编码)。"""
+    if raw.startswith(_UTF8_BOM):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError as exc:
+            raise ValueError("文件带 UTF-8 BOM 但内容不是有效 UTF-8") from exc
+    if raw.startswith(_UTF32_BOMS):
+        try:
+            return raw.decode("utf-32"), "utf-32"
+        except UnicodeDecodeError as exc:
+            raise ValueError("文件带 UTF-32 BOM 但内容不是有效 UTF-32") from exc
+    if raw.startswith(_UTF16_BOMS):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError as exc:
+            raise ValueError("文件带 UTF-16 BOM 但内容不是有效 UTF-16") from exc
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gb18030"), "gb18030"
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            "编码无法识别（已尝试 UTF-8、UTF-16/UTF-32 与 GB18030/GB2312/GBK）"
+        ) from exc
+
+
+def _read_text_compat(path: str) -> tuple[str, str]:
+    """读取用户文本文件，UTF-8 失败时回退 GB18030。"""
+    with open(path, "rb") as file_obj:
+        return _decode_text_bytes(file_obj.read())
+
 
 # ============ 默认配置区 ============
 # 说明：
@@ -817,19 +858,19 @@ def load_resume_entries(path: str) -> list[tuple[str, str]]:
     import csv
 
     entries: list[tuple[str, str]] = []
-    with open(path, "r", newline="", encoding="utf-8-sig") as file_obj:
-        reader = csv.DictReader(file_obj)
-        if reader.fieldnames is None:
-            return entries
-        lowered = {str(name or "").strip().lower() for name in reader.fieldnames}
-        if "zone" not in lowered:
-            raise ValueError(f"重跑文件缺少 zone 列: {path}")
-        for row in reader:
-            account = (
-                str(row.get("account") or row.get("Account") or "").strip().lower()
-            )
-            zone = str(row.get("zone") or row.get("Zone") or "").strip().lower()
-            entries.append((account, zone))
+    text, _encoding = _read_text_compat(path)
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    if reader.fieldnames is None:
+        return entries
+    lowered = {str(name or "").strip().lower() for name in reader.fieldnames}
+    if "zone" not in lowered:
+        raise ValueError(f"重跑文件缺少 zone 列: {path}")
+    for row in reader:
+        account = (
+            str(row.get("account") or row.get("Account") or "").strip().lower()
+        )
+        zone = str(row.get("zone") or row.get("Zone") or "").strip().lower()
+        entries.append((account, zone))
     return entries
 
 
@@ -1305,15 +1346,15 @@ def load_proxy_file(path: str) -> list[str]:
     """读取代理文件，每行一个 URL，空行与 # 注释忽略。"""
     proxies: list[str] = []
     try:
-        with open(path, "r", encoding="utf-8") as file_obj:
-            for line_no, raw_line in enumerate(file_obj, start=1):
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                try:
-                    proxies.append(validate_proxy_url(line))
-                except ValueError as exc:
-                    log_print(f"[WARN] 代理文件第 {line_no} 行无效，已跳过: {exc}")
+        text, _encoding = _read_text_compat(path)
+        for line_no, raw_line in enumerate(io.StringIO(text), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                proxies.append(validate_proxy_url(line))
+            except ValueError as exc:
+                log_print(f"[WARN] 代理文件第 {line_no} 行无效，已跳过: {exc}")
     except FileNotFoundError:
         log_print(f"代理文件不存在: {path}")
         sys.exit(1)
@@ -5569,21 +5610,21 @@ def load_whitelist(filepath: str) -> list[str]:
     seen: set[str] = set()
 
     try:
-        with open(filepath, "r", encoding="utf-8") as file_obj:
-            for line_no, raw_line in enumerate(file_obj, start=1):
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
+        text, _encoding = _read_text_compat(filepath)
+        for line_no, raw_line in enumerate(io.StringIO(text), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
 
-                domain = get_main_domain_name_from_str(line)
-                if not domain:
-                    log_print(f"[WARN] 白名单第 {line_no} 行未解析到有效域名: {line}")
-                    continue
+            domain = get_main_domain_name_from_str(line)
+            if not domain:
+                log_print(f"[WARN] 白名单第 {line_no} 行未解析到有效域名: {line}")
+                continue
 
-                if domain not in seen:
-                    seen.add(domain)
-                    domains.append(domain)
-                    log_print(f"解析到白名单域名: {domain}")
+            if domain not in seen:
+                seen.add(domain)
+                domains.append(domain)
+                log_print(f"解析到白名单域名: {domain}")
     except FileNotFoundError:
         log_print(f"白名单文件不存在: {filepath}")
         sys.exit(1)
@@ -5600,7 +5641,8 @@ def _load_accounts_table(config_path: str, ext: str) -> dict:
         sys.exit(1)
 
     if ext == ".csv":
-        df = pd.read_csv(config_path)
+        text, _encoding = _read_text_compat(config_path)
+        df = pd.read_csv(io.StringIO(text))
     else:
         df = pd.read_excel(config_path)
 
@@ -5689,9 +5731,13 @@ def load_config(config_path: str) -> dict:
     # JSON 格式（旧版内联账号配置，仍兼容顶层默认参数）
     if ext == ".json":
         try:
-            with open(config_path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
+            text, _encoding = _read_text_compat(config_path)
+        except (OSError, ValueError) as exc:
+            log_print(f"读取 JSON 配置失败: {config_path}: {exc}")
+            sys.exit(1)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
             log_print(f"读取 JSON 配置失败: {config_path}: {exc}")
             sys.exit(1)
         if not isinstance(data, dict):
@@ -5848,9 +5894,9 @@ def load_cf_globals(config_path: str) -> dict:
     if ext != ".json" or not os.path.exists(config_path):
         return {}
     try:
-        with open(config_path, "r", encoding="utf-8-sig") as file_obj:
-            data = json.load(file_obj)
-    except (OSError, json.JSONDecodeError) as exc:
+        text, _encoding = _read_text_compat(config_path)
+        data = json.loads(text)
+    except (OSError, ValueError) as exc:
         raise ValueError(
             f"读取 Cloudflare 默认参数配置失败: {config_path}: {exc}"
         ) from exc
@@ -5878,8 +5924,11 @@ def load_provision_table(path: str) -> dict[str, dict[str, str]]:
     if ext == ".csv":
         import csv
 
-        with open(path, "r", newline="", encoding="utf-8-sig") as file_obj:
-            rows = [dict(row) for row in csv.DictReader(file_obj)]
+        text, _encoding = _read_text_compat(path)
+        rows = [
+            dict(row)
+            for row in csv.DictReader(io.StringIO(text, newline=""))
+        ]
     elif ext in {".xlsx", ".xls"}:
         try:
             import pandas as pd
@@ -5892,21 +5941,21 @@ def load_provision_table(path: str) -> dict[str, dict[str, str]]:
             for row in frame.to_dict(orient="records")
         ]
     else:
-        with open(path, "r", encoding="utf-8-sig") as file_obj:
-            for raw in file_obj:
-                line = raw.strip()
-                if not line or line.startswith("#"):
-                    continue
-                domain = (
-                    (get_main_domain_name_from_str(line.split()[0]) or line.split()[0])
-                    .strip()
-                    .lower()
+        text, _encoding = _read_text_compat(path)
+        for raw in io.StringIO(text):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            domain = (
+                (get_main_domain_name_from_str(line.split()[0]) or line.split()[0])
+                .strip()
+                .lower()
+            )
+            if domain:
+                result.setdefault(
+                    domain,
+                    {"ip": "", "forward": "", "security": "", "ssl": ""},
                 )
-                if domain:
-                    result.setdefault(
-                        domain,
-                        {"ip": "", "forward": "", "security": "", "ssl": ""},
-                    )
         return result
 
     for row in rows:

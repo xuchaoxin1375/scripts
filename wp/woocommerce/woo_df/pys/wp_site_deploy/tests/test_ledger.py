@@ -361,6 +361,51 @@ def test_import_result_files_maps_only_successful_stages(tmp_path: Path) -> None
         )
 
 
+def test_import_result_files_accepts_gbk_csv_and_rejects_unknown_encoding(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        DomainRow(
+            domain="a.example.com",
+            user="张三",
+            registrar="spaceship",
+            ip="192.0.2.20",
+            reverse_ip="192.0.2.20",
+        )
+    ]
+    context = LedgerImportContext(
+        rows_by_domain={row.domain: row for row in rows},
+        cf_accounts={"a.example.com": "cf10"},
+        backend_ip="192.0.2.20",
+    )
+    ledger_path = tmp_path / "import-ledger.json"
+    booked = ledger.DeployLedger(ledger_path, logger=_logger(), autosave_interval=0)
+
+    gbk = tmp_path / "result_gbk.csv"
+    gbk.write_bytes(
+        "domain,user\na.example.com,张三\n".encode("gbk")
+    )
+    summary = import_result_files(
+        [gbk],
+        context=context,
+        ledger=booked,
+        logger=StageLogger(_logger(), "LEDGER"),
+    )
+    assert summary.files == 1
+    assert summary.matched_rows == 1
+    assert summary.skipped_rows == 0
+
+    invalid = tmp_path / "result_invalid.csv"
+    invalid.write_bytes(b"\xff\xff\xff")
+    with pytest.raises(ConfigError, match="编码无法识别"):
+        import_result_files(
+            [invalid],
+            context=context,
+            ledger=booked,
+            logger=StageLogger(_logger(), "LEDGER"),
+        )
+
+
 def test_stage_cli_ledger_status_import_and_short_options(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -20,6 +20,7 @@ from .paths import (
     default_team_json_candidates,
     resolve_input_path,
 )
+from .text_codec import TextDecodeError, decode_text_bytes
 
 
 def load_json(path: str | Path, *, label: str = "配置文件") -> dict[str, Any]:
@@ -27,8 +28,8 @@ def load_json(path: str | Path, *, label: str = "配置文件") -> dict[str, Any
     if not source.exists():
         raise ConfigError(f"{label}不存在：{source}")
     try:
-        data = json.loads(source.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(decode_text_bytes(source.read_bytes()).text)
+    except (OSError, TextDecodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"读取{label}失败：{source}（{exc}）") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{label}顶层必须是对象：{source}")

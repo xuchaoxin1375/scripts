@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import io
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ from typing import Any, Protocol
 import requests
 
 from ...paths import deploy_configs_dir
+from ...text_codec import TextDecodeError, decode_text_bytes
 from ..base import (
     RegistrarAuthError,
     RegistrarConfigError,
@@ -86,14 +88,15 @@ def _read_table_rows(path: Path, *, force_xlsx: bool = False) -> list[list[objec
     if suffix == ".xls":
         raise RegistrarConfigError(f"不支持旧版 .xls 配置，请另存为 .xlsx 或 CSV：{path}")
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            return [list(row) for row in csv.reader(handle)]
-    except UnicodeDecodeError as exc:
-        raise RegistrarConfigError(f"配置文件不是 UTF-8 编码：{path}（{exc}）") from exc
-    except csv.Error as exc:
-        raise RegistrarConfigError(f"配置文件不是合法 CSV：{path}（{exc}）") from exc
+        decoded = decode_text_bytes(path.read_bytes())
     except OSError as exc:
         raise RegistrarConfigError(f"配置文件读取失败：{path}（{exc}）") from exc
+    except TextDecodeError as exc:
+        raise RegistrarConfigError(f"配置文件编码无法识别：{path}（{exc}）") from exc
+    try:
+        return [list(row) for row in csv.reader(io.StringIO(decoded.text))]
+    except csv.Error as exc:
+        raise RegistrarConfigError(f"配置文件不是合法 CSV：{path}（{exc}）") from exc
 
 
 def _records_from_table(path: Path, rows: Sequence[Sequence[object]]) -> list[dict[str, str]]:
@@ -138,11 +141,15 @@ def _normalize_json_record(item: Mapping[str, object]) -> dict[str, str]:
 
 def _records_from_json(path: Path) -> list[dict[str, str]]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except json.JSONDecodeError as exc:
-        raise RegistrarConfigError(f"配置文件不是合法 JSON：{path}（{exc}）") from exc
+        decoded = decode_text_bytes(path.read_bytes())
     except OSError as exc:
         raise RegistrarConfigError(f"配置文件读取失败：{path}（{exc}）") from exc
+    except TextDecodeError as exc:
+        raise RegistrarConfigError(f"配置文件编码无法识别：{path}（{exc}）") from exc
+    try:
+        data = json.loads(decoded.text)
+    except json.JSONDecodeError as exc:
+        raise RegistrarConfigError(f"配置文件不是合法 JSON：{path}（{exc}）") from exc
 
     raw_records: list[Mapping[str, object]] = []
     if isinstance(data, list):

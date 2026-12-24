@@ -117,6 +117,17 @@ def test_parse_chinese_comma_csv_and_gb18030(tmp_path: Path) -> None:
         tables.parse_domain_table(unknown_encoding)
 
 
+def test_table_config_accepts_gbk_json(tmp_path: Path) -> None:
+    cfg = tmp_path / "site_table_gbk.json"
+    cfg.write_bytes(
+        json.dumps(
+            {"columns": {"我的域名": "domain"}}, ensure_ascii=False
+        ).encode("gbk")
+    )
+    table_config = load_site_table_config(cfg)
+    assert table_config.resolve_column("我的域名") == "domain"
+
+
 def test_table_config_adds_column_and_registrar_aliases(tmp_path: Path) -> None:
     cfg = tmp_path / "site_table.json"
     cfg.write_text(

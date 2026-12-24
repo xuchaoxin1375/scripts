@@ -1,8 +1,8 @@
 """统一建站表的表头别名、分隔符识别与逐行校验。
 
 应用默认使用英文表头（``domain``、``registrar`` 等），同时兼容中文表头别名；
-允许 Tab 或逗号分隔、UTF-8（可带 BOM）、UTF-16（带 BOM）或 GB18030
-（兼容 GB2312/GBK）编码。列顺序不影响解析，未识别列与空表头列会被忽略并给出警告。
+允许 Tab 或逗号分隔、UTF-8（可带 BOM）、UTF-16/UTF-32（带 BOM）或
+GB18030（兼容 GB2312/GBK）编码。列顺序不影响解析，未识别列与空表头列会被忽略并给出警告。
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from .errors import ConfigError
 from .models import DomainRow
 from .paths import deploy_configs_dir
 from .tables import normalize_domain_full
+from .text_codec import TextDecodeError, decode_text_bytes, encoding_warning
 
 CANONICAL_COLUMNS = (
     "domain",
@@ -208,8 +209,8 @@ def load_site_table_config(
         return SiteTableConfig(column_aliases, registrar_aliases)
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(decode_text_bytes(path.read_bytes()).text)
+    except (OSError, TextDecodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"读取建站表别名配置失败：{path}（{exc}）") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"建站表别名配置顶层必须是对象：{path}")
@@ -268,50 +269,21 @@ def load_site_table_config(
 def read_table_text_file(path: Path) -> tuple[str, list[str]]:
     """读取表格文本，兼容 Excel 常见编码。
 
-    优先 UTF-8（可带 BOM）；带 UTF-16 BOM 的 Unicode 文本按 UTF-16 解码；
-    严格 UTF-8 解码失败时回退 GB18030（GB2312/GBK 的超集）并提示。
+    按 BOM 识别 UTF-8/UTF-16/UTF-32；无 BOM 时先严格尝试 UTF-8，
+    失败后回退 GB18030（GB2312/GBK 的超集）并提示。
     """
     try:
         data = path.read_bytes()
     except OSError as exc:
         raise ConfigError(f"读取域名表失败：{path}（{exc}）") from exc
-    if data.startswith(b"\xef\xbb\xbf"):
-        try:
-            return data.decode("utf-8-sig"), []
-        except UnicodeDecodeError as exc:
-            raise ConfigError(
-                f"域名表编码无法识别：{path}；文件带 UTF-8 BOM 但内容不是有效 UTF-8"
-            ) from exc
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            text = data.decode("utf-16")
-        except UnicodeDecodeError as exc:
-            raise ConfigError(
-                f"域名表编码无法识别：{path}；文件带 UTF-16 BOM 但内容不是有效 UTF-16"
-            ) from exc
-        return text, [
-            (
-                f"{path} 为 UTF-16 编码，已按 UTF-16 解码（兼容 Excel Unicode 文本）；"
-                "建议另存为 CSV UTF-8"
-            )
-        ]
     try:
-        return data.decode("utf-8"), []
-    except UnicodeDecodeError:
-        pass
-    try:
-        text = data.decode("gb18030")
-    except UnicodeDecodeError as exc:
-        raise ConfigError(
-            f"域名表编码无法识别：{path}；已尝试 UTF-8、UTF-16（带 BOM）与 "
-            "GB18030（兼容 GB2312/GBK）；请另存为 CSV UTF-8"
-        ) from exc
-    return text, [
-        (
-            f"{path} 不是 UTF-8 编码，已按 GB18030（兼容 GB2312/GBK）解码；"
-            "建议在 Excel 中另存为 CSV UTF-8"
-        )
-    ]
+        decoded = decode_text_bytes(data)
+    except TextDecodeError as exc:
+        raise ConfigError(f"域名表编码无法识别：{path}；{exc}") from exc
+    warning = encoding_warning(
+        path, decoded, hint="建议在 Excel 中另存为 CSV UTF-8"
+    )
+    return decoded.text, [warning] if warning else []
 
 
 def _first_csv_row(text: str, delimiter: str) -> list[str]:

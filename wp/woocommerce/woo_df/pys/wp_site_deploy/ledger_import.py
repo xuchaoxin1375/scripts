@@ -7,6 +7,7 @@ manual/unverified/error 等非成功状态不会被当作成功导入。
 from __future__ import annotations
 
 import csv
+import io
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from .errors import ConfigError
 from .ledger import DeployLedger
 from .logging_utils import StageLogger
 from .models import DomainRow
+from .text_codec import TextDecodeError, decode_text_bytes, encoding_warning
 
 @dataclass(frozen=True)
 class LedgerImportContext:
@@ -223,16 +225,24 @@ def import_result_files(
         if not path.exists() or not path.is_file():
             raise ConfigError(f"历史结果文件不存在：{path}")
         try:
-            with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle)
-                fieldnames = reader.fieldnames or []
-                if "domain" not in fieldnames:
-                    raise ConfigError(
-                        f"历史结果文件缺少 domain 列：{path}"
-                    )
-                rows = list(reader)
+            decoded = decode_text_bytes(path.read_bytes())
         except OSError as exc:
             raise ConfigError(f"读取历史结果文件失败：{path}（{exc}）") from exc
+        except TextDecodeError as exc:
+            raise ConfigError(f"历史结果文件编码无法识别：{path}；{exc}") from exc
+        warning = encoding_warning(
+            path, decoded, hint="建议在 Excel 中另存为 CSV UTF-8"
+        )
+        if warning:
+            logger.warning(warning)
+        try:
+            reader = csv.DictReader(io.StringIO(decoded.text))
+            fieldnames = reader.fieldnames or []
+            if "domain" not in fieldnames:
+                raise ConfigError(
+                    f"历史结果文件缺少 domain 列：{path}"
+                )
+            rows = list(reader)
         except csv.Error as exc:
             raise ConfigError(f"解析历史结果文件失败：{path}（{exc}）") from exc
 

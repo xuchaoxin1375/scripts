@@ -209,6 +209,35 @@ def test_read_nameservers_csv_rejects_duplicate_and_missing_columns(
         read_nameservers_csv(missing)
 
 
+def test_read_nameservers_csv_gbk_utf16_and_invalid_encoding(tmp_path: Path) -> None:
+    gbk = tmp_path / "ns_gbk.csv"
+    gbk.write_bytes(
+        (
+            "domain,user,nameserver1,nameserver2\n"
+            "example.com,张三,ns1.example.net,ns2.example.net\n"
+        ).encode("gbk")
+    )
+    states, warnings = read_nameservers_csv(gbk)
+    assert states[0].user == "张三"
+    assert warnings and "GB18030" in warnings[0] and "GB2312" in warnings[0]
+
+    utf16 = tmp_path / "ns_utf16.csv"
+    utf16.write_bytes(
+        (
+            "domain,nameserver1,nameserver2\n"
+            "example.org,ns1.example.net,ns2.example.net\n"
+        ).encode("utf-16")
+    )
+    states, warnings = read_nameservers_csv(utf16)
+    assert states[0].domain == "example.org"
+    assert warnings and "UTF-16" in warnings[0]
+
+    invalid = tmp_path / "ns_invalid.csv"
+    invalid.write_bytes(b"\xff\xff\xff")
+    with pytest.raises(ConfigError, match="编码无法识别"):
+        read_nameservers_csv(invalid)
+
+
 def test_write_nameservers_csv(tmp_path: Path) -> None:
     states = [
         ZoneState(

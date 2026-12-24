@@ -195,6 +195,25 @@ def test_config_records_and_domain_accounts_candidates(
         )
 
 
+def test_load_config_records_accepts_gbk_csv_and_json(tmp_path: Path) -> None:
+    csv_path = tmp_path / "hostinger_gbk.csv"
+    csv_path.write_bytes(
+        "account,api_token\n账号1,token-1\n".encode("gbk")
+    )
+    records = load_config_records(csv_path, label="Hostinger")
+    assert any("账号1" in record.values() for record in records)
+
+    json_path = tmp_path / "ultahost_gbk.json"
+    json_path.write_bytes(
+        json.dumps(
+            {"account": "账号2", "api_key": "key-2"},
+            ensure_ascii=False,
+        ).encode("gbk")
+    )
+    records = load_config_records(json_path, label="Ultahost")
+    assert any("账号2" in record.values() for record in records)
+
+
 def test_openprovider_endpoint_validation_and_account_selection(tmp_path: Path) -> None:
     with pytest.raises(RegistrarConfigError, match="https"):
         openprovider._normalize_endpoint("http://api.openprovider.eu")
