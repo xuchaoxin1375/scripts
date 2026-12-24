@@ -1516,11 +1516,15 @@ bash $sh/backup_sites/rsync_pull_pkgs.sh -f <(echo 'domain.com') -r 192.... -u z
 
 - 使用宝塔api可以批量创建站点,但是速度并没有想象中的快速;如果线程数开太多的话,还容易报错,线程数建议不超过10;
 
-- 另一种方案是构造宝塔约定的建站字符串,例如仓库包含专门的powershell命令来生成
+- 常规批量建站推荐使用 Python 主流程 [wp_site_deploy](../pys/wp_site_deploy/README.md)（`Deploy-WpSitesOnline` 或 `wp_site_stage.py bt`），会自动预查已有站点、控制调用间隔、在未安装指定 PHP 版本时回退并写入 WordPress 伪静态；服务器端迁移建站可使用 [backup_sites/create_baota_sites.py](backup_sites/create_baota_sites.py)（`--dry-run` 可预览宝塔批量格式行，实际写入需在目标宝塔服务器上用 `/usr/bin/btpython` 运行）。说明见 [建站命令行说明](../pys/Readme@建站命令行说明.md) 与 [批量建站总览](../pys/Readme@批量建站总览.md)。
+
+- 另一种方案是构造宝塔约定的建站字符串,例如仓库包含专门的powershell命令来生成（仍保留，用于人工粘贴到宝塔面板“批量建站”）：
 
   ```powershell
-  Get-BatchSiteBuilderLinesFromTable -Table C:\Users\Administrator\Desktop\table-s3.conf  -Structure "Domain,User"
+  Get-BatchSiteBuilderLinesFromTable -Table /path/to/table.conf -Structure "Domain,User"
   ```
+
+  表文件读取自动识别 UTF-8（带或不带 BOM）、UTF-16/UTF-32（带 BOM）与 GB18030（兼容 GB2312/GBK）编码；支持旧版无表头两列简表与带表头的统一建站主表（按 `Domain`/`User` 等表头别名映射所需列，人员名经 `SpiderTeam.json` 映射为站点目录名）。
 
   这会生成形如下面的建站规则,粘贴到宝塔的批量建站中.
 

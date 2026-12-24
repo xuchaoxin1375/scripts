@@ -485,6 +485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if profile.loaded:
         logger.info("部署默认参数：%s", defaults.defaults_log_target(profile))
+    defaults.log_profile_warnings(profile, logger)
     try:
         return int(args.handler(args, logger))
     except ConfigError as exc:

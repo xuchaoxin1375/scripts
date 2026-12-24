@@ -137,7 +137,11 @@ def load_accounts(config_path: Path) -> list[dict[str, Any]]:
 def pick_account(accounts: Sequence[dict[str, Any]], selector: str) -> dict[str, Any]:
     target = str(selector or "").strip()
     if not target:
-        raise ConfigError("必须通过 --cf-account 指定 Cloudflare 账号。")
+        raise ConfigError(
+            "未指定 Cloudflare 默认账号：请通过 --cf-account 指定，"
+            "或在 deploy_defaults.json 的 deploy.cf_account 配置，"
+            "或在主表每行填写 cf_account（CF账号）列。"
+        )
     exact = [
         account
         for account in accounts
@@ -250,10 +254,33 @@ def plan_row_accounts(
         ).strip()
         for row in rows
     }
-    need_default = not rows or any(not hint for hint in hints.values())
-    default_account = (
-        pick_account(accounts, default_selector) if need_default else None
-    )
+    missing_domains = [
+        str(getattr(row, "domain", ""))
+        for row in rows
+        if not hints.get(str(getattr(row, "domain", "")), "")
+    ]
+    default_account: dict[str, Any] | None = None
+    if not rows:
+        if not str(default_selector or "").strip():
+            raise ConfigError(
+                "主表为空，且未指定默认 Cloudflare 账号；请通过 --cf-account "
+                "或 deploy_defaults.json 的 deploy.cf_account 指定。"
+            )
+        default_account = pick_account(accounts, default_selector)
+    elif missing_domains:
+        if not str(default_selector or "").strip():
+            shown = "、".join(missing_domains[:10])
+            more = (
+                f" 等 {len(missing_domains)} 个行"
+                if len(missing_domains) > 10
+                else ""
+            )
+            raise ConfigError(
+                f"主表以下域名行未填写 cf_account（CF账号）列：{shown}{more}；"
+                "请补齐该列，或通过 --cf-account / deploy_defaults.json 的 "
+                "deploy.cf_account 指定默认账号。"
+            )
+        default_account = pick_account(accounts, default_selector)
     validate_row_cf_accounts(rows, accounts)
 
     accounts_by_domain: dict[str, dict[str, Any]] = {}
@@ -287,7 +314,7 @@ def plan_row_accounts(
         default_account=default_account,
         accounts_by_domain=accounts_by_domain,
         ordered_accounts=ordered_accounts,
-        used_default=need_default,
+        used_default=bool(missing_domains) or not rows,
     )
 
 

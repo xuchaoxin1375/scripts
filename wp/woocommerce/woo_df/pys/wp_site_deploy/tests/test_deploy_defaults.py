@@ -187,6 +187,192 @@ def test_load_deploy_defaults_resolves_paths_and_maps_fields(
     )
 
 
+def test_empty_optional_defaults_are_ignored_with_warnings(tmp_path: Path) -> None:
+    inputs = _write_minimal_inputs(tmp_path)
+    data = _base_profile(inputs, tmp_path)
+    data["table"] = ""
+    data["paths"] = {
+        "table_config": "",
+        "ns_table": None,
+        "routes_map": "  ",
+        "server_config": "",
+        "cf_config": None,
+        "cf_defaults": "",
+        "spaceship_config": "",
+        "team_json": None,
+        "ledger": "",
+    }
+    data["deploy"].update(
+        {
+            "cf_account": "  ",
+            "workers": None,
+            "retry_gap": "",
+            "php_version": "",
+            "sites_home": "",
+            "scheme": "",
+            "admin_id": None,
+            "reverse_nginx_conf_dir": None,
+        }
+    )
+    data["cloudflare"] = {
+        "ssl_mode": "",
+        "security_mode": None,
+        "default_forward_email": "",
+        "optimize": None,
+        "proxied": "",
+        "record_type": None,
+        "ttl": "",
+        "include_wildcard": None,
+    }
+    data["local"] = {
+        "templates_dir": "",
+        "nginx_home": None,
+        "db_port": "",
+        "archive_mode": None,
+        "site_image_dir_relative": "",
+    }
+    data["registrars"] = {
+        "ultahost": {"config": "", "account": None, "proxy": "  "},
+        "spaceship": None,
+    }
+    data["output"] = {"results_dir": None, "log_dir": ""}
+    profile_path = _write_json(
+        tmp_path / "deploy_configs" / "deploy_defaults.json", data
+    )
+    profile = defaults.load_deploy_defaults(profile_path)
+
+    assert profile.loaded is True
+    assert profile.scalar["cf_account"] == ""
+    assert profile.scalar["scheme"] == ""
+    assert profile.scalar["admin_id"] == ""
+    assert profile.scalar["reverse_nginx_conf_dir"] == ""
+    for key in (
+        "table",
+        "table_config",
+        "ns_table",
+        "routes_map",
+        "workers",
+        "retry_gap",
+        "php_version",
+        "ssl_mode",
+        "forward_email",
+        "security",
+        "record_type",
+        "ttl",
+    ):
+        assert key not in profile.scalar
+    assert profile.local.get("templates_dir") is None
+    assert profile.local.get("nginx_home") is None
+    assert profile.local.get("db_port") is None
+    assert profile.local.get("archive_mode") is None
+    assert profile.local.get("site_image_dir_relative") is None
+    assert profile.registrar_configs == {}
+    assert profile.registrar_accounts == {}
+    assert profile.registrar_proxies == {}
+    assert profile.results_dir == "" and profile.log_dir == ""
+
+    joined = "\n".join(profile.warnings)
+    for expected in (
+        "deploy.cf_account",
+        "deploy.workers",
+        "paths.table_config",
+        "cloudflare.ssl_mode",
+        "local.templates_dir",
+        "registrars.ultahost.proxy",
+        "registrars.spaceship",
+        "output.results_dir",
+        "table",
+    ):
+        assert expected in joined
+
+
+def test_empty_defaults_fall_back_to_builtin_and_empty_cf_account_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = _write_minimal_inputs(tmp_path)
+    for name in ("SERVER_ADMIN_ID", "WP_TEAM_JSON", "SP_CONFIG_PATH", "ULTAHOST_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    data = _base_profile(inputs, tmp_path)
+    data["deploy"] = {
+        "cf_account": "",
+        "workers": None,
+        "php_version": "",
+    }
+    data["cloudflare"] = {
+        "ssl_mode": "",
+        "security_mode": None,
+        "default_forward_email": "",
+    }
+    profile_path = _write_json(tmp_path / "deploy_defaults.json", data)
+    args, profile = defaults.parse_args_with_defaults(
+        build_parser(),
+        ["--defaults", str(profile_path), "--local-debug", "--no-result-csv"],
+        program="deploy_wpsitesonline",
+    )
+    assert profile.warnings
+    assert args.cf_account == ""
+    assert args.workers == 5
+    assert args.php_version == "85"
+    assert args.ssl_mode == ""
+    options = build_options(args)
+    assert options.cf_account == ""
+    assert options.workers == 5
+    assert options.php_version == "85"
+
+
+def test_empty_defaults_are_resolved_include_warnings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from wp_site_deploy import cli
+
+    inputs = _write_minimal_inputs(tmp_path)
+    data = _base_profile(inputs, tmp_path)
+    data["deploy"]["cf_account"] = ""
+    profile_path = _write_json(tmp_path / "deploy_defaults.json", data)
+    code = cli.main(
+        ["--defaults", str(profile_path), "--show-effective-config"]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    payload = json.loads(captured.out)
+    assert payload["options"]["cf_account"] == ""
+    assert any(
+        "deploy.cf_account" in message
+        for message in payload["defaults"]["warnings"]
+    )
+
+
+def test_main_local_debug_with_empty_cf_account_and_table_column(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from wp_site_deploy import cli
+
+    inputs = _write_minimal_inputs(tmp_path)
+    inputs["table"].write_text(
+        "域名,注册商,数据采集员,服务器,cf_account\n"
+        "example.com,ultahost,张三,192.0.2.20,cf10\n"
+        "example.org,ultahost,李四,192.0.2.20,cf20\n",
+        encoding="utf-8",
+    )
+    data = _base_profile(inputs, tmp_path)
+    data["deploy"]["cf_account"] = ""
+    profile_path = _write_json(tmp_path / "deploy_defaults.json", data)
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(inputs["configs"]))
+    for name in ("SERVER_ADMIN_ID", "WP_TEAM_JSON", "SP_CONFIG_PATH", "ULTAHOST_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+
+    code = cli.main(
+        ["--defaults", str(profile_path), "--local-debug", "--no-result-csv"]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert "LocalDebug" in captured.out
+    assert "deploy.cf_account 为空" in captured.out
+    assert "CF 账号默认=(未设置，按主表 CF账号 列)" in captured.out
+
+
 def test_template_deploy_defaults_is_valid() -> None:
     template = (
         Path(__file__).resolve().parents[6]

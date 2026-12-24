@@ -154,16 +154,18 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 `deploy_wpsitesonline.py` 与 `wp_site_stage.py` 各子命令共享同一份部署默认参数；相对路径按部署默认参数文件所在目录解析。`--no-defaults` 可忽略自动发现的文件（命令行与环境变量仍生效）；`--defaults PATH` 必须指向存在的 JSON 文件，且不能与 `--no-defaults` 同时使用。`deploy_wpsitesonline.py` 额外支持 `--show-effective-config`，输出最终生效配置（JSON，代理凭据打码）后退出，不执行部署。
 
+可选字段的值可以留空（`""` 或 `null`）：路径、数值、枚举与开关等留空时按“未配置”处理，不覆盖命令行参数、环境变量、自动发现或内置默认值，并在启动日志中输出警告；`--show-effective-config` 的 `defaults.warnings` 会列出这些空值。`deploy.cf_account` 留空表示不设置默认 Cloudflare 账号（完整部署与 CF 写阶段不再回退内置 `account1`），适合主表 `cf_account`（CF账号）列逐行填写账号的场景；若主表存在空账号行且未传 `--cf-account`，会在联网前报错并列出对应域名；`cf-status` 对空账号行保留环境变量凭据与 `account1` 兜底。`deploy.scheme`、`deploy.admin_id`、`deploy.reverse_nginx_conf_dir` 的空值按原有语义表示关闭或未设置，不产生警告。
+
 支持的配置分组：
 
 | 分组 | 字段 | 对应行为 |
 | --- | --- | --- |
-| 顶层 | `version`、`table` | `version` 当前为 `1`；`table` 为默认统一建站主表路径，省略 `--table` 时使用 |
-| `paths` | `table_config`、`ns_table`、`routes_map`、`server_config`、`cf_config`、`cf_defaults`、`spaceship_config`、`team_json`、`ledger` | 各配置文件与部署记录路径；未配置的项继续按原规则自动发现 |
-| `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`php_version`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值、并发与等待、宝塔 PHP 版本偏好（如 `"8.5"`）、建站目录与反代参数 |
-| `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；存在时覆盖 `cf_config.json` 中同名字段；`default_forward_email` 仅作账号无注册邮箱时的旧全局兜底 |
-| `registrars.<name>` | `config`、`account`、`proxy` | 指定域名商配置路径、账号与显式代理 URL；当前支持显式代理的内置适配器为 Ultahost、Hostinger、NameSilo、OpenProvider；Spaceship 仍使用系统/环境代理 |
-| `output` | `results_dir`、`log_dir` | 未显式指定 `--result-csv`/`--log-file` 时，结果 CSV 写入 `results_dir`；设置 `log_dir` 且未指定 `--log-file` 时按运行时间戳生成日志文件 |
+| 顶层 | `version`、`table` | `version` 当前为 `1`；`table` 为默认统一建站主表路径，省略或留空时仍需按命令行 `--table` 提供 |
+| `paths` | `table_config`、`ns_table`、`routes_map`、`server_config`、`cf_config`、`cf_defaults`、`spaceship_config`、`team_json`、`ledger` | 各配置文件与部署记录路径；未配置或留空的项继续按原规则自动发现 |
+| `deploy` | `cf_account`、`workers`、`cf_workers`、`ss_workers`、`bt_workers`、`activation_workers`、`bt_interval`、`cf_rate_interval`、`retry_gap`、`max_retries`、`wait_basic`、`progress_interval`、`wait_log_interval`、`trigger_check`、`php_version`、`sites_home`、`remote_site_table`、`scheme`、`reverse_mode`、`admin_id`、`reverse_nginx_conf_dir` | 账号默认值（`cf_account` 可留空依赖主表列）、并发与等待、宝塔 PHP 版本偏好（如 `"8.5"`）、建站目录与反代参数；除显式允许空值的字段外，留空按未配置回退并警告 |
+| `cloudflare` | `ssl_mode`、`security_mode`、`default_forward_email`、`optimize`、`proxied`、`record_type`、`ttl`、`include_wildcard` | provision 与 DNS 默认参数；`security_mode` 取 `0` 或 `1`；非空时覆盖 `cf_config.json` 中同名字段，留空按未配置回退；`default_forward_email` 仅作账号无注册邮箱时的旧全局兜底 |
+| `registrars.<name>` | `config`、`account`、`proxy` | 指定域名商配置路径、账号与显式代理 URL；留空按未配置回退；当前支持显式代理的内置适配器为 Ultahost、Hostinger、NameSilo、OpenProvider；Spaceship 仍使用系统/环境代理 |
+| `output` | `results_dir`、`log_dir` | 未显式指定 `--result-csv`/`--log-file` 时，结果 CSV 写入 `results_dir`；设置 `log_dir` 且未指定 `--log-file` 时按运行时间戳生成日志文件；留空按未配置回退 |
 
 示例（路径与代理按本机修改）：
 
@@ -340,7 +342,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--server` | 由主表 `server` 列推导 | `server_config.json` 中的服务器名称，例如 `server2`；显式提供时必须与主表推导结果一致 |
-| `--cf-account` | `account1`，可被部署默认参数覆盖 | 主表 `cf_account`/`CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `cf_account` 非空的行按表列账号执行 |
+| `--cf-account` | `account1`；`deploy_defaults.json` 的 `deploy.cf_account` 可覆盖为空 | 主表 `cf_account`/`CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `cf_account` 非空的行按表列账号执行；默认参数明确留空时完整部署/CF 写阶段不再回退 `account1`，空账号行需显式传 `--cf-account`（`cf-status` 保留环境变量/account1 兜底） |
 | `--table` | 必填，可在部署默认参数中配置 `table` | 统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列不影响读取）；无表头旧表会被拒绝 |
 | `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON（`columns` 映射表头到规范字段、`registrars` 映射注册商别名）；优先级：显式参数 > `deploy_defaults.json` 的 `paths.table_config` > `deploy_configs/site_table.json` > 内置别名；模板见 [Config/deploy_configs_templates/site_table.json](../../../../../Config/deploy_configs_templates/site_table.json) |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |

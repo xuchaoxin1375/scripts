@@ -735,10 +735,13 @@ def _run_activation(args: argparse.Namespace, logger: logging.Logger) -> int:
             state.activation = "missing-zone"
             state.add_error("activation: zone not found in Cloudflare account")
         if missing:
+            missing_accounts = "、".join(
+                sorted({state.cf_account for state in missing if state.cf_account})
+            ) or (args.cf_account or "(未指定)")
             stage_log.warning(
                 "%d 个域名在 CF 账号 %s 中不存在 zone，无法检查激活：%s",
                 len(missing),
-                args.cf_account,
+                missing_accounts,
                 "、".join(state.domain for state in missing[:10]),
             )
 
@@ -1148,10 +1151,13 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
                 "provision: zone not found in Cloudflare account；请先运行 cf-zone-dns 阶段"
             )
         if missing:
+            missing_accounts = "、".join(
+                sorted({state.cf_account for state in missing if state.cf_account})
+            ) or (args.cf_account or "(未指定)")
             stage_log.warning(
                 "%d 个域名在 CF 账号 %s 中不存在 zone，已跳过 provision：%s",
                 len(missing),
-                args.cf_account,
+                missing_accounts,
                 "、".join(state.domain for state in missing[:10]),
             )
 
@@ -2394,6 +2400,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if profile.loaded:
         logger.info("部署默认参数：%s", defaults.defaults_log_target(profile))
+    defaults.log_profile_warnings(profile, logger)
     try:
         return int(args.handler(args, logger))
     except DeployError as exc:

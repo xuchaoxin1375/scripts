@@ -303,6 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         defaults.apply_parser_defaults(parser, profile)
         args = parser.parse_args(remaining)
+        _print_warnings(profile.warnings)
         return int(args.handler(args))
     except DeployError as exc:
         print(f"错误：{exc}", file=sys.stderr)

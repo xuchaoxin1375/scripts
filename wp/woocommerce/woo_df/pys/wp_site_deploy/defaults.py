@@ -8,6 +8,11 @@
 3. 部署默认参数 JSON（``--defaults`` 或 ``deploy_configs/deploy_defaults.json``）；
 4. 现有 ``cf_config.json`` 与内置默认值。
 
+默认参数文件可省略，也可写入 ``deploy_configs/deploy_defaults.json``。
+可选字段允许留空（``""``、``null`` 或纯空白）：按未配置处理并收集警告，
+不覆盖命令行、环境变量、自动发现或内置默认值；``deploy.cf_account``
+显式留空表示不提供默认 CF 账号，供主表 ``cf_account`` 列逐行指定。
+
 相对路径按部署默认参数文件所在目录解析。
 """
 
@@ -138,6 +143,7 @@ class DeployDefaults:
     local: dict[str, Any] = field(default_factory=dict)
     results_dir: str = ""
     log_dir: str = ""
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def loaded(self) -> bool:
@@ -157,6 +163,30 @@ def resolve_deploy_defaults_path(
         return path
     candidate = deploy_configs_dir() / PROFILE_FILENAME
     return candidate if candidate.exists() else None
+
+
+def _is_blank(value: Any) -> bool:
+    """JSON 中的 null、空字符串或纯空白字符串都视为“留空”。"""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _warn_empty(
+    warnings: list[str],
+    path: Path,
+    key: str,
+    behavior: str = "已按未配置处理（使用命令行参数、环境变量或内置默认/自动发现）。",
+) -> None:
+    warnings.append(f"{path} 的 {key} 为空，{behavior}")
+
+
+def _optional_mapping(
+    raw: Any, path: Path, key: str, warnings: list[str]
+) -> dict[str, Any] | None:
+    """可省略的分组；null 视为留空并给出警告，非对象仍按格式错误处理。"""
+    if raw is None:
+        warnings.append(f"{path} 的 {key} 为空，已忽略该分组。")
+        return None
+    return _require_mapping(raw, path, key)
 
 
 def _fail(path: Path, key: str, message: str) -> None:
@@ -251,17 +281,54 @@ def _resolve_path_value(value: Any, path: Path, key: str, base_dir: Path) -> str
 
 
 def _parse_deploy_section(
-    raw: Any, path: Path, scalar: dict[str, Any]
+    raw: Any,
+    path: Path,
+    scalar: dict[str, Any],
+    warnings: list[str],
 ) -> None:
-    section = _require_mapping(raw, path, "deploy")
+    section = _optional_mapping(raw, path, "deploy", warnings)
+    if section is None:
+        return
     unknown = sorted(set(section) - _DEPLOY_KEYS)
     if unknown:
         _fail(path, f"deploy.{unknown[0]}", "未知配置项。")
     for key, value in section.items():
         label = f"deploy.{key}"
         if key == "cf_account":
-            scalar["cf_account"] = _require_str(value, path, label)
-        elif key in {
+            if _is_blank(value):
+                scalar["cf_account"] = ""
+                warnings.append(
+                    f"{path} 的 deploy.cf_account 为空：不设置默认 Cloudflare 账号"
+                    "（完整部署/CF 写阶段不回退 account1）；若主表存在未填写 "
+                    "cf_account（CF账号）列的行，请通过 --cf-account 指定默认账号。"
+                )
+            else:
+                scalar["cf_account"] = _require_str(value, path, label)
+            continue
+        if key == "scheme":
+            text = (
+                ""
+                if value is None
+                else _require_str(value, path, label, allow_empty=True)
+            ).lower()
+            if text in {"", "none"}:
+                scalar["scheme"] = ""
+            elif text in {"auto", "http", "https"}:
+                scalar["scheme"] = text
+            else:
+                _fail(path, label, "必须是 auto、http、https、none 或空字符串。")
+            continue
+        if key in {"admin_id", "reverse_nginx_conf_dir"}:
+            scalar[key] = (
+                ""
+                if value is None
+                else _require_str(value, path, label, allow_empty=True)
+            )
+            continue
+        if _is_blank(value):
+            _warn_empty(warnings, path, label)
+            continue
+        if key in {
             "workers",
             "cf_workers",
             "ss_workers",
@@ -271,7 +338,13 @@ def _parse_deploy_section(
             scalar[key] = _require_int(
                 value, path, label, minimum=1, maximum=20
             )
-        elif key in {"bt_interval", "cf_rate_interval", "wait_basic", "progress_interval", "wait_log_interval"}:
+        elif key in {
+            "bt_interval",
+            "cf_rate_interval",
+            "wait_basic",
+            "progress_interval",
+            "wait_log_interval",
+        }:
             scalar[key] = _require_number(
                 value, path, label, minimum=0.0
             )
@@ -291,26 +364,18 @@ def _parse_deploy_section(
                 _fail(path, label, str(exc))
         elif key in {"sites_home", "remote_site_table"}:
             scalar[key] = _require_str(value, path, label)
-        elif key == "scheme":
-            text = _require_str(value, path, label, allow_empty=True).lower()
-            if text in {"", "none"}:
-                scalar["scheme"] = ""
-            elif text in {"auto", "http", "https"}:
-                scalar["scheme"] = text
-            else:
-                _fail(path, label, "必须是 auto、http、https、none 或空字符串。")
         elif key == "reverse_mode":
             scalar["reverse_mode"] = _require_enum(
                 value, path, label, {"base", "tenants"}
             )
-        elif key in {"admin_id", "reverse_nginx_conf_dir"}:
-            scalar[key] = _require_str(value, path, label, allow_empty=True)
 
 
 def _parse_local_section(
     raw: Any, path: Path, base_dir: Path, defaults: DeployDefaults
 ) -> None:
-    section = _require_mapping(raw, path, "local")
+    section = _optional_mapping(raw, path, "local", defaults.warnings)
+    if section is None:
+        return
     unknown = sorted(
         set(section)
         - set(_LOCAL_PATH_KEYS)
@@ -322,14 +387,16 @@ def _parse_local_section(
         _fail(path, f"local.{unknown[0]}", "未知配置项。")
     for key, value in section.items():
         label = f"local.{key}"
+        if _is_blank(value):
+            if key != "site_image_dir_relative":
+                _warn_empty(defaults.warnings, path, label)
+            continue
         if key in _LOCAL_PATH_KEYS:
             defaults.local[key] = _resolve_path_value(
                 value, path, label, base_dir
             )
         elif key in _LOCAL_STRING_KEYS:
-            defaults.local[key] = _require_str(
-                value, path, label, allow_empty=key == "site_image_dir_relative"
-            )
+            defaults.local[key] = _require_str(value, path, label)
         elif key == "archive_mode":
             defaults.local[key] = _require_enum(
                 value, path, label, {"zip", "7z", "tar", "lz4", "zstd"}
@@ -353,14 +420,22 @@ def _parse_local_section(
 
 
 def _parse_cloudflare_section(
-    raw: Any, path: Path, scalar: dict[str, Any]
+    raw: Any,
+    path: Path,
+    scalar: dict[str, Any],
+    warnings: list[str],
 ) -> None:
-    section = _require_mapping(raw, path, "cloudflare")
+    section = _optional_mapping(raw, path, "cloudflare", warnings)
+    if section is None:
+        return
     unknown = sorted(set(section) - _CLOUDFLARE_KEYS)
     if unknown:
         _fail(path, f"cloudflare.{unknown[0]}", "未知配置项。")
     for key, value in section.items():
         label = f"cloudflare.{key}"
+        if _is_blank(value):
+            _warn_empty(warnings, path, label)
+            continue
         if key == "ssl_mode":
             scalar["ssl_mode"] = _require_enum(
                 value, path, label, _SSL_MODES
@@ -387,30 +462,44 @@ def _parse_cloudflare_section(
 def _parse_registrars_section(
     raw: Any, path: Path, base_dir: Path, defaults: DeployDefaults
 ) -> None:
-    section = _require_mapping(raw, path, "registrars")
+    section = _optional_mapping(raw, path, "registrars", defaults.warnings)
+    if section is None:
+        return
     for raw_name, entry_raw in section.items():
         name = str(raw_name).strip().lower()
         if not _PROVIDER_NAME.fullmatch(name):
             _fail(path, f"registrars.{raw_name}", "域名商标识不合法。")
-        entry = _require_mapping(
-            entry_raw, path, f"registrars.{name}"
-        )
+        entry_key = f"registrars.{name}"
+        if _is_blank(entry_raw):
+            defaults.warnings.append(
+                f"{path} 的 {entry_key} 为空，已忽略该域名商配置。"
+            )
+            continue
+        entry = _require_mapping(entry_raw, path, entry_key)
         unknown = sorted(set(entry) - _REGISTRAR_KEYS)
         if unknown:
-            _fail(path, f"registrars.{name}.{unknown[0]}", "未知配置项。")
+            _fail(path, f"{entry_key}.{unknown[0]}", "未知配置项。")
         if "config" in entry:
-            defaults.registrar_configs[name] = _resolve_path_value(
-                entry["config"],
-                path,
-                f"registrars.{name}.config",
-                base_dir,
-            )
+            label = f"{entry_key}.config"
+            if _is_blank(entry["config"]):
+                _warn_empty(defaults.warnings, path, label)
+            else:
+                defaults.registrar_configs[name] = _resolve_path_value(
+                    entry["config"], path, label, base_dir
+                )
         if "account" in entry:
-            defaults.registrar_accounts[name] = _require_str(
-                entry["account"], path, f"registrars.{name}.account"
-            )
+            label = f"{entry_key}.account"
+            if _is_blank(entry["account"]):
+                _warn_empty(defaults.warnings, path, label)
+            else:
+                defaults.registrar_accounts[name] = _require_str(
+                    entry["account"], path, label
+                )
         if "proxy" in entry:
-            label = f"registrars.{name}.proxy"
+            label = f"{entry_key}.proxy"
+            if _is_blank(entry["proxy"]):
+                _warn_empty(defaults.warnings, path, label)
+                continue
             raw_proxy = _require_str(entry["proxy"], path, label)
             try:
                 url = validate_proxy_url(
@@ -461,48 +550,64 @@ def load_deploy_defaults(
     base_dir = path.parent
     defaults = DeployDefaults(path=path, source=source)
     scalar = defaults.scalar
+    warnings = defaults.warnings
     if "table" in raw:
-        scalar["table"] = _resolve_path_value(
-            raw["table"], path, "table", base_dir
-        )
-    if "paths" in raw:
-        section = _require_mapping(raw["paths"], path, "paths")
-        unknown = sorted(set(section) - set(_PATH_KEYS))
-        if unknown:
-            _fail(path, f"paths.{unknown[0]}", "未知配置项。")
-        for key, value in section.items():
-            scalar[key] = _resolve_path_value(
-                value, path, f"paths.{key}", base_dir
+        if _is_blank(raw["table"]):
+            _warn_empty(warnings, path, "table")
+        else:
+            scalar["table"] = _resolve_path_value(
+                raw["table"], path, "table", base_dir
             )
+    if "paths" in raw:
+        section = _optional_mapping(raw["paths"], path, "paths", warnings)
+        if section is not None:
+            unknown = sorted(set(section) - set(_PATH_KEYS))
+            if unknown:
+                _fail(path, f"paths.{unknown[0]}", "未知配置项。")
+            for key, value in section.items():
+                label = f"paths.{key}"
+                if _is_blank(value):
+                    _warn_empty(warnings, path, label)
+                    continue
+                scalar[key] = _resolve_path_value(
+                    value, path, label, base_dir
+                )
     if "deploy" in raw:
-        _parse_deploy_section(raw["deploy"], path, scalar)
+        _parse_deploy_section(raw["deploy"], path, scalar, warnings)
     if "local" in raw:
         _parse_local_section(raw["local"], path, base_dir, defaults)
     if "cloudflare" in raw:
-        _parse_cloudflare_section(raw["cloudflare"], path, scalar)
+        _parse_cloudflare_section(raw["cloudflare"], path, scalar, warnings)
     if "registrars" in raw:
         _parse_registrars_section(
             raw["registrars"], path, base_dir, defaults
         )
     if "output" in raw:
-        section = _require_mapping(raw["output"], path, "output")
-        unknown = sorted(set(section) - _OUTPUT_KEYS)
-        if unknown:
-            _fail(path, f"output.{unknown[0]}", "未知配置项。")
-        if "results_dir" in section:
-            defaults.results_dir = _resolve_path_value(
-                section["results_dir"],
-                path,
-                "output.results_dir",
-                base_dir,
-            )
-        if "log_dir" in section:
-            defaults.log_dir = _resolve_path_value(
-                section["log_dir"],
-                path,
-                "output.log_dir",
-                base_dir,
-            )
+        section = _optional_mapping(raw["output"], path, "output", warnings)
+        if section is not None:
+            unknown = sorted(set(section) - _OUTPUT_KEYS)
+            if unknown:
+                _fail(path, f"output.{unknown[0]}", "未知配置项。")
+            if "results_dir" in section:
+                if _is_blank(section["results_dir"]):
+                    _warn_empty(warnings, path, "output.results_dir")
+                else:
+                    defaults.results_dir = _resolve_path_value(
+                        section["results_dir"],
+                        path,
+                        "output.results_dir",
+                        base_dir,
+                    )
+            if "log_dir" in section:
+                if _is_blank(section["log_dir"]):
+                    _warn_empty(warnings, path, "output.log_dir")
+                else:
+                    defaults.log_dir = _resolve_path_value(
+                        section["log_dir"],
+                        path,
+                        "output.log_dir",
+                        base_dir,
+                    )
     return defaults
 
 
@@ -514,7 +619,7 @@ def add_defaults_arguments(parser: argparse.ArgumentParser) -> None:
         default="",
         help=(
             "统一部署默认参数 JSON；默认自动查找 deploy_configs/deploy_defaults.json；"
-            "显式指定时必须存在，相对路径按该文件所在目录解析。"
+            "显式指定时必须存在，相对路径按该文件所在目录解析；可选字段可留空（按未配置回退并警告）。"
         ),
     )
     parser.add_argument(
@@ -729,6 +834,12 @@ def defaults_log_target(profile: DeployDefaults) -> str:
         return "(未加载)"
     label = "显式指定" if profile.source == "explicit" else "自动发现"
     return f"{profile.path}（{label}）"
+
+
+def log_profile_warnings(profile: DeployDefaults, logger: Any) -> None:
+    """把加载部署默认参数时收集的空值/兼容性警告写入日志。"""
+    for message in profile.warnings:
+        logger.warning(message)
 
 
 def mask_proxy_url(url: str) -> str:

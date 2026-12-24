@@ -235,6 +235,12 @@ function Get-BatchSiteBuilderLinesFromTable
     <# 
     .SYNOPSIS
     从表格中获取批量建站语句,内部调用Get-BatchSiteBuilderLines,但是更适合从特定格式的文件中读取要构造的批量建站语句
+    .DESCRIPTION
+    表文件自动识别 BOM（UTF-8/UTF-16/UTF-32）、UTF-8 与 GB18030（兼容 GB2312/GBK）编码；
+    支持旧版无表头两列简表与带表头的统一建站主表（按表头别名映射 Domain/User 等结构列）。
+    本命令生成粘贴到宝塔面板批量建站界面的文本；自动创建空站与写入伪静态请使用
+    Python 的 Deploy-WpSitesOnline 或 wp_site_stage.py bt；服务器端迁移建站可使用
+    sh/backup_sites/create_baota_sites.py（--dry-run 可预览宝塔批量格式）。
 
     .EXAMPLE
      Get-BatchSiteBuilderLinesFromTable -Table $desktop/table-s3.conf -Structure "Domain,User"
@@ -268,8 +274,14 @@ n.com,www.n.com,*.n.com      |/www/wwwroot/yxj/n.com/wordpress      |0|0|74
     # Write-Debug "dicts: $dicts"
     # Get-DictView @($dicts)
 
+    $siteExpressions = ""
     foreach ($dict in $dicts)
     {
+        if ([string]::IsNullOrWhiteSpace([string]$dict.User))
+        {
+            Write-Warning "跳过缺少人员（User/数据采集员）的表格行：$($dict.Domain)"
+            continue
+        }
         Write-Verbose $dict.GetEnumerator() #-Verbose
         # $dictplus = @{}
 
@@ -348,6 +360,11 @@ function Start-BatchSitesBuild
 
         foreach ($dict in $dicts)
         {
+            if ([string]::IsNullOrWhiteSpace([string]$dict.User))
+            {
+                Write-Warning "跳过缺少人员（User/数据采集员）的表格行：$($dict.Domain)"
+                continue
+            }
             Write-Verbose $dict.GetEnumerator() #-Verbose
             # $dictplus = @{}
 

@@ -263,11 +263,11 @@ class Deployment:
                     )
         self.main.info(
             "CF 账号默认=%s，配置=%s",
-            self.options.cf_account,
+            self.options.cf_account or "(未设置，按主表 CF账号 列)",
             self.options.cf_config or "(未指定)",
         )
         cf_account_counts = Counter(
-            row.cf_account or "(默认)" for row in self.rows
+            row.cf_account or "(未指定)" for row in self.rows
         )
         if any(row.cf_account for row in self.rows):
             self.main.info(

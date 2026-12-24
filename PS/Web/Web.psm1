@@ -135,6 +135,277 @@ function Update-SSNameServers
 }
 
 
+function Get-DomainTableHeaderKey
+{
+    param([string]$Value)
+    if ($null -eq $Value) { return '' }
+    $text = $Value.Replace(([string][char]0xFEFF), '').Trim()
+    try
+    {
+        $text = $text.Normalize([System.Text.NormalizationForm]::FormKC)
+    }
+    catch
+    {
+    }
+    $text = $text -replace '[\s_\-]+', ''
+    return $text.ToLowerInvariant()
+}
+
+function Get-DomainTableHeaderAliasMap
+{
+    $aliases = @{
+        'domain'         = @('域名', 'domain', '站点域名', '主域名')
+        'registrar'      = @('注册商', 'registrar', '域名商')
+        'cf_account'     = @('CF账号', 'cf账号', 'Cloudflare账号', 'CF账户', 'cf_account', 'cfaccount')
+        'user'           = @('数据采集员', '数据采集人员', '采集员', '人员', '归属人员', '用户名', '用户', 'user')
+        'template'       = @('模板', '模板名', '模板代号', 'template')
+        'title'          = @('网站标题', '站点标题', '标题', 'title', 'site_title', 'sitetitle')
+        'remove_mall'    = @('限制品类等级', 'mallpay/xpaid品类限制移除插件2', 'mallpay/xpaid品类限制移除', '限制品类', '插件移除', 'remove_mall', 'removemall')
+        'server'         = @('服务器', '服务器IP', '服务器地址', 'server', 'server_ip', 'serverip', 'backend_ip', 'backendip', 'ip')
+        'reverse_server' = @('反代服务器', '反向代理服务器', '反代', 'reverse_server', 'reverse-server', 'reverseserver', 'reverseproxy')
+    }
+    $map = @{}
+    foreach ($canonical in $aliases.Keys)
+    {
+        foreach ($alias in $aliases[$canonical])
+        {
+            $key = Get-DomainTableHeaderKey $alias
+            if ($key)
+            {
+                $map[$key] = $canonical
+            }
+        }
+    }
+    return $map
+}
+
+function Read-DomainTableTextFile
+{
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $fullPath = $Path
+    try
+    {
+        $fullPath = (Get-Item -LiteralPath $Path -ErrorAction Stop).FullName
+    }
+    catch
+    {
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($fullPath)
+    if ($bytes.Length -eq 0)
+    {
+        return @{ Text = ''; Encoding = 'empty' }
+    }
+
+    $utf8Strict = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false, $true
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    {
+        try
+        {
+            return @{
+                Text     = $utf8Strict.GetString($bytes, 3, $bytes.Length - 3)
+                Encoding = 'utf-8-sig'
+            }
+        }
+        catch
+        {
+            throw "无法解码表文件 [$fullPath]：带 UTF-8 BOM 但内容不是有效 UTF-8，请另存为 UTF-8。"
+        }
+    }
+    if ($bytes.Length -ge 4 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE -and $bytes[2] -eq 0x00 -and $bytes[3] -eq 0x00)
+    {
+        try
+        {
+            $encoding = New-Object -TypeName System.Text.UTF32Encoding -ArgumentList $false, $false, $true
+            return @{ Text = $encoding.GetString($bytes, 4, $bytes.Length - 4); Encoding = 'utf-32-le' }
+        }
+        catch
+        {
+            throw "无法解码表文件 [$fullPath]：带 UTF-32 LE BOM 但内容不是有效 UTF-32，请另存为 UTF-8。"
+        }
+    }
+    if ($bytes.Length -ge 4 -and $bytes[0] -eq 0x00 -and $bytes[1] -eq 0x00 -and $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF)
+    {
+        try
+        {
+            $encoding = New-Object -TypeName System.Text.UTF32Encoding -ArgumentList $true, $false, $true
+            return @{ Text = $encoding.GetString($bytes, 4, $bytes.Length - 4); Encoding = 'utf-32-be' }
+        }
+        catch
+        {
+            throw "无法解码表文件 [$fullPath]：带 UTF-32 BE BOM 但内容不是有效 UTF-32，请另存为 UTF-8。"
+        }
+    }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE)
+    {
+        try
+        {
+            $encoding = New-Object -TypeName System.Text.UnicodeEncoding -ArgumentList $false, $false, $true
+            return @{ Text = $encoding.GetString($bytes, 2, $bytes.Length - 2); Encoding = 'utf-16-le' }
+        }
+        catch
+        {
+            throw "无法解码表文件 [$fullPath]：带 UTF-16 LE BOM 但内容不是有效 UTF-16，请另存为 UTF-8。"
+        }
+    }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF)
+    {
+        try
+        {
+            $encoding = New-Object -TypeName System.Text.UnicodeEncoding -ArgumentList $true, $false, $true
+            return @{ Text = $encoding.GetString($bytes, 2, $bytes.Length - 2); Encoding = 'utf-16-be' }
+        }
+        catch
+        {
+            throw "无法解码表文件 [$fullPath]：带 UTF-16 BE BOM 但内容不是有效 UTF-16，请另存为 UTF-8。"
+        }
+    }
+    try
+    {
+        return @{ Text = $utf8Strict.GetString($bytes); Encoding = 'utf-8' }
+    }
+    catch
+    {
+    }
+    try
+    {
+        $gb18030 = [System.Text.Encoding]::GetEncoding(54936, [System.Text.EncoderFallback]::ExceptionFallback, [System.Text.DecoderFallback]::ExceptionFallback)
+        return @{ Text = $gb18030.GetString($bytes); Encoding = 'gb18030' }
+    }
+    catch
+    {
+        $providerType = 'System.Text.CodePagesEncodingProvider' -as [type]
+        if ($providerType)
+        {
+            try
+            {
+                [System.Text.Encoding]::RegisterProvider($providerType::Instance)
+                $gb18030 = [System.Text.Encoding]::GetEncoding(54936, [System.Text.EncoderFallback]::ExceptionFallback, [System.Text.DecoderFallback]::ExceptionFallback)
+                return @{ Text = $gb18030.GetString($bytes); Encoding = 'gb18030' }
+            }
+            catch
+            {
+            }
+        }
+    }
+    throw "无法解码表文件 [$fullPath]：已尝试 BOM（UTF-8/UTF-16/UTF-32）、UTF-8 与 GB18030（兼容 GB2312/GBK），均失败；请另存为 UTF-8。"
+}
+
+function Get-DomainTableLineDelimiter
+{
+    param([string]$Line)
+    if ($Line.IndexOf("`t") -ge 0) { return "`t" }
+    if ($Line.IndexOf(',') -ge 0) { return ',' }
+    if ($Line.IndexOf(';') -ge 0) { return ';' }
+    return 'whitespace'
+}
+
+function Split-DomainTableLine
+{
+    param([string]$Line, [string]$Delimiter)
+    if ($null -eq $Line) { return @() }
+    if ($Delimiter -eq 'whitespace')
+    {
+        $trimmed = $Line.Trim()
+        if ($trimmed -eq '') { return @() }
+        return @($trimmed -split '\s+')
+    }
+    $delimiterChar = [char]$Delimiter[0]
+    $cells = New-Object System.Collections.ArrayList
+    $current = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    for ($i = 0; $i -lt $Line.Length; $i++)
+    {
+        $ch = $Line[$i]
+        if ($ch -eq '"')
+        {
+            if ($inQuotes -and ($i + 1) -lt $Line.Length -and $Line[$i + 1] -eq '"')
+            {
+                [void]$current.Append('"')
+                $i++
+            }
+            else
+            {
+                $inQuotes = -not $inQuotes
+            }
+        }
+        elseif ($ch -eq $delimiterChar -and -not $inQuotes)
+        {
+            [void]$cells.Add($current.ToString().Trim())
+            [void]$current.Clear()
+        }
+        else
+        {
+            [void]$current.Append($ch)
+        }
+    }
+    [void]$cells.Add($current.ToString().Trim())
+    return @($cells.ToArray())
+}
+
+function ConvertTo-DomainTableDomainValue
+{
+    param([string]$Value, [switch]$KeepWWW)
+    $text = ([string]$Value).Trim()
+    if (-not $text) { return '' }
+    $text = $text -replace '^[a-zA-Z][a-zA-Z0-9+.-]*://', ''
+    $slashIndex = $text.IndexOf('/')
+    if ($slashIndex -ge 0)
+    {
+        $text = $text.Substring(0, $slashIndex)
+    }
+    $text = $text.TrimEnd('/')
+    if (-not $KeepWWW)
+    {
+        $text = $text -replace '^www\.', ''
+    }
+    return $text
+}
+
+function Resolve-DomainTableUserName
+{
+    param(
+        [string]$UserName,
+        $SiteOwnersDict,
+        [string]$Location,
+        [string]$EncodingName,
+        [string]$SourcePath
+    )
+    $mapping = $null
+    if ($SiteOwnersDict -is [System.Collections.IDictionary])
+    {
+        if ($SiteOwnersDict.Contains($UserName))
+        {
+            $mapping = $SiteOwnersDict[$UserName]
+        }
+    }
+    elseif ($null -ne $SiteOwnersDict)
+    {
+        $prop = $SiteOwnersDict.PSObject.Properties[$UserName]
+        if ($null -ne $prop)
+        {
+            $mapping = $prop.Value
+        }
+    }
+    if ($null -eq $mapping -or [string]::IsNullOrWhiteSpace([string]$mapping))
+    {
+        $sourceHint = if ($SourcePath) { "表文件 [$SourcePath]" } else { '多行表输入' }
+        $keysHint = ''
+        if ($SiteOwnersDict -is [System.Collections.IDictionary] -and $SiteOwnersDict.Count -gt 0)
+        {
+            $keys = @($SiteOwnersDict.Keys | Where-Object { $_ -ne 'DFTableStructure' } | ForEach-Object { [string]$_ } | Sort-Object)
+            if ($keys.Count -gt 0)
+            {
+                $shown = @($keys | Select-Object -First 12)
+                $more = if ($keys.Count -gt $shown.Count) { ' 等' } else { '' }
+                $keysHint = "；可用人员映射键：$($shown -join '、')$more"
+            }
+        }
+        throw "Translate user name [$UserName] failed,please check the dictionary（$Location，$sourceHint，编码=$EncodingName$keysHint）。请检查人员映射 SpiderTeam.json 或确认表格编码为 UTF-8/GB18030。"
+    }
+    return [string]$mapping
+}
+
 function Get-DomainUserDictFromTable
 {
     <# 
@@ -142,6 +413,10 @@ function Get-DomainUserDictFromTable
     解析从 Excel 粘贴的 "域名" "用户名" 简表，并根据提供的字典翻译用户名。
 
     .NOTES
+    表文件自动识别 BOM（UTF-8/UTF-16/UTF-32）、UTF-8 与 GB18030（兼容 GB2312/GBK）编码。
+    带表头的文件（含统一建站主表，英文表头并兼容中文别名）按表头名映射 Structure 所需列；
+    无表头的旧简表仍按 Structure 位置解析。
+
     示例字典：
     $SiteOwnersDict = @{
         "郑" = "zw"
@@ -207,116 +482,232 @@ www.d2.com    李
 
 
     # 解析表头结构
-    $columns = $Structure -split ','
+    if ([string]::IsNullOrWhiteSpace($Structure))
+    {
+        $Structure = 'Domain,User'
+    }
+    $columns = @($Structure -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    if ($columns.Count -eq 1 -and $columns[0] -match '\s')
+    {
+        $columns = @($columns[0] -split '\s+' | Where-Object { $_ -ne '' })
+    }
     $structureFieldsNumber = $columns.Count
     Write-Verbose "structureFieldsNumber:[$structureFieldsNumber]:{$columns}" -Verbose
 
-    # 解析行数据
-    if($TableMode -in @('Auto', 'FromFile') -and (Test-Path $Table))
+    # 读取表文件（自动识别 BOM/UTF-8/GB18030）或多行字符串
+    $sourcePath = ''
+    $detectedEncoding = 'string'
+    if ($TableMode -in @('Auto', 'FromFile'))
     {
-        Write-Host "Try parse table from file:[$Table]" -ForegroundColor Cyan
-        $Table = Get-Content $Table -Raw
+        $isExistingFile = $false
+        if (-not [string]::IsNullOrWhiteSpace($Table))
+        {
+            $isExistingFile = Test-Path -LiteralPath $Table -PathType Leaf
+        }
+        if ($isExistingFile)
+        {
+            Write-Host "Try parse table from file:[$Table]" -ForegroundColor Cyan
+            $sourcePath = (Get-Item -LiteralPath $Table -ErrorAction Stop).FullName
+            $decoded = Read-DomainTableTextFile -Path $sourcePath
+            $Table = $decoded.Text
+            $detectedEncoding = $decoded.Encoding
+            Write-Verbose "Table file decoded as [$detectedEncoding]: $sourcePath"
+        }
+        elseif ($TableMode -eq 'FromFile')
+        {
+            throw "表文件不存在或不是普通文件：$Table"
+        }
+        else
+        {
+            # 读取多行字符串表格
+            Write-Host "parsing table from multiline string" -ForegroundColor Cyan
+            Write-Warning "If the lines are not separated by comma,space,semicolon,etc,it may not work correctly! check it carefully "
+        }
     }
     else
     {
-        # 读取多行字符串表格
         Write-Host "parsing table from multiline string" -ForegroundColor Cyan
         Write-Warning "If the lines are not separated by comma,space,semicolon,etc,it may not work correctly! check it carefully "
-
     }
 
-
-    # $Table = $Table -replace '(?:https?:\/\/)?(?:www\.)?([a-zA-Z0-9-]+(?:\.[a-zA-Z]{2,})+)', '$1 '
-    # 将网站url->域名
-    # $Table = $Table -replace '\b(?:https?://)?([\w.-]+\.[a-z-A-Z]{2,})(?:/|\s)(?:[^\w])', '$1 '
-    $Table = $Table -replace '(?:https?://)(?:w*\.)([\w.-]+(\.[\w.-]+)+)(?:/?)\s+', '$1 '
-    if(!$KeepWWW)
+    Write-Verbose "`n$Table"
+    # 按换行符拆分,并且过滤掉空行与注释行
+    $rawLines = $Table -split "`r?`n"
+    $lines = New-Object System.Collections.ArrayList
+    $lineNumbers = New-Object System.Collections.ArrayList
+    for ($lineIndex = 0; $lineIndex -lt $rawLines.Length; $lineIndex++)
     {
-        $Table = $Table -replace 'www\.', ''
+        $currentLine = $rawLines[$lineIndex]
+        if ($currentLine -match "\S" -and $currentLine -notmatch "^\s*#")
+        {
+            [void]$lines.Add($currentLine)
+            [void]$lineNumbers.Add($lineIndex + 1)
+        }
     }
-    
-    Write-Verbose "`n$Table" 
-    # 按换行符拆分,并且过滤掉空行
-    $lines = $Table -split "`r?`n" | Where-Object { $_ -match "\S" -and $_ -notmatch "^\s*#" }
     Write-Verbose "valid line number: $($lines.Count)"
+    $result = [System.Collections.ArrayList]@()
+    if ($lines.Count -eq 0)
+    {
+        Write-Verbose "$($result.Count) dicts was generated."
+        return $result
+    }
 
-    # 尝试数据分隔处理(尤其是针对行内没有空格的情况,这里尝试为其添加分隔符)
-    $lines = $lines -replace '([\u4e00-\u9fa5]+)', ' $1 ' -replace '(Override|Lazy)', ' $1 '
-    # 根据常用的分隔符将行内划分为多段
-    $lines = @($lines)
+    $headerAliases = Get-DomainTableHeaderAliasMap
+    $firstLine = $lines[0]
+    $firstDelimiter = Get-DomainTableLineDelimiter -Line $firstLine
+    $firstCells = @(Split-DomainTableLine -Line $firstLine -Delimiter $firstDelimiter)
+    $isHeaderRow = $false
+    if ($firstCells.Count -gt 0)
+    {
+        $firstKey = Get-DomainTableHeaderKey $firstCells[0]
+        if ($headerAliases.ContainsKey($firstKey) -and $headerAliases[$firstKey] -eq 'domain')
+        {
+            $isHeaderRow = $true
+        }
+    }
+
+    if ($isHeaderRow)
+    {
+        # 兼容统一建站主表（英文/中文表头、列顺序调整）与带表头的旧简表
+        $headerDelimiter = $firstDelimiter
+        $headerIndexByCanonical = @{}
+        for ($i = 0; $i -lt $firstCells.Count; $i++)
+        {
+            $key = Get-DomainTableHeaderKey $firstCells[$i]
+            if ($headerAliases.ContainsKey($key))
+            {
+                $canonical = $headerAliases[$key]
+                if (-not $headerIndexByCanonical.ContainsKey($canonical))
+                {
+                    $headerIndexByCanonical[$canonical] = $i
+                }
+            }
+        }
+        $columnCanonical = @{}
+        $missingColumns = @()
+        for ($i = 0; $i -lt $columns.Count; $i++)
+        {
+            $key = Get-DomainTableHeaderKey $columns[$i]
+            $canonical = if ($headerAliases.ContainsKey($key)) { $headerAliases[$key] } else { $null }
+            if (-not $canonical -or -not $headerIndexByCanonical.ContainsKey($canonical))
+            {
+                $missingColumns += $columns[$i]
+            }
+            else
+            {
+                $columnCanonical[$i] = $canonical
+            }
+        }
+        if ($missingColumns.Count -gt 0)
+        {
+            $headerText = ($firstCells -join ' | ')
+            $location = if ($sourcePath) { "表文件 [$sourcePath]" } else { '多行表输入' }
+            throw "表头缺少 Structure 所需列：$($missingColumns -join '、')（$location，编码=$detectedEncoding；实际表头：$headerText）"
+        }
+        Write-Verbose "header mapping detected; encoding=$detectedEncoding; header=$($firstCells -join ' | ')"
+        for ($lineIndex = 1; $lineIndex -lt $lines.Count; $lineIndex++)
+        {
+            $currentLine = $lines[$lineIndex]
+            $lineNumber = $lineNumbers[$lineIndex]
+            $cells = @(Split-DomainTableLine -Line $currentLine -Delimiter $headerDelimiter)
+            if ($cells.Count -eq 0)
+            {
+                continue
+            }
+            $entry = @{}
+            $location = "第 $lineNumber 行"
+            for ($i = 0; $i -lt $columns.Count; $i++)
+            {
+                $columnName = $columns[$i]
+                $canonical = $columnCanonical[$i]
+                $cellIndex = $headerIndexByCanonical[$canonical]
+                $value = if ($cellIndex -lt $cells.Count) { [string]$cells[$cellIndex] } else { '' }
+                $value = $value.Trim()
+                if ($canonical -eq 'domain')
+                {
+                    $value = ConvertTo-DomainTableDomainValue -Value $value -KeepWWW:$KeepWWW
+                }
+                elseif ($canonical -eq 'user')
+                {
+                    if ([string]::IsNullOrWhiteSpace($value))
+                    {
+                        Write-Warning "$location 的 ${columnName}（人员）列为空，保留空值；宝塔批量建站会跳过该行。"
+                    }
+                    else
+                    {
+                        $value = Resolve-DomainTableUserName -UserName $value -SiteOwnersDict $SiteOwnersDict -Location $location -EncodingName $detectedEncoding -SourcePath $sourcePath
+                    }
+                }
+                $entry[$columnName] = $value
+            }
+            $result.Add($entry) > $null
+        }
+        Write-Verbose "$($result.Count) dicts was generated."
+        return $result
+    }
+
+    # 旧版无表头简表：按空白/逗号/分号/Tab 分隔并按 Structure 位置映射
     Write-Verbose "Query the the number of line parts with the max parts..."
     $maxLinePartsNumber = 0
+    $parsedRows = New-Object System.Collections.ArrayList
     foreach ($line in $lines)
     {
         Write-Debug "line:[$line]"
-
-        $linePartsNumber = ($line -split "\s+|,|;" | Where-Object { $_ }).Count
+        $legacyLine = $line -replace '([\u4e00-\u9fa5]+)', ' $1 ' -replace '(Override|Lazy)', ' $1 '
+        $delimiter = Get-DomainTableLineDelimiter -Line $legacyLine
+        $parts = @(Split-DomainTableLine -Line $legacyLine -Delimiter $delimiter)
+        [void]$parsedRows.Add($parts)
+        $linePartsNumber = $parts.Count
         Write-Debug "number of line parts: $($linePartsNumber)"
         if ($linePartsNumber -gt $maxLinePartsNumber)
         {
             $maxLinePartsNumber = $linePartsNumber
         }
-        
     }
-
     Write-Verbose "Query result:$maxLinePartsNumber"
-
     $fieldsNumber = [Math]::Min($structureFieldsNumber, $maxLinePartsNumber)
     Write-Verbose "The number of fields of the dicts will be generated is: $fieldsNumber"
-    $result = [System.Collections.ArrayList]@()
-
-    foreach ($line in $lines)
+    for ($rowIndex = 0; $rowIndex -lt $lines.Count; $rowIndex++)
     {
-        # 拆分每一行（假设使用制表符或多个空格分隔）
-        $parts = $line.Trim() -split "\s+"
-        # $parts = $line.Trim()
-
-        # if ($parts.Count -ne $structureFieldsNumber)
-        # {
-        #     Write-Warning "$line does not match the expected structure:[$structure],pass it,Check it!"
-        #     continue
-        # }
+        $parts = @($parsedRows[$rowIndex])
+        $lineNumber = $lineNumbers[$rowIndex]
+        if ($columns.Count -eq 0 -or $parts.Count -eq 0)
+        {
+            continue
+        }
+        if ($parts.Count -lt $fieldsNumber)
+        {
+            $location = if ($sourcePath) { "表文件 [$sourcePath] 第 $lineNumber 行" } else { "第 $lineNumber 行" }
+            throw "表行字段数不足（$location，编码=$detectedEncoding）：需要 $fieldsNumber 列，实际 $($parts.Count) 列；内容：$($lines[$rowIndex])"
+        }
         $entry = @{}
-        # 构造哈希表
         for ($i = 0; $i -lt $fieldsNumber; $i++)
         {
             Write-Verbose $columns[$i]
-            if($columns[$i] -eq "User")
+            $columnName = $columns[$i]
+            $key = Get-DomainTableHeaderKey $columnName
+            $canonical = if ($headerAliases.ContainsKey($key)) { $headerAliases[$key] } else { $null }
+            $value = ([string]$parts[$i]).Trim()
+            if ($canonical -eq 'user')
             {
-                # Write-Verbose
-                $UserName = $parts[$i]
-                $NameAbbr = $SiteOwnersDict[$parts[$i]]
-                Write-Verbose "Try translate user: $UserName=> $NameAbbr"
-                if($NameAbbr)
+                if ([string]::IsNullOrWhiteSpace($value))
                 {
-
-                    $parts[$i] = $NameAbbr
+                    Write-Warning "第 $lineNumber 行的 $columnName（人员）为空，保留空值；宝塔批量建站会跳过该行。"
                 }
                 else
                 {
-                    Write-Error "Translate user name [$UserName] failed,please check the dictionary"
-                    Pause
-                    exit
+                    $value = Resolve-DomainTableUserName -UserName $value -SiteOwnersDict $SiteOwnersDict -Location "第 $lineNumber 行" -EncodingName $detectedEncoding -SourcePath $sourcePath
                 }
             }
-            $entry[$columns[$i]] = $parts[$i]
+            elseif ($canonical -eq 'domain')
+            {
+                $value = ConvertTo-DomainTableDomainValue -Value $value -KeepWWW:$KeepWWW
+            }
+            $entry[$columnName] = $value
         }
-        # 查看当前行生成的字典
-        # $DictKeyValuePairs = $entry.GetEnumerator() 
-        # Write-Verbose "dict:$DictKeyValuePairs"
-        # $entry = @{
-        #     $columns[0] = $parts[0]
-        #     $columns[1] = $SiteOwnersDict[$parts[1]] ?? $parts[1]  # 如果字典里没有，就保留原用户名
-        # }
-
-        # 当前字典插入到数组中
-        # $result += $entry
-        $result.Add($entry) >$null
+        $result.Add($entry) > $null
     }
     Write-Verbose "$($result.Count) dicts was generated."
-    
-    # Get-DictView $result
-
     return $result
 }
 

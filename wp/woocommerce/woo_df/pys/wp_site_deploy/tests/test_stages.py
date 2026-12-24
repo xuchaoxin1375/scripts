@@ -121,6 +121,88 @@ def test_plan_row_accounts_uses_table_column_and_default_selector() -> None:
         )
 
 
+def test_plan_row_accounts_allows_empty_default_when_rows_have_cf_account() -> None:
+    from wp_site_deploy.models import DomainRow
+
+    accounts = [
+        {"name": "account1", "email": "one@example.com"},
+        {"name": "account2", "email": "two@example.com"},
+    ]
+    rows = [
+        DomainRow(domain="a.example.com", cf_account="account2"),
+        DomainRow(domain="b.example.com", cf_account="account1"),
+    ]
+    plan = cloudflare.plan_row_accounts(rows, accounts, "")
+    assert plan.default_account is None
+    assert plan.used_default is False
+    assert plan.accounts_by_domain["a.example.com"]["name"] == "account2"
+    assert plan.accounts_by_domain["b.example.com"]["name"] == "account1"
+
+    mixed = [
+        DomainRow(domain="a.example.com", cf_account="account2"),
+        DomainRow(domain="b.example.com"),
+    ]
+    with pytest.raises(ConfigError, match="未填写 cf_account"):
+        cloudflare.plan_row_accounts(mixed, accounts, "")
+
+
+def test_plan_row_accounts_empty_default_requires_cf_account_for_blank_rows() -> None:
+    from wp_site_deploy.models import DomainRow
+
+    accounts = [{"name": "account1", "email": "one@example.com"}]
+    rows = [DomainRow(domain="a.example.com")]
+    with pytest.raises(ConfigError, match="--cf-account"):
+        cloudflare.plan_row_accounts(rows, accounts, "")
+
+
+def test_cloudflare_prepare_with_empty_default_uses_row_accounts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wp_site_deploy.models import DomainRow
+
+    accounts = [
+        {
+            "name": "account1",
+            "auth_method": "token",
+            "token": "token-account1",
+            "email": None,
+            "key": None,
+        },
+        {
+            "name": "account2",
+            "auth_method": "token",
+            "token": "token-account2",
+            "email": None,
+            "key": None,
+        },
+    ]
+    updaters = {
+        "account1": FakeCloudflareUpdater(),
+        "account2": FakeCloudflareUpdater(),
+    }
+    monkeypatch.setattr(cloudflare, "load_accounts", lambda path: accounts)
+    monkeypatch.setattr(
+        cloudflare,
+        "make_updater",
+        lambda account, config, stop_event: updaters[account["name"]],
+    )
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="",
+        workers=2,
+        rate_interval=0.0,
+    )
+    rows = [
+        DomainRow(domain="a.example.com", cf_account="account2"),
+        DomainRow(domain="b.example.com", cf_account="account1"),
+    ]
+    context = cloudflare.prepare(rows, config, threading.Event(), _logger("CF"))
+    states = {state.domain: state for state in context.states}
+    assert states["a.example.com"].cf_account == "account2"
+    assert states["b.example.com"].cf_account == "account1"
+    assert set(context.updaters) == {"account1", "account2"}
+
+
 def test_cloudflare_prepare_and_apply_route_rows_by_cf_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

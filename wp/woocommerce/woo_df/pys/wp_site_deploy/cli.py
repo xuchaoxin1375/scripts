@@ -802,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
             "defaults": {
                 "path": str(profile.path) if profile.path else "",
                 "source": profile.source,
+                "warnings": list(profile.warnings),
             },
             "options": defaults.options_summary(options),
         }
@@ -814,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if profile.loaded:
         logger.info("部署默认参数：%s", defaults.defaults_log_target(profile))
+    defaults.log_profile_warnings(profile, logger)
     try:
         options = build_options(args)
         return Deployment(options, logger).run()
