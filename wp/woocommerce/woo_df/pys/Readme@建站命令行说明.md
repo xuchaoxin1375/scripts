@@ -254,6 +254,17 @@ python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account acco
 
 主表新增网站行或个别域名上次未配置完成后，不需要另拆子表，直接重跑完整部署即可。部署记录按“域名×阶段”判断跳过：无记录或参数指纹不一致的域名正常执行，已成功且参数一致的阶段自动跳过。
 
+如果已部署记录保存在旧表（如 `table.conf`），而最新主表是另一份（如 `table.csv`），可先用 `wp_site_table.py diff` 对比两份表并生成剩余表与分批表。该命令在计算差异前先校验主表表头，缺少域名列会立即报错并列出当前表头；服务器与反代服务器空值只在显式传入 `--fill-server` / `--fill-reverse-ip` 时填充，否则保留并提示。批次按 `CF账号` 分组，并优先输出可自动改 NS 的批次，最后输出未接入 API 适配器或通过 `--manual-account REGISTRAR:ACCOUNT` 指定的手动批次：
+
+```powershell
+python $pys/wp_site_table.py diff --table /path/to/table.csv `
+  --deployed /path/to/table.conf --output-dir /path/to/deploy_results/waves `
+  --cf-account account2 --fill-server 192.0.2.20 --fill-reverse-ip 192.0.2.20 `
+  --batch-size 50 --manual-account ultahost:special@example.com
+```
+
+输出文件默认命名为 `<主表名>-remaining.conf` 与 `<主表名>-<CF账号>-<auto|manual>-<序号>.conf`，不修改输入表；目标文件已存在时默认报错且不写入任何文件，确认覆盖需加 `--force`。
+
 1. 先预检主表，确认新增行能正常解析：
 
    ```powershell
@@ -298,7 +309,7 @@ python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account acco
 
 ### 自动改 NS（API 域名商）
 
-当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；Ultahost 无回读接口、Wix 当前 NS 与 `GET` 回读仍 403（仅支持恰好 2 个 NS），二者写入请求成功且响应回显与目标一致按成功处理（`updated`）；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明或确认不一致时记 `unverified`。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
+当前内置的 API 域名商适配器有 Spaceship、Hostinger、NameSilo、OpenProvider、Ultahost、Wix；默认自动发现 `domain_accounts` 下对应配置，也可通过 `--registrar-config NAME=PATH` 配置指定文件、`--registrar-account NAME=ACCOUNT` 指定单个账号。NS 阶段按配置顺序查找归属（主表 `注册商` 提示对应适配器优先），比较当前 NS 与目标 NS，不一致或当前 NS 未知才提交更新，并在写入后尽量回读确认；Ultahost 无回读接口、Wix 当前 NS 与 `GET` 回读仍 403（仅支持恰好 2 个 NS），二者写入请求成功且响应回显与目标一致按成功处理（`updated`）；读请求对临时错误/429 有界重试，写请求不自动重发，结果不明或确认不一致时记 `unverified`。NameSilo API 连续出现多次 5xx/超时会熔断本次运行的 NameSilo 请求，后续域名快速失败并提示恢复后重跑，避免逐域重复超时拖住整批；完整部署的激活等待会跳过 NS 状态为 `error` / `blocked` 的域名，修复 NS 后重跑即可。独立执行时建议传入主表以复用注册商提示，先 dry-run 再执行：
 
 ```powershell
 python $pys/wp_site_stage.py ns --ns-table /path/to/domains_nameservers.csv --table /path/to/table.csv --dry-run
@@ -383,6 +394,14 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - 网站域名邮箱转发处理的是发往网站域名地址的邮件，由域名 MX 与 Cloudflare Email Routing 规则转发到目标邮箱。
 - Cloudflare 投诉/滥用通知由 Cloudflare 发送到 Cloudflare 账号本身的注册邮箱，不经过网站域名的 Email Routing；即使关闭网站域名邮箱转发，投诉通知仍会发到该账号邮箱。
 - 投诉邮件处理脚本 [get_cf_complaint_emails_summary.py](get_cf_complaint_emails_summary.py) 只解析从该账号邮箱导出的本地 `.eml` 文件，不自动登录邮箱收取。
+
+### 部署日志看门狗
+
+长时间批量部署可用 `wp_site_watch.py` 跟随日志文件，只读不修改部署状态；检测到部署汇总结束标记退出 `0`，日志长时间无增长（卡死）退出 `2`，窗口内错误/5xx 激增退出 `3`，超过最大监视时长退出 `4`，指定 `--pid` 且进程退出但没有汇总行退出 `5`。它从启动时的日志末尾开始跟踪，适合在启动部署后另开终端查看：
+
+```powershell
+python $pys/wp_site_watch.py --log /path/to/deploy_results/logs/deploy.log --pid 12345
+```
 
 ### 建站后只读批量状态核对
 

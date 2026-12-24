@@ -120,6 +120,128 @@ def test_table_cli_export_writes_json_without_modifying_table(
     assert capsys.readouterr().err == ""
 
 
+def test_table_cli_diff_rejects_missing_domain_column(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    master = tmp_path / "table.csv"
+    master.write_text(
+        "注册商\t注册商账号参考\t数据采集员\t服务器\n"
+        "飞船\taccount-ref\t张三\t192.0.2.20\n",
+        encoding="utf-8",
+    )
+    deployed = tmp_path / "table.conf"
+    deployed.write_text("域名\nold.example.com\n", encoding="utf-8")
+    out_dir = tmp_path / "waves"
+    code = wp_site_table.main(
+        [
+            "diff",
+            "--table",
+            str(master),
+            "--deployed",
+            str(deployed),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "缺少必需列" in captured.err
+    assert "domain" in captured.err
+    assert "当前表头" in captured.err
+    assert "注册商账号参考" in captured.err
+    assert not out_dir.exists()
+
+
+def test_table_cli_diff_generates_remaining_and_grouped_batches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    master = tmp_path / "table.csv"
+    master.write_text(
+        "域名\t注册商\t注册商账号参考\t数据采集员\t模板\t网站标题\t限制品类等级\t服务器\t反代ip\n"
+        "old.example.com\tspaceship\tacc-1\t张三\t1.fr\t\t0\t192.0.2.20\t192.0.2.20\n"
+        "new-auto.example.com\t飞船\tacc-2\t李四\t2.fr\t\t0\t\t\n"
+        "new-truehost.example.com\ttruehost\tth-1\t王五\t3.fr\tDemo\t1\t192.0.2.20\t\n"
+        "new-special.example.com\tultahost\tspecial@example.com\t赵六\t4.fr\t\t0\t\t\n",
+        encoding="utf-8",
+    )
+    deployed = tmp_path / "table.conf"
+    deployed.write_text(
+        "域名\t注册商\tCF账号\nold.example.com\tspaceship\taccount1\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "waves"
+    argv = [
+        "diff",
+        "--table",
+        str(master),
+        "--deployed",
+        str(deployed),
+        "--output-dir",
+        str(out_dir),
+        "--cf-account",
+        "account2",
+        "--fill-server",
+        "192.0.2.20",
+        "--fill-reverse-ip",
+        "198.51.100.30",
+        "--batch-size",
+        "1",
+        "--manual-account",
+        "ultahost:special@example.com",
+    ]
+    code = wp_site_table.main(argv)
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "主表行数：4" in captured.out
+    assert "剩余待部署：3" in captured.out
+    assert "account2=3" in captured.out
+    assert "自动改NS=1" in captured.out
+    assert "手动/账号未覆盖=2" in captured.out
+    assert "警告" in captured.err  # 主表有未识别列警告
+
+    remaining = out_dir / "table-remaining.conf"
+    assert remaining.exists()
+    lines = remaining.read_text(encoding="utf-8").splitlines()
+    header = lines[0].split("\t")
+    assert header[0] == "域名" and "CF账号" in header
+    by_domain = {
+        line.split("\t")[0]: line.split("\t") for line in lines[1:]
+    }
+    assert set(by_domain) == {
+        "new-auto.example.com",
+        "new-truehost.example.com",
+        "new-special.example.com",
+    }
+    auto_row = by_domain["new-auto.example.com"]
+    assert auto_row[header.index("CF账号")] == "account2"
+    assert auto_row[header.index("服务器")] == "192.0.2.20"
+    assert auto_row[header.index("反代服务器")] == "198.51.100.30"
+
+    auto_batch = out_dir / "table-account2-auto-01.conf"
+    manual_batches = [
+        out_dir / "table-account2-manual-01.conf",
+        out_dir / "table-account2-manual-02.conf",
+    ]
+    assert auto_batch.exists()
+    assert all(path.exists() for path in manual_batches)
+    assert auto_batch.read_text(encoding="utf-8").splitlines()[1].startswith(
+        "new-auto.example.com\t"
+    )
+    assert manual_batches[0].read_text(encoding="utf-8").splitlines()[1].startswith(
+        "new-truehost.example.com\t"
+    )
+    assert manual_batches[1].read_text(encoding="utf-8").splitlines()[1].startswith(
+        "new-special.example.com\t"
+    )
+
+    overwrite_code = wp_site_table.main(argv)
+    captured = capsys.readouterr()
+    assert overwrite_code == 1
+    assert "输出文件已存在" in captured.err
+    force_code = wp_site_table.main([*argv, "--force"])
+    assert force_code == 0
+
+
 def test_table_cli_validate_and_export_cf_account_column(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

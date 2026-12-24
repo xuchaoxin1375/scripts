@@ -46,6 +46,21 @@ from .remote import SshTarget, check_ssh, require_command
 from .stages import activation, bt, cloudflare, nginx, routes
 
 
+def split_activation_targets(
+    states: list[ZoneState],
+) -> tuple[list[ZoneState], list[ZoneState]]:
+    """区分可等待激活的域名与因 NS 失败无需等待的域名。"""
+    wait: list[ZoneState] = []
+    skipped: list[ZoneState] = []
+    for state in states:
+        if state.zone_id and state.ns_action in {"error", "blocked"}:
+            state.activation = f"skipped:ns-{state.ns_action}"
+            skipped.append(state)
+        else:
+            wait.append(state)
+    return wait, skipped
+
+
 class Deployment:
     def __init__(self, options: DeployOptions, logger: Any):
         self.options = options
@@ -1245,10 +1260,28 @@ class Deployment:
             for state in self.states:
                 if state.zone_id and not state.is_ledger_skipped("activation"):
                     self.ledger.clear(state.domain, "activation")
+        activation_states, skipped_ns = split_activation_targets(self.states)
+        if skipped_ns:
+            self.main.warning(
+                "[ACTIVATE] 跳过 %d 个域名的激活等待：NS 状态为 error/blocked，"
+                "无法自动激活；修复 NS 后重跑 activation --trigger-check",
+                len(skipped_ns),
+            )
+        actionable = [
+            state
+            for state in activation_states
+            if state.zone_id and not state.is_ledger_skipped("activation")
+        ]
+        if skipped_ns and not actionable:
+            self.main.warning("[ACTIVATE] 没有可等待激活的域名，跳过激活轮询")
+            self.logger.info(
+                "[ACTIVATE] 全部待等待域名 NS 状态为 error/blocked，跳过轮询"
+            )
+            return
         try:
             ok = activation.wait_for_activation(
                 updater=self.cf_context.updater,
-                states=self.states,
+                states=activation_states,
                 config=activation_config,
                 logger=StageLogger(self.logger, "ACTIVATE"),
                 stop_event=self.stop_event,

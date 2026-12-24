@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""统一建站表预检与导出（跨平台，Python）。
+"""统一建站表预检、导出、剩余差异与分批表生成（跨平台，Python）。
 
 用法：
     python wp_site_table.py validate --table /path/to/table.csv
     python wp_site_table.py export --table /path/to/table.csv \
         --format json --output /path/to/table.normalized.json
+    python wp_site_table.py diff --table /path/to/table.csv \
+        --deployed /path/to/table.conf --output-dir /path/to/waves \
+        --batch-size 50
 
 完整主表规范见 ``wp_site_deploy/site_table.py`` 与
 ``../Readme@统一建站表适配与工作流设计.md``；默认英文表头，兼容中文别名。
@@ -24,7 +27,7 @@ _PYS_DIR = Path(__file__).resolve().parent
 if str(_PYS_DIR) not in sys.path:
     sys.path.insert(0, str(_PYS_DIR))
 
-from wp_site_deploy import config, defaults, site_table, tables
+from wp_site_deploy import config, defaults, site_table, table_diff, tables
 from wp_site_deploy.errors import ConfigError, DeployError
 from wp_site_deploy.exit_codes import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK
 from wp_site_deploy.models import DomainRow
@@ -51,7 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--templates-dir /path/to/wp_sites_templates\n\n"
             "  # 导出规范化 JSON 供 PowerShell 本地建站或其他工具消费\n"
             "  python wp_site_table.py export --table /path/to/table.csv "
-            "--format json --output /path/to/table.normalized.json\n"
+            "--format json --output /path/to/table.normalized.json\n\n"
+            "  # 对比最新主表与已部署表，生成剩余表与按 CF 账号/NS 能力分批的批次表\n"
+            "  python wp_site_table.py diff --table /path/to/table.csv "
+            "--deployed /path/to/table.conf --output-dir /path/to/deploy_results/waves "
+            "--cf-account account2 --fill-server 192.0.2.20 "
+            "--fill-reverse-ip 192.0.2.20 --batch-size 50\n"
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -135,6 +143,77 @@ def build_parser() -> argparse.ArgumentParser:
         help="导出文件路径；UTF-8 无 BOM。",
     )
     export.set_defaults(handler=_cmd_export)
+
+    diff = sub.add_parser(
+        "diff",
+        help="对比最新主表与已部署表，生成剩余待部署表与分批表",
+        description=(
+            "按域名集合对比最新主表与已部署表，先校验表头（缺少域名列立即报错），"
+            "再输出剩余待部署表与按 CF账号、可自动改 NS/需手动改 NS 分组的批次表；"
+            "不修改输入文件，不访问网络。服务器与反代服务器空值仅在显式指定 "
+            "--fill-server / --fill-reverse-ip 时填充。"
+        ),
+    )
+    diff.add_argument(
+        "--table",
+        required=True,
+        help="最新统一主表路径（必须含域名列，支持英文表头与中文别名）。",
+    )
+    diff.add_argument(
+        "--deployed",
+        required=True,
+        help="已部署表路径（如 table.conf；按其中域名判断哪些已部署）。",
+    )
+    diff.add_argument(
+        "--output-dir",
+        required=True,
+        help="输出剩余表与批次表的目录（不存在会创建；已存在文件需加 --force 覆盖）。",
+    )
+    diff.add_argument(
+        "--table-config",
+        default="",
+        help="表头与域名商别名配置 JSON；未指定时按部署默认参数与自动发现规则读取。",
+    )
+    diff.add_argument(
+        "--cf-account",
+        default="",
+        help="为所有剩余行统一填写 CF账号；省略时沿用主表 CF账号 列，空白行会提示。",
+    )
+    diff.add_argument(
+        "--fill-server",
+        default="",
+        help="显式填充剩余行中的空白服务器值（IP 或服务器名）；非空值保持不变。",
+    )
+    diff.add_argument(
+        "--fill-reverse-ip",
+        default="",
+        help="显式填充剩余行中的空白反代服务器值（IP 或服务器名）；非空值保持不变。",
+    )
+    diff.add_argument(
+        "--batch-size",
+        type=int,
+        default=0,
+        help=(
+            "每批行数；大于 0 时按 CF账号分组，并先输出可自动改 NS 批次、"
+            "最后输出手动批次；0 表示只输出剩余表与分组摘要，默认 0。"
+        ),
+    )
+    diff.add_argument(
+        "--manual-account",
+        action="append",
+        default=[],
+        metavar="REGISTRAR:ACCOUNT",
+        help=(
+            "可重复；把该注册商账号的剩余行归为手动改 NS/账号未覆盖分组"
+            "（例如 ultahost:some@example.com）；未接入 API 适配器的注册商自动归为手动。"
+        ),
+    )
+    diff.add_argument(
+        "--force",
+        action="store_true",
+        help="覆盖已存在的输出文件；默认遇到已存在文件直接报错且不写任何文件。",
+    )
+    diff.set_defaults(handler=_cmd_diff)
     defaults.add_defaults_arguments(parser)
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
@@ -289,6 +368,37 @@ def _cmd_export(args: argparse.Namespace) -> int:
         )
     except OSError as exc:
         raise ConfigError(f"写入导出文件失败：{output}（{exc}）") from exc
+    return EXIT_OK
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    plan = table_diff.build_remaining_plan(
+        table=args.table,
+        deployed=args.deployed,
+        output_dir=args.output_dir,
+        table_config=args.table_config or None,
+        cf_account=args.cf_account or "",
+        fill_server=args.fill_server or "",
+        fill_reverse_ip=args.fill_reverse_ip or "",
+        batch_size=args.batch_size,
+        manual_accounts=list(args.manual_account or []),
+        force=bool(args.force),
+    )
+    _print_warnings(plan.warnings)
+    for line in table_diff.format_plan_summary(plan):
+        print(line)
+    if plan.remaining_rows and plan.blank_server:
+        print(
+            f"警告：仍有 {plan.blank_server} 行服务器为空，"
+            "线上部署前请补齐或用 --fill-server 显式填充",
+            file=sys.stderr,
+        )
+    if plan.remaining_rows and plan.blank_cf_account:
+        print(
+            f"警告：仍有 {plan.blank_cf_account} 行 CF账号 为空，"
+            "请指定 --cf-account 或在主表填写",
+            file=sys.stderr,
+        )
     return EXIT_OK
 
 

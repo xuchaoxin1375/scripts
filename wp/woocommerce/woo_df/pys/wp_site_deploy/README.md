@@ -602,7 +602,8 @@ flowchart LR
 - **Cloudflare zone 名额限制（1118）与 moved 清理**：创建新 zone 返回 `HTTP 429` / `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）有两类常见原因。其一是待激活 zone 占用名额：新账号或大量新建 zone 尚未激活时会限制继续添加，`moved` zone 通常为空，此时 `cf-remove-moved` 无效；需先完成已有 zone 的 NS 更新并等待激活，再按每批不超过当次可用名额分批重跑剩余域名。完整部署与 `cf-zone-dns` 会在某个 CF 账号首次收到 1118 后停止继续为该账号创建 zone，后续未尝试创建的域名记 `zone_action=skipped-zone-limit` 并写入错误，其它 CF 账号不受影响；已成功创建的域名和 DNS 由部署记录保留，修正后重跑即可续接。其二是账号中大量 `status=moved` 的 zone 占用名额：使用 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 先预览当前账号的 moved zone 并写出结果 CSV，确认后加 `--execute` 才逐个回读确认仍为 `moved` 并调用删除接口；状态已变化的 zone 记 `skipped-not-moved` 不删除，删除失败的记 `error` 并继续其它项，删除成功后可回查账号剩余 moved 数量。支持 `--offset/--limit` 分批验证、`--workers` 与 `--cf-rate-interval` 控制请求节奏。`cf-remove-moved` 只处理当前指定账号中的 `moved` 记录，不会删除 `active` 或 `pending` zone。
 - **DNSSEC 门禁与独立关闭**：完整部署与 `ns` 阶段在需要改 NS 且适配器声明 `dnssec.read`（当前 OpenProvider）时先实时读取 DNSSEC 状态；`enabled` / `unknown` 默认记 `ns_action=blocked` 并写入 `errors`，阻止该域名更新 NS；`disabled` 继续。需先用 `wp_site_stage.py dnssec --ns-table ... --disable` 关闭 DNSSEC 并等待 DS 缓存过期（常见 24–48 小时）后再改 NS，或用 `--allow-dnssec-risk` 显式放行（会在 `dnssec_status` 记录风险状态）。`dnssec` 阶段默认只读，`--disable` 才写；先实时读取状态，原本已关闭的域名幂等跳过写请求，仅 `enabled` / `unknown` 提交关闭并回读，回读失败或回读仍非关闭记 `unverified`。完整部署不会自动把关闭 DNSSEC 与切换 NS 合并执行，也不提供重新开启。
 - **宝塔已存在站点与频率控制**：建站前通过 `get_sites` 预查现有站点，命中则记为 `exists`，跳过创建与伪静态写入；若 `add_site` 响应显示已存在，同样跳过伪静态写入，避免覆盖已有站点配置。创建站点优先使用偏好配置的 PHP 版本（默认 `deploy_defaults.json` 的 `deploy.php_version` 为 `8.5`，可用 `--php-version` 或 `wp_site_stage.py bt --php-version` 覆盖）；若通过宝塔 API 读取到服务器未安装该版本，则自动回退到已安装的最高 PHP 版本（跳过纯静态 `00`），读取失败时才回退配置版本，避免因面板缺少指定版本导致建站报“指定PHP版本不存在”。`add_site` 与伪静态写入受 `--bt-interval` 间隔控制，默认 0.5 秒；并发过高仍可能导致失败率增加或出现带 `_80` 后缀的站点，建议小批量、低并发试跑。缺人员列的行会跳过宝塔建站并输出警告，但不记为失败。
-- **激活轮询失败与催激活**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，激活阶段超时日志与汇总都会提示重跑时加 `--trigger-check` 触发一次 Cloudflare `activation_check`（只是进入优先检查队列，不代表立即 `active`）。已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行；请先确认注册商侧 NS 已修改并传播，再催激活。
+- **激活轮询失败与催激活**：单个 zone 查询异常记入 `activation` 字段并在超时后汇总；达到等待上限时退出码为 3，激活阶段超时日志与汇总都会提示重跑时加 `--trigger-check` 触发一次 Cloudflare `activation_check`（只是进入优先检查队列，不代表立即 `active`）。已有 zone 会复用且 DNS/NS/provision 重跑按幂等逻辑执行；请先确认注册商侧 NS 已修改并传播，再催激活。完整部署进入激活等待前会跳过 NS 状态为 `error` / `blocked` 且已有 zone 的域名（标记 `skipped:ns-*`），仅对可能已切换 NS 的域名轮询；修复 NS 后重跑即可。
+- **NameSilo 5xx/超时熔断**：NameSilo 适配器在连续多次收到 5xx 或请求超时后熔断本次运行的 NameSilo 请求，后续域名不再逐次请求与重试，直接标记 `ns_action=error` 并提示恢复后重跑；部署记录会保留已成功阶段，NameSilo 恢复后重跑未完成域名即可。
 - **已有 active zone 不等于已完成配置**：`cf_batch_activate.py` 只创建 zone、更新 NS 并检查激活，不写 DNS/SSL/安全/邮箱；只对"缺失 zone"子集运行部署也不会触及表内其它已有 zone。补配既有域名时应对完整表运行 `wp_site_stage.py cf-zone-dns` 与 `cf-provision`（或幂等重跑完整部署），并按结果 CSV、DNS 记录与 zone 状态复核；不要仅凭 zone 为 `active` 判断已配置。
 
 ## 手动修改 NS（无可用 API 的域名商）
@@ -653,6 +654,14 @@ flowchart LR
 存在 `ns_action=manual` 时，同目录还会生成 `<结果名>-manual-ns.csv` 手动待办文件；终端汇总按“手动原因 + 注册商”分组，列出待办文件路径与后续 `activation --trigger-check`、`cf-provision` 命令。未启用结果 CSV（`--no-result-csv`）时不生成待办文件。`ledger_skipped` 列记录本次由部署记录跳过的阶段（分号分隔，如 `cf;ns;provision;bt;activation;nginx`），其余字段保留记录中的状态证据。
 
 失败汇总在控制台只预览前若干条，完整信息以 CSV 为准。
+
+长时间批量部署可另开终端用 `pys/wp_site_watch.py` 跟随日志文件；它只读日志、从启动时末尾开始跟踪，发现日志长时间无增长、窗口内错误/5xx 激增、指定进程退出但无汇总行或超过最大监视时长时提前退出并给出原因：
+
+```shell
+python wp_site_watch.py --log /path/to/deploy_results/logs/deploy.log --pid 12345
+```
+
+退出码 `0` 表示检测到部署汇总结束标记；`1` 为参数或日志文件错误；`2` 为日志长时间无增长；`3` 为短时间错误/5xx 激增；`4` 为超过最大监视时长；`5` 为目标进程退出但未检测到汇总标记。
 
 ## 部署记录与二次执行
 
@@ -742,7 +751,8 @@ Deploy-WpSitesOnline -ShowEffectiveConfig
 | --- | --- |
 | `deploy_wpsitesonline.py` | 跨平台完整流程入口，可从任意工作目录运行 |
 | `wp_site_stage.py`、`wp_site_deploy/stage_cli.py` | 独立阶段入口与各阶段子命令实现 |
-| `wp_site_table.py`、`wp_site_deploy/site_table.py` | 统一建站主表预检、规范化导出、表头别名、多余列忽略与服务器 IP 提取 |
+| `wp_site_table.py`、`wp_site_deploy/site_table.py`、`table_diff.py` | 统一建站主表预检、规范化导出、剩余差异与分批表生成、表头别名、多余列忽略与服务器 IP 提取 |
+| `wp_site_watch.py`、`wp_site_deploy/watch.py` | 部署日志看门狗：检测卡死、5xx/错误激增、进程提前退出与部署汇总标记 |
 | `wp_site_local.py`、`wp_site_deploy/local/` | 本地批量建站阶段（preflight/build/clean/package/robots/db-url/db-title），说明见 [本地建站阶段](local/README.md) |
 | `wp_site_deploy/__main__.py`、`cli.py`、`options.py` | `python -m wp_site_deploy` 入口、参数解析与选项模型 |
 | `wp_site_deploy/pipeline.py`、`stage_cli.py`、`paths.py`、`config.py`、`defaults.py` | 阶段编排、独立阶段入口、默认路径发现、配置解析、统一部署默认参数加载与优先级合并 |

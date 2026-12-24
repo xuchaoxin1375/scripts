@@ -161,10 +161,11 @@ flowchart LR
 
 ## 入口与模块改动范围
 
-新增 `pys/wp_site_table.py` 作为适配层命令行入口，只负责只读预检与导出：
+新增 `pys/wp_site_table.py` 作为适配层命令行入口，负责只读预检、导出、剩余差异与分批表生成：
 
 - `validate --table /path/to/table.csv [--server-config /path/to/server_config.json] [--team-json /path/to/SpiderTeam.json] [--templates-dir /path/to/wp_sites_templates] [--cf-config /path/to/cf_config.csv] [--table-config /path/to/site_table.json]`：输出解析后的行数、服务器映射、反代目标摘要（基础方案与各独立反代及行数）、各注册商计数、CF账号计数与警告/逐行错误；校验显式反代配置与 `vps.vps_set` 匹配；表内含 `cf_account` 且未传 `--cf-config` 时尝试自动发现默认配置，找不到仅警告并跳过账号校验；无错误退出码 `0`，有错误退出码 `1`；
 - `export --table /path/to/table.csv --format json --output /path/to/table.normalized.json`：输出统一模型 JSON（含 `cf_account` 与 `reverse_server` 字段），供 PowerShell 本地建站和后续阶段消费；输出路径由调用方决定，不覆盖主表；
+- `diff --table /path/to/table.csv --deployed /path/to/table.conf --output-dir /path/to/waves [--cf-account account2] [--fill-server IP] [--fill-reverse-ip IP] [--batch-size 50] [--manual-account REGISTRAR:ACCOUNT] [--force]`：先校验主表表头（缺少域名列立即报错并列出当前表头），按域名集合对比已部署表，写出剩余表与按 CF账号、可自动改 NS/需手动改 NS 分组的批次表；服务器与反代服务器空值只有显式 `--fill-server`/`--fill-reverse-ip` 才填充，否则保留并提示；输出文件已存在时默认报错且不写任何文件，`--force` 才覆盖；实现位于 [table_diff.py](wp_site_deploy/table_diff.py)；
 - 模块归属放在 `wp_site_deploy` 包内；`parse_domain_table(...)` 作为唯一解析入口，默认英文表头并兼容中文别名；无表头旧格式直接报错，旧英文表头经统一映射读取。
 
 主要触及位置：

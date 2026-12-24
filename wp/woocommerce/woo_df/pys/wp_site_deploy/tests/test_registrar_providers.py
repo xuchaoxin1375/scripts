@@ -432,6 +432,33 @@ def test_namesilo_business_codes_update_readback_and_secret_redaction() -> None:
     provider.close()
 
 
+def test_namesilo_5xx_circuit_breaker_fast_fails() -> None:
+    transport = FakeTransport(
+        lambda _call: HttpResult(
+            status=502,
+            text="<html><title>namesilo.com | 502: Bad gateway</title></html>",
+            data=None,
+            headers={"content-type": "text/html"},
+        )
+    )
+    provider = namesilo.NamesiloProvider(
+        [namesilo.NamesiloAccount("acc1", "secret-key")],
+        transport=transport,
+        request_interval=0.0,
+        service_failure_threshold=1,
+    )
+    with pytest.raises(RegistrarConnectionError) as first:
+        provider.find_domain("owned.example.com")
+    assert "熔断" in str(first.value)
+    calls_after_first = len(transport.calls)
+    assert calls_after_first == 1
+    with pytest.raises(RegistrarConnectionError) as second:
+        provider.find_domain("other.example.com")
+    assert "熔断" in str(second.value)
+    assert len(transport.calls) == calls_after_first
+    provider.close()
+
+
 def test_namesilo_readback_failure_marks_unverified() -> None:
     def handler(call: dict[str, Any]) -> Any:
         operation = str(call["url"]).rsplit("/", 1)[-1]

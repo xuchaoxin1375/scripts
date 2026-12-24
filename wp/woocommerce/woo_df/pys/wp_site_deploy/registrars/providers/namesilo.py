@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections.abc import Mapping, Sequence
@@ -52,9 +53,14 @@ CAPABILITIES = frozenset(
 )
 DEFAULT_BASE_URL = "https://www.namesilo.com/apibatch"
 DEFAULT_REQUEST_INTERVAL = 1.0
+SERVICE_FAILURE_THRESHOLD = 5
+SERVICE_CIRCUIT_OPEN_MESSAGE = (
+    "NameSilo API 连续出现 5xx/超时，已熔断本次运行；恢复后重跑即可继续。"
+)
 AUTH_MESSAGE = "NameSilo API Key 无效或已失效。"
 RATE_LIMIT_MESSAGE = "NameSilo API 触发限流，请稍后重试。"
 BATCH_POLICY_NOTE = "自动化请求必须使用 /apibatch。"
+_LOGGER = logging.getLogger("wp_site_deploy.registrars")
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,7 @@ class NamesiloProvider(RegistrarProvider):
         request_interval: float = DEFAULT_REQUEST_INTERVAL,
         base_url: str | None = None,
         proxy: str = "",
+        service_failure_threshold: int = SERVICE_FAILURE_THRESHOLD,
     ) -> None:
         if not accounts:
             raise RegistrarConfigError("NameSilo 配置中没有可用账号")
@@ -143,6 +150,36 @@ class NamesiloProvider(RegistrarProvider):
             if base_url is not None
             else os.environ.get("NAMESILO_API_BASE", DEFAULT_BASE_URL)
         ).rstrip("/")
+        self._service_failure_threshold = max(1, int(service_failure_threshold))
+        self._service_lock = threading.Lock()
+        self._service_failures = 0
+        self._service_circuit_open = False
+
+    def _ensure_service_available(self) -> None:
+        if self._service_circuit_open:
+            raise RegistrarConnectionError(
+                SERVICE_CIRCUIT_OPEN_MESSAGE, retryable=False
+            )
+
+    def _record_service_failure(self) -> None:
+        opened = False
+        with self._service_lock:
+            if self._service_circuit_open:
+                return
+            self._service_failures += 1
+            if self._service_failures >= self._service_failure_threshold:
+                self._service_circuit_open = True
+                opened = True
+        if opened:
+            _LOGGER.warning(
+                "NameSilo API 连续 %d 次出现 5xx/超时，已熔断本次运行",
+                self._service_failure_threshold,
+            )
+
+    def _record_service_success(self) -> None:
+        with self._service_lock:
+            if not self._service_circuit_open:
+                self._service_failures = 0
 
     def describe(self) -> str:
         return (
@@ -179,7 +216,12 @@ class NamesiloProvider(RegistrarProvider):
         url = f"{self._base_url}/{operation}"
 
         def attempt() -> Mapping[str, Any] | None:
-            result = self._transport.request("GET", url, params=query)
+            self._ensure_service_available()
+            try:
+                result = self._transport.request("GET", url, params=query)
+            except RegistrarConnectionError:
+                self._record_service_failure()
+                raise
             if result.status == 429:
                 raise RegistrarRateLimitError(
                     RATE_LIMIT_MESSAGE,
@@ -188,9 +230,11 @@ class NamesiloProvider(RegistrarProvider):
             if result.status in (401, 403):
                 raise RegistrarAuthError(AUTH_MESSAGE)
             if result.status >= 500:
+                self._record_service_failure()
                 raise RegistrarConnectionError(
                     f"NameSilo API 服务暂时不可用（HTTP {result.status}）。"
                 )
+            self._record_service_success()
             data = result.data
             reply = data.get("reply") if isinstance(data, Mapping) else None
             if not isinstance(reply, Mapping):

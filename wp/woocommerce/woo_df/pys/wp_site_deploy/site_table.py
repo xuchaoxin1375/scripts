@@ -363,15 +363,16 @@ def _validate_header(
     allowed = "、".join(
         f"{field}({CANONICAL_DISPLAY[field]})" for field in CANONICAL_COLUMNS
     )
+    current = "、".join(displays) or "(空)"
     if not mapped:
         raise ConfigError(
-            f"{path} 第 {line_no} 行表头没有可识别的列；默认使用英文表头"
-            f"（{', '.join(CANONICAL_COLUMNS)}），兼容中文别名；"
+            f"{path} 第 {line_no} 行表头没有可识别的列；当前表头：{current}；"
+            f"默认使用英文表头（{', '.join(CANONICAL_COLUMNS)}），兼容中文别名；"
             f"允许的列：{allowed}；也可在 site_table.json 的 columns 中配置别名"
         )
     if "domain" not in mapped:
         raise ConfigError(
-            f"{path} 第 {line_no} 行缺少必需列：domain(域名)；"
+            f"{path} 第 {line_no} 行缺少必需列：domain(域名)；当前表头：{current}；"
             f"默认使用英文表头（{', '.join(CANONICAL_COLUMNS)}），兼容中文别名"
         )
     return mapped, ignored

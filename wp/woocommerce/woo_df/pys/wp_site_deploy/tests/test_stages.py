@@ -750,6 +750,32 @@ def test_activation_returns_true_when_all_active() -> None:
     assert state.activation == "active"
 
 
+def test_split_activation_targets_skips_ns_errors() -> None:
+    from wp_site_deploy.pipeline import split_activation_targets
+
+    error_state = ZoneState(
+        domain="error.example.com", zone_id="zone-1", ns_action="error"
+    )
+    blocked_state = ZoneState(
+        domain="blocked.example.com", zone_id="zone-2", ns_action="blocked"
+    )
+    updated_state = ZoneState(
+        domain="ok.example.com", zone_id="zone-3", ns_action="updated"
+    )
+    manual_state = ZoneState(
+        domain="manual.example.com", zone_id="zone-4", ns_action="manual"
+    )
+    wait, skipped = split_activation_targets(
+        [error_state, blocked_state, updated_state, manual_state]
+    )
+    assert wait == [updated_state, manual_state]
+    assert skipped == [error_state, blocked_state]
+    assert error_state.activation == "skipped:ns-error"
+    assert blocked_state.activation == "skipped:ns-blocked"
+    assert updated_state.activation == "skipped"
+    assert manual_state.activation == "skipped"
+
+
 def test_activation_reports_timeout() -> None:
     updater = FakeActivationUpdater(["pending"])
     state = ZoneState(domain="example.com", zone_id="id-1")
