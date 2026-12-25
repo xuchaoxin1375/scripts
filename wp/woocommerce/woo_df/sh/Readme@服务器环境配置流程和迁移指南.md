@@ -1413,6 +1413,7 @@ same.example.org same.example.org
 - 默认保留原压缩包（`-K`）、默认 4 个 worker；状态按源域名保存在 `<pack-root>/deploy_status`，支持中断/失败后自动续跑。运行中进度写 stderr，日志、计划、结果清单和逐站结果持久化保存；`--quiet`/`--verbose` 控制详略。
 - `--force` 会忽略完成标记、映射不一致和已有目标目录冲突并覆盖目标站点目录与数据库（旧内容不保留），只在确认需要重新部署时使用；正常续跑不要加 `--force`。
 - 改名部署只自动更新站点运行必需的部分内容（站点目录、数据库名、`wp-config.php` 数据库配置、`home`/`siteurl`、robots Sitemap、Elementor 数据中的旧域名引用与生成样式缓存）；其余数据库正文与序列化内容、旧域名 vhost/rewrite、反代路由和 Cloudflare DNS 等仍需按 [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md) 的 **域名更换部署与旧域名清理** 核对与清理。
+- 修正错误的迁移目标域名时，若状态标记中的旧目标与当前映射不同会触发 `mapping_mismatch` 冲突并退出；确认旧目标部署错误且部署后无业务写入后，按 [目标映射写错后的重部署与旧实例清理](backup_sites/README.get_site_pkgs.md#目标映射写错后的重部署与旧实例清理) 备份旧目标、用 `--force` 重部署、创建新目标宝塔站点并清理旧实例。`--force` 不会自动删除旧目标的目录、数据库、vhost/rewrite、日志与建站状态；旧目标已有业务写入时不要覆盖式重部署。
 
 ```bash
 # 预览计划、映射与冲突：只写计划 TSV，不创建状态/日志/结果目录，不部署

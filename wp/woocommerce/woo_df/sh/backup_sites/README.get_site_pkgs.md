@@ -420,6 +420,76 @@ bash /path/to/deploy_recovery_sites.sh --verbose --progress-interval 15 --heartb
 bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/uploader/recovery/deploy_status
 ```
 
+#### 目标映射写错后的重部署与旧实例清理
+
+迁移部署后才发现目标域名写错、修正 `~/migrate.txt` 后重跑时，脚本会以 `mapping_mismatch` 冲突退出：冲突行同时列出当前映射目标与状态标记中的旧 `marker_target`，默认不跳过也不覆盖。若确认旧目标是错误部署，且部署后没有产生需要保留的订单、内容或插件修改，可按以下顺序重部署到新目标并清理旧实例；若旧目标已经对外服务并产生新写入，不要用 `--force` 覆盖式重部署，应在旧实例上迁移域名并替换数据库 URL。
+
+1. 只读核对当前映射与状态：
+
+   ```bash
+   bash /path/to/deploy_recovery_sites.sh -f ~/migrate.txt --dry-run
+   bash /path/to/deploy_recovery_sites.sh --report --plan /path/to/deploy_plan_<时间戳>.tsv
+   ```
+
+   `--dry-run` 只写计划 TSV，不创建状态/日志目录，也不调用部署脚本；存在冲突时返回 `1`。
+
+2. 备份旧目标数据库与站点层配置，确认可回溯后再继续：
+
+   ```bash
+   mkdir -p /path/to/backup
+   mysqldump --single-transaction --routines --triggers --events \
+     --default-character-set=utf8mb4 '<user>_<old-target>' \
+     | zstd -q -o /path/to/backup/db_<user>_<old-target>.sql.zst
+   cp -a /www/server/panel/vhost/nginx/<old-target>.conf /path/to/backup/
+   cp -a /www/server/panel/vhost/rewrite/<old-target>.conf /path/to/backup/
+   ```
+
+3. 按当前映射强制重部署受影响站点。`--force` 重新解压源包、重建新目标数据库并覆盖新目标目录与状态标记；它不会删除旧目标实例，也不会迁移旧目标部署后产生的数据：
+
+   ```bash
+   bash /path/to/deploy_recovery_sites.sh -f ~/migrate.txt \
+     --force --jobs 2 --only source.example.com,other-source.example.net
+   ```
+
+   记录本次输出中的 `deploy_plan_<时间戳>.tsv`；后续建站与对账使用同一份计划。
+
+4. 用部署计划为新目标创建宝塔站点并验证新站：
+
+   ```bash
+   /usr/bin/btpython /path/to/create_baota_sites.py \
+     --plan /path/to/deploy_plan_<时间戳>.tsv \
+     --only new-target.example.org,other-target.example.org --php 85
+   ```
+
+   删除旧目标前确认新目标的站点目录、数据库 `<user>_<new-target>`、vhost/rewrite、`home`/`siteurl` 与实际访问正常；`create_baota_sites.py --report --plan /path/to/deploy_plan_<时间戳>.tsv` 应无冲突。新库如仍检出旧目标域名，先修复再清理旧实例。
+
+5. 新目标验证通过后，再按清单删除旧目标站点。`remove_wp_sites.sh` 会按 `/www/wwwroot/<user>/<old-target>` 推导并删除数据库 `<user>_<old-target>`，调用 `btcli site del` 删除宝塔站点，并移除站点目录；先跑 `--dry-run` 核对清单只包含待删除的旧目标：
+
+   ```bash
+   printf '%s\n' old-target.example.org other-target.example.org > /path/to/old_sites.txt
+   bash /path/to/remove_wp_sites.sh -s /path/to/old_sites.txt --dry-run
+   bash /path/to/remove_wp_sites.sh -s /path/to/old_sites.txt
+   ```
+
+6. 检查并清理旧目标残留：
+
+   - `btcli site del` 会删除主 vhost、rewrite 与站点目录，但实际清理后仍可能残留 `.conf.bak`、`well-known/<old-target>.conf`、`/www/wwwlogs/<old-target>.log`、`.error.log`，以及 `create_baota_sites.py` 的默认状态标记 `baota_site_create_status/<old-target>.done`。先用下方检索核对实际路径再清理；使用自定义 `--state-dir` 时按实际状态目录处理：
+
+     ```bash
+     find /www/server/panel/vhost/nginx /www/server/panel/vhost/rewrite /www/wwwlogs \
+       -maxdepth 2 -iname '*<old-target>*' -print
+     mysql -NBe "SHOW DATABASES LIKE '%<old-target>%';"
+
+     rm -fv /www/server/panel/vhost/nginx/<old-target>.conf.bak
+     rm -fv /www/server/panel/vhost/nginx/well-known/<old-target>.conf
+     rm -fv /www/wwwlogs/<old-target>.log /www/wwwlogs/<old-target>.error.log
+     rm -fv /srv/uploads/uploader/recovery/baota_site_create_status/<old-target>.done
+     nginx -t
+     ```
+
+   - 保留历史部署计划、日志与结果文件供追溯；确认无需回溯后再归档或删除。部署状态目录中以源域名命名的标记已被本次重部署更新为新目标，无需手工重建。
+   - 脚本不修改外部 DNS、CDN、反向代理路由与 SSL 证书；按业务决定旧目标 DNS/跳转策略，并完成新目标的域名解析与 HTTPS 配置。
+
 ### create_baota_sites.py
 
 [create_baota_sites.py](create_baota_sites.py) 用于把已部署的 `wordpress` 目录与数据库登记为宝塔面板站点并生成 nginx vhost。脚本通过本机面板自带 Python（`/usr/bin/btpython`）调用宝塔内部 `panelSite.AddSite`，不经过 HTTP API；仅适用于本机 Linux 宝塔环境。输入支持 `deploy_recovery_sites.sh` 生成的部署计划 TSV（`--plan`）或宝塔批量文本（`--batch-file`，每行 `域名|根目录|FTP|数据库|PHP版本`），两者互斥必选其一。完整方案对比、约束与验收步骤见[设计说明中的宝塔站点批量创建设计](DESIGN.backup_sites.md#宝塔站点批量创建设计)。

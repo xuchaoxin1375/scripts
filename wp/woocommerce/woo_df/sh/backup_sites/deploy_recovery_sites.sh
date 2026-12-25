@@ -11,7 +11,7 @@ set -euo pipefail
 #           单写者锁、中断标记、对账报告与失败/中断续跑。
 # =============================================================================
 
-VERSION=20261219.1100
+VERSION=20261225.1613
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PACK_ROOT="${PACK_ROOT:-/srv/uploads/uploader/recovery}"
@@ -155,7 +155,7 @@ usage() {
   -j, --jobs <n>             固定 worker 数（默认: 4，范围 1-$MAX_JOBS）
   --only <domains>           仅处理指定源域名，逗号分隔
   --remove-after-deploy      部署成功后删除该站两个压缩包；默认使用 -K 保留原包
-  --force                    忽略有效完成标记、映射不一致与已有目标目录冲突并重新部署（覆盖站点目录与数据库）
+  --force                    忽略有效完成标记、映射不一致与已有目标目录冲突并重新部署（覆盖目标站点目录与数据库）；不会清理旧目标目录、数据库、vhost/rewrite、日志与建站状态
   -n, --dry-run              干跑，不部署、不获取锁、不创建状态/日志目录
   --report                   只读对账模式，必须配合 --plan <计划文件>
   --quiet                    精简输出：仅错误/警告与最终汇总
@@ -178,6 +178,7 @@ usage() {
 状态与恢复约定:
   - 每站状态原子写入 status-dir/<source>.{running,done,failed,interrupted}，旧版 <source>.done 标记兼容读取
   - 状态标记记录 target/user/layer 等身份字段；跳过完成项前校验与当前计划一致，映射不一致列为冲突
+  - 映射不一致（mapping_mismatch）冲突会列出当前映射目标与状态标记中的旧 marker_target；确认旧目标部署错误且部署后无业务写入后，按 README.get_site_pkgs.md 的「目标映射写错后的重部署与旧实例清理」备份、用 --force 重部署并清理旧目标，不要只删除状态标记
   - 正常模式默认跳过有效 done；自动重试 failed 与 interrupted（含启动时发现的过期 running）
   - 无状态标记但目标目录已存在视为冲突并终止列出；--force 才显式覆盖；单写者锁始终生效
   - 每项结果先原子写入 <log-dir>/results.d/<source>.tsv，再切换状态标记；最终结果 TSV 增量更新并可由状态重建
@@ -925,6 +926,9 @@ analyze_plan_state() {
 					FORCED_TOTAL=$((FORCED_TOTAL + 1))
 					pending=1
 					warn "强制重部署（状态身份不匹配）: source=$source target=$target marker_state=$marker_state marker_target=${M_TARGET:-}"
+					if [[ -n "${M_TARGET:-}" && "${M_TARGET:-}" != "$target" ]]; then
+						warn "旧目标残留不会自动清理: old_target=${M_TARGET} site_dir=$WWWROOT/$user/${M_TARGET} db=${user}_${M_TARGET}；新站验证后按 README.get_site_pkgs.md 的「目标映射写错后的重部署与旧实例清理」处理"
+					fi
 				else
 					CONFLICTS=$((CONFLICTS + 1))
 					MAPPING_CONFLICTS=$((MAPPING_CONFLICTS + 1))
@@ -986,6 +990,16 @@ print_conflicts() {
 	[[ -s "$CONFLICT_FILE" ]] || return 0
 	printf '冲突站点列表:\n' >&2
 	awk -F'\t' '{ printf "  %s -> %s [%s] %s\n", $1, $2, $5, $4 }' "$CONFLICT_FILE" >&2
+}
+
+print_conflict_guidance() {
+	local other_conflicts=$((CONFLICTS - MAPPING_CONFLICTS))
+	if ((MAPPING_CONFLICTS > 0)); then
+		notice "提示: $MAPPING_CONFLICTS 个站点为 mapping_mismatch（当前映射目标与状态标记中的旧 marker_target 不同）；确认旧目标部署错误且部署后无业务写入后，先备份旧库与配置，再用 --force 重部署。--force 不会清理旧目标目录、数据库、vhost/rewrite、日志与建站状态，步骤见 README.get_site_pkgs.md 的「目标映射写错后的重部署与旧实例清理」。"
+	fi
+	if ((other_conflicts > 0)); then
+		notice "提示: $other_conflicts 个站点为已有目标目录或其他冲突；请先核对目录归属，--force 会覆盖已有目标目录与数据库。"
+	fi
 }
 
 update_results_snapshot() {
@@ -1563,7 +1577,8 @@ run_deploy() {
 	analyze_plan_state 1
 	if ((CONFLICTS > 0)); then
 		print_conflicts
-		fatal "发现 $CONFLICTS 个冲突站点；请清理/核对后重试，或显式使用 --force 覆盖"
+		print_conflict_guidance
+		fatal "发现 $CONFLICTS 个冲突站点；请按上方提示核对/备份后重试，确需覆盖时显式使用 --force 覆盖"
 	fi
 	mkdir -p -- "$LOG_DIR" "$RESULTS_DIR" || fatal "无法创建日志/结果目录"
 	RUN_START_EPOCH=$(date +%s)
@@ -1821,6 +1836,7 @@ main() {
 		printf '按层分布: %s\n' "$by_layer"
 		if ((CONFLICTS > 0)); then
 			print_conflicts
+			print_conflict_guidance
 			printf 'dry-run 发现 %s 个冲突，未调用部署脚本、未创建状态/日志目录\n' "$CONFLICTS"
 			exit 1
 		fi
