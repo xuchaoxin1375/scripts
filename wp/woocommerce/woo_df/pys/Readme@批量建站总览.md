@@ -106,6 +106,7 @@ flowchart LR
 - **`dnssec` 默认只读，`ns --dry-run` 只读**：`dnssec` 不传 `--disable` 时只输出 `would-disable` / `unchanged` / `manual` / `error`；`ns --dry-run` 只读取当前 NS 与 DNSSEC 风险并写出 `unchanged` / `would-update` / `blocked` / `manual` / `error`，均不提交修改。
 - **失败互不阻断**：单域名或单阶段失败写入结果 CSV 与汇总；退出码 `0` 表示无失败，`1` 表示存在失败或配置/预检错误，`3` 表示激活等待超时，`130` 表示用户中断。
 - **部署记录与二次执行**：完整部署与 `ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx` 默认读写部署记录，路径为桌面 `deploy_results/<主表名>.deploy-ledger.json`（`DEPLOY_RESULTS_DIR` 可覆盖），参数一致的成功阶段再次执行时跳过并在结果 CSV 的 `ledger_skipped` 列标记。可用 `--deploy-ledger`/`--ledger`/`-L PATH` 指定路径、`--no-deploy-ledger` 关闭、`--force-stages`/`-F` 强制重跑指定阶段（`cf`、`ns`、`provision`、`bt`、`activation`、`routes`、`nginx` 或 `all`）。`wp_site_stage.py ledger --table ...` 查看进度，`--import-result` 可从历史结果 CSV 导入成功状态（先加 `--dry-run` 预览）；详细指纹与边界见 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
+- **分批表与未激活域名收口**：分批子表不带 `--deploy-ledger` 时会按批次表名另建记录，跨批次续跑与最终完整主表收口应显式共用主表记录文件；未激活域名与 `deferred` 邮箱的收口步骤见 [建站命令行说明](Readme@建站命令行说明.md) 的 **分批表与未激活域名收口**。
 - **数据部署不在本流程内**：站点数据上传、解压、数据库导入由 SFTP 与服务器侧脚本另行处理；参考 [本地建站环境与流程说明](Readme@本地建站环境依赖和流程说明.md) 与 [服务器环境配置流程和迁移指南](../sh/Readme@服务器环境配置流程和迁移指南.md)。线上开通主流程只创建空站与入口配置，不写站点文件，也不修改 `robots.txt`；`robots.txt` 在本地建站生成，并在服务器解压部署时按最终域名重写 Sitemap，模板、修改环节与改名部署的旧域名清理见 [Readme@deploy_wp_full.md](../sh/Readme@deploy_wp_full.md)。
 
 独立阶段命令示例（假设 `$pys` 指向仓库的 `wp/woocommerce/woo_df/pys` 目录）：

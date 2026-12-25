@@ -255,6 +255,14 @@ python $pys/deploy_wpsitesonline.py --table /path/to/table.csv --cf-account acco
 
 导入只接受含 `domain` 列的历史结果 CSV，按当前主表、CF账号、服务器、反代目标与 provision 生效参数计算指纹，只写入成功状态；空值、`manual`、`unverified`、`blocked`、`error`、`pending_verification` 不会导入。各阶段指纹、跳过条件、损坏记录备份与边界见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 的 **部署记录与二次执行**。
 
+### 分批表与未激活域名收口
+
+分批表默认按其文件名生成 `deploy_results/<批次表名>.deploy-ledger.json`；要沿用主表已有进度，批次表与最后的完整主表都应显式传入同一个 `--deploy-ledger /path/to/deploy_results/<主表名>.deploy-ledger.json`，否则已完成阶段不会跳过。
+
+激活等待超时（退出码 `3`）后只剩部分域名未激活时，不需要重建 zone 或重新修改 NS。用同一张批次表并带共享部署记录重跑完整部署：已成功的 `cf`、`ns`、`provision`、`bt` 以及已激活域名的 `activation` 会跳过，只轮询剩余未激活域名；激活后流程自动补记 `activation`，并补配此前 `deferred:requires-active-zone` 的邮箱转发、更新 `provision` 记录。
+
+重跑前 zone 已被 Cloudflare 转为 `active` 时无需加 `--trigger-check`；仍在等待时可加它触发检查，但只进入优先检查队列，不代表立即激活。完成后以结果 CSV 的 `activation`、`provision_email` 与 `ledger_skipped` 为准，不要把 `deferred` 或退出码 `3` 当作写入失败。
+
 ### 更新主表后补跑新增网站
 
 主表新增网站行或个别域名上次未配置完成后，不需要另拆子表，直接重跑完整部署即可。部署记录按“域名×阶段”判断跳过：无记录或参数指纹不一致的域名正常执行，已成功且参数一致的阶段自动跳过。
@@ -494,7 +502,7 @@ python $pys/wp_site_stage.py bt-server --table /path/to/table.csv --report
 - **宝塔站点失败或出现 `_80` 后缀站点**：降低 `--bt-workers`、增大 `--bt-interval`，并用 `--offset`/`--limit` 分批；已存在站点会跳过，不会覆盖其伪静态。若报“指定PHP版本不存在”，检查 `deploy_defaults.json` 的 `deploy.php_version` 或 `--php-version`；服务器未安装指定版本时会自动回退到已安装的最高 PHP 版本。
 - **无表头旧表被拒绝**：日志提示“不支持的旧格式建站表”时，请改用统一建站主表（参考 [sites_template.csv](../../../../Config/deploy_configs_templates/sites_template.csv)）；旧 `table-old.conf` 或无表头 `.txt` 仍需转换为带表头 CSV/TSV，旧英文表头 CSV 可按统一表头映射读取（未识别列忽略并警告）。
 - **PowerShell 包装参数有限**：`Deploy-WpSitesOnline` 只透传显式参数并读取统一部署默认参数，不暴露 `--skip-*`、`--workers`、`--ssl-mode` 等全部 Python 选项；已提供 `-Defaults`/`-NoDefaults`、`-UltahostProxy`、`-RegistrarProxy`、`-ResultCsv`、`-LogFile`、`-ForceStages`、`-TriggerCheck`、`-NoWait`、`-ShowEffectiveConfig`。需要其他选项时直接调用 `python $pys/deploy_wpsitesonline.py`。
-- **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑并加 `--trigger-check` 触发 CF 激活检查（只是进入优先检查队列，不代表立即 `active`），或调整 `--retry-gap`、`--max-retries`。重跑前先确认注册商侧 NS 已保存并传播。
+- **Cloudflare 激活等待超时**：默认窗口约 10 分钟（首轮检查 + 最多 20 轮、每轮间隔 30 秒），超时退出码为 3；可稍后重跑并加 `--trigger-check` 触发 CF 激活检查（只是进入优先检查队列，不代表立即 `active`），或调整 `--retry-gap`、`--max-retries`。重跑前先确认注册商侧 NS 已保存并传播。超时后若 zone 已自行变为 `active`，用原批次表带共享部署记录直接重跑即可补记激活并自动补配邮箱，不必重跑前置阶段；分批表需显式用 `--deploy-ledger` 指向主表记录，详见 **分批表与未激活域名收口**。
 - **Cloudflare 添加 zone 报 `code 1118`（`You have exceeded the limit for adding zones. Please activate some zones.`）**：先区分原因。若账号中有大量 `moved` 旧 zone，运行 `wp_site_stage.py cf-remove-moved --cf-account <账号>` 预览并核对结果 CSV，确认后加 `--execute` 删除仍为 `moved` 的旧 zone 后重跑；该动作只处理 `moved`，不会动 `active`/`pending`。若账号原本没有 zone（或 moved 很少），通常是待激活 zone 达到数量上限：先把已有 zone 改 NS 并激活，再按每批不超过可用名额分批重跑剩余域名；达到上限后本次未创建成功的域名记为 `zone_action=skipped-zone-limit`，修正后重跑即可，已成功部分由部署记录跳过。个别 `moved` zone 删除被上游拒绝时记录在结果 CSV 的 `errors`，不代表其它 zone 也失败。
 
 更多细节见：

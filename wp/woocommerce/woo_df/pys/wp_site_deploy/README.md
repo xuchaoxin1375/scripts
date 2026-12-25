@@ -698,6 +698,8 @@ flowchart TB
 
 - 参数变化、无记录、强制重跑或记录格式异常时不跳过；真正执行前会清除该阶段旧记录，失败或中断不会留下成功记录。记录文件损坏时先备份为 `<文件名>.corrupt-<时间戳>` 再忽略旧内容。
 - `--force-stages` 可用短选项 `-F`，阶段名可写 `cf`、`ns`、`provision`、`bt`、`activation`、`routes`、`nginx` 或 `all`；记录路径可用 `--deploy-ledger` / `--ledger` / `-L`。
+- **分批表共享记录**：记录默认按输入表名生成；`wp_site_table.py diff` 生成的批次子表若未显式传 `--deploy-ledger /path/to/deploy_results/<主表名>.deploy-ledger.json`，会使用 `<批次表名>.deploy-ledger.json` 而无法命中主表进度，跨批次续跑和最终完整主表收口应指向同一份记录。
+- **未激活域名与邮箱补配收口**：激活等待超时的域名不写 `activation` 记录，`provision` 保留 `deferred:requires-active-zone`；若 zone 之后已变为 `active`，带共享记录用同一张批次表重跑完整部署即可跳过已成功阶段，只检查剩余未激活域名并补记 `activation`、自动补配邮箱和更新 `provision` 记录；仍在等待时可加 `--trigger-check`。
 - `ledger` 子命令不带 `--import-result` 时只读显示各阶段覆盖数量；带一个或多个 `--import-result` 时按当前主表、CF账号、服务器、反代目标与 provision 生效参数计算指纹并导入历史结果 CSV 中的成功状态，`--dry-run` 只预览。导入只接受含 `domain` 列的结果文件，空值、`manual`、`unverified`、`blocked`、`error`、`pending_verification` 等状态不会导入；已有记录会被同阶段的新成功结果覆盖。
 - 部署记录只是“本机记录过的成功”，不会发现远端被手工改动、zone 被删除或域名转到其它账号等外部变化；需要重新核对时删除对应记录、使用 `--force-stages`，或运行 `cf-status` 只读检查。
 - `--log-file` 未指定时不写日志文件；建议与其他运行记录一起放入专门的目录（例如 `deploy_results/logs/`），避免与源码、输入表和配置混放。
