@@ -338,6 +338,8 @@ RESULT_FIELDS = [
     "provision_activation",
     "provision_dns",
     "provision_email",
+    "provision_email_mode",
+    "provision_email_prefixes",
     "provision_ssl",
     "provision_security",
     "provision_error",

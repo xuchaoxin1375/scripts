@@ -2,6 +2,7 @@
     "ssl_mode": "flexible",
     "security_mode": 1,
     "default_forward_email": "",
+    "default_email_prefixes": "",
     "accounts": {
         "account1": {
             "account": "",

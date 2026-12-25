@@ -30,6 +30,8 @@ class DomainRow:
     raw: str = ""
     registrar: str = ""
     registrar_account: str = ""
+    email_prefixes: str = ""
+    email_prefixes_explicit: bool = False
     title: str = ""
     remove_mall: bool = False
     server: str = ""
@@ -97,6 +99,8 @@ class ZoneState:
     errors: list[str] = field(default_factory=list)
     registrar_hint: str = ""
     registrar_account: str = ""
+    email_prefixes: str = ""
+    email_prefixes_explicit: bool = False
     cf_account: str = ""
     ledger_skipped: list[str] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -148,6 +152,8 @@ class ZoneState:
             "provision_activation": provision.get("activation", ""),
             "provision_dns": provision.get("record_status", ""),
             "provision_email": provision.get("email_status", ""),
+            "provision_email_mode": provision.get("email_mode", ""),
+            "provision_email_prefixes": provision.get("email_prefixes", ""),
             "provision_ssl": provision.get("ssl_status", ""),
             "provision_security": provision.get("security_status", ""),
             "provision_error": provision.get("error", ""),

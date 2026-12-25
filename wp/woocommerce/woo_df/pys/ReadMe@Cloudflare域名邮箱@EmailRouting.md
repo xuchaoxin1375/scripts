@@ -39,8 +39,9 @@ Email Routing 能实现的效果：
 | 需求 | 实现方式 | 说明 |
 | --- | --- | --- |
 | 接收发往域名的邮件 | 启用 zone 的 Email Routing 并配置规则 | 需要域名使用 Cloudflare DNS、zone 为 `active`、目标邮箱已验证 |
-| 接收 `support@example.com` 等指定地址 | 创建命名路由规则，匹配收件地址后转发 | 每个规则匹配一个收件地址模式 |
-| 任意前缀都接收 | 启用 catch-all，动作为转发到已验证目标 | 未命中命名规则的邮件全部进入 catch-all；只支持根域名 apex |
+| 接收 `support@example.com` 等指定地址 | 创建命名路由规则，匹配收件地址后转发 | 每个规则匹配一个收件地址模式；建站流程可通过主表 `邮箱前缀` 白名单自动创建并维护托管规则 |
+| 仅接受指定前缀（白名单） | 创建/启用对应前缀的命名转发规则并禁用 catch-all | 未列入前缀的地址会被拒绝；仅通过建站流程维护的前缀规则带 `wp-site:prefix:` 名称标记 |
+| 任意前缀都接收 | 启用 catch-all，动作为转发到已验证目标 | 未命中命名规则的邮件全部进入 catch-all；只支持根域名 apex；默认模式 |
 | 在地址上附带用途标签 | 开启子地址(subaddressing)后使用 `user+标签@example.com` | 命中 `user@example.com` 的规则；`+标签` 保留给 Worker 和活动日志查看 |
 | 过滤或丢弃特定地址 | 创建动作为 `drop` 的规则 | 不转发，也不要求目标地址 |
 | 自定义处理、过滤、存档或转发到多个地址 | 规则动作选择 Worker，在 Worker 中调用 `forward()`、`reply()` 或 `setReject()` | 需要部署 Worker；不是基础转发的必需项 |
@@ -126,7 +127,39 @@ Cloudflare 侧不创建独立邮箱账号；多个同域名后缀地址通过以
 
 ### 使用本仓库自动配置
 
-建站流程中的 `--provision` 仍适合“目标地址确保 + DNS 补齐 + 启用路由 + 设置 catch-all”的整站配置；它不创建命名路由规则。配置方式、状态字段和前置条件见 [Cloudflare 域名配置、SSL、邮箱转发与投诉邮件](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 与 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
+建站流程中的 `--provision` / `wp_site_deploy` 适合“目标地址确保 + DNS 补齐 + 启用路由 + 邮箱规则配置”的整站配置：邮箱前缀未配置时默认设置 catch-all；配置了前缀白名单时创建并维护托管命名规则，并在确认规则生效后禁用 catch-all。配置方式、状态字段和前置条件见 [Cloudflare 域名配置、SSL、邮箱转发与投诉邮件](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) 与 [wp_site_deploy 部署说明](wp_site_deploy/README.md)。
+
+#### 仅接受指定前缀（前缀白名单模式）
+
+`wp_site_deploy`、`wp_site_stage.py cf-provision` 与 `cloudflare_dns_tool.py --provision` 支持按前缀白名单收信：
+
+- 主表新增可选列 `邮箱前缀` / `email_prefixes`：填写本地部分，多个用逗号、分号或空白分隔，例如 `support` 或 `support,contact`；非空表示该域名**只接收这些前缀**，其他未匹配地址会被 Cloudflare 拒绝（发件人通常不会重试）。
+- 行内空白且没有显式配置时，回退到默认值：`deploy_defaults.json` 的 `cloudflare.default_email_prefixes` 优先，其次 `cf_config.json` 顶层 `default_email_prefixes`，两者都为空时为 catch-all 模式。
+- 行内显式写 `catch-all`、`all` 或 `*` 表示该行明确切回 catch-all，即使全局配置了默认前缀也不会生效。
+- 前缀只允许本地部分：以小写字母开头，可包含字母、数字、`.`、`_`、`+`、`-`，最长 64 个字符；最多 200 个前缀。完整邮箱地址（带 `@`）会在主表校验阶段报错。
+
+配置行为与安全顺序：
+
+1. 先校验前缀、确保目标邮箱已验证；未验证时仍返回 `pending_verification`，不修改 DNS/MX/规则。
+2. 补齐 MX/SPF/DKIM 并启用 Email Routing。
+3. 白名单模式：为每个前缀创建或启用 literal forward 规则，规则名称固定带 `wp-site:prefix:<前缀>` 标记；先检查前缀规则全部生效，再停用不再属于名单的托管规则（**停用但不删除**），最后才禁用 catch-all；任何步骤失败都保留 catch-all 原状态并返回错误，避免把收信全部切断。
+4. 切回 catch-all 模式：先恢复并启用 catch-all 转发到目标邮箱，再停用已存在的托管前缀规则，不删除规则记录；用户自建的命名规则不会被流程修改。
+5. 遇到已启用的非托管规则与白名单冲突（例如存在其他前缀规则、同地址规则指向别的目标或动作不是 forward）时，流程会报错并保持 catch-all，不继续禁用；需人工处理冲突规则后重跑。
+
+状态、结果与部署记录：
+
+- 结果 CSV 与 provision 证据新增 `provision_email_mode`（`catch-all` / `prefix-only`）与 `provision_email_prefixes`；`provision_email=ok` 表示当前模式已配置成功。
+- 部署记录的 provision 参数指纹会在前缀非空时包含 `email_prefixes`；修改前缀名单后重跑不会错误跳过 provision。
+- 前缀配置沿用现有批量任务控制语义：`Ctrl+C` 会停止当前运行的后续写入并写出已完成结果，已经写入的规则保留；重跑是幂等收敛，继续补齐未完成项；没有单独的暂停/继续命令，也不把停止等待等同于取消任务。
+
+例如主表行：
+
+```text
+域名	注册商	CF账号	数据采集员	模板	网站标题	限制品类等级	服务器	反代ip	注册商账号参考	邮箱前缀
+example.com	spaceship	account1	张三	1.fr		0	192.0.2.20	192.0.2.20	acc-ref	support,contact
+```
+
+**注意**：切换白名单时会关闭该域名 catch-all；之前会收到其他前缀邮件的发件人之后会被拒绝。先用 `cf-status` 只读核对当前规则，或先在测试域名验证后再批量应用。
 
 如果只想管理邮箱路由（不动 SSL/安全/加速）或需要命名规则、目标邮箱管理、子地址等能力，使用配套工具 [cloudflare_email_routing_tool.py](cf_api/cloudflare_email_routing_tool.py)。全局参数放在子命令之前；除 `addresses list` 外，多账号配置时需用 `-s/--select-account` 指定唯一账号。常用命令：
 
@@ -163,7 +196,7 @@ python $pys/cf_api/cloudflare_dns_tool.py --provision `
 
 说明：
 
-- 批量部署默认使用域名所属 CF 账号的注册邮箱作为目标，无需额外填写；手动指定时可用 `--forward-email`（整批覆盖）或账号配置 `forward_email` 列（按账号覆盖）。独立默认参数 JSON(如 `cf_config.json`) 中的 `default_forward_email` 只作账号无注册邮箱时的旧全局兜底；额外目标必须在当前 CF 账号中先完成验证。
+- 批量部署默认使用域名所属 CF 账号的注册邮箱作为目标，无需额外填写；手动指定时可用 `--forward-email`（整批覆盖）或账号配置 `forward_email` 列（按账号覆盖）。独立默认参数 JSON(如 `cf_config.json`) 中的 `default_forward_email` 只作账号无注册邮箱时的旧全局兜底，`default_email_prefixes` 可作为未配置行内前缀时的默认邮箱前缀白名单；额外目标必须在当前 CF 账号中先完成验证。
 - 目标邮箱未验证时，结果为 `pending_verification`，工具不会修改 DNS、MX 或路由；需到目标邮箱点击验证后重跑。
 - zone 未激活时，邮箱步骤记为 `deferred:requires-active-zone`，待激活后重跑或由完整部署在激活等待后自动补配。
 - 只读核对状态可使用 `wp_site_stage.py cf-status`(不修改远端配置)，例如：
@@ -316,14 +349,14 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 | `create_email_routing_rule()` | 创建命名转发/丢弃规则 | literal 匹配完整收件地址；forward 与 drop 二选一 |
 | `update_email_routing_rule()` | 更新规则启停或转发目标 | 先读取当前规则合并 actions/matchers 后 PUT |
 | `delete_email_routing_rule()` | 删除命名路由规则 | 对应 `DELETE /zones/{zone_id}/email/routing/rules/{rule_id}` |
-| `configure_email_routing()` | 完整配置流程 | 先确保目标邮箱已验证；未验证时不改 DNS/MX/路由；验证通过后补齐所需记录、启用路由并设置 catch-all |
-| `--provision` / `wp_site_deploy` / `Add-CFZoneConfig` | 建站流程中的自动配置 | 默认使用所属 CF 账号注册邮箱，可按 `--forward-email`/账号 `forward_email` 列/旧全局 `default_forward_email` 兜底配置 catch-all；未激活记 `deferred:requires-active-zone`，目标未验证记 `pending_verification` |
+| `configure_email_routing()` | 完整配置流程 | 先确保目标邮箱已验证；未验证时不改 DNS/MX/路由；验证通过后补齐所需记录、启用路由；`email_prefixes` 为空时设置 catch-all，非空时创建/维护托管前缀规则并在回读确认后禁用 catch-all |
+| `--provision` / `wp_site_deploy` / `Add-CFZoneConfig` | 建站流程中的自动配置 | 默认使用所属 CF 账号注册邮箱，可按 `--forward-email`/账号 `forward_email` 列/旧全局 `default_forward_email` 兜底配置转发目标；未激活记 `deferred:requires-active-zone`，目标未验证记 `pending_verification`；配置 `邮箱前缀` 或 `default_email_prefixes` 时进入前缀白名单模式并输出 `email_mode`/`email_prefixes` |
 | `cf-status` | 只读状态核对 | 输出 `email_routing_enabled`、`email_routing_status`、`email_catch_all_enabled`、`email_catch_all_targets`、`email_target_verified`、`email_required_dns` 等字段 |
 | `cloudflare_email_routing_tool.py` | 独立邮箱路由 CLI | 封装目标邮箱列表/添加/删除、命名规则管理、catch-all 设置、子地址开关、仅邮箱路由 setup 与只读 status；使用 `-s` 指定账号，支持 `--json`、`--quiet`、`--dry-run` |
 
 使用边界与已知限制：
 
-- **建站自动配置仍只写 catch-all**：`configure_email_routing` 固定设置 catch-all；需要按地址创建命名规则、drop 规则、修改/删除规则或切换子地址时，使用 `cloudflare_email_routing_tool.py`、Cloudflare 控制台/API 或 `cf_dashboard`。
+- **建站自动配置的规则范围**：默认写 catch-all；配置邮箱前缀白名单时才创建/维护带 `wp-site:prefix:` 标记的托管转发规则，不创建 drop 规则、不改子地址、不处理非托管规则；需要 drop 规则、任意命名规则、子地址或单独管理时，使用 `cloudflare_email_routing_tool.py`、Cloudflare 控制台/API 或 `cf_dashboard`。切换模式时托管规则只停用不自动删除。
 - **仍未接入的管理能力**：未提供重发验证邮件(当前 API 参考无独立接口)、目标地址验证状态 PATCH、停用 Email Routing/解锁记录、Worker 动作的 CLI 创建、IMAP/POP 收信、邮件内容读取、Email Workers 管理与 Email Sending 发信接入。
 - **独立 CLI 的账号约束**：`addresses list` 可列出所选账号或全部账号；其余命令需要配置中只有一个账号或用 `-s/--select-account` 明确指定单个账号，避免账号级写入误作用到其他账号。`rules update/delete` 与 `addresses delete` 支持 `--dry-run` 预览。
 - **目标地址验证通常需要人工点击邮件**：普通外部目标邮箱需要收件人点击 Cloudflare 验证邮件；若目标是当前 Cloudflare 账号的注册邮箱，通常会由平台自动标记为已验证。工具只负责创建地址、检查状态或提示待验证，不能跳过验证；目标未验证时规则/转发检查会阻止配置并提示到收件箱完成验证或到控制台重发。

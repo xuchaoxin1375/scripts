@@ -128,6 +128,7 @@ def _base_profile(inputs: dict[str, Path], tmp_path: Path) -> dict[str, Any]:
             "ssl_mode": "flexible",
             "security_mode": 1,
             "default_forward_email": "profile@example.com",
+            "default_email_prefixes": "Support, info",
             "optimize": True,
             "proxied": False,
             "record_type": "a",
@@ -174,6 +175,7 @@ def test_load_deploy_defaults_resolves_paths_and_maps_fields(
     assert profile.scalar["proxied"] is False
     assert profile.scalar["include_wildcard"] is True
     assert profile.scalar["forward_email"] == "profile@example.com"
+    assert profile.scalar["default_email_prefixes"] == "support,info"
     assert profile.registrar_configs["ultahost"] == str(
         (profile_path.parent / "deploy_configs/domain_accounts/ultahost.csv").resolve()
     )

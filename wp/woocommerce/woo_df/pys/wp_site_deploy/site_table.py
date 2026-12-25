@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .email_prefixes import parse_row_email_prefixes
 from .errors import ConfigError
 from .models import DomainRow
 from .paths import deploy_configs_dir
@@ -34,6 +35,7 @@ CANONICAL_COLUMNS = (
     "server",
     "reverse_server",
     "registrar_account",
+    "email_prefixes",
 )
 CANONICAL_DISPLAY = {
     "domain": "域名",
@@ -46,6 +48,7 @@ CANONICAL_DISPLAY = {
     "server": "服务器",
     "reverse_server": "反代服务器",
     "registrar_account": "注册商账号参考",
+    "email_prefixes": "邮箱前缀",
 }
 _PROVIDER_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 _SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -86,6 +89,14 @@ def _build_column_aliases() -> dict[str, str]:
             "registrar_account",
             "registrar_account_ref",
             "account_ref",
+        ),
+        "email_prefixes": (
+            "邮箱前缀",
+            "邮箱白名单前缀",
+            "邮件前缀",
+            "email_prefixes",
+            "email-prefixes",
+            "email_whitelist_prefixes",
         ),
         "cf_account": (
             "CF账号",
@@ -589,6 +600,14 @@ def _parse_unified_text(
                     errors.append(f"第 {line_no} 行 {exc}")
                     continue
 
+            try:
+                email_prefixes_explicit, email_prefixes = parse_row_email_prefixes(
+                    values.get("email_prefixes", "")
+                )
+            except ValueError as exc:
+                errors.append(f"第 {line_no} 行 {exc}")
+                continue
+
             rows.append(
                 DomainRow(
                     domain=domain,
@@ -598,6 +617,8 @@ def _parse_unified_text(
                     raw=delimiter.join(str(cell).strip() for cell in raw_row),
                     registrar=registrar,
                     registrar_account=values.get("registrar_account", "").strip(),
+                    email_prefixes=email_prefixes,
+                    email_prefixes_explicit=email_prefixes_explicit,
                     title=title,
                     remove_mall=remove_mall,
                     server=server_value,
@@ -647,6 +668,8 @@ def export_rows(rows: list[DomainRow]) -> list[dict[str, Any]]:
                 "domain": row.domain,
                 "registrar": row.registrar,
                 "registrar_account": row.registrar_account,
+                "email_prefixes": row.email_prefixes,
+                "email_prefixes_explicit": row.email_prefixes_explicit,
                 "cf_account": row.cf_account,
                 "user": row.user,
                 "template": row.template,

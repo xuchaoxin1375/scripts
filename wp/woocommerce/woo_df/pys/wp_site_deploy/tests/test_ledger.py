@@ -182,6 +182,59 @@ def test_ledger_param_and_evidence_validation() -> None:
         ledger.parse_force_stages("unknown")
 
 
+def test_ledger_provision_prefix_whitelist_fingerprint_and_evidence() -> None:
+    base_params = ledger.provision_params(
+        cf_account="cf10",
+        zone_id="zone-a.example.com",
+        reverse_ip="192.0.2.20",
+        ssl_mode="flexible",
+        forward_email="forward@example.com",
+        security=True,
+        optimize=True,
+    )
+    assert "email_prefixes" not in base_params
+    prefix_params = ledger.provision_params(
+        cf_account="cf10",
+        zone_id="zone-a.example.com",
+        reverse_ip="192.0.2.20",
+        ssl_mode="flexible",
+        forward_email="forward@example.com",
+        email_prefixes="Support, support, contact",
+        security=True,
+        optimize=True,
+    )
+    assert prefix_params["email_prefixes"] == "support,contact"
+    assert base_params != prefix_params
+
+    prefix_evidence = {
+        "provision": {
+            **_provision_evidence()["provision"],
+            "email_mode": "prefix-only",
+            "email_prefixes": "support,contact",
+        }
+    }
+    assert ledger.provision_evidence_ok(prefix_evidence, prefix_params) is True
+    wrong_prefixes = {
+        "provision": {
+            **prefix_evidence["provision"],
+            "email_prefixes": "support",
+        }
+    }
+    assert ledger.provision_evidence_ok(wrong_prefixes, prefix_params) is False
+    catch_all_evidence = {
+        "provision": {
+            **prefix_evidence["provision"],
+            "email_mode": "catch-all",
+            "email_prefixes": "",
+        }
+    }
+    assert ledger.provision_evidence_ok(catch_all_evidence, prefix_params) is False
+    assert ledger.provision_evidence_ok(catch_all_evidence, base_params) is True
+    assert ledger.provision_evidence_ok(prefix_evidence, base_params) is False
+    old_evidence = _provision_evidence()
+    assert ledger.provision_evidence_ok(old_evidence, base_params) is True
+
+
 def test_import_result_files_maps_only_successful_stages(tmp_path: Path) -> None:
     rows = [
         DomainRow(

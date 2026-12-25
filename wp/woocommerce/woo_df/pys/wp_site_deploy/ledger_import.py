@@ -22,6 +22,7 @@ from .logging_utils import StageLogger
 from .models import DomainRow
 from .text_codec import TextDecodeError, decode_text_bytes, encoding_warning
 
+
 @dataclass(frozen=True)
 class LedgerImportContext:
     rows_by_domain: Mapping[str, DomainRow]
@@ -33,6 +34,7 @@ class LedgerImportContext:
     ttl: int = 1
     ssl_mode: str = ""
     forward_email: str = ""
+    default_email_prefixes: str = ""
     account_forward_emails: Mapping[str, str] = field(default_factory=dict)
     security: bool = False
     optimize: bool = True
@@ -160,11 +162,18 @@ def _import_row(
             "activation": _cell(row, "provision_activation") or "skipped",
             "record_status": _cell(row, "provision_dns"),
             "email_status": _cell(row, "provision_email"),
+            "email_mode": _cell(row, "provision_email_mode"),
+            "email_prefixes": _cell(row, "provision_email_prefixes"),
             "ssl_status": _cell(row, "provision_ssl"),
             "security_status": _cell(row, "provision_security"),
             "error": _cell(row, "provision_error"),
         }
     }
+    row_prefixes = (
+        table_row.email_prefixes
+        if table_row.email_prefixes_explicit
+        else table_row.email_prefixes or context.default_email_prefixes
+    )
     provision_params = ledger_module.provision_params(
         cf_account=cf_account,
         zone_id=zone_id,
@@ -177,6 +186,7 @@ def _import_row(
         forward_email=context.account_forward_emails.get(
             cf_account, context.forward_email
         ),
+        email_prefixes=row_prefixes,
         security=context.security,
         optimize=context.optimize,
     )

@@ -318,6 +318,7 @@ def build_remaining_plan(
             server,
             reverse,
             row.registrar_account or account_ref,
+            raw.values.get("email_prefixes", ""),
         ]
         output_rows.append(line)
         cf_key = cf_value or "(空白)"

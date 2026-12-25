@@ -96,7 +96,7 @@ import sys
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
@@ -347,11 +347,100 @@ PROVISION_CSV_FIELDNAMES = [
     "activation",
     "record_status",
     "email_status",
+    "email_mode",
+    "email_prefixes",
     "ssl_status",
     "security_status",
     "error",
     "timestamp",
 ]
+
+EMAIL_PREFIX_MANAGED_NAME_PREFIX = "wp-site:prefix:"
+MAX_EMAIL_PREFIXES = 200
+_EMAIL_PREFIX_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
+
+
+def normalize_email_prefixes(value: Any) -> list[str]:
+    """把邮箱前缀白名单归一化为小写、去重列表（只接受本地部分）。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[,，;；\s]+", value.strip())
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        parts = [str(item).strip() for item in value]
+    else:
+        parts = [str(value).strip()]
+    result: list[str] = []
+    for raw in parts:
+        token = str(raw or "").strip().lower()
+        if not token:
+            continue
+        if "@" in token:
+            raise ValueError(
+                f"邮箱前缀只能填写本地部分（如 support），不能包含 @：{raw!r}"
+            )
+        if token.endswith(".") or ".." in token:
+            raise ValueError(f"邮箱前缀首尾不能是点，也不能包含连续点：{raw!r}")
+        if not _EMAIL_PREFIX_PATTERN.fullmatch(token):
+            raise ValueError(
+                f"邮箱前缀不合法：{raw!r}；只允许小写字母开头，包含字母、数字、"
+                "点、下划线、加号或连字符，最长 64 个字符"
+            )
+        if token not in result:
+            result.append(token)
+    if len(result) > MAX_EMAIL_PREFIXES:
+        raise ValueError(
+            f"邮箱前缀数量超过上限：{len(result)}（最多 {MAX_EMAIL_PREFIXES} 个）"
+        )
+    return result
+
+
+def email_prefix_rule_name(prefix: str) -> str:
+    return f"{EMAIL_PREFIX_MANAGED_NAME_PREFIX}{prefix}"
+
+
+def _email_rule_literal_address(rule: Mapping[str, Any]) -> str:
+    for matcher in rule.get("matchers") or []:
+        if isinstance(matcher, Mapping) and matcher.get("type") == "literal":
+            value = matcher.get("value")
+            if value:
+                return str(value).strip().lower()
+    return ""
+
+
+def _email_rule_is_enabled(rule: Mapping[str, Any]) -> bool:
+    return rule.get("enabled") is True
+
+
+def _email_rule_is_managed_prefix(rule: Mapping[str, Any]) -> bool:
+    return str(rule.get("name") or "").startswith(
+        EMAIL_PREFIX_MANAGED_NAME_PREFIX
+    )
+
+
+def _email_rule_forwards_to(rule: Mapping[str, Any], target: str) -> bool:
+    wanted = str(target or "").strip().lower()
+    actions = rule.get("actions") or []
+    if not wanted or not actions:
+        return False
+    for action in actions:
+        if not isinstance(action, Mapping):
+            return False
+        if action.get("type") != "forward":
+            return False
+        raw_value = action.get("value")
+        values = (
+            raw_value
+            if isinstance(raw_value, list)
+            else [raw_value]
+            if raw_value
+            else []
+        )
+        if not values:
+            return False
+        if any(str(item or "").strip().lower() != wanted for item in values):
+            return False
+    return True
 
 # --audit-security 导出 CSV 列：只读安全与 robots 审计结果。
 AUDIT_SECURITY_CSV_FIELDNAMES = [
@@ -3115,11 +3204,15 @@ class CloudflareDNSUpdater:
         zone_name: str,
         forward_email: str,
         catch_all: bool = True,
+        email_prefixes: str = "",
     ) -> tuple[str, str, list[str]]:
-        """完整配置邮箱路由:补齐所需 DNS、启用路由、设置 catch-all。
+        """完整配置邮箱路由:补齐所需 DNS、启用路由并设置转发规则。
 
+        ``email_prefixes`` 为空时保持 catch-all 转发；非空时启用白名单模式：
+        为每个前缀创建/启用 literal forward 命名规则（名称带 ``wp-site:prefix:``
+        标记），确认生效后禁用 catch-all，未列入名单的托管规则会停用但不删除。
         未验证的目标地址只确保存在并返回 pending_verification；在目标邮箱
-        验证完成前不修改 DNS、MX 或路由，避免 catch-all 未生效就切换收信。
+        验证完成前不修改 DNS、MX 或路由。
 
         Returns:
             (status, message, records_status)
@@ -3127,6 +3220,10 @@ class CloudflareDNSUpdater:
         """
         if not (forward_email or "").strip():
             return "error", "邮箱转发目标为空", []
+        try:
+            prefixes = normalize_email_prefixes(email_prefixes)
+        except ValueError as exc:
+            return "error", f"邮箱前缀配置无效: {exc}", []
         verified, addr_status = self.ensure_email_routing_address(forward_email)
         records_status: list[str] = []
         if not verified:
@@ -3187,13 +3284,296 @@ class CloudflareDNSUpdater:
             except Exception as exc:  # noqa: BLE001
                 return "error", f"启用邮箱路由失败: {exc}", records_status
 
+        if prefixes:
+            return self._configure_email_prefix_whitelist(
+                zone_id=zone_id,
+                zone_name=zone_name,
+                forward_email=forward_email,
+                prefixes=prefixes,
+                records_status=records_status,
+            )
         if not catch_all:
             return "ok", "邮箱路由已启用(未设置 catch-all)", records_status
         try:
             self.update_email_routing_catch_all(zone_id, forward_email)
         except Exception as exc:  # noqa: BLE001
             return "error", f"设置 catch-all 失败: {exc}", records_status
+        try:
+            disabled = self._disable_managed_prefix_rules(zone_id)
+        except Exception as exc:  # noqa: BLE001
+            return (
+                "error",
+                f"catch-all 已设置，但停用旧托管前缀规则失败: {exc}",
+                records_status,
+            )
+        for address in disabled:
+            records_status.append(f"RULE {address}: disabled")
         return "ok", f"邮箱转发已配置到 {forward_email}", records_status
+
+    def _disable_managed_prefix_rules(self, zone_id: str) -> list[str]:
+        rules = self.list_email_routing_rules(zone_id)
+        disabled: list[str] = []
+        for rule in rules:
+            if not _email_rule_is_enabled(rule):
+                continue
+            if not _email_rule_is_managed_prefix(rule):
+                continue
+            rule_id = str(rule.get("id") or "").strip()
+            if not rule_id:
+                raise RuntimeError("托管前缀规则缺少规则 ID")
+            self.update_email_routing_rule(zone_id, rule_id, enabled=False)
+            address = _email_rule_literal_address(rule)
+            disabled.append(
+                address or str(rule.get("name") or "托管前缀规则")
+            )
+        return disabled
+
+    def _configure_email_prefix_whitelist(
+        self,
+        *,
+        zone_id: str,
+        zone_name: str,
+        forward_email: str,
+        prefixes: list[str],
+        records_status: list[str],
+    ) -> tuple[str, str, list[str]]:
+        target = forward_email.strip().lower()
+        zone_key = zone_name.strip().lower()
+        wanted_pairs = [
+            (prefix, f"{prefix}@{zone_key}") for prefix in prefixes
+        ]
+        wanted_addresses = {address for _prefix, address in wanted_pairs}
+        try:
+            rules = self.list_email_routing_rules(zone_id)
+        except Exception as exc:  # noqa: BLE001
+            return "error", f"读取现有邮箱规则失败: {exc}", records_status
+
+        # 前置检查：不修改非托管规则，发现冲突时保持 catch-all 原状并报错。
+        for rule in rules:
+            if not _email_rule_is_enabled(rule):
+                continue
+            managed = _email_rule_is_managed_prefix(rule)
+            address = _email_rule_literal_address(rule)
+            name = str(rule.get("name") or "")
+            if not address:
+                if managed:
+                    continue
+                return (
+                    "error",
+                    f"存在无法识别的启用命名规则 {name or '(未命名)'}，"
+                    "无法保证仅接受指定前缀；请先人工处理",
+                    records_status,
+                )
+            if address not in wanted_addresses:
+                if managed:
+                    continue
+                return (
+                    "error",
+                    f"地址 {address} 存在启用的非托管规则，"
+                    "无法保证域名仅接受指定前缀；请先人工禁用或删除该规则",
+                    records_status,
+                )
+            if not managed and not _email_rule_forwards_to(rule, target):
+                return (
+                    "error",
+                    f"地址 {address} 存在启用的非托管规则但未转发到目标 "
+                    f"{target}；请先人工处理",
+                    records_status,
+                )
+
+        managed_by_address: dict[str, list[dict[str, Any]]] = {}
+        for rule in rules:
+            if not _email_rule_is_managed_prefix(rule):
+                continue
+            address = _email_rule_literal_address(rule)
+            if address:
+                managed_by_address.setdefault(address, []).append(rule)
+
+        for prefix, address in wanted_pairs:
+            matches = managed_by_address.get(address, [])
+            if matches:
+                primary = matches[0]
+                rule_id = str(primary.get("id") or "").strip()
+                if not rule_id:
+                    return (
+                        "error",
+                        f"托管规则 {address} 缺少规则 ID",
+                        records_status,
+                    )
+                if _email_rule_is_enabled(primary) and _email_rule_forwards_to(
+                    primary, target
+                ):
+                    records_status.append(f"RULE {address}: unchanged")
+                else:
+                    try:
+                        self.update_email_routing_rule(
+                            zone_id,
+                            rule_id,
+                            enabled=True,
+                            forward_email=target,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        return (
+                            "error",
+                            f"更新前缀规则 {address} 失败: {exc}",
+                            records_status,
+                        )
+                    records_status.append(f"RULE {address}: updated")
+                for extra in matches[1:]:
+                    if not _email_rule_is_enabled(extra):
+                        continue
+                    extra_id = str(extra.get("id") or "").strip()
+                    if not extra_id:
+                        continue
+                    try:
+                        self.update_email_routing_rule(
+                            zone_id, extra_id, enabled=False
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        return (
+                            "error",
+                            f"停用重复前缀规则 {address} 失败: {exc}",
+                            records_status,
+                        )
+                    records_status.append(f"RULE {address}: duplicate-disabled")
+                continue
+
+            existing_ok = [
+                rule
+                for rule in rules
+                if _email_rule_is_enabled(rule)
+                and not _email_rule_is_managed_prefix(rule)
+                and _email_rule_literal_address(rule) == address
+                and _email_rule_forwards_to(rule, target)
+            ]
+            if existing_ok:
+                records_status.append(f"RULE {address}: existing")
+                continue
+            try:
+                self.create_email_routing_rule(
+                    zone_id,
+                    address,
+                    forward_email=target,
+                    name=email_prefix_rule_name(prefix),
+                    enabled=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    "error",
+                    f"创建前缀规则 {address} 失败: {exc}",
+                    records_status,
+                )
+            records_status.append(f"RULE {address}: created")
+
+        try:
+            current = self.list_email_routing_rules(zone_id)
+        except Exception as exc:  # noqa: BLE001
+            return "error", f"回读邮箱前缀规则失败: {exc}", records_status
+        verification_error = self._verify_prefix_rules(
+            current, wanted_pairs, target, wanted_addresses
+        )
+        if verification_error:
+            return "error", verification_error, records_status
+
+        removed: list[str] = []
+        for rule in current:
+            if not _email_rule_is_enabled(rule):
+                continue
+            if not _email_rule_is_managed_prefix(rule):
+                continue
+            address = _email_rule_literal_address(rule)
+            if address in wanted_addresses:
+                continue
+            rule_id = str(rule.get("id") or "").strip()
+            if not rule_id:
+                return (
+                    "error",
+                    "待停用的托管前缀规则缺少规则 ID；未关闭 catch-all",
+                    records_status,
+                )
+            try:
+                self.update_email_routing_rule(
+                    zone_id, rule_id, enabled=False
+                )
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    "error",
+                    f"停用旧托管规则 {address or rule_id} 失败: {exc}；"
+                    "未关闭 catch-all",
+                    records_status,
+                )
+            removed.append(address or rule_id)
+            records_status.append(f"RULE {address or rule_id}: disabled")
+
+        try:
+            final_rules = self.list_email_routing_rules(zone_id)
+        except Exception as exc:  # noqa: BLE001
+            return "error", f"关闭 catch-all 前回读规则失败: {exc}", records_status
+        verification_error = self._verify_prefix_rules(
+            final_rules, wanted_pairs, target, wanted_addresses
+        )
+        if verification_error:
+            return "error", verification_error, records_status
+
+        try:
+            self.set_email_routing_catch_all(zone_id, enabled=False)
+        except Exception as exc:  # noqa: BLE001
+            return "error", f"关闭 catch-all 失败: {exc}", records_status
+        try:
+            current_catch_all = self.get_email_routing_catch_all(zone_id)
+        except Exception as exc:  # noqa: BLE001
+            return "error", f"回读 catch-all 状态失败: {exc}", records_status
+        if bool(current_catch_all.get("enabled")):
+            return (
+                "error",
+                "catch-all 回读仍为启用状态，未完成仅前缀白名单配置",
+                records_status,
+            )
+        records_status.append("CATCH-ALL: disabled")
+        return (
+            "ok",
+            f"邮箱前缀白名单已配置到 {forward_email}"
+            f"（前缀：{','.join(prefixes)}；catch-all 已禁用）",
+            records_status,
+        )
+
+    @staticmethod
+    def _verify_prefix_rules(
+        rules: Sequence[Mapping[str, Any]],
+        wanted_pairs: Sequence[tuple[str, str]],
+        target: str,
+        wanted_addresses: set[str],
+    ) -> str:
+        for _prefix, address in wanted_pairs:
+            active = [
+                rule
+                for rule in rules
+                if _email_rule_is_enabled(rule)
+                and _email_rule_literal_address(rule) == address
+            ]
+            if not active:
+                return f"前缀规则回读未生效：{address}；未关闭 catch-all"
+            if any(not _email_rule_forwards_to(rule, target) for rule in active):
+                return (
+                    f"前缀规则回读显示地址 {address} 未全部转发到目标 "
+                    f"{target}；未关闭 catch-all"
+                )
+        for rule in rules:
+            if not _email_rule_is_enabled(rule):
+                continue
+            address = _email_rule_literal_address(rule)
+            managed = _email_rule_is_managed_prefix(rule)
+            if managed and address not in wanted_addresses:
+                return (
+                    f"托管规则 {address or rule.get('name') or ''} 仍处于启用状态；"
+                    "未关闭 catch-all"
+                )
+            if not managed and address not in wanted_addresses:
+                return (
+                    f"存在启用的非托管规则 {address or rule.get('name') or ''}，"
+                    "无法保证仅接受指定前缀；未关闭 catch-all"
+                )
+        return ""
 
     def _progress_prefix(
         self,
@@ -5884,7 +6264,8 @@ def get_cf_accounts(config_path: str) -> list[dict]:
 def load_cf_globals(config_path: str) -> dict:
     """读取 Cloudflare 默认参数 JSON 的顶层字段。
 
-    读取 ``default_forward_email`` / ``ssl_mode`` / ``security_mode``；
+    读取 ``default_forward_email`` / ``default_email_prefixes`` /
+    ``ssl_mode`` / ``security_mode``；
     表格(csv/xlsx)没有顶层全局字段，返回空 dict；文件不存在也返回空 dict。
     文件存在但不是合法 JSON 对象时抛出 ``ValueError``，避免静默丢失默认配置。
     """
@@ -5903,7 +6284,12 @@ def load_cf_globals(config_path: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError(f"Cloudflare 默认参数配置顶层必须是对象: {config_path}")
     result: dict = {}
-    for key in ("default_forward_email", "ssl_mode", "security_mode"):
+    for key in (
+        "default_forward_email",
+        "default_email_prefixes",
+        "ssl_mode",
+        "security_mode",
+    ):
         value = data.get(key)
         if value not in (None, ""):
             result[key] = value
@@ -6817,6 +7203,7 @@ class ZoneProvisionOptions:
 
     records: list[dict] = field(default_factory=list)
     forward_email: str = ""
+    email_prefixes: str = ""
     ssl_mode: str = ""
     do_dns: bool = True
     # 仅在配置写入之后、邮箱配置之前等待 zone 激活；不影响 DNS/SSL/安全/加速。
@@ -6866,6 +7253,8 @@ def provision_zone(
         "activation": "skipped",
         "record_status": "skipped",
         "email_status": "skipped",
+        "email_mode": "",
+        "email_prefixes": "",
         "ssl_status": "skipped",
         "security_status": "skipped",
         "error": "",
@@ -6939,14 +7328,33 @@ def provision_zone(
             result["activation"] = f"error:{exc}"
 
     if options.do_email:
-        if options.forward_email:
+        try:
+            normalized_prefixes = ",".join(
+                normalize_email_prefixes(options.email_prefixes)
+            )
+        except ValueError as exc:
+            result["email_status"] = f"error:{exc}"
+            normalized_prefixes = ""
+        if options.forward_email and not result["email_status"].startswith("error:"):
+            result["email_mode"] = (
+                "prefix-only" if normalized_prefixes else "catch-all"
+            )
+            result["email_prefixes"] = normalized_prefixes
             # Email Routing 要求 zone 为 active；pending 时硬调只会吃 403
             # (code 2009)，故先查状态，未激活则延期，待激活后重跑补配。
             if _zone_is_active(updater, zone_id):
                 try:
-                    status, message, records = updater.configure_email_routing(
-                        zone_id, zone_name, options.forward_email
-                    )
+                    if normalized_prefixes:
+                        status, message, records = updater.configure_email_routing(
+                            zone_id,
+                            zone_name,
+                            options.forward_email,
+                            email_prefixes=normalized_prefixes,
+                        )
+                    else:
+                        status, message, records = updater.configure_email_routing(
+                            zone_id, zone_name, options.forward_email
+                        )
                     result["email_status"] = (
                         status if status == "ok" else f"{status}:{message}"
                     )
@@ -6966,7 +7374,7 @@ def provision_zone(
                         f"      [邮箱] {zone_name} 暂缓: zone 未激活，"
                         "待激活后由回访补配"
                     )
-        else:
+        elif not options.forward_email:
             result["email_status"] = "no-forward-email"
 
     return result
@@ -7037,6 +7445,13 @@ def run_provision_mode(
     forward_default = args.forward_email or str(
         globals_.get("default_forward_email") or ""
     )
+    try:
+        default_email_prefixes = ",".join(
+            normalize_email_prefixes(globals_.get("default_email_prefixes") or "")
+        )
+    except ValueError as exc:
+        log_print(f"[ERROR] Cloudflare 默认邮箱前缀配置无效: {exc}")
+        return 1
     ssl_default = args.ssl_mode or str(globals_.get("ssl_mode") or "")
     security_default = bool(globals_.get("security_mode", 0))
     do_security = security_default if args.security is None else bool(args.security)
@@ -7162,6 +7577,7 @@ def run_provision_mode(
         options = ZoneProvisionOptions(
             records=records,
             forward_email=target_forward,
+            email_prefixes=default_email_prefixes,
             ssl_mode=row_cfg.get("ssl") or ssl_default,
             do_dns=not args.no_dns,
             do_activation=not args.no_activation,

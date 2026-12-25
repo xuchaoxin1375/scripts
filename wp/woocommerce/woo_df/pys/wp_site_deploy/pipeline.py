@@ -602,6 +602,8 @@ class Deployment:
                     user=row.user,
                     registrar_hint=row.registrar,
                     registrar_account=row.registrar_account,
+                    email_prefixes=row.email_prefixes,
+                    email_prefixes_explicit=row.email_prefixes_explicit,
                     cf_account=self.cf_account_names[row.domain],
                 )
                 if ledger_module.hydrate_cf_state(state, evidence):
@@ -746,6 +748,9 @@ class Deployment:
             ttl=self.options.ttl,
             ssl_mode=settings.ssl_mode,
             forward_email=settings.forward_email_for(account),
+            email_prefixes=settings.email_prefixes_for(
+                row.email_prefixes, explicit=row.email_prefixes_explicit
+            ),
             security=settings.security,
             optimize=settings.optimize,
         )
@@ -919,6 +924,8 @@ class Deployment:
                     user=row.user,
                     registrar_hint=row.registrar,
                     registrar_account=row.registrar_account,
+                    email_prefixes=row.email_prefixes,
+                    email_prefixes_explicit=row.email_prefixes_explicit,
                     cf_account=row.cf_account,
                 )
                 for row in self.rows
@@ -968,6 +975,8 @@ class Deployment:
                     user=row.user,
                     registrar_hint=row.registrar,
                     registrar_account=row.registrar_account,
+                    email_prefixes=row.email_prefixes,
+                    email_prefixes_explicit=row.email_prefixes_explicit,
                     cf_account=row.cf_account,
                 )
                 for row in self.rows

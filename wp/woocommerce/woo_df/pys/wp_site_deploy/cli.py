@@ -637,6 +637,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
     forward_email, forward_email_fallback = defaults.effective_forward_email(
         args
     )
+    default_email_prefixes = defaults.effective_default_email_prefixes(args)
 
     table = Path(args.table).expanduser()
     if not table.exists():
@@ -743,6 +744,7 @@ def build_options(args: argparse.Namespace) -> DeployOptions:
         ssl_mode=ssl_mode,
         forward_email=forward_email,
         forward_email_fallback=forward_email_fallback,
+        default_email_prefixes=default_email_prefixes,
         security=args.security,
         optimize=args.optimize,
         workers=workers,

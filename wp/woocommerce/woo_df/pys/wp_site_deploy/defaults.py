@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .email_prefixes import normalize_email_prefixes
 from .errors import ConfigError
 from .paths import deploy_configs_dir, run_stamp
 from .php_version import normalize_php_version
@@ -118,6 +119,7 @@ _CLOUDFLARE_KEYS = {
     "ssl_mode",
     "security_mode",
     "default_forward_email",
+    "default_email_prefixes",
     "optimize",
     "proxied",
     "record_type",
@@ -447,6 +449,13 @@ def _parse_cloudflare_section(
             scalar["security"] = bool(number)
         elif key == "default_forward_email":
             scalar["forward_email"] = _require_str(value, path, label)
+        elif key == "default_email_prefixes":
+            try:
+                scalar["default_email_prefixes"] = normalize_email_prefixes(
+                    _require_str(value, path, label)
+                )
+            except ValueError as exc:
+                _fail(path, label, str(exc))
         elif key in {"optimize", "proxied", "include_wildcard"}:
             scalar[key] = _require_bool(value, path, label)
         elif key == "record_type":
@@ -762,6 +771,14 @@ def effective_forward_email(args: argparse.Namespace) -> tuple[str, str]:
     if profile_value and value == profile_value:
         return "", value
     return value, ""
+
+
+def effective_default_email_prefixes(args: argparse.Namespace) -> str:
+    """返回部署默认参数中的邮箱前缀白名单默认值（未配置则为空）。"""
+    profile = getattr(args, "_deploy_defaults", None)
+    if profile is None:
+        return ""
+    return str(profile.scalar.get("default_email_prefixes", "") or "")
 
 
 def effective_registrar_options(

@@ -39,6 +39,7 @@ class DeployOptions:
     ssl_mode: str = ""
     forward_email: str = ""
     forward_email_fallback: str = ""
+    default_email_prefixes: str = ""
     security: bool | None = None
     optimize: bool | None = None
     workers: int = 5

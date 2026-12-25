@@ -816,6 +816,7 @@ def _cf_config_from_args(
     forward_email, forward_email_fallback = defaults.effective_forward_email(
         args
     )
+    default_email_prefixes = defaults.effective_default_email_prefixes(args)
     return cloudflare.CloudflareConfig(
         config_path=cf_path,
         account_selector=args.cf_account,
@@ -829,6 +830,7 @@ def _cf_config_from_args(
         ssl_mode=getattr(args, "ssl_mode", ""),
         forward_email=forward_email,
         fallback_forward_email=forward_email_fallback,
+        default_email_prefixes=default_email_prefixes,
         security=getattr(args, "security", None),
         optimize=getattr(args, "optimize", None),
         progress_interval=args.progress_interval,
@@ -876,6 +878,8 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
                     user=row.user,
                     registrar_hint=row.registrar,
                     registrar_account=row.registrar_account,
+                    email_prefixes=row.email_prefixes,
+                    email_prefixes_explicit=row.email_prefixes_explicit,
                     cf_account=account,
                 )
                 if ledger_module.hydrate_cf_state(state, evidence):
@@ -1010,6 +1014,9 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
             ttl=int(getattr(args, "ttl", 1) or 1),
             ssl_mode=settings.ssl_mode,
             forward_email=settings.forward_email_for(account),
+            email_prefixes=settings.email_prefixes_for(
+                row.email_prefixes, explicit=row.email_prefixes_explicit
+            ),
             security=settings.security,
             optimize=settings.optimize,
         )
@@ -1037,6 +1044,8 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
                     user=row.user,
                     registrar_hint=row.registrar,
                     registrar_account=row.registrar_account,
+                    email_prefixes=row.email_prefixes,
+                    email_prefixes_explicit=row.email_prefixes_explicit,
                     cf_account=account,
                 )
                 if not ledger_module.hydrate_cf_state(state, cf_evidence):
@@ -1832,6 +1841,7 @@ def _build_ledger_import_context(
         ssl_mode=args.ssl_mode,
         forward_email=forward_email,
         fallback_forward_email=forward_email_fallback,
+        default_email_prefixes=defaults.effective_default_email_prefixes(args),
         security=args.security,
         optimize=args.optimize,
     )
@@ -1868,6 +1878,7 @@ def _build_ledger_import_context(
         ttl=args.ttl,
         ssl_mode=settings.ssl_mode,
         forward_email=settings.forward_email_for(None),
+        default_email_prefixes=settings.default_email_prefixes,
         account_forward_emails=account_forward_emails,
         security=settings.security,
         optimize=settings.optimize,

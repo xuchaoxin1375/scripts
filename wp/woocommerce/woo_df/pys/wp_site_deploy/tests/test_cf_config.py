@@ -154,6 +154,59 @@ def test_cloudflare_loader_separates_accounts_and_defaults(
         cloudflare_tool.load_cf_globals(str(bad))
 
 
+def test_cloudflare_default_email_prefixes_and_row_resolution(
+    tmp_path: Path,
+) -> None:
+    defaults_json = tmp_path / "cf_config.json"
+    defaults_json.write_text(
+        json.dumps(
+            {
+                "ssl_mode": "flexible",
+                "security_mode": 1,
+                "default_email_prefixes": "Support, info",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert deps.cloudflare().load_cf_globals(str(defaults_json)) == {
+        "ssl_mode": "flexible",
+        "security_mode": 1,
+        "default_email_prefixes": "Support, info",
+    }
+    config_obj = cloudflare.CloudflareConfig(
+        config_path=tmp_path / "cf_config.csv",
+        account_selector="account1",
+        defaults_path=defaults_json,
+    )
+    settings = cloudflare.resolve_provision_settings(config_obj)
+    assert settings.default_email_prefixes == "support,info"
+    assert (
+        settings.email_prefixes_for("", explicit=False) == "support,info"
+    )
+    assert settings.email_prefixes_for("", explicit=True) == ""
+    assert (
+        settings.email_prefixes_for("Contact", explicit=True)
+        == "contact"
+    )
+    assert (
+        settings.email_prefixes_for("Contact", explicit=False)
+        == "contact"
+    )
+
+    invalid_json = tmp_path / "bad_prefix.json"
+    invalid_json.write_text(
+        json.dumps({"default_email_prefixes": "support@example.com"}),
+        encoding="utf-8",
+    )
+    bad_obj = cloudflare.CloudflareConfig(
+        config_path=tmp_path / "cf_config.csv",
+        account_selector="account1",
+        defaults_path=invalid_json,
+    )
+    with pytest.raises(ConfigError, match="邮箱前缀"):
+        cloudflare.resolve_provision_settings(bad_obj)
+
+
 def test_cf_account_loader_passes_through_forward_email(
     tmp_path: Path,
 ) -> None:

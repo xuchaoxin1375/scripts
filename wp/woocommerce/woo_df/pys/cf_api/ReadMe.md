@@ -127,7 +127,7 @@ Zone:Read
 Cloudflare 配置拆成相互独立的**账号配置**和**默认参数配置**，可以分别指定、自由组合；旧版把账号与默认参数放在同一个 JSON 的写法仍兼容：
 
 - **账号配置**（`-C` / `--config`）：推荐 CSV/Excel（如 `cf_config.csv`），提供账号凭证与可选列 `forward_email`（按账号手动指定邮箱转发目标；留空则默认使用该账号注册邮箱 `cf_api_email`）；默认解析顺序为 `deploy_configs` 下的 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json`；也可用环境变量 `CF_CONFIG_PATH` 覆盖。
-- **默认参数配置**（`--cf-defaults`）：JSON 文件（通常为同目录 `cf_config.json`），只放顶层 `ssl_mode`、`security_mode`、`default_forward_email`，不放账号密码；其中 `default_forward_email` 仅作账号无注册邮箱时的旧全局兜底。未显式指定时：账号配置为 CSV/Excel 则读取同目录 `cf_config.json`（存在才使用）；账号配置为旧版 JSON 则读取其自身顶层字段。
+- **默认参数配置**（`--cf-defaults`）：JSON 文件（通常为同目录 `cf_config.json`），只放顶层 `ssl_mode`、`security_mode`、`default_forward_email`、`default_email_prefixes`，不放账号密码；其中 `default_forward_email` 仅作账号无注册邮箱时的旧全局兜底，`default_email_prefixes` 为可选默认邮箱前缀白名单。未显式指定时：账号配置为 CSV/Excel 则读取同目录 `cf_config.json`（存在才使用）；账号配置为旧版 JSON 则读取其自身顶层字段。
 
 账号配置可通过命令行指定：
 
@@ -182,12 +182,13 @@ account-b,name@example.com,,global_api_key_xxx,true,extra@example.org,
 {
   "ssl_mode": "flexible",
   "security_mode": 1,
-  "default_forward_email": "inbox@example.com"
+  "default_forward_email": "inbox@example.com",
+  "default_email_prefixes": ""
 }
 ```
 
-- `load_cf_globals()` 只读取 JSON 顶层字段 `ssl_mode`、`security_mode`、`default_forward_email`；CSV/Excel 账号配置不提供这些全局字段。`--cf-defaults` 指定的路径或 CSV/Excel 同目录自动发现的 `cf_config.json` 都通过它读取。
-- `--provision` 可通过 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 覆盖或补齐；未传时 `ssl_mode`/`security_mode` 取默认参数 JSON 顶层字段。邮箱转发目标按域名所属账号解析：`--provision` 表格 `forward` 列 / `--forward-email` > 账号配置 `forward_email` 列 > 账号注册邮箱 > 默认参数 JSON `default_forward_email`（仅无注册邮箱账号兜底）。
+- `load_cf_globals()` 只读取 JSON 顶层字段 `ssl_mode`、`security_mode`、`default_forward_email`、`default_email_prefixes`；CSV/Excel 账号配置不提供这些全局字段。`--cf-defaults` 指定的路径或 CSV/Excel 同目录自动发现的 `cf_config.json` 都通过它读取。
+- `--provision` 可通过 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 覆盖或补齐；未传时 `ssl_mode`/`security_mode` 取默认参数 JSON 顶层字段。邮箱转发目标按域名所属账号解析：`--provision` 表格 `forward` 列 / `--forward-email` > 账号配置 `forward_email` 列 > 账号注册邮箱 > 默认参数 JSON `default_forward_email`（仅无注册邮箱账号兜底）；`default_email_prefixes` 非空时进入前缀白名单模式，仅接受列出的前缀并禁用 catch-all，结果额外输出 `email_mode`/`email_prefixes`。
 - `wp_site_deploy` 同样支持这组命令行参数；邮箱转发默认使用行所属 CF 账号的注册邮箱（或账号 `forward_email` 列 / `--forward-email`），只有账号无注册邮箱且无旧全局兜底时才跳过；若只有账号 CSV/Excel、同目录没有 `cf_config.json` 且未传对应参数，SSL 设置跳过、基础安全不开启，启动时会输出缺失项警告。
 - 显式 `--cf-defaults` 文件缺失、不是 JSON 或 JSON 格式错误时会直接报错，不再静默忽略。
 - 邮箱转发、SSL 生效延迟、更换 CF 账号及投诉邮箱区别的完整说明见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)；域名邮箱的使用场景、限制、API 与工具支持现状见 [`../ReadMe@Cloudflare域名邮箱@EmailRouting.md`](../ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
@@ -766,13 +767,14 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
 | `create_email_routing_rule(zone_id, address, forward_email=.../drop=...)` | 创建 literal 匹配的转发/丢弃命名规则 |
 | `update_email_routing_rule(zone_id, rule_id, enabled=..., forward_email=...)` | 读取当前规则后合并更新启停或转发目标 |
 | `delete_email_routing_rule(zone_id, rule_id)` | 删除命名路由规则 |
-| `configure_email_routing(zone_id, name, email, catch_all=True)` | 目标邮箱验证通过后补齐 MX/SPF/DKIM、启用路由、可选设置 catch-all；未验证时只确保目标地址存在并返回 pending |
+| `configure_email_routing(zone_id, name, email, catch_all=True, email_prefixes="")` | 目标邮箱验证通过后补齐 MX/SPF/DKIM、启用路由；`email_prefixes` 为空时可选设置 catch-all，非空时创建/维护带 `wp-site:prefix:` 标记的托管前缀规则、回读确认后在确认禁用 catch-all；未验证时只确保目标地址存在并返回 pending |
 | `load_cf_globals(config_path)` | 读取默认参数 JSON 顶层默认值 |
 | `resolve_cf_defaults_path(accounts_path, defaults_path="")` | 解析与账号配置独立的默认参数 JSON 路径 |
 
 说明：
 
 - 邮箱转发目标地址必须在当前 Cloudflare 账号完成验证（验证状态不跨账号共享；目标为该账号注册邮箱时通常自动验证）；未验证时 `configure_email_routing` 只确保目标地址存在并返回 `pending_verification`，不修改 DNS、MX 或路由，避免 catch-all 未生效就切换收信。
+- 邮箱前缀白名单模式：前缀只填写本地部分，多个用逗号/分号/空白分隔；流程创建/启用名称带 `wp-site:prefix:<前缀>` 的 literal forward 规则，回读确认后停用不在名单内的托管规则（停用不删除），最后禁用 catch-all；任一步失败或存在启用中的非托管冲突规则时保持 catch-all 原状态并报错。切回 catch-all 时先恢复 catch-all 再停用托管规则；不修改用户自建规则。完整说明见 [`../ReadMe@Cloudflare域名邮箱@EmailRouting.md`](../ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 - DNS 记录、SSL 模式、基础安全与加速在 `pending` zone 上即可写入，不等待激活；只有 **Email Routing 要求 zone 为 `active`**（否则 API 报 403/code 2009）。`provision_zone` 的顺序是 DNS → SSL → 基础安全/加速 → 可选激活等待 → 邮箱；邮箱配置前会检查 zone 状态，未激活时记 `deferred:requires-active-zone` 而非 error，待激活后重跑补配。
 - `provision_zone` 的 `do_activation` 只控制配置写入之后的激活等待：开启时先写入 DNS、SSL、基础安全与加速，再轮询到 `active` 或超时，随后尝试邮箱；关闭时跳过等待，邮箱在 `pending` 状态下直接记延期。PS 的 `Add-CFZoneConfig` 与 `wp_site_deploy` 均关闭该等待，完整部署由后续 activation 阶段等待并在激活后补配邮箱。
 - `get_cf_accounts()` 会透传 `default_server_ip` 与 `email_routing_verified`（JSON 旧配置及 CSV/Excel 对应列）。
@@ -906,7 +908,7 @@ python cloudflare_email_routing_tool.py -s account1 --json --quiet rules list ex
 
 - 当前 API 参考没有独立的重发验证邮件接口；目标待验证时 CLI 只提示到目标邮箱或 Cloudflare 控制台 Destination Addresses 操作。
 - CLI 仅创建 `forward`/`drop` 命名规则，未暴露 Worker 动作、`worker` 目标、规则优先级调整、停用 Email Routing、解锁 DNS 记录或 `skip_wizard` 设置；这些操作使用 Cloudflare 控制台/API。
-- 子命令只支持上述显式参数，不支持批量表格导入；批量建站场景继续使用 `--provision` / `wp_site_deploy` 的按账号解析转发目标（默认账号注册邮箱）的 catch-all 流程。
+- 子命令只支持上述显式参数，不支持批量表格导入；批量建站场景使用 `--provision` / `wp_site_deploy` 的按账号解析转发目标流程，默认 catch-all，配置 `default_email_prefixes` 或主表 `邮箱前缀` 后走前缀白名单模式（托管规则停用不删除）。
 - Cloudflare 账号级目标地址上限 200、每个域名规则上限 200、单封入站邮件上限 25 MiB；超过限制或权限不足时由 API 返回错误。
 
 ---
@@ -1495,7 +1497,7 @@ python -m unittest cf_api.tests.test_cf_dns_reliability
 | `trigger_activation_check()`  | 触发一次 zone 激活检查（催激活，`PUT .../activation_check`） |
 | `ensure_dns_record()`         | 幂等写入单条 DNS 记录                        |
 | `update_zone_setting()` / `apply_zone_settings()` | 更新 zone 设置（SSL/加速/安全） |
-| `configure_email_routing()`   | 补齐 DNS、启用邮箱路由、设置 catch-all（返回的 records_status 含每条记录状态与原因） |
+| `configure_email_routing()`   | 补齐 DNS、启用邮箱路由；默认设置 catch-all，传入 `email_prefixes` 时维护托管前缀规则并在确认后禁用 catch-all（返回的 records_status 含每条记录状态与原因） |
 | `load_cf_globals()`           | 读取默认参数 JSON 顶层默认值                   |
 | `resolve_cf_defaults_path()`  | 解析独立默认参数 JSON 路径                     |
 | `install_ctrl_c_handler()`    | 安装 Ctrl+C 多线程停止信号处理              |

@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .email_prefixes import normalize_email_prefixes
 from .errors import ConfigError
 from .models import ZoneState
 from .text_codec import TextDecodeError, decode_text_bytes
@@ -133,25 +134,32 @@ def provision_params(
     ttl: int = 1,
     ssl_mode: str = "",
     forward_email: str = "",
+    email_prefixes: str = "",
     security: bool = False,
     optimize: bool = True,
 ) -> dict[str, Any]:
-    """CF provision 阶段的参数指纹。"""
-    return canonicalize(
-        {
-            "cf_account": str(cf_account or ""),
-            "zone_id": str(zone_id or ""),
-            "reverse_ip": str(reverse_ip or ""),
-            "record_names": record_names(include_wildcard),
-            "record_type": resolve_record_type(reverse_ip, record_type),
-            "proxied": bool(proxied),
-            "ttl": int(ttl),
-            "ssl_mode": str(ssl_mode or ""),
-            "forward_email": str(forward_email or ""),
-            "security": bool(security),
-            "optimize": bool(optimize),
-        }
-    )
+    """CF provision 阶段的参数指纹。
+
+    仅在显式配置了邮箱前缀白名单时写入 ``email_prefixes``，保持旧 catch-all
+    部署记录的参数指纹兼容。
+    """
+    data: dict[str, Any] = {
+        "cf_account": str(cf_account or ""),
+        "zone_id": str(zone_id or ""),
+        "reverse_ip": str(reverse_ip or ""),
+        "record_names": record_names(include_wildcard),
+        "record_type": resolve_record_type(reverse_ip, record_type),
+        "proxied": bool(proxied),
+        "ttl": int(ttl),
+        "ssl_mode": str(ssl_mode or ""),
+        "forward_email": str(forward_email or ""),
+        "security": bool(security),
+        "optimize": bool(optimize),
+    }
+    normalized_prefixes = normalize_email_prefixes(email_prefixes)
+    if normalized_prefixes:
+        data["email_prefixes"] = normalized_prefixes
+    return canonicalize(data)
 
 
 def ns_params(nameservers: Sequence[str]) -> dict[str, Any]:
@@ -325,9 +333,25 @@ def provision_evidence_ok(
     email_status = str(provision.get("email_status") or "")
     if email_status.startswith(("error:", "pending_verification")):
         return False
-    if str(params.get("forward_email") or "").strip():
-        if email_status not in {"ok", "deferred:requires-active-zone"}:
+    if (
+        str(params.get("forward_email") or "").strip()
+        and email_status not in {"ok", "deferred:requires-active-zone"}
+    ):
+        return False
+    expected_prefixes = normalize_email_prefixes(
+        params.get("email_prefixes") or ""
+    )
+    evidence_mode = str(provision.get("email_mode") or "")
+    if expected_prefixes:
+        if evidence_mode != "prefix-only":
             return False
+        evidence_prefixes = normalize_email_prefixes(
+            provision.get("email_prefixes") or ""
+        )
+        if evidence_prefixes != expected_prefixes:
+            return False
+    elif evidence_mode == "prefix-only":
+        return False
     return True
 
 

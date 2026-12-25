@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import deps
+from ..email_prefixes import normalize_email_prefixes
 from ..errors import ConfigError, StageError
 from ..logging_utils import ProgressReporter, StageLogger
 from ..models import DomainRow, ZoneState
@@ -57,6 +58,7 @@ class CloudflareConfig:
     ssl_mode: str = ""
     forward_email: str = ""
     fallback_forward_email: str = ""
+    default_email_prefixes: str = ""
     security: bool | None = None
     optimize: bool | None = None
     progress_interval: float = 2.0
@@ -73,8 +75,20 @@ class ProvisionSettings:
     ssl_mode: str = ""
     forward_email: str = ""
     fallback_forward_email: str = ""
+    default_email_prefixes: str = ""
     security: bool = False
     optimize: bool = True
+
+    def email_prefixes_for(self, override: str = "", *, explicit: bool = False) -> str:
+        """解析域名行的邮箱前缀模式。
+
+        行内显式配置优先（空白或 ``catch-all`` 可明确指定 catch-all）；
+        行未配置时回退到默认邮箱前缀白名单，默认值也为空时为 catch-all。
+        """
+        normalized = normalize_email_prefixes(override)
+        if explicit:
+            return normalized
+        return normalized or self.default_email_prefixes
 
     def forward_email_for(self, account: Mapping[str, Any] | None = None) -> str:
         """按优先级解析单个 CF 账号的转发目标。
@@ -518,6 +532,11 @@ def prepare(
                 prefilled_state.registrar_hint = row.registrar
             if not prefilled_state.registrar_account:
                 prefilled_state.registrar_account = row.registrar_account
+            if not prefilled_state.email_prefixes:
+                prefilled_state.email_prefixes = row.email_prefixes
+                prefilled_state.email_prefixes_explicit = (
+                    row.email_prefixes_explicit
+                )
             if not prefilled_state.is_ledger_skipped("cf"):
                 prefilled_state.mark_ledger_skipped("cf")
             states.append(prefilled_state)
@@ -528,6 +547,8 @@ def prepare(
             user=row.user,
             registrar_hint=row.registrar,
             registrar_account=row.registrar_account,
+            email_prefixes=row.email_prefixes,
+            email_prefixes_explicit=row.email_prefixes_explicit,
             cf_account=assigned_name,
         )
         zone = zones_by_account.get(assigned_name, {}).get(row.domain)
@@ -1003,6 +1024,15 @@ def resolve_provision_settings(config: CloudflareConfig) -> ProvisionSettings:
         getattr(config, "fallback_forward_email", "")
         or globals_.get("default_forward_email")
     )
+    raw_prefixes = (
+        getattr(config, "default_email_prefixes", "")
+        or globals_.get("default_email_prefixes")
+        or ""
+    )
+    try:
+        default_email_prefixes = normalize_email_prefixes(raw_prefixes)
+    except ValueError as exc:
+        raise ConfigError(f"Cloudflare 默认邮箱前缀配置无效：{exc}") from exc
     security = (
         bool(config.security)
         if config.security is not None
@@ -1013,6 +1043,7 @@ def resolve_provision_settings(config: CloudflareConfig) -> ProvisionSettings:
         ssl_mode=ssl_mode,
         forward_email=forward_email,
         fallback_forward_email=fallback_forward_email,
+        default_email_prefixes=default_email_prefixes,
         security=security,
         optimize=optimize,
     )
@@ -1059,6 +1090,7 @@ def provision_config_from_options(options: Any) -> CloudflareConfig:
         ssl_mode=options.ssl_mode,
         forward_email=options.forward_email,
         fallback_forward_email=getattr(options, "forward_email_fallback", ""),
+        default_email_prefixes=getattr(options, "default_email_prefixes", ""),
         security=options.security,
         optimize=options.optimize,
         progress_interval=options.progress_interval,
@@ -1170,9 +1202,14 @@ def provision_with_updater(
                 if state.cf_account
                 else None
             )
+            email_prefixes = settings.email_prefixes_for(
+                state.email_prefixes,
+                explicit=state.email_prefixes_explicit,
+            )
             options = cloudflare.ZoneProvisionOptions(
                 records=records,
                 forward_email=settings.forward_email_for(account),
+                email_prefixes=email_prefixes,
                 ssl_mode=ssl_mode,
                 do_dns=True,
                 do_activation=False,
@@ -1259,9 +1296,25 @@ def backfill_deferred_email(
         state_updater = _state_updater(state, updater, updaters)
         forward_email = _forward_email_for(state)
         try:
-            status, message, records = state_updater.configure_email_routing(
-                state.zone_id, state.domain, forward_email
+            email_prefixes = settings.email_prefixes_for(
+                state.email_prefixes,
+                explicit=state.email_prefixes_explicit,
             )
+            state.provision["email_mode"] = (
+                "prefix-only" if email_prefixes else "catch-all"
+            )
+            state.provision["email_prefixes"] = email_prefixes
+            if email_prefixes:
+                status, message, records = state_updater.configure_email_routing(
+                    state.zone_id,
+                    state.domain,
+                    forward_email,
+                    email_prefixes=email_prefixes,
+                )
+            else:
+                status, message, records = state_updater.configure_email_routing(
+                    state.zone_id, state.domain, forward_email
+                )
             value = status if status == "ok" else f"{status}:{message}"
             state.provision["email_status"] = value
             if status == "ok":
@@ -1280,6 +1333,15 @@ def backfill_deferred_email(
                 state.add_error(f"provision email: {value}")
                 logger.warning("%s 邮箱转发补配失败：%s", state.domain, value)
         except Exception as exc:  # noqa: BLE001 - 单个域名失败不阻断其它域名
+            state.provision.setdefault(
+                "email_mode",
+                "prefix-only"
+                if getattr(state, "email_prefixes", "")
+                else "catch-all",
+            )
+            state.provision.setdefault(
+                "email_prefixes", getattr(state, "email_prefixes", "")
+            )
             state.provision["email_status"] = f"error:{exc}"
             state.add_error(f"provision email: {exc}")
             logger.warning("%s 邮箱转发补配失败：%s", state.domain, exc)

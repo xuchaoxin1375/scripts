@@ -63,6 +63,7 @@
     "ssl_mode": "flexible",
     "security_mode": 1,
     "default_forward_email": "inbox@example.com",
+    "default_email_prefixes": "",
     "optimize": true,
     "proxied": true,
     "record_type": "auto",

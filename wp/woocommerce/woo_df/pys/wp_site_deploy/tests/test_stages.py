@@ -1058,6 +1058,134 @@ class FakeEmailUpdater:
         return self.status, "message", []
 
 
+def test_provision_with_updater_passes_email_prefixes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, str, str]] = []
+
+    class FakeCloudflareModule:
+        class ZoneProvisionOptions:
+            def __init__(self, **kwargs: Any) -> None:
+                self.records = kwargs["records"]
+                self.forward_email = kwargs["forward_email"]
+                self.email_prefixes = kwargs["email_prefixes"]
+
+        @staticmethod
+        def load_cf_globals(path: str) -> dict[str, Any]:
+            return {}
+
+        @staticmethod
+        def provision_zone(
+            updater: Any,
+            zone_id: str,
+            zone_name: str,
+            domain: str,
+            options: Any,
+        ) -> dict[str, str]:
+            seen.append(
+                (domain, options.forward_email, options.email_prefixes)
+            )
+            return {
+                "activation": "skipped",
+                "record_status": "ok",
+                "email_status": "ok",
+                "email_mode": "prefix-only"
+                if options.email_prefixes
+                else "catch-all",
+                "email_prefixes": options.email_prefixes,
+                "ssl_status": "skipped",
+                "security_status": "skipped",
+                "error": "",
+            }
+
+    monkeypatch.setattr(cloudflare.deps, "cloudflare", lambda: FakeCloudflareModule)
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        forward_email="owner@example.com",
+        default_email_prefixes="support,contact",
+        workers=1,
+    )
+    states = [
+        ZoneState(domain="default.example.com", zone_id="zone-1"),
+        ZoneState(
+            domain="override.example.com",
+            zone_id="zone-2",
+            email_prefixes="info",
+            email_prefixes_explicit=True,
+        ),
+        ZoneState(
+            domain="catchall.example.com",
+            zone_id="zone-3",
+            email_prefixes="",
+            email_prefixes_explicit=True,
+        ),
+    ]
+    cloudflare.provision_with_updater(
+        updater=object(),
+        states=states,
+        config=config,
+        reverse_ip="198.51.100.30",
+        logger=_logger("PROVISION"),
+    )
+    assert seen == [
+        ("default.example.com", "owner@example.com", "support,contact"),
+        ("override.example.com", "owner@example.com", "info"),
+        ("catchall.example.com", "owner@example.com", ""),
+    ]
+    assert states[0].provision["email_mode"] == "prefix-only"
+    assert states[0].provision["email_prefixes"] == "support,contact"
+    assert states[2].provision["email_mode"] == "catch-all"
+
+
+def test_backfill_deferred_email_uses_prefix_whitelist() -> None:
+    class PrefixEmailUpdater:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str, str]] = []
+
+        def configure_email_routing(
+            self,
+            zone_id: str,
+            zone_name: str,
+            forward_email: str,
+            *,
+            email_prefixes: str = "",
+        ) -> tuple[str, str, list[str]]:
+            self.calls.append(
+                (zone_id, zone_name, forward_email, email_prefixes)
+            )
+            return "ok", "ok", []
+
+    updater = PrefixEmailUpdater()
+    state = ZoneState(
+        domain="active.example.com",
+        zone_id="id-active",
+        activation="active",
+        provision={"email_status": "deferred:requires-active-zone"},
+        email_prefixes="support",
+        email_prefixes_explicit=True,
+    )
+    config = cloudflare.CloudflareConfig(
+        config_path=Path("cf_config.csv"),
+        account_selector="account1",
+        forward_email="owner@example.com",
+        workers=1,
+    )
+    count = cloudflare.backfill_deferred_email(
+        updater=updater,
+        states=[state],
+        config=config,
+        logger=_logger("PROVISION"),
+    )
+    assert count == 1
+    assert updater.calls == [
+        ("id-active", "active.example.com", "owner@example.com", "support")
+    ]
+    assert state.provision["email_status"] == "ok"
+    assert state.provision["email_mode"] == "prefix-only"
+    assert state.provision["email_prefixes"] == "support"
+
+
 def test_backfill_deferred_email_only_active_deferred() -> None:
     updater = FakeEmailUpdater()
     states = [

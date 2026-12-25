@@ -128,6 +128,13 @@ def print_summary(
     )
     if cf_accounts:
         logger.info("CF 账号=%s", dict(sorted(cf_accounts.items())))
+    email_modes = Counter(
+        str(state.provision.get("email_mode") or "")
+        for state in states
+        if state.provision.get("email_mode")
+    )
+    if email_modes:
+        logger.info("邮箱转发模式=%s", dict(sorted(email_modes.items())))
     if dnssec_actions:
         logger.info("DNSSEC=%s", dict(dnssec_actions))
     if ns_providers:

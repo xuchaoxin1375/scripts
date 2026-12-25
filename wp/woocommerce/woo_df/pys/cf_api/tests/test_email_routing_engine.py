@@ -49,12 +49,17 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
             calls.append("catch_all")
             return {}
 
+        def list_rules(zone_id: str) -> list[dict]:
+            calls.append("list_rules")
+            return []
+
         updater.ensure_email_routing_address = ensure  # type: ignore[method-assign]
         updater.get_email_routing_required_records = records  # type: ignore[method-assign]
         updater.ensure_dns_record = ensure_dns  # type: ignore[method-assign]
         updater.get_email_routing_settings = settings  # type: ignore[method-assign]
         updater.enable_email_routing = enable  # type: ignore[method-assign]
         updater.update_email_routing_catch_all = catch_all  # type: ignore[method-assign]
+        updater.list_email_routing_rules = list_rules  # type: ignore[method-assign]
         return updater, calls
 
     def test_unverified_target_returns_before_any_dns_or_route_change(self):
@@ -81,7 +86,15 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
         self.assertEqual(records, ["MX example.com: added"])
         self.assertEqual(
             calls,
-            ["ensure", "records", "dns", "settings", "enable", "catch_all"],
+            [
+                "ensure",
+                "records",
+                "dns",
+                "settings",
+                "enable",
+                "catch_all",
+                "list_rules",
+            ],
         )
 
     def test_empty_target_is_rejected_without_touching_network(self):
@@ -95,6 +108,240 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
         self.assertEqual(message, "邮箱转发目标为空")
         self.assertEqual(records, [])
         self.assertEqual(calls, [])
+
+
+class EmailPrefixWhitelistTest(unittest.TestCase):
+    def make_updater(
+        self,
+        *,
+        rules: list[dict] | None = None,
+        catch_all_enabled: bool = True,
+        fail_create: bool = False,
+    ):
+        updater = object.__new__(CloudflareDNSUpdater)
+        state = {
+            "rules": list(rules or []),
+            "catch_all": {
+                "enabled": catch_all_enabled,
+                "actions": [
+                    {"type": "forward", "value": ["owner@example.com"]}
+                ],
+            },
+            "calls": [],
+            "fail_create": fail_create,
+            "next_id": 1,
+        }
+
+        def ensure(email: str) -> tuple[bool, str]:
+            state["calls"].append(("ensure", email))
+            return True, "verified"
+
+        def records(zone_id: str) -> list[dict]:
+            return []
+
+        def ensure_dns(*args, **kwargs) -> tuple[str, str]:
+            return "unchanged", ""
+
+        def settings(zone_id: str) -> dict:
+            return {"enabled": True}
+
+        def enable(zone_id: str) -> dict:
+            state["calls"].append(("enable", zone_id))
+            return {}
+
+        def list_rules(zone_id: str, enabled=None) -> list[dict]:
+            return [dict(item) for item in state["rules"]]
+
+        def create_rule(
+            zone_id: str,
+            address: str,
+            *,
+            forward_email=None,
+            drop=False,
+            name: str = "",
+            enabled: bool = True,
+            priority=None,
+        ) -> dict:
+            if state["fail_create"]:
+                raise RuntimeError("create boom")
+            rule = {
+                "id": f"rule-{state['next_id']}",
+                "name": name,
+                "enabled": enabled,
+                "matchers": [{"type": "literal", "field": "to", "value": address}],
+                "actions": (
+                    [{"type": "drop"}]
+                    if drop
+                    else [{"type": "forward", "value": [forward_email]}]
+                ),
+            }
+            state["next_id"] += 1
+            state["rules"].append(rule)
+            state["calls"].append(("create", address, name))
+            return {"result": rule}
+
+        def update_rule(
+            zone_id: str,
+            rule_id: str,
+            *,
+            enabled=None,
+            forward_email=None,
+        ) -> dict:
+            target = next(item for item in state["rules"] if item["id"] == rule_id)
+            if enabled is not None:
+                target["enabled"] = bool(enabled)
+            if forward_email is not None:
+                target["actions"] = [
+                    {"type": "forward", "value": [forward_email]}
+                ]
+            state["calls"].append(("update", rule_id, enabled, forward_email))
+            return {"result": target}
+
+        def set_catch_all(
+            zone_id: str,
+            *,
+            enabled: bool = True,
+            forward_email=None,
+            drop: bool = False,
+            name: str = "",
+        ) -> dict:
+            if forward_email:
+                state["catch_all"]["actions"] = [
+                    {"type": "forward", "value": [forward_email]}
+                ]
+            state["catch_all"]["enabled"] = bool(enabled)
+            state["calls"].append(("set_catch_all", bool(enabled)))
+            return {"result": state["catch_all"]}
+
+        def get_catch_all(zone_id: str) -> dict:
+            return dict(state["catch_all"])
+
+        def update_catch_all(zone_id: str, email: str) -> dict:
+            state["catch_all"]["enabled"] = True
+            state["catch_all"]["actions"] = [
+                {"type": "forward", "value": [email]}
+            ]
+            state["calls"].append(("update_catch_all", email))
+            return {"result": state["catch_all"]}
+
+        updater.ensure_email_routing_address = ensure  # type: ignore[method-assign]
+        updater.get_email_routing_required_records = records  # type: ignore[method-assign]
+        updater.ensure_dns_record = ensure_dns  # type: ignore[method-assign]
+        updater.get_email_routing_settings = settings  # type: ignore[method-assign]
+        updater.enable_email_routing = enable  # type: ignore[method-assign]
+        updater.list_email_routing_rules = list_rules  # type: ignore[method-assign]
+        updater.create_email_routing_rule = create_rule  # type: ignore[method-assign]
+        updater.update_email_routing_rule = update_rule  # type: ignore[method-assign]
+        updater.set_email_routing_catch_all = set_catch_all  # type: ignore[method-assign]
+        updater.get_email_routing_catch_all = get_catch_all  # type: ignore[method-assign]
+        updater.update_email_routing_catch_all = update_catch_all  # type: ignore[method-assign]
+        return updater, state
+
+    def test_prefix_whitelist_creates_rules_then_disables_catch_all(self):
+        updater, state = self.make_updater()
+        status, message, records = CloudflareDNSUpdater.configure_email_routing(
+            updater,
+            "z1",
+            "example.com",
+            "owner@example.com",
+            email_prefixes="Support, contact",
+        )
+        self.assertEqual(status, "ok")
+        self.assertIn("support", message)
+        self.assertIn("catch-all 已禁用", message)
+        self.assertFalse(state["catch_all"]["enabled"])
+        self.assertEqual(len(state["rules"]), 2)
+        self.assertEqual(
+            [rule["name"] for rule in state["rules"]],
+            ["wp-site:prefix:support", "wp-site:prefix:contact"],
+        )
+        self.assertTrue(
+            all(
+                rule["enabled"]
+                and rule["actions"]
+                == [{"type": "forward", "value": ["owner@example.com"]}]
+                for rule in state["rules"]
+            )
+        )
+        self.assertTrue(any("CATCH-ALL: disabled" in item for item in records))
+
+    def test_prefix_rule_failure_keeps_catch_all_enabled(self):
+        updater, state = self.make_updater(fail_create=True)
+        status, message, _records = CloudflareDNSUpdater.configure_email_routing(
+            updater,
+            "z1",
+            "example.com",
+            "owner@example.com",
+            email_prefixes="support",
+        )
+        self.assertEqual(status, "error")
+        self.assertIn("创建前缀规则", message)
+        self.assertTrue(state["catch_all"]["enabled"])
+        self.assertEqual(state["rules"], [])
+
+    def test_non_managed_conflict_aborts_before_changing_catch_all(self):
+        existing = {
+            "id": "user-1",
+            "name": "my spam rule",
+            "enabled": True,
+            "matchers": [
+                {"type": "literal", "field": "to", "value": "spam@example.com"}
+            ],
+            "actions": [
+                {"type": "forward", "value": ["owner@example.com"]}
+            ],
+        }
+        updater, state = self.make_updater(rules=[existing])
+        status, message, _records = CloudflareDNSUpdater.configure_email_routing(
+            updater,
+            "z1",
+            "example.com",
+            "owner@example.com",
+            email_prefixes="support",
+        )
+        self.assertEqual(status, "error")
+        self.assertIn("非托管", message)
+        self.assertTrue(state["catch_all"]["enabled"])
+        self.assertEqual(len(state["rules"]), 1)
+
+    def test_switch_back_to_catch_all_disables_managed_prefix_rules(self):
+        managed = {
+            "id": "managed-1",
+            "name": "wp-site:prefix:support",
+            "enabled": True,
+            "matchers": [
+                {"type": "literal", "field": "to", "value": "support@example.com"}
+            ],
+            "actions": [
+                {"type": "forward", "value": ["owner@example.com"]}
+            ],
+        }
+        updater, state = self.make_updater(
+            rules=[managed], catch_all_enabled=False
+        )
+        status, _message, records = CloudflareDNSUpdater.configure_email_routing(
+            updater,
+            "z1",
+            "example.com",
+            "owner@example.com",
+        )
+        self.assertEqual(status, "ok")
+        self.assertTrue(state["catch_all"]["enabled"])
+        self.assertFalse(state["rules"][0]["enabled"])
+        self.assertTrue(any("RULE support@example.com: disabled" in item for item in records))
+
+    def test_invalid_prefix_rejected_before_network_calls(self):
+        updater, state = self.make_updater()
+        status, message, _records = CloudflareDNSUpdater.configure_email_routing(
+            updater,
+            "z1",
+            "example.com",
+            "owner@example.com",
+            email_prefixes="support@example.com",
+        )
+        self.assertEqual(status, "error")
+        self.assertIn("邮箱前缀配置无效", message)
+        self.assertEqual(state["calls"], [])
 
 
 class EmailRoutingReadTest(unittest.TestCase):

@@ -157,11 +157,11 @@ def test_table_cli_diff_generates_remaining_and_grouped_batches(
 ) -> None:
     master = tmp_path / "table.csv"
     master.write_text(
-        "域名\t注册商\t注册商账号参考\t数据采集员\t模板\t网站标题\t限制品类等级\t服务器\t反代ip\n"
-        "old.example.com\tspaceship\tacc-1\t张三\t1.fr\t\t0\t192.0.2.20\t192.0.2.20\n"
-        "new-auto.example.com\t飞船\tacc-2\t李四\t2.fr\t\t0\t\t\n"
-        "new-truehost.example.com\ttruehost\tth-1\t王五\t3.fr\tDemo\t1\t192.0.2.20\t\n"
-        "new-special.example.com\tultahost\tspecial@example.com\t赵六\t4.fr\t\t0\t\t\n",
+        "域名\t注册商\t注册商账号参考\t数据采集员\t模板\t网站标题\t限制品类等级\t服务器\t反代ip\t邮箱前缀\n"
+        "old.example.com\tspaceship\tacc-1\t张三\t1.fr\t\t0\t192.0.2.20\t192.0.2.20\t\n"
+        "new-auto.example.com\t飞船\tacc-2\t李四\t2.fr\t\t0\t\t\tsupport, contact\n"
+        "new-truehost.example.com\ttruehost\tth-1\t王五\t3.fr\tDemo\t1\t192.0.2.20\t\tcatch-all\n"
+        "new-special.example.com\tultahost\tspecial@example.com\t赵六\t4.fr\t\t0\t\t\t\n",
         encoding="utf-8",
     )
     deployed = tmp_path / "table.conf"
@@ -218,6 +218,9 @@ def test_table_cli_diff_generates_remaining_and_grouped_batches(
     assert auto_row[header.index("服务器")] == "192.0.2.20"
     assert auto_row[header.index("反代服务器")] == "198.51.100.30"
     assert auto_row[header.index("注册商账号参考")] == "acc-2"
+    assert auto_row[header.index("邮箱前缀")] == "support, contact"
+    manual_catch_all = by_domain["new-truehost.example.com"]
+    assert manual_catch_all[header.index("邮箱前缀")] == "catch-all"
 
     auto_batch = out_dir / "table-account2-auto-01.conf"
     manual_batches = [

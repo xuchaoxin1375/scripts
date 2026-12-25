@@ -123,11 +123,14 @@ https://www.example.com/path,spaceship,account1,张三,7.es,,0,A(192.0.2.20),ser
 https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20,198.51.100.30
 ```
 
+可选列 `email_prefixes`（兼容 `邮箱前缀`）可加在表头任意位置，用于限定仅接受的前缀（如 `support,contact`）；显式写 `catch-all`、`all` 或 `*` 表示该行切回 catch-all。
+
 | 默认英文列名 | 兼容中文别名 | 是否必需 | 说明 |
 | --- | --- | --- | --- |
 | `domain` | `域名`、`站点域名`、`主域名` | 必需 | 域名或 URL，自动归一化为完整主机名并保留多级后缀 |
 | `registrar` | `注册商`、`域名商` | 可选 | 按别名映射为域名商标识，如 `飞船` 映射为 `spaceship`；空白表示无提示；未知别名报错 |
 | `registrar_account` | `注册商账号参考`、`注册商账号`、`账号参考` | 可选 | 注册商配置中的账号标签；匹配时优先在该账号定位域名归属（当前 NameSilo 直接查询该账号，不先拉取全部账号域名列表，未命中再回退完整查找），未匹配的适配器忽略该提示 |
+| `email_prefixes` | `邮箱前缀`、`邮箱白名单前缀`、`邮件前缀` | 可选 | 逗号/分号/空白分隔的邮箱本地部分（如 `support,contact`），只允许本地部分，非空表示仅接受这些前缀并禁用 catch-all；显式 `catch-all`/`all`/`*` 切回 catch-all；空白且未显式配置时回退默认邮箱前缀配置，默认也为空时为 catch-all |
 | `cf_account` | `CF账号`、`Cloudflare账号` | 可选 | `cf_config` 中的账号名，非空时该行 CF 查询与写入优先使用此账号；空白或没有该列时使用默认账号（`--cf-account`，默认 `account1`；`cf-status` 空白行还支持环境变量凭据）；只接受账号名，不接受邮箱/序号；未知账号名在预检或联网前报错 |
 | `user` | `数据采集员`、`采集员`、`人员` | 线上建站需要 | 人员名，用于人员映射和宝塔站点目录 |
 | `template` | `模板`、`模板名` | 本地建站需要 | 模板代号；线上部署不使用 |
@@ -190,8 +193,8 @@ API 域名商配置默认复用 `deploy_configs/domain_accounts/<name>.csv` 的�
 Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组合：
 
 - **账号配置**（`--cf-config`）：推荐 `cf_config.csv`/`.xlsx`/`.xls`，提供账号凭证与可选列 `forward_email`（按账号手动指定邮箱转发目标）；默认按 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json` 顺序查找。旧版包含 `accounts` 的 `cf_config.json` 仍可用。
-- **默认参数配置**（`--cf-defaults`）：JSON 文件（通常为 `cf_config.json`），只放顶层 `ssl_mode`、`default_forward_email`、`security_mode`，不放账号密码；未显式指定时，若账号配置为 CSV/Excel 则自动读取同目录 `cf_config.json`（存在才使用），若账号配置是旧版 JSON 则读取其自身顶层字段。其中 `default_forward_email` 仅作旧全局兜底：只有账号未配置 `forward_email` 且没有注册邮箱（`cf_api_email`）时才使用。
-- 命令行 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 始终优先；`--forward-email` 是整批显式覆盖。邮箱转发目标解析优先级为：命令行 `--forward-email` > 账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > 默认参数 JSON `default_forward_email`（仅无注册邮箱账号兜底）。
+- **默认参数配置**（`--cf-defaults`）：JSON 文件（通常为 `cf_config.json`），只放顶层 `ssl_mode`、`default_forward_email`、`default_email_prefixes`、`security_mode`，不放账号密码；未显式指定时，若账号配置为 CSV/Excel 则自动读取同目录 `cf_config.json`（存在才使用），若账号配置是旧版 JSON 则读取其自身顶层字段。其中 `default_forward_email` 仅作旧全局兜底：只有账号未配置 `forward_email` 且没有注册邮箱（`cf_api_email`）时才使用；`default_email_prefixes` 为可选默认邮箱前缀白名单，行内未配置 `邮箱前缀` 时生效，默认也为空时为 catch-all。
+- 命令行 `--ssl-mode`、`--forward-email`、`--security`/`--no-security`、`--optimize`/`--no-optimize` 始终优先；`--forward-email` 是整批显式覆盖。邮箱转发目标解析优先级为：命令行 `--forward-email` > 账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > 默认参数 JSON `default_forward_email`（仅无注册邮箱账号兜底）；邮箱前缀优先级为：行内 `邮箱前缀` 显式值（含显式 `catch-all`/`all`/`*`）> `deploy_defaults.json` 的 `cloudflare.default_email_prefixes` > `cf_config.json` 的 `default_email_prefixes` > 空（catch-all）。
 - 只有账号 CSV/Excel、没有默认参数 JSON 且未传 `--ssl-mode`/`--security` 等参数时：SSL 设置被跳过、基础安全不开启、免费加速默认开启；邮箱转发默认使用所属 CF 账号的注册邮箱或账号 `forward_email` 列，二者都没有时为空并跳过；启动时输出缺失项警告。显式 `--cf-defaults` 文件缺失或非法 JSON 会直接报错。
 
 默认参数 JSON 示例（不含账号）：
@@ -200,7 +203,8 @@ Cloudflare 配置拆成两个相互独立的来源，可分别指定、自由组
 {
   "ssl_mode": "flexible",
   "security_mode": 1,
-  "default_forward_email": "inbox@example.com"
+  "default_forward_email": "inbox@example.com",
+  "default_email_prefixes": ""
 }
 ```
 
@@ -388,7 +392,7 @@ Cloudflare provision 阶段实际配置以下内容，详细说明、前置条�
 - SSL 模式：`ssl_mode`，模板默认 `flexible`；由 Cloudflare 颁发边缘证书，源站不需要自建证书；证书生效需要等待；
 - 基础安全：`always_use_https`、`browser_check`（需要 `security_mode` 或 `--security` 开启）；
 - 免费加速：`speed_brain`、`0rtt`、`early_hints`（默认开启，可用 `--no-optimize` 关闭）；
-- 网站域名邮箱转发：通过 Cloudflare Email Routing 把所有发往网站域名的邮件 catch-all 转发到按行解析出的目标邮箱，默认为该行所属 CF 账号的注册邮箱（`cf_api_email`）。需要 zone `active` 且目标邮箱在当前 CF 账号中完成验证；目标邮箱验证状态按 CF 账号独立，不跨账号共享。普通目标邮箱需要人工点击验证邮件，注册邮箱通常会自动验证，实际以目标地址 API 状态为准。手动指定目标时优先级为 `--forward-email`（整批覆盖）> 账号配置 `forward_email` 列 > 账号注册邮箱 > 旧全局 `default_forward_email`（仅无注册邮箱账号兜底）；显式指定的额外邮箱若未在当前 CF 账号验证，会返回 `pending_verification`，不修改 DNS/MX/路由而视为无效/待验证，验证后重跑才会配置成功。详见 [Cloudflare 域名邮箱说明](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
+- 网站域名邮箱转发：通过 Cloudflare Email Routing 接收发往网站域名的邮件并转发到按行解析出的目标邮箱，默认为该行所属 CF 账号的注册邮箱（`cf_api_email`）。未配置邮箱前缀时使用 catch-all 接收所有前缀；主表 `邮箱前缀`/`email_prefixes` 或默认 `default_email_prefixes` 配置非空前缀时进入白名单模式：为每个前缀创建/启用托管命名规则（名称带 `wp-site:prefix:` 标记），回读确认生效后停用旧托管规则并禁用 catch-all，其他未列出地址会被拒绝；规则创建失败或存在非托管冲突时保持 catch-all 并报错，切回 catch-all 时先恢复 catch-all 再停用托管规则（停用不删除）。需要 zone `active` 且目标邮箱在当前 CF 账号中完成验证；目标邮箱验证状态按 CF 账号独立，不跨账号共享。普通目标邮箱需要人工点击验证邮件，注册邮箱通常会自动验证，实际以目标地址 API 状态为准。手动指定目标时优先级为 `--forward-email`（整批覆盖）> 账号配置 `forward_email` 列 > 账号注册邮箱 > 旧全局 `default_forward_email`（仅无注册邮箱账号兜底）；显式指定的额外邮箱若未在当前 CF 账号验证，会返回 `pending_verification`，不修改 DNS/MX/路由而视为无效/待验证，验证后重跑才会配置成功。结果 CSV 的 `provision_email_mode`/`provision_email_prefixes` 记录当前模式与前缀列表。详见 [Cloudflare 域名邮箱说明](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 
 **网站域名邮箱转发与 Cloudflare 投诉通知的区别**：
 
@@ -466,7 +470,7 @@ python $pys/wp_site_stage.py bt-server --table /path/to/table.csv --report
 
 - **统一使用建站主表并先预检**：`--table` 显式传入主表，先用 `wp_site_table.py validate` 与 `--local-debug` 校验表头、注册商别名、服务器与逐行反代目标映射及行数；默认英文表头以降低 Excel 乱码风险，同时兼容中文别名；无表头旧表与无法识别的列会被拒绝或警告。
 - **明确后端工作模式与入口列语义**：`服务器` 列是批次后端服务器，`反代服务器` 列是 Cloudflare 入口，可留空沿用服务器 `ip_reverse`、填与 `服务器` 相同的值切到基础方案，或填独立反代（`servers` 名称/IP、`vps.vps_set` 条目名/IP）切到增强反代；同一张表可按行混合，多后端仍需拆表。基础方案不需要 `vps.vps_set`，全表基础方案自动跳过 routes，无需 `--skip-routes`；增强反代由反代按 `routes.map` 转发到后端 `ip`。完整说明见 [wp_site_deploy/README.md](wp_site_deploy/README.md) 的 **后端工作模式：基础方案与增强反代**。
-- **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/基础安全被跳过；邮箱转发默认使用各账号注册邮箱，无需再配置全局 `default_forward_email`，只有账号没有注册邮箱时才用它兜底。
+- **优先准备 JSON 格式的 Cloudflare 配置**：在账号凭证之外同时配置 `ssl_mode`、`security_mode`，可以避免使用 CSV 时忘记传命令行参数导致 SSL/基础安全被跳过；邮箱转发默认使用各账号注册邮箱，无需再配置全局 `default_forward_email`，只有账号没有注册邮箱时才用它兜底。`default_email_prefixes` 是可选默认前缀白名单，设置后会对所有未显式配置 `邮箱前缀` 的行生效，切换前先确认影响范围；行内显式写 `catch-all` 可覆盖默认值切回 catch-all。
 - **提前验证邮箱转发目标**：Cloudflare Email Routing 的目标邮箱验证按 CF 账号独立，且不跨账号共享；默认使用账号注册邮箱通常自动验证，若通过 `--forward-email` 或账号 `forward_email` 列指定额外个人邮箱，必须先在该 CF 账号完成验证，否则该域名的邮箱转发会停在 `pending_verification` 且不会修改 DNS/MX/路由。
 - **宝塔建站分批执行**：虽然已增加现有站点预查与调用间隔，仍建议小批量、低并发执行；使用 `--offset`/`--limit` 分批，并避免一次性创建过多站点导致面板卡住或失败率升高。
 - **控制日志与进度输出**：写入 DNS 时默认逐条输出每条记录与操作结果（如 `example.com DNS A @ -> 192.0.2.10 [added]（已新增记录）`），`--quiet` 可隐藏这类 INFO 行；控制台级别由 `--verbose`、默认 `INFO`、`--quiet` 控制；`--progress-interval` 控制批量进度间隔，`--wait-log-interval` 控制激活等待心跳间隔，设为 `0` 可关闭对应周期性输出；`--log-file` 始终记录 DEBUG 级别与线程名，适合后台运行或排查并发问题，建议与其他运行记录一起放入 `deploy_results/logs/` 等专门目录，避免与输入表和源码混放。
