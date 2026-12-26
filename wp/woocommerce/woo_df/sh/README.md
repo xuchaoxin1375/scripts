@@ -130,6 +130,7 @@ git config --global core.autocrlf false
 | [Readme@deploy_omz.md](Readme@deploy_omz.md) | omz 与插件清单、版本钉扎、更新与排障 |
 | [Readme@zsh会话卡顿排查.md](Readme@zsh会话卡顿排查.md) | zsh/终端偶发卡顿的分层排查、证据采集与事件记录 |
 | [Readme@deploy_wp_full.md](Readme@deploy_wp_full.md) | WordPress 站点完整部署设计、robots.txt 模板与修改环节、Sitemap 更新及域名更换后的旧域名清理 |
+| [Readme@remove_wp_sites.md](Readme@remove_wp_sites.md) | 批量移除宝塔站点、数据库与残留配置：btpython 批量清理、并行删除、进度与中断续跑 |
 | [Readme@qps.md](Readme@qps.md) | `qps.sh`：nginx 聚合日志实时 QPS 监控 |
 | [nginx_conf/Readme.md](nginx_conf/Readme.md) | nginx 配置总入口 |
 | [tool_installer/README.installers-best-practices.md](tool_installer/README.installers-best-practices.md) | GitHub Release 安装脚本的编写规范 |

@@ -22,6 +22,7 @@
 | [rsync_pull_pkgs.sh](rsync_pull_pkgs.sh) | 按站点列表从备份服务器拉取指定包到本地恢复目录 | 新服务器 |
 | [pull_migrate_pkgs.sh](pull_migrate_pkgs.sh) | 按域名清单递归扫描备份服务器并批量拉取指定包，支持去重、缺失报告、并行与进度/清单 | 新服务器 |
 | [deploy_recovery_sites.sh](deploy_recovery_sites.sh) | 按源/目标域名映射生成计划、对账状态、固定 worker 池逐站调用部署脚本，持久化结果并支持中断恢复 | 新服务器 |
+| [../remove_wp_sites.py](../remove_wp_sites.py) | 迁移验收后按清单批量移除旧目标站点顶层目录、精确数据库名、面板记录与残留配置，支持只读预检/对账、有界并行清理与中断续跑 | 旧站点所在服务器 |
 
 ### 核心设计原则
 
@@ -386,6 +387,15 @@ stateDiagram-v2
 - 冒烟通过后去掉 `--only` 续跑全量：已建冒烟站按完成状态跳过，处理剩余站点；结束后核对计划/成功/修复/跳过/失败数量一致、面板站点与域名数量、vhost 与 rewrite 完整性、`nginx -t` 与重载结果。
 - 回滚或清理仅通过人工确认后进行，只删除面板站点/vhost 记录，不自动删除 `/www/wwwroot` 下 WordPress 文件或 MySQL 数据库；失败站点保留状态与日志用于排查续跑。
 - 2026-12-19 执行结果：799 站全部登记完成（1 站冒烟 + 798 站全量续跑，0 失败/冲突）；面板站点 799、域名绑定 1598，`--report` 对账 `ok=799`，`nginx -t` 与重载均成功；`.user.ini` 已补齐 `/www`，rewrite 与模板一致，`wp-config.php` 未被修改。HTTPS 证书与 DNS 切换仍为后续独立阶段。
+
+### 批量站点移除设计
+
+迁移或域名替换验证完成后，旧目标站点通过 [remove_wp_sites.py](../remove_wp_sites.py) 清理；完整用法、参数、清理范围与验收说明见 [Readme@remove_wp_sites.md](../Readme@remove_wp_sites.md)。
+
+- **调用方式**：`/usr/bin/btpython` 单进程调用本机 `panelSite.DeleteSite(multiple=1)`，固定 `path=0`、`database=0`、`ftp=0`，不经过逐站 `btcli` 子进程，也不在单站删除时重载服务。
+- **处理流程**：只读预检与身份解析 -> 状态目录单写者锁 -> 串行清理面板记录与配置残留 -> 一次 `nginx -t` 与 Web 服务重载 -> 按 `--jobs`（默认 4）并行删除站点顶层目录、`DROP DATABASE` 精确数据库名并清理日志与状态标记 -> 最终复查面板、数据库、目录与残留 -> 写逐站状态与结果快照。
+- **安全边界**：多目录、身份或状态不一致、已完成状态但仍有残留等冲突在任何删除前中止；`success` 状态续跑前必须实际校验无残留；不提供暂停和强制覆盖，收到 `SIGINT`/`SIGTERM` 时停止派发并终止在途子进程组，在途项记为 `interrupted`，重跑继续未完成项。
+- **效率与兼容**：旧 [remove_wp_sites.sh](../remove_wp_sites.sh) 逐站调用 `btcli site del`，本机实测仅 `btcli site show` 启动约 0.73 秒，且逐站重载；新方案避免每站进程启动和服务重载，并将目录删除与数据库删除并行化。旧脚本保持原样，新脚本依赖本机宝塔内部 `panelSite` 接口，面板升级后需复核。
 
 ### 已知限制与演进方向
 

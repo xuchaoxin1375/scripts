@@ -1,6 +1,6 @@
 ## 站点备份脚本说明
 
-本目录用于站点迁移的备份导出、推送与拉取，以及按映射批量部署恢复站点，主要脚本为 [get_site_pkgs.sh](get_site_pkgs.sh) 与 [deploy_recovery_sites.sh](deploy_recovery_sites.sh)。备份流程、强制覆盖事务、并发锁、状态标记与迁移部署封装的完整设计见 [设计说明](DESIGN.backup_sites.md)。
+本目录用于站点迁移的备份导出、推送与拉取，以及按映射批量部署恢复站点，主要脚本为 [get_site_pkgs.sh](get_site_pkgs.sh) 与 [deploy_recovery_sites.sh](deploy_recovery_sites.sh)。迁移验收后批量清理旧目标站点、数据库与残留配置使用上一级目录的 [remove_wp_sites.py](../remove_wp_sites.py)，完整用法见 [remove_wp_sites.py 使用说明](../Readme@remove_wp_sites.md)。备份流程、强制覆盖事务、并发锁、状态标记、迁移部署封装与站点批量移除的设计见 [设计说明](DESIGN.backup_sites.md)。
 
 ### get_site_pkgs.sh
 
@@ -471,12 +471,13 @@ bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/upload
 
    删除旧目标前确认新目标的站点目录、数据库 `<user>_<new-target>`、vhost/rewrite、`home`/`siteurl` 与实际访问正常；`create_baota_sites.py --report --plan /path/to/deploy_plan_<时间戳>.tsv` 应无冲突。新库如仍检出旧目标域名，先修复再清理旧实例。
 
-5. 新目标验证通过后，再按清单删除旧目标站点。推荐使用 `remove_wp_sites.py`（通过 `/usr/bin/btpython` 批量清理面板记录并统一重载一次，按 `--jobs` 有界并行删除站点顶层目录与数据库 `<user>_<old-target>`，同时清理日志和状态标记残留，提供进度、持久状态与中断续跑，完整说明见 [remove_wp_sites.py 使用说明](../Readme@remove_wp_sites.md)）；先跑 `--dry-run` 核对清单只包含待删除的旧目标：
+5. 新目标验证通过后，再按清单删除旧目标站点。推荐使用 `remove_wp_sites.py`（通过 `/usr/bin/btpython` 批量清理面板记录并统一重载一次，按 `--jobs` 有界并行删除站点顶层目录与数据库 `<user>_<old-target>`，同时清理日志和状态标记残留，提供进度、持久状态与中断续跑，完整说明见 [remove_wp_sites.py 使用说明](../Readme@remove_wp_sites.md)）；先跑 `--dry-run` 核对清单只包含待删除的旧目标，正式清理后可用 `--report` 只读复核：
 
    ```bash
    printf '%s\n' old-target.example.org other-target.example.org > /path/to/old_sites.txt
    /usr/bin/btpython /path/to/remove_wp_sites.py -s /path/to/old_sites.txt --dry-run
    /usr/bin/btpython /path/to/remove_wp_sites.py -s /path/to/old_sites.txt
+   /usr/bin/btpython /path/to/remove_wp_sites.py -s /path/to/old_sites.txt --report
    ```
 
    旧入口 `remove_wp_sites.sh` 保持原样可用；它逐站调用 `btcli site del`，仅适用于小批量或兼容旧流程，大批量迁移优先使用 `remove_wp_sites.py`。
