@@ -58,6 +58,7 @@
 - 一键部署默认不安装 PowerShell 7；需要时显式 `-InstallPwsh7`。已有 git/pwsh 时跳过安装，
   不重复覆盖。
 - 克隆优先镜像，失败回退直连，再失败回退离线包。下载后校验 zip/PE 签名，不能只看文件非空。
+- 改动部署脚本或修复脚本后，跑离线回归：`pwsh -NoProfile -File PS/Deploy/tests/Deploy-CxxuPsModules.Tests.ps1`、`powershell -NoProfile -ExecutionPolicy Bypass -File PS/Deploy/tests/Deploy-CxxuPsModules.Tests.ps1` 与 `python -X utf8 PS/Git/tests/test_repair_mirror_remotes.py`；部署脚本在线获取与旧设备修复流程见 `Deploy-Guide.md` 的「旧版本修复与升级」。
 - 补全栈二进制默认优先 `xuchaoxin1375/scripts-deps` 的固定版本（`Get-CxxuDepsMirrorAsset` 里的钉子），
   失败才回上游；发新版先跑 `PS/Deploy/Sync-GithubDepsMirror.ps1`，再把脚本打印的钉子同步回模块。
   版本钉子是有意为之：不在部署时查 release API，避免新机多一次网络往返与限流。

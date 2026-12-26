@@ -26,6 +26,7 @@
     python3 -X utf8 PS/Git/scripts/repair_mirror_remotes.py --dry-run
 
     --root 省略时默认 Windows 为 C:/repos，Linux/macOS 为 ~/repos。
+    在线获取本脚本、旧设备引导与代理示例见 PS/docs/Deploy-Guide.md 的「旧版本修复与升级」。
     退出码：0 成功（含无需修改/已是最新）；1 路径、git 调用、更新被拒绝等运行错误；2 参数错误。
 """
 

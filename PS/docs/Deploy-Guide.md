@@ -495,23 +495,75 @@ Sync-CxxuPredictor            # 单点操作（首次安装生成/手动修复/�
 
 **现象与原因**：2026-12-24 之前版本的 `Update-ReposesConfiged` 在镜像失败时只提示“改为直连重试”，并把公开仓库误提示为私有仓库；同时会把镜像前缀写进 `remote.origin.url`（如 `https://<旧镜像>/https://github.com/<owner>/<repo>.git`），有的设备还启用了旧的 `includeIf`/`insteadOf` 镜像改写，使旧版“直连”使用的 `https://github.com/...` 再次被改写到失效镜像。遇到这类旧设备不要只调整 `$PrivateRepos`，按本节统一修复。
 
-**统一修复脚本**：使用跨平台脚本 [PS/Git/scripts/repair_mirror_remotes.py](../Git/scripts/repair_mirror_remotes.py)（Python 3 标准库，Windows/Linux/macOS 通用）。它先修复 `--root` 下所有仓库旧镜像 remote（`origin` 与 `pushurl` 归一到原站地址，保留 gitee 推送地址），再按 `--update-scripts` 要求把 `scripts` 仓库更新到远端最新：
+**在线获取脚本**：旧设备本机还没有新版部署脚本或修复脚本时，先按下面的 PowerShell 块下载；依次尝试镜像、gitee、GitHub 直连，需要代理时设置 `$proxy`，同一个地址也用于后续部署或获取。只需其中一个脚本时，从 `$files` 中删去另一项。
+
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+$mirror = if ($env:PsGithubMirror) { ([string]$env:PsGithubMirror).TrimEnd('/') } else { 'https://gh-proxy.org' }
+$rawBase = 'https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/main'
+$proxy = ''   # 需要代理时改为 'http://127.0.0.1:7897'
+$files = @(
+    'PS/Deploy/Deploy-CxxuPsModules.ps1'
+    'PS/Git/scripts/repair_mirror_remotes.py'
+)
+foreach ($relativePath in $files) {
+    $outFile = Join-Path "$HOME/Downloads" (Split-Path -Leaf $relativePath)
+    $urls = @(
+        "$mirror/$rawBase/$relativePath"
+        "https://gitee.com/xuchaoxin1375/scripts/raw/main/$relativePath"
+        "$rawBase/$relativePath"
+    )
+    $downloaded = $false
+    foreach ($url in $urls) {
+        try {
+            $downloadArgs = @{ Uri = $url; OutFile = $outFile; UseBasicParsing = $true; ErrorAction = 'Stop' }
+            if ($proxy) { $downloadArgs.Proxy = $proxy }
+            Invoke-WebRequest @downloadArgs
+            Write-Host "已下载：$outFile（$url）"
+            $downloaded = $true
+            break
+        }
+        catch {
+            Write-Warning "下载失败：$url（$($_.Exception.Message)）"
+        }
+    }
+    if (-not $downloaded) { Write-Warning "未下载：$relativePath" }
+}
+$deployScript = "$HOME/Downloads/Deploy-CxxuPsModules.ps1"
+$repairScript = "$HOME/Downloads/repair_mirror_remotes.py"
+```
+
+**部署脚本批量修复（Windows，无需 Python）**：下载新版部署脚本后，先用 `-RepairRemotes` 扫描旧镜像 remote；它只改本机 git 配置，不 fetch、不改工作区、不推送，预览确认后再写入：
+
+```powershell
+& $deployScript -RepairRemotes -RepairRoot C:/repos -RepairDryRun
+& $deployScript -RepairRemotes -RepairRoot C:/repos
+```
+
+若本机存在 `scripts` git 仓库，再运行部署脚本（有代理时传 `-Proxy $proxy`）：默认更新会把 `scripts` 对齐远端最新并再次归一其 remote，需要保留本地改动时加 `-SafeUpdate`，需要备份旧目录后重装时加 `-Force`。更新后重新打开终端执行 `init`，其余仓库的代码更新用 `Update-ReposesConfiged -NoMirror`（新版会自动归一 remote）；也可先跑 `Repair-GitMirrorRemoteUrls -Root C:/repos` 复查 remote。`-RepairRemotes` 只修旧镜像 remote，不更新其他仓库代码，也不改自定义/SSH 远端。
+
+**跨平台修复脚本（Python 3）**：使用 [PS/Git/scripts/repair_mirror_remotes.py](../Git/scripts/repair_mirror_remotes.py)（Python 3 标准库，Windows/Linux/macOS 通用）。它先修复 `--root` 下所有仓库的旧镜像 remote（`origin` 与 `pushurl` 归一到原站地址，保留 gitee 推送地址），再按 `--update-scripts` 要求把 `scripts` 仓库更新到远端最新：
 
 ```powershell
 # 预览：只打印 remote 修复与 scripts 更新计划，不写入、不执行 fetch
-python -X utf8 C:/repos/scripts/PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts --dry-run
+python -X utf8 $repairScript --root C:/repos --update-scripts --dry-run
 
 # 执行：修复 remote 并更新 scripts 仓库
-python -X utf8 C:/repos/scripts/PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts
+python -X utf8 $repairScript --root C:/repos --update-scripts
+
+# 需要代理时追加 --proxy http://127.0.0.1:7897；忽略代理参数与环境变量用 --no-proxy
 ```
 
+- Linux/macOS 用 `python3 -X utf8`，`--root` 省略时默认 `~/repos`。
 - `scripts` 仓库默认按 `https://github.com:443/xuchaoxin1375/scripts.git`（绕过 `includeIf`/`insteadOf` 改写）获取，失败回退 gitee；`--branch` 可改目标分支，`--fetch-url` 可重复指定自定义获取地址，`--proxy <地址>` 可让 git 获取走 HTTP(S) 代理（未指定时读代理环境变量），`--no-proxy` 忽略代理参数与环境变量。
 - 默认只快进：有已跟踪文件未提交、本地领先或分叉于远端时拒绝更新并给出提示；确认丢弃 `scripts` 的已跟踪改动与本地提交时加 `--force`（未跟踪文件保留）。
 - 脚本不修改全局 `.inc`、`github-mirror.json` 或环境变量；`--mirror-prefix` 仅用于临时替换旧前缀，旧设备优先使用默认的移除前缀模式。
 
-**旧设备首次引导**：停留在更早版本、本机还没有上述脚本时，先用下面的 PowerShell 命令更新 `scripts` 仓库（不依赖旧模块；`git fetch` 显式使用 `github.com:443` 绕过旧镜像改写，失败回退 gitee；`reset --hard` 会丢弃已跟踪改动，需要保留时先提交或执行 `git stash`）：
+**最小 Git 引导（没有下载到新脚本时）**：先用下面的 PowerShell 命令更新 `scripts` 仓库（不依赖旧模块；`git fetch` 显式使用 `github.com:443` 绕过旧镜像改写，失败回退 gitee；`reset --hard` 会丢弃已跟踪改动，需要保留时先提交或执行 `git stash`）：
 
 ```powershell
+# 直连 GitHub 需要代理时先设置（端口按本机代理替换；直连不需要时跳过）
+$env:HTTPS_PROXY = 'http://127.0.0.1:7897'
 $repo = 'C:/repos/scripts'
 git -C $repo fetch https://github.com:443/xuchaoxin1375/scripts.git refs/heads/main:refs/remotes/origin/main
 if ($LASTEXITCODE -ne 0) {

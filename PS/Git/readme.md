@@ -19,7 +19,7 @@ PowerShell 的核心探测是 `TestLinks` 的 `Get-FastestGithubMirror`（逐候
 `-Candidates` / `$env:PsGithubMirrorCandidates` / `-GithubMirrorCandidates`（PowerShell）或
 `--prefix` / `--from-file`（Python）。
 
-`PS/Git/scripts/repair_mirror_remotes.py` 是下方 `Repair-GitMirrorRemoteUrls` 的跨平台独立入口（给尚未更新模块的旧 clone 用）。默认只改本机 git remote 配置；加 `--update-scripts` 时另行把 `scripts` 仓库更新到远端最新（优先 `https://github.com:443/...` 绕过镜像改写，失败回退 gitee；默认只快进，`--force` 才重置），用于旧版 `Update-ReposesConfiged` 的统一修复升级，步骤见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的「旧版本修复与升级」。它不探测镜像、不共享冷却，因此不改变上面两套探测实现的边界。
+`PS/Git/scripts/repair_mirror_remotes.py` 是下方 `Repair-GitMirrorRemoteUrls` 的跨平台独立入口（给尚未更新模块的旧 clone 用）。默认只改本机 git remote 配置；加 `--update-scripts` 时另行把 `scripts` 仓库更新到远端最新（优先 `https://github.com:443/...` 绕过镜像改写，失败回退 gitee；默认只快进，`--force` 才重置），用于旧版 `Update-ReposesConfiged` 的统一修复升级。在线获取脚本、代理示例，以及 Windows 无 Python 时改用部署脚本 `-RepairRemotes` 批量修复 remote 的步骤，见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的「旧版本修复与升级」。它不探测镜像、不共享冷却，因此不改变上面两套探测实现的边界。
 
 ## 文件
 
@@ -128,7 +128,7 @@ Repair-GitMirrorRemoteUrls -Root ~/repos -MirrorPrefix https://ghproxy.net -What
 
 迁移后拉取一次，再按上面的步骤运行 `Update-GitMirrorConfig`、`Get-GitMirrorStatus` 验证；`-MirrorPrefix` 只作临时过渡，最终推荐原站 remote + `Update-GitMirrorConfig`。
 
-旧版 `Update-ReposesConfiged` 还会把镜像前缀写回 remote，并在镜像 403 时给出“私有仓库”的误导提示；需要同时修复 remote 并把 `scripts` 仓库升级到新版时，按 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的「旧版本修复与升级」使用 `repair_mirror_remotes.py --update-scripts`（旧设备尚无该脚本时先执行同节引导命令）。
+旧版 `Update-ReposesConfiged` 还会把镜像前缀写回 remote，并在镜像 403 时给出“私有仓库”的误导提示；需要同时修复 remote 并把 `scripts` 仓库升级到新版时，按 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的「旧版本修复与升级」使用 `repair_mirror_remotes.py --update-scripts`；旧设备尚无该脚本时，可按同节在线获取脚本，或下载新版部署脚本后用 `-RepairRemotes` 先批量修复 remote 再更新。
 
 ## 冷却与退避
 

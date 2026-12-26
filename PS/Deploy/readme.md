@@ -39,7 +39,7 @@ irm "$mirror/https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/
 - 保存下来的是仓库里同一个脚本，不是另一个版本。文件名只用于识别，改成其他名字也能运行。
 - `$deployScript` 只在当前终端窗口有效；新开窗口后重新执行上面的赋值。
 - 保存必须用 `-OutFile`：它写出原始字节。Windows PowerShell 5.1 用 `>` 会把脚本写成 UTF-16，叠加脚本自带的 BOM 后解析失败。
-- 默认镜像不可用时，把 `$mirror` 换成可用镜像，或按「部署失败时」改用离线包。
+- 默认镜像不可用时，把 `$mirror` 换成可用镜像，或按「部署失败时」改用离线包。需要经镜像、gitee、GitHub 直连多线路回退下载，或让下载走代理时，使用 [Deploy-Guide.md](../docs/Deploy-Guide.md)「旧版本修复与升级」中的在线获取脚本块（同时覆盖修复脚本）。
 
 ## 选择部署方式
 
@@ -55,6 +55,7 @@ irm "$mirror/https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/
 | 已下载仓库 zip 或网络不稳定 | `& $deployScript -Mode Default -PackagePath <zip>` | 首次部署优先使用本地 zip；已有 git 部署仍走 git 更新，需按包重装时加 `-Force` |
 | 部署到其他目录 | `& $deployScript -RepoPath <目录>` | 仓库解压或克隆到指定目录，模块根默认为 `<目录>\PS` |
 | 已部署，需要重新部署 | `& $deployScript -Force` | 旧目录重命名为 `<名称>.bak.<时间戳>` 后重新部署，不是增量更新 |
+| 旧仓库批量修复镜像 remote（不部署） | `& $deployScript -RepairRemotes -RepairRoot C:/repos -RepairDryRun` | 预览旧镜像 `origin`/`pushurl` 归一；去掉 `-RepairDryRun` 才写入，不 fetch、不改工作区、不推送 |
 | 批量更新且同步 dll 活件 | `Update-ReposesConfiged` | 拉取代码并按需同步 dll 活件，见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的更新章节 |
 | 修改部署脚本本身 | `& $deployScript -Dev` | 使用仓库内的本地脚本，不拉远端；已有目录时跳过自动更新 |
 | 验证部署流程 | `& $deployScript -Sandbox` | 在下载目录下建沙箱目录，不写环境变量与 profile |
@@ -106,11 +107,14 @@ $deployParams = @{
 | `-InstallPwsh7` | 关 | 部署或更新完成后安装 PowerShell 7 便携版；已有 `pwsh` 时跳过 |
 | `-SafeUpdate` | 关 | 已部署 git 仓库时只快进：不 `reset --hard`，保留本地改动与本地提交；有未提交改动且落后时跳过。与 `-Force` 互斥 |
 | `-Force` | 关 | 目标目录已存在时，先重命名为 `<名称>.bak.<时间戳>` 再重新部署；不是增量更新 |
+| `-RepairRemotes` | 关 | 只批量修复旧镜像 remote（`origin`/`pushurl`）后结束，不进入部署流程、不 fetch、不改工作区、不推送 |
+| `-RepairRoot` | 空（`-RepoPath` 的上级目录；未指定 `-RepoPath` 时为 `$env:SystemDrive/repos`，通常即 `C:/repos`） | `-RepairRemotes` 扫描的父目录；指向单个 git 仓库时只处理该仓库；只能与 `-RepairRemotes` 一起使用 |
+| `-RepairDryRun` | 关 | 仅配合 `-RepairRemotes`，只打印将修改的 remote 配置，不写入；只能与 `-RepairRemotes` 一起使用 |
 | `-Dev` | 关 | 使用仓库内的本地脚本，不拉远端；`-DevRoot` 可指定仓库根 |
 | `-Sandbox` | 关 | 沙箱部署：下载目录下独立目录；不写环境变量与 profile，不装 git 与 PowerShell 7 |
 | `-KeepSandbox` | 关 | 保留沙箱目录；失败时总是保留 |
 
-- 运行时脚本还会定义同名函数 `Deploy-CxxuPsModules`，参数与上表基本一致；日常部署用脚本参数即可，不需要先加载函数。
+- 运行时脚本还会定义同名函数 `Deploy-CxxuPsModules`，部署参数与上表基本一致；日常部署用脚本参数即可，不需要先加载函数。`-RepairRemotes` 是脚本入口的独立模式，触发后直接修复并结束，不进入部署流程，与 `-RepoSource`、`-GithubMirror`、`-Proxy`、`-Force` 等部署参数互斥（`-RepoPath` 仅用于推导默认扫描目录）。
 - 已有 git 部署时默认走 git 更新，`-Mode`/`-PackagePath` 不参与；要按包重装时用 `-Force`（可同时指定 `-PackagePath`）。
 - 需要先加载再反复调整时，可用点源执行；注意脚本尾部会按默认参数真实执行一次，已有默认目录时现在会走更新（git 部署默认 `reset --hard`）。不想动真实仓库时改用 `-Sandbox` 或在独立目录测试：
 
@@ -133,6 +137,7 @@ Deploy-CxxuPsModules -RepoPath 'D:\repos\scripts' -SafeUpdate -Verbose
 - 使用本机代理：`& $deployScript -Proxy 'http://127.0.0.1:7897'`
 - 使用代理且不回退镜像：`& $deployScript -Proxy 'http://127.0.0.1:7897' -GithubMirror ''`
 - 部署到其他目录：`& $deployScript -RepoPath D:\repos\scripts`
+- 修复全部旧镜像 remote（先预览）：`& $deployScript -RepairRemotes -RepairRoot C:/repos -RepairDryRun`
 - 沙箱回归：`& $deployScript -Sandbox -Mode FromPackage -KeepSandbox`
 
 ## 轻量部署（仅 Windows PowerShell 5.1，免 git）
@@ -193,6 +198,18 @@ C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox
 - 已有 `pwsh` 时，`-InstallPwsh7` 不会重装。
 - 单独运行 `Deploy-Pwsh7Portable.ps1` 时，检测到 `pwsh` 也会跳过；需要重装或覆盖时加 `-Force`。
 
+### 离线回归测试
+
+改动部署脚本后，可用以下离线测试检查代理参数、remote 归一、更新/安全更新与 `-Force` 备份重装；测试只使用临时目录和本地仓库，不访问网络、不修改环境变量与 profile：
+
+```powershell
+pwsh -NoProfile -File C:/repos/scripts/PS/Deploy/tests/Deploy-CxxuPsModules.Tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File C:/repos/scripts/PS/Deploy/tests/Deploy-CxxuPsModules.Tests.ps1
+
+# 修复脚本离线测试
+python -X utf8 C:/repos/scripts/PS/Git/tests/test_repair_mirror_remotes.py
+```
+
 
 
 ## 部署失败时
@@ -206,7 +223,7 @@ C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox
 | 提示 Git 不可用 | 未安装 git | 按提示选择安装 Git 后重开终端重试，或选 2 直接下载压缩包；也可改用 `-Light` |
 | 目标目录已存在 | 之前部署残留 | 默认执行会尝试更新；需要重装时加 `-Force` 重命名旧目录，或用 `-RepoPath` 指定新目录 |
 | 镜像超时或返回错误页 | 镜像不可用或网络受限 | 换 `-GithubMirror`；有代理时改用 `-Proxy http://127.0.0.1:7897` 直连原站；或手动下载 zip 后用 `-PackagePath` |
-| 旧 remote 含过期镜像前缀（403/429） | 旧版部署或旧版 `Update-ReposesConfiged` 把镜像写进 `origin` | 更新时脚本会自动把 `origin`/`pushurl` 归一为标准原站地址；也可先跑 `PS/Git/scripts/repair_mirror_remotes.py --root C:/repos`（见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的「旧版本修复与升级」） |
+| 旧 remote 含过期镜像前缀（403/429） | 旧版部署或旧版 `Update-ReposesConfiged` 把镜像写进 `origin` | 更新时脚本会自动把 `origin`/`pushurl` 归一为标准原站地址；也可在线获取新版部署脚本后用 `-RepairRemotes -RepairDryRun` 预览、`-RepairRemotes` 批量修复全部仓库，或跑 `PS/Git/scripts/repair_mirror_remotes.py --root C:/repos`（见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的「旧版本修复与升级」） |
 | 执行策略拒绝运行 | 用户级策略为 Restricted/AllSigned | 先执行 `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`；临时一次性也可用 `powershell -ExecutionPolicy Bypass -File $deployScript`（只影响本次进程） |
 | 解压后提示模块未签名 | 下载的 zip 带 Mark-of-the-Web | 对解压目录执行 `Get-ChildItem -Recurse` 再接 `Unblock-File` |
 | 5.1 下部分功能不可用 | 模块要求 PowerShell 7 | 见 [Feature-Guide.md](../docs/Feature-Guide.md) 的 5.1 兼容章节 |

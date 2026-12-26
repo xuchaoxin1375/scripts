@@ -28,6 +28,8 @@ PS> C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox -Mode FromPacka
 PS> C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox -Mode Default -PackagePath ./scripts-main.zip
 需要经代理加速 GitHub 时传 -Proxy http://127.0.0.1:7897(或设置 HTTPS_PROXY/HTTP_PROXY,-NoProxy 忽略代理):
 代理生效时优先经代理直连 GitHub 原站,镜像作为备用;代理只作用于本次执行,不写入 remote URL。
+批量修复旧仓库的嵌套镜像 remote(不部署、不 fetch、不改工作区)可传 -RepairRemotes,
+先加 -RepairDryRun 预览;扫描目录用 -RepairRoot 指定,默认取 RepoPath 的上级目录。
 #>
 [CmdletBinding()]
 param(
@@ -47,6 +49,12 @@ param(
     [switch]$Force,
     # 已有 git 部署时保留本地改动：不 reset --hard，只快进；有未提交改动且落后时跳过
     [switch]$SafeUpdate,
+    # 只批量修复旧镜像 remote：扫描 -RepairRoot 下仓库的 origin/pushurl，不部署、不 fetch、不改工作区
+    [switch]$RepairRemotes,
+    # -RepairRemotes 的扫描目录；默认取 -RepoPath 的上级目录，未指定 -RepoPath 时为 <系统盘>/repos
+    [string]$RepairRoot = '',
+    # 仅预览 -RepairRemotes 将修改的 remote，不写入
+    [switch]$RepairDryRun,
     # 仓库解压或克隆的目标目录(默认 $env:SystemDrive\repos\scripts)
     $RepoPath = '',
     # 写入 PSModulePath 的模块根目录(默认 <RepoPath>\PS)
@@ -202,9 +210,195 @@ function Repair-CxxuScriptsRemote
         Platform = $currentPlatform
     }
 }
+function Invoke-CxxuGitRemoteRepair
+{
+    param(
+        [Parameter(Mandatory)]
+        [string]$RepoPath,
+        [switch]$DryRun
+    )
+    $changes = @()
+    $origin = [string](& git -C $RepoPath config --local --get remote.origin.url 2>$null | Select-Object -First 1)
+    $origin = $origin.Trim()
+    if ($origin)
+    {
+        $newOrigin = ConvertTo-CxxuMirrorFreeUrl -Url $origin
+        if ($newOrigin -and $newOrigin -ne $origin)
+        {
+            $changes += [pscustomobject]@{
+                Repo = $RepoPath
+                Key  = 'remote.origin.url'
+                Old  = $origin
+                New  = $newOrigin
+            }
+            if (-not $DryRun)
+            {
+                & git -C $RepoPath config --local remote.origin.url $newOrigin 2>$null | Out-Null
+                if ($LASTEXITCODE -ne 0)
+                {
+                    Write-Warning "修改 origin 失败：$RepoPath"
+                }
+            }
+        }
+    }
+    $pushUrls = @(& git -C $RepoPath config --local --get-all remote.origin.pushurl 2>$null |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { ([string]$_).Trim() })
+    if ($pushUrls.Count -gt 0)
+    {
+        $newPushUrls = @()
+        foreach ($pushUrl in $pushUrls)
+        {
+            $rewritten = ConvertTo-CxxuMirrorFreeUrl -Url $pushUrl
+            if ($rewritten -and ($newPushUrls -notcontains $rewritten))
+            {
+                $newPushUrls += $rewritten
+            }
+        }
+        $pushChanged = ($newPushUrls.Count -ne $pushUrls.Count) -or (($pushUrls -join "`n") -ne ($newPushUrls -join "`n"))
+        if ($pushChanged)
+        {
+            if ($newPushUrls.Count -eq $pushUrls.Count)
+            {
+                for ($i = 0; $i -lt $pushUrls.Count; $i++)
+                {
+                    if ($pushUrls[$i] -ne $newPushUrls[$i])
+                    {
+                        $changes += [pscustomobject]@{
+                            Repo = $RepoPath
+                            Key  = 'remote.origin.pushurl'
+                            Old  = $pushUrls[$i]
+                            New  = $newPushUrls[$i]
+                        }
+                    }
+                }
+            }
+            else
+            {
+                $changes += [pscustomobject]@{
+                    Repo = $RepoPath
+                    Key  = 'remote.origin.pushurl'
+                    Old  = ($pushUrls -join ', ')
+                    New  = ($newPushUrls -join ', ')
+                }
+            }
+            if (-not $DryRun)
+            {
+                & git -C $RepoPath config --local --unset-all remote.origin.pushurl 2>$null | Out-Null
+                if ($LASTEXITCODE -ne 0)
+                {
+                    Write-Warning "清除旧 pushurl 失败：$RepoPath"
+                }
+                else
+                {
+                    foreach ($pushUrl in $newPushUrls)
+                    {
+                        & git -C $RepoPath config --local --add remote.origin.pushurl $pushUrl 2>$null | Out-Null
+                        if ($LASTEXITCODE -ne 0)
+                        {
+                            Write-Warning "写入 pushurl 失败：$RepoPath"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return $changes
+}
+function Invoke-CxxuRepairRemotes
+{
+    param(
+        [Parameter(Mandatory)]
+        [string]$Root,
+        [switch]$DryRun
+    )
+    if (-not (Test-Path -LiteralPath $Root -PathType Container))
+    {
+        throw "扫描目录不存在或不是目录：$Root"
+    }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue))
+    {
+        throw '未找到 git 命令，无法修复 remote。'
+    }
+    if (Test-Path -LiteralPath (Join-Path $Root '.git'))
+    {
+        $repos = @($Root)
+    }
+    else
+    {
+        $repos = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction Stop |
+            Sort-Object -Property Name |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.git') } |
+            ForEach-Object { $_.FullName })
+    }
+    $allChanges = @()
+    foreach ($repo in $repos)
+    {
+        $changes = @(Invoke-CxxuGitRemoteRepair -RepoPath $repo -DryRun:$DryRun)
+        foreach ($change in $changes)
+        {
+            $repoName = Split-Path -Leaf $change.Repo
+            if ($DryRun)
+            {
+                Write-Host "[dry-run] $repoName $($change.Key): $($change.Old) -> $($change.New)"
+            }
+            else
+            {
+                Write-Host "$repoName $($change.Key): $($change.Old) -> $($change.New)" -ForegroundColor Yellow
+            }
+            $allChanges += $change
+        }
+    }
+    if ($allChanges.Count -eq 0)
+    {
+        Write-Host '未发现需要修复的旧镜像 remote。' -ForegroundColor Green
+    }
+    elseif ($DryRun)
+    {
+        Write-Host "预览：将修改 $($allChanges.Count) 条配置（未写入）。无 fetch、不改工作区、不推送。" -ForegroundColor Cyan
+    }
+    else
+    {
+        Write-Host "已修改 $($allChanges.Count) 条配置。无 fetch、不改工作区、不推送。" -ForegroundColor Green
+    }
+    return $allChanges
+}
 if ($Force -and $SafeUpdate)
 {
     throw '-Force（备份后重装）与 -SafeUpdate（保留本地改动的更新）不能同时使用。'
+}
+if ($RepairDryRun -or -not [string]::IsNullOrWhiteSpace($RepairRoot))
+{
+    if (-not $RepairRemotes)
+    {
+        throw '-RepairRoot / -RepairDryRun 只能与 -RepairRemotes 一起使用。'
+    }
+}
+if ($RepairRemotes)
+{
+    $repairConflicts = @()
+    foreach ($name in @('RepoSource', 'GithubMirror', 'Proxy', 'NoProxy', 'Dev', 'DevRoot', 'Force', 'SafeUpdate', 'Light', 'InstallPwsh7', 'Mode', 'PackagePath', 'NewPsPath', 'Sandbox', 'KeepSandbox'))
+    {
+        if ($PSBoundParameters.ContainsKey($name)) { $repairConflicts += "-$name" }
+    }
+    if ($repairConflicts.Count -gt 0)
+    {
+        throw "-RepairRemotes 与部署参数互斥：$($repairConflicts -join ', ')。只保留 -RepairRemotes、-RepairRoot、-RepairDryRun（-RepoPath 可用于推导默认扫描目录）。"
+    }
+    $repairRootResolved = $RepairRoot
+    if ([string]::IsNullOrWhiteSpace($repairRootResolved))
+    {
+        if (-not [string]::IsNullOrWhiteSpace($RepoPath))
+        {
+            $repairRootResolved = Split-Path -Parent $RepoPath
+        }
+        if ([string]::IsNullOrWhiteSpace($repairRootResolved))
+        {
+            $repairRootResolved = Join-Path $env:SystemDrive 'repos'
+        }
+    }
+    $null = Invoke-CxxuRepairRemotes -Root $repairRootResolved -DryRun:$RepairDryRun
+    return
 }
 # 预先放行脚本执行:本脚本会落盘并执行 dgw/dp7 等下载脚本,执行策略过严会直接中断
 try
