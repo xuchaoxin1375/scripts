@@ -471,17 +471,19 @@ bash /path/to/deploy_recovery_sites.sh --jobs 4 --status-dir /srv/uploads/upload
 
    删除旧目标前确认新目标的站点目录、数据库 `<user>_<new-target>`、vhost/rewrite、`home`/`siteurl` 与实际访问正常；`create_baota_sites.py --report --plan /path/to/deploy_plan_<时间戳>.tsv` 应无冲突。新库如仍检出旧目标域名，先修复再清理旧实例。
 
-5. 新目标验证通过后，再按清单删除旧目标站点。`remove_wp_sites.sh` 会按 `/www/wwwroot/<user>/<old-target>` 推导并删除数据库 `<user>_<old-target>`，调用 `btcli site del` 删除宝塔站点，并移除站点目录；先跑 `--dry-run` 核对清单只包含待删除的旧目标：
+5. 新目标验证通过后，再按清单删除旧目标站点。推荐使用 `remove_wp_sites.py`（通过 `/usr/bin/btpython` 批量清理面板记录并统一重载一次，按 `--jobs` 有界并行删除站点顶层目录与数据库 `<user>_<old-target>`，同时清理日志和状态标记残留，提供进度、持久状态与中断续跑，完整说明见 [remove_wp_sites.py 使用说明](../Readme@remove_wp_sites.md)）；先跑 `--dry-run` 核对清单只包含待删除的旧目标：
 
    ```bash
    printf '%s\n' old-target.example.org other-target.example.org > /path/to/old_sites.txt
-   bash /path/to/remove_wp_sites.sh -s /path/to/old_sites.txt --dry-run
-   bash /path/to/remove_wp_sites.sh -s /path/to/old_sites.txt
+   /usr/bin/btpython /path/to/remove_wp_sites.py -s /path/to/old_sites.txt --dry-run
+   /usr/bin/btpython /path/to/remove_wp_sites.py -s /path/to/old_sites.txt
    ```
+
+   旧入口 `remove_wp_sites.sh` 保持原样可用；它逐站调用 `btcli site del`，仅适用于小批量或兼容旧流程，大批量迁移优先使用 `remove_wp_sites.py`。
 
 6. 检查并清理旧目标残留：
 
-   - `btcli site del` 会删除主 vhost、rewrite 与站点目录，但实际清理后仍可能残留 `.conf.bak`、`well-known/<old-target>.conf`、`/www/wwwlogs/<old-target>.log`、`.error.log`，以及 `create_baota_sites.py` 的默认状态标记 `baota_site_create_status/<old-target>.done`。先用下方检索核对实际路径再清理；使用自定义 `--state-dir` 时按实际状态目录处理：
+   - 使用 `remove_wp_sites.py` 时，脚本会清理并在结束时校验 `.conf.bak`、`well-known/<old-target>.conf`、`/www/wwwlogs/<old-target>.log`、`.error.log` 与 `baota_site_create_status/<old-target>.done/.failed` 等残留；使用旧 `remove_wp_sites.sh` 或需要人工复核时，`btcli site del` 仍可能留下这些文件，先用下方检索核对实际路径再清理；使用自定义 `--state-dir` 时按实际状态目录处理：
 
      ```bash
      find /www/server/panel/vhost/nginx /www/server/panel/vhost/rewrite /www/wwwlogs \
