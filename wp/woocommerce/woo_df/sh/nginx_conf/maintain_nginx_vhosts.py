@@ -243,63 +243,63 @@ def set_config(
         init_as: 对于未插入配置,视为老站配置还是新站配置(放空则取决于switch_mode)
         replace: 是否替换源文件
     """
-    config = ""
+    if switch_to not in ("old", "young"):
+        print(f"无效的 switch_to 模式: {switch_to}")
+        return None
     try:
         with open(vhost_config, "r", encoding="utf-8") as f:
-            config = f.read()
-            # print(config)
-            # return config
-            # 配置文件存在相关标记
-            if config.find(CUSTOM_CONFIG_START) >= 0:  # -1表示不存在
-                print(f"CUSTOM_CONFIG_START exist in [{vhost_config}] configuration.")
-
-                if switch_to == "old":
-                    if config.find(COM_LIMIT_RATE_SEG) >= 0:
-                        # 如果原配置已经存在目标配置,则不进行替换(尽量不动配置文件,检查并维护配置文件不意味着内容移动要变更)
-                        print("COM_LIMIT_RATE_SEG exist! no need to replace.")
-                    else:
-                        print("replacement need to apply. set to old.")
-                        # print(config)
-
-                        # config=config.replace(COM_CONF_SEG,COM_LIMIT_RATE_SEG) #容错性不足
-                        config = replace_seg_regex.sub(COM_LIMIT_RATE_SEG, config)
-
-                        # res_list=replace_seg_regex.findall(config)
-                        # print(res_list)
-                elif switch_to == "young":
-                    if config.find(COM_CONF_SEG) >= 0:
-                        print("COM_CONF_SEG exist! no need to replace.")
-                    else:
-                        print("replacement need to apply.set to young.")
-                        config = replace_seg_regex.sub(COM_CONF_SEG, config)
-
-            else:
-                print("Custom config not exists")
-                # 初次插入
-                if init_as == "":
-                    if switch_to == "old":
-                        init_as = COM_LIMIT_RATE_SEG
-                    elif switch_to == "young":
-                        init_as = COM_CONF_SEG
-
-                # 将 init_as 插入到INIT_INSERT_BEFORE_MARK 上一行
-                config = config.replace(
-                    INIT_INSERT_BEFORE_MARK,
-                    init_as + "\n" + INIT_INSERT_BEFORE_MARK,
-                )
-            # 移除多余空行(将两个以上连续的空行(兼容中间夹杂其他空白字符的情况)简化为2个空行,避免大量空白)
-            if remove_blank_lines:
-                print(f"Remove redundant blank lines.")
-                config = re.sub(r"\n(\s*\n)+", "\n\n", config)
+            original_config = f.read()
     except (FileNotFoundError, PermissionError) as e:
         print(f"读取配置文件失败(跳过处理此条目): {e}")
         return None
-    if replace and config is not None:
+
+    config = original_config
+    # 配置文件存在相关标记
+    if config.find(CUSTOM_CONFIG_START) >= 0:  # -1表示不存在
+        print(f"CUSTOM_CONFIG_START exist in [{vhost_config}] configuration.")
+
+        if switch_to == "old":
+            if config.find(COM_LIMIT_RATE_SEG) >= 0:
+                # 如果原配置已经存在目标配置,则不进行替换(尽量不动配置文件,检查并维护配置文件不意味着内容移动要变更)
+                print("COM_LIMIT_RATE_SEG exist! no need to replace.")
+            else:
+                print("replacement need to apply. set to old.")
+                # config=config.replace(COM_CONF_SEG,COM_LIMIT_RATE_SEG) #容错性不足
+                config = replace_seg_regex.sub(COM_LIMIT_RATE_SEG, config)
+        elif switch_to == "young":
+            if config.find(COM_CONF_SEG) >= 0:
+                print("COM_CONF_SEG exist! no need to replace.")
+            else:
+                print("replacement need to apply.set to young.")
+                config = replace_seg_regex.sub(COM_CONF_SEG, config)
+    else:
+        print("Custom config not exists")
+        if INIT_INSERT_BEFORE_MARK not in config:
+            print(f"未找到插入标记 {INIT_INSERT_BEFORE_MARK!r}，跳过处理此条目: {vhost_config}")
+            return None
+        # 初次插入
+        if init_as == "":
+            if switch_to == "old":
+                init_as = COM_LIMIT_RATE_SEG
+            elif switch_to == "young":
+                init_as = COM_CONF_SEG
+
+        # 将 init_as 插入到INIT_INSERT_BEFORE_MARK 上一行
+        config = config.replace(
+            INIT_INSERT_BEFORE_MARK,
+            init_as + "\n" + INIT_INSERT_BEFORE_MARK,
+        )
+    # 移除多余空行(将两个以上连续的空行(兼容中间夹杂其他空白字符的情况)简化为2个空行,避免大量空白)
+    if remove_blank_lines:
+        print(f"Remove redundant blank lines.")
+        config = re.sub(r"\n(\s*\n)+", "\n\n", config)
+    if replace and config != original_config:
         try:
             with open(vhost_config, "w", encoding="utf-8") as f:
                 f.write(config)
         except (FileNotFoundError, PermissionError) as e:
             print(f"写入配置文件失败: {e}")
+            return None
 
     return config
 
@@ -407,11 +407,11 @@ def update_sites_conf(
             days=days,
         )
     # 将筛选出来的域名条目(行)的domain字段提取出来
-    domains = domains["domain"]
+    domains = list(domains["domain"])
     print(f"处理模式:({mode})")
     print(f"本次处理域名列表预览:{domains}")
     # return False
-    vhost_confs = []
+    vhost_targets = []
     # 构造配置文件路径(验证配置文件是否存在,存在才加入到待处理列表中)
     for domain in domains:
         path = os.path.join(nginx_vhost_root, domain) + ".conf"
@@ -423,18 +423,33 @@ def update_sites_conf(
             print(f"找到配置文件{path1}")
             path = path1
         else:
-            print("未找到配置文件")
-        vhost_confs.append(path)
+            print(f"未找到配置文件: {domain}")
+            continue
+        vhost_targets.append((domain, path))
 
     if dry_run:
         print(f"[preview]将处理的站点({len(domains)}):", ", ".join(domains))
-        for path in vhost_confs:
+        for _, path in vhost_targets:
             print(f"[preview]配置文件: {path}")
         return
 
+    successful_domains = set()
+    # 遍历所有列出的配置文件路径,修改配置；只把实际处理成功的站点状态写入 CSV
+    for domain, config_path in vhost_targets:
+        result = set_config(
+            vhost_config=config_path,
+            switch_to=mode,
+            replace=True,
+            remove_blank_lines=remove_vhosts_conf_blank_lines,
+        )
+        if result is not None:
+            successful_domains.add(domain)
+        else:
+            print(f"配置未更新，保留原状态: {domain} ({config_path})")
+
     df = None
     # 根据需要,对csv文件做更新维护(注意,这个部分仅处理被过滤出来的条目,通常不会修改csv中的全部行)
-    if update_log:
+    if update_log and successful_domains:
         current_time = datetime.now()
         df = pd.read_csv(site_birth_log)
         df = complete_columns(df, log_file=site_birth_log)
@@ -444,21 +459,12 @@ def update_sites_conf(
 
         if "status" in df.columns:
             df["status"] = df["status"].astype("string")
-            df.loc[df["domain"].isin(domains), "status"] = mode
+            df.loc[df["domain"].isin(successful_domains), "status"] = mode
 
         if "update_time" in df.columns:
             df["update_time"] = df["update_time"].astype("object")
             # df.loc[df["domain"].isin(domains), "update_time"] = current_time.strftime("%Y-%m-%d %H:%M:%S")
-            df.loc[df["domain"].isin(domains), "update_time"] = current_time
-
-    # 遍历所有列出的配置文件路径,修改配置
-    for config in vhost_confs:
-        set_config(
-            vhost_config=config,
-            switch_to=mode,
-            replace=True,
-            remove_blank_lines=remove_vhosts_conf_blank_lines,
-        )
+            df.loc[df["domain"].isin(successful_domains), "update_time"] = current_time
 
     if update_log and df is not None:
         # 移除df中的空行或不规范的行(缺少域名字段值的行)

@@ -471,19 +471,50 @@ if [ "$UPDATE_CONFIG" -eq 1 ]; then
     # cp "$SH_SYM"/nginx_conf/{com_*.conf,*.html} "$NGINX_CONF_DIR" -fv
     cp -fv "$SH_SYM"/nginx_conf/*.html "$NGINX_CONF_DIR"
     # 绕过com_basic.conf(如果已经存在的话,这里面可能被定制话修改过,视为和nginx.conf级别需要-f覆盖)
+    # com_secret.conf 保存服务器独立签名密钥,不随仓库模板覆盖
     com_confs=("$SH_SYM"/nginx_conf/com_*.conf)
     for conf in "${com_confs[@]}"; do
         _conf_name=$(basename "$conf")
-        if [[ $_conf_name == "com_basic.conf" ]] && [[ FORCE -eq 0 ]]; then
+        if [[ $_conf_name == "com_secret.conf" ]]; then
+            continue
+        fi
+        if [[ $_conf_name == "com_basic.conf" ]] && [[ "$FORCE" -eq 0 ]]; then
             log "按需复制com_basic.conf文件到nginx配置目录中..."
             copy_if_need "$conf" "$NGINX_CONF_DIR"
+            continue
         fi
         # 其他com_*.conf文件直接覆盖
         cp -fv "$conf" "$NGINX_CONF_DIR"
     done
 
-    cp "$NGINX_CONF_DIR"/js_challenge_openresty_auto.html \
-        "$NGINX_CONF_DIR"/js_challenge_openresty.html -fv
+    # com_secret.conf：缺失或仍为占位内容时生成随机密钥，已有有效密钥不覆盖
+    secret_conf="$NGINX_CONF_DIR/com_secret.conf"
+    if [[ ! -s "$secret_conf" ]] || grep -qE 'your_secret_key_here|CHANGE_ME' "$secret_conf" 2>/dev/null; then
+        secret_value=$(openssl rand -base64 32 2>/dev/null | tr -d '\r\n' || true)
+        if [[ -z "$secret_value" ]]; then
+            secret_value=$(head -c 32 /dev/urandom | base64 | tr -d '\r\n')
+        fi
+        if [[ -z "$secret_value" ]]; then
+            log "[ERROR]:无法生成 com_secret.conf 密钥" >&2
+            exit 1
+        fi
+        if ! printf 'set $sc_secret "%s";\n' "$secret_value" > "$secret_conf"; then
+            log "[ERROR]:写入 com_secret.conf 失败: $secret_conf" >&2
+            exit 1
+        fi
+        chmod 600 "$secret_conf"
+        log "已生成 com_secret.conf 签名密钥（权限 600）"
+    else
+        log "保留现有 com_secret.conf 签名密钥"
+    fi
+
+    # 默认使用自动挑战页；已有部署可能已手工切换为交互版，非强制模式下不覆盖
+    if [[ ! -f "$NGINX_CONF_DIR/js_challenge_openresty.html" ]] || [[ "$FORCE" -eq 1 ]]; then
+        cp "$NGINX_CONF_DIR"/js_challenge_openresty_auto.html \
+            "$NGINX_CONF_DIR"/js_challenge_openresty.html -fv
+    else
+        log "保留现有 js_challenge_openresty.html（如需重置为自动模板请使用 -f）"
+    fi
 
     log "处理real_cdn_ip选项: $REAL_CDN_IP"
     if [[ "$REAL_CDN_IP" == "all" ]]; then
@@ -532,11 +563,18 @@ if [ "$UPDATE_CONFIG" -eq 1 ]; then
         if [[ $openresty = true ]]; then
             log "检测到 openresty, 使用 openresty 配置文件"
             cp "$NGINX_CONF_TPL_OPENRESTY" $NGINX_CONF_FILE -fv
-            # 修改com_basic.conf中的# include com_js_signed.conf
-            sed -i.bak -E 's/#[[:space:]]*(.*com_js_signed.conf.*)/\1/g' $NGINX_CONF_DIR/com_basic.conf
         elif [[ $nginx_version = *"nginx"* ]]; then
             log "使用标准 nginx 配置文件"
             cp "$NGINX_CONF_TPL_STD" $NGINX_CONF_FILE -fv
+        fi
+    fi
+
+    # OpenResty 环境确保启用 com_basic.conf 中的 com_js_signed.conf include（非强制模式也生效）
+    if [[ $openresty = true ]] && [[ -f "$NGINX_CONF_DIR/com_basic.conf" ]]; then
+        if grep -qE '^[[:space:]]*#[[:space:]]*include .*com_js_signed\.conf;' "$NGINX_CONF_DIR/com_basic.conf"; then
+            log "启用 com_basic.conf 中的 com_js_signed.conf include"
+            sed -i.bak -E 's|^[[:space:]]*#[[:space:]]*(include .*com_js_signed\.conf;.*)|\1|' \
+                "$NGINX_CONF_DIR/com_basic.conf"
         fi
     fi
 

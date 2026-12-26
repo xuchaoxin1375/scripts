@@ -343,8 +343,14 @@
             function safePath(u) {
                 u = String(u || "");
                 if (!u) return "/";
-                if (u.charAt(0) !== "/") return "/";
-                return u;
+                if (u.charAt(0) !== "/" || u.charAt(1) === "/" || u.charAt(1) === "\\") return "/";
+                try {
+                    var resolved = new URL(u, location.origin);
+                    if (resolved.origin !== location.origin) return "/";
+                    return resolved.pathname + resolved.search + resolved.hash;
+                } catch (x) {
+                    return "/";
+                }
             }
 
             function verify() {

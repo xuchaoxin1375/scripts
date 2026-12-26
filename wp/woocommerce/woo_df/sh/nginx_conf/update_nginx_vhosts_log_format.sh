@@ -7,6 +7,7 @@ WORK_DIR="/www/server/panel/vhost/nginx"
 REPLACE_STR=" main_format "
 # 默认不启用dry-run模式
 DRY_RUN=false
+FORCE=false
 # 定义匹配access_log行的正则表达式模式
 # > 执行效果描述: 将 access_log  /www/wwwlogs/domain.com.log;这类没有指定格式的指令替换为access_log  /www/wwwlogs/domain.com.log main_format;
 # > 关于已经被替换过的文件如果再次被此函数处理:这类情况下,access_log行会被跳过,因为不再符合原始的匹配条件.
@@ -15,9 +16,10 @@ DRY_RUN=false
 # access_log_pattern='\s*#?.*access_log\s+/www/wwwlogs/.*com\.log'
 
 # 兼容性更好的正则写法(可以配合sed -E):
-access_log_pattern="^[[:space:]]*#?.*access_log[[:space:]]+[^[:space:]]+\.log[[:space:]]*;"
+# 仅匹配未注释且没有额外参数(格式/if=)的简单 access_log 行，避免改动注释行及 combined/if= 等配置
+access_log_pattern="^[[:space:]]*access_log[[:space:]]+[^[:space:]]+\.log[[:space:]]*;"
 # 强制性替换(即便已经替换过也重新替换)
-access_log_pattern_force="^[[:space:]]*#?.*access_log[[:space:]]+[^[:space:]]+\.log([[:space:]]+main_format)?[[:space:]]*;"
+access_log_pattern_force="^[[:space:]]*access_log[[:space:]]+[^[:space:]]+\.log([[:space:]]+main_format)?[[:space:]]*;"
 # grep -P "$access_log_pattern" /www/server/panel/vhost/nginx/*.conf
 # tpl_pattern="^[[:space:]]*#?.*(access_log[[:space:]]+[^[:space:]]+\.log)([[:space:]]*;)"
 help_doc=$(cat <<EOF
@@ -29,9 +31,9 @@ help_doc=$(cat <<EOF
     -f,--force      强制执行,即便已经替换过也重新替换
 示例:
 默认用例:将宝塔Nginx虚拟主机配置中的access_log日志格式替换为 main_format
-bash $sh/nginx_conf/update_nginx_vhosts_log_format.sh  # --dry-run
+bash /www/sh/nginx_conf/update_nginx_vhosts_log_format.sh  # --dry-run
 恢复默认日志格式(将自定义日志格式清空)
-bash $sh/nginx_conf/update_nginx_vhosts_log_format.sh -d /www/server/panel/vhost/nginx  -s '' -f
+bash /www/sh/nginx_conf/update_nginx_vhosts_log_format.sh -d /www/server/panel/vhost/nginx  -s '' -f
 EOF
 )
 # 解析命令行参数
@@ -86,8 +88,13 @@ if [[ "$FORCE" = true ]]; then
 fi
 
 # sed 替换模式串组(这部分涉及到参数,因此要放在参数解析循环之后!):
-tpl_pattern="^[[:space:]]*#?.*(access_log[[:space:]]+[^[:space:]]+\.log).*;"
-rep_pattern="s/$tpl_pattern/    \1 ${REPLACE_STR};/g"
+tpl_pattern_normal="^[[:space:]]*(access_log[[:space:]]+[^[:space:]]+\.log)[[:space:]]*;"
+tpl_pattern_force="^[[:space:]]*(access_log[[:space:]]+[^[:space:]]+\.log)([[:space:]]+main_format)?[[:space:]]*;"
+if [[ "$FORCE" = true ]]; then
+    rep_pattern="s|$tpl_pattern_force|    \\1${REPLACE_STR};|g"
+else
+    rep_pattern="s|$tpl_pattern_normal|    \\1${REPLACE_STR};|g"
+fi
 
 # 使用find查找所有.conf文件并处理
 find "$WORK_DIR" -maxdepth 1 -name "*.conf" -type f  | while read -r conf_file; do

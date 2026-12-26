@@ -156,6 +156,11 @@ if [[ -z "$FILE" && -z "$DIR" ]]; then
     DIR="$WORK_DIR"
 fi
 
+if [[ "$MODE" != "young" && "$MODE" != "old" && "$MODE" != "remove" ]]; then
+    echo "❌ 错误: -m/--mode 仅支持 young、old、remove，当前值: $MODE" >&2
+    exit 1
+fi
+
 if [[ -n "$FILE" && ! -f "$FILE" ]]; then
     echo "❌ 文件不存在: $FILE"
     exit 1
@@ -211,6 +216,31 @@ $insert_seg
         echo "❌ 插入失败: $conf_file"
     fi
 }
+# 安全删除 #CUSTOM-CONFIG-START..END 块；标记缺失/嵌套/顺序异常时放弃并返回非零
+remove_custom_block() {
+    local conf_file="$1" tmp_file
+    tmp_file=$(mktemp "${conf_file}.tmp.XXXXXX") || return 1
+    if awk '
+        /#CUSTOM-CONFIG-START/ {
+            if (inblock > 0) { exit 1 }
+            inblock = 1
+            next
+        }
+        /#CUSTOM-CONFIG-END/ {
+            if (inblock == 0) { exit 1 }
+            inblock = 0
+            next
+        }
+        inblock == 0 { print }
+        END { if (inblock != 0) exit 1 }
+    ' "$conf_file" > "$tmp_file"; then
+        mv "$tmp_file" "$conf_file"
+    else
+        rm -f "$tmp_file"
+        return 1
+    fi
+}
+
 # === 处理单个文件的函数 ===
 
 process_file() {
@@ -236,16 +266,16 @@ process_file() {
     # 1. 检查是否已包含跳过标记
     if grep -qF "$JUMP_MARKER" "$conf_file"; then
         echo "      🔔 已包含 '$JUMP_MARKER'"
-        if [[ $FORCE = false ]]; then
+        if [[ $FORCE = false ]] && [[ "$MODE" != "remove" ]]; then
             echo "⚠️  跳过..."
             return
         else
-            echo "⚠️  强制模式启用，继续处理..."
+            echo "⚠️  强制/清理模式启用，继续处理..."
         fi
     fi
 
-    # 2. 检查插入引导标记是否存在(如果不存在,则此文件不需要处理)
-    if ! grep -qF "$INSERT_MARKER" "$conf_file"; then
+    # 2. 检查插入引导标记是否存在(如果不存在,则此文件不需要处理；remove 模式只清理旧片段)
+    if [[ "$MODE" != "remove" ]] && ! grep -qF "$INSERT_MARKER" "$conf_file"; then
         echo "⚠️  未找到插入标记 '$INSERT_MARKER'，跳过..."
         return
     fi
@@ -256,8 +286,9 @@ process_file() {
         echo "⚠️  清空可能存在的老片段..."
         if [[ $DRY_RUN = true ]]; then
             echo "清空老片段"
-        else
-            sed -i "/#CUSTOM-CONFIG-START/,/#CUSTOM-CONFIG-END/d" "$conf_file"
+        elif ! remove_custom_block "$conf_file"; then
+            echo "❌ 自定义配置片段标记不完整或顺序异常，跳过: $conf_file" >&2
+            return 1
         fi
     fi
     if [[ $MODE != "remove" ]]; then
@@ -272,12 +303,12 @@ if [[ -n "$FILE" ]]; then
     if [[ -n "$DAYS" ]]; then
         # 检查文件是否在最近 DAYS 天内修改过
         if find "$FILE" -maxdepth "$MAX_DEPTH" -type f -mtime "-$DAYS" -print -quit | grep -q .; then
-            process_file "$FILE"
+            process_file "$FILE" || exit 1
         else
             echo "🕒 文件 '$FILE' 不在最近 $DAYS 天内修改，跳过..."
         fi
     else
-        process_file "$FILE"
+        process_file "$FILE" || exit 1
     fi
 else
     # 🔧 [修改] 构建 find 命令，支持按时间过滤
@@ -290,9 +321,11 @@ else
     # [[ -n "$DAYS" ]] && find_cmd=(find "$DIR" -maxdepth "$MAX_DEPTH" -type f -name "$PATTERN" -mmin "-$DAYS" -print0)
 
     # 使用 while + find -print0 安全遍历文件
+    failed=0
     while IFS= read -r -d '' conf_file; do
-        process_file "$conf_file"
+        process_file "$conf_file" || failed=1
     done < <("${find_cmd[@]}")
+    [[ $failed -eq 0 ]] || exit 1
 fi
 
 echo "🎉 所有文件处理完成。"
