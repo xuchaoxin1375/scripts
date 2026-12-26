@@ -67,6 +67,7 @@ UPDATE_CF=true
 RELOAD_NGINX=true
 DRY_RUN=false
 DEV_MODE=false
+CLEAN_LEGACY=false
 # FORCE=false
 # 端口检查:重载后检查的端口列表 / 询问放行时的操作对象 / 跳过开关 / 非交互自动确认
 PORTS_CHECK_LIST="80"
@@ -74,7 +75,6 @@ PORTS_FIX_LIST="80,443"
 SKIP_PORTS_CHECK=false
 AUTO_YES=false
 SYM_SH='/www/sh' #适用于服务器的仓库shell脚本目录
-mkdir -pv /www/ >&2
 
 MAPPINGS=()
 # 内部映射存储分隔符。不能使用冒号，避免 IPv6 地址被拆坏。
@@ -502,6 +502,7 @@ parse_args() {
                 ;;
             --clean | --clean-legacy-conf)
                 # --clean 本身不需要额外参数；避免误把下一个选项/映射吞掉。
+                CLEAN_LEGACY=true
                 ;;
             --conf-name)
                 [[ $# -ge 2 ]] || die "$1 需要参数"
@@ -649,7 +650,7 @@ EOF
 # 否则设为 close。用于兼容 WebSocket、SSE 等长连接场景。
 map $http_upgrade $connection_upgrade {
     default upgrade;
-    ''      close;
+    ''      '';
 }
 
 
@@ -708,10 +709,16 @@ EOF
         local a_safe=""
         local group_tag=""
         local upstream_name=""
+        local bind_line=""
         b_safe="$(sanitize_ip_for_name "$b_ip")"
         a_safe="$(sanitize_ip_for_name "$a_ip")"
         group_tag="b_${b_safe}_to_a_${a_safe}"
         upstream_name="${group_tag}_backend"
+        if { is_ipv4 "$b_ip" && is_ipv4 "$a_ip"; } || { is_ipv6 "$b_ip" && is_ipv6 "$a_ip"; }; then
+            bind_line="        proxy_bind ${b_ip};"
+        else
+            bind_line="        # proxy_bind ${b_ip}; # B_IP 与 A_IP 地址族不同，未启用绑定"
+        fi
 
         cat << EOF
 
@@ -772,8 +779,8 @@ server {
         proxy_pass http://${upstream_name};
 
         # 关键配置:
-        # 强制 B 连接 A 时使用当前 B_IP 作为源 IP。(默认不启用绑定,以免阻碍ipv6,ipv4之间的转发)
-        # proxy_bind ${b_ip};
+        # 同地址族时强制 B 连接 A 使用当前 B_IP 作为源 IP；混用 IPv4/IPv6 时注释掉绑定。
+${bind_line}
 
         # 保留原始 Host，让后端 A 按域名识别站点。
         proxy_set_header Host \$host;
@@ -929,9 +936,6 @@ run_ports_check() {
 # 主流程：解析参数、生成配置、按模式写入/测试/重载 nginx。
 main() {
     parse_args "$@"
-    # 尝试清理旧配置(可能会影响到新生成的配置.)
-    local legacy_conf="$NGINX_CONFD/$LEGACY_CONF"
-    [[ -f $legacy_conf ]] && rm -fv "$legacy_conf"
 
     if [[ -n "$MAP_FILE" ]]; then
         read_map_file "$MAP_FILE"
@@ -984,6 +988,8 @@ main() {
         exit 0
     fi
 
+    mkdir -pv /www/ >&2 || true
+
     if [[ "$UPDATE_CODE" == true ]]; then
         info "获取/更新仓库代码..."
         bash <(curl -SfL https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/main/wp/woocommerce/woo_df/sh/update_repos.sh) # 这里不使用-U,防止进入新shell会话中断脚本执行,而放在末尾进行激活
@@ -1013,6 +1019,11 @@ main() {
     info "[install]写入 nginx 配置文件: $conf_file"
     install -m 0644 "$tmp_file" "$conf_file" -v # verbose
     rm -fv "$tmp_file"
+
+    if [[ "$CLEAN_LEGACY" == true ]]; then
+        local legacy_conf="${NGINX_CONFD%/}/${LEGACY_CONF}"
+        [[ -f "$legacy_conf" ]] && rm -fv "$legacy_conf"
+    fi
 
     info "展示生成后的配置文件:"
     nl -ba "$conf_file"

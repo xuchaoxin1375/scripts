@@ -100,7 +100,6 @@ SKIP_PORTS_CHECK=false
 AUTO_YES=false
 
 SYM_SH="/www/sh"
-mkdir -pv /www/ >&2 || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || printf '%s' ".")"
 TMP_WORKDIR=""
@@ -539,12 +538,11 @@ add_tenant_pair() {
     is_tenant_id "$id" || die "租户 id 非法: [$id]. 仅允许 [A-Za-z][A-Za-z0-9_]*，且不能是 nginx 保留字."
     is_ipv4 "$ip" || is_ipv6 "$ip" || die "租户 [$id] 的 listen IP 非法: [$ip]"
 
-    if [[ -n "${TENANT_IP[$id]+x}" ]]; then
-        die "租户 id 重复: [$id]"
-    fi
-
     local existing_id=""
     for existing_id in "${TENANT_IDS[@]+"${TENANT_IDS[@]}"}"; do
+        if [[ "${existing_id,,}" == "${id,,}" ]]; then
+            die "租户 id 大小写冲突/重复: [$id] 与 [$existing_id]（nginx 变量名不区分大小写）"
+        fi
         if [[ "${TENANT_IP[$existing_id]}" == "$ip" ]]; then
             die "listen IP 重复: [$ip] 已被租户 [$existing_id] 使用"
         fi
@@ -900,7 +898,7 @@ ${hash_block}
 # WebSocket / HTTP Upgrade
 map \$http_upgrade \$connection_upgrade {
     default upgrade;
-    ''      close;
+    ''      '';
 }
 
 # Cloudflare Flexible: 访客可能是 HTTPS，P 收到的却是 HTTP.
@@ -1075,7 +1073,44 @@ generate_routes_map() {
     local line=""
     local host=""
     local backend=""
-    local has_route=false
+    local existing_file="${TENANTS_DIR%/}/${id}/routes.map"
+    local existing_host=""
+    local existing_backend=""
+    local _extra=""
+    local -a route_hosts=()
+    local -A route_backends=()
+
+    # 非 --force-routes 且已有 routes.map 时，读取旧条目并与本次 -r/-R 合并（同 Host 以新条目为准）
+    if [[ "$FORCE_ROUTES" != true && -f "$existing_file" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="$(trim "$line")"
+            [[ -n "$line" ]] || continue
+            [[ "$line" == \#* ]] && continue
+            line="${line%%#*}"
+            line="$(trim "$line")"
+            line="${line%;}"
+            line="$(trim "$line")"
+            [[ -n "$line" ]] || continue
+            read -r existing_host existing_backend _extra <<< "$line"
+            [[ -n "$existing_host" && -n "$existing_backend" ]] || continue
+            if [[ -z "${route_backends[$existing_host]+x}" ]]; then
+                route_hosts+=("$existing_host")
+            fi
+            route_backends["$existing_host"]="$existing_backend"
+        done < "$existing_file"
+    fi
+
+    if [[ -n "${TENANT_ROUTES[$id]:-}" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -n "$line" ]] || continue
+            host="${line%%"${TENANT_SEP}"*}"
+            backend="${line#*"${TENANT_SEP}"}"
+            if [[ -z "${route_backends[$host]+x}" ]]; then
+                route_hosts+=("$host")
+            fi
+            route_backends["$host"]="$backend"
+        done <<< "${TENANT_ROUTES[$id]}"
+    fi
 
     cat << EOF
 # 租户 ${id} 的 Host -> Backend 映射.
@@ -1121,17 +1156,11 @@ EOF
 
 EOF
 
-    if [[ -n "${TENANT_ROUTES[$id]:-}" ]]; then
-        has_route=true
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -n "$line" ]] || continue
-            host="${line%%"${TENANT_SEP}"*}"
-            backend="${line#*"${TENANT_SEP}"}"
-            printf '%-40s %s;\n' "$host" "$backend"
-        done <<< "${TENANT_ROUTES[$id]}"
-    fi
-
-    if [[ "$has_route" == false ]]; then
+    if [[ ${#route_hosts[@]} -gt 0 ]]; then
+        for host in "${route_hosts[@]}"; do
+            printf '%-40s %s;\n' "$host" "${route_backends[$host]}"
+        done
+    else
         cat << EOF
 # 还没有有效条目时保持空表即可，对应租户入口会对未知 Host 返回 444.
 EOF
@@ -1232,8 +1261,26 @@ warn_routes_mode_mismatch() {
                 printf "[WARN] %s: 另有 %d 行格式不符. hostport 用 ip:port，url 用 http://ip:port\n", mapfile, mismatch - 3 > "/dev/stderr"
             else if (mismatch > 0)
                 printf "[WARN] %s: 请改成 %s 格式后再 reload\n", mapfile, mode > "/dev/stderr"
+            if (mismatch > 0) exit 1
         }
     ' "$file"
+}
+
+check_existing_routes_modes() {
+    local id=""
+    local target=""
+    if [[ "$SKIP_ROUTES_CHECK" == true || "$FORCE_ROUTES" == true ]]; then
+        return 0
+    fi
+    for id in "${TENANT_IDS[@]}"; do
+        target="${TENANTS_DIR%/}/${id}/routes.map"
+        [[ -f "$target" ]] || continue
+        if ! warn_routes_mode_mismatch "$target"; then
+            echo "[Error] ${target} 与 --proxy-pass-mode=${PROXY_PASS_MODE} 格式不匹配；请先修正 routes.map 或使用 --force-routes." >&2
+            return 1
+        fi
+    done
+    return 0
 }
 
 nginx_conf_file() {
@@ -1519,6 +1566,8 @@ main() {
         info "租户 ${id}: listen ${TENANT_IP[$id]} -> \$$(tenant_backend_var "$id")"
     done
 
+    check_existing_routes_modes || exit 1
+
     if [[ "$DRY_RUN" == true ]]; then
         if [[ "$DEV_MODE" == true ]]; then
             info "--dev 模式: 仅输出生成配置，不更新仓库、不更新 CF IP、不写文件、不 reload"
@@ -1543,7 +1592,7 @@ main() {
 
         for id in "${TENANT_IDS[@]}"; do
             routes_target="${TENANTS_DIR%/}/${id}/routes.map"
-            warn_routes_mode_mismatch "$routes_target"
+            warn_routes_mode_mismatch "$routes_target" || true
             if should_write_routes "$id" "$routes_target"; then
                 print_banner "$routes_target"
                 cat "${TMP_WORKDIR}/tenants/${id}/routes.map"
@@ -1554,6 +1603,8 @@ main() {
         done
         exit 0
     fi
+
+    mkdir -pv /www/ >&2 || true
 
     if [[ "$UPDATE_CODE" == true ]]; then
         info "获取/更新仓库代码..."
@@ -1617,7 +1668,7 @@ main() {
     for id in "${TENANT_IDS[@]}"; do
         mkdir -pv "${TENANTS_DIR%/}/${id}"
         routes_target="${TENANTS_DIR%/}/${id}/routes.map"
-        warn_routes_mode_mismatch "$routes_target"
+        warn_routes_mode_mismatch "$routes_target" || true
         if should_write_routes "$id" "$routes_target"; then
             info "写入 ${routes_target}"
             install -m 0644 "${TMP_WORKDIR}/tenants/${id}/routes.map" "$routes_target" -v

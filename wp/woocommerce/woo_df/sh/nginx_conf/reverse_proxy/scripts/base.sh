@@ -153,6 +153,25 @@ bash  <(curl -SfL https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/h
 parse_args "$@"
 set -- "${args_pos[@]}"
 
+# 在写任何配置前校验模式与 simple 模式的 -i，避免把含 A_IP 占位符的模板写入 conf.d
+if [[ "$GATEWAY_MODE" != "simple" && "$GATEWAY_MODE" != "hostmap" ]]; then
+    echo "[Error] 未知 GATEWAY_MODE: [$GATEWAY_MODE]. 仅支持 simple 或 hostmap." >&2
+    exit 1
+fi
+if [[ "$GATEWAY_MODE" == "simple" ]]; then
+    [[ -n "$IP" ]] || {
+        echo "[Error] simple 模式必须通过 -i/--ip 指定上游 IP." >&2
+        exit 1
+    }
+    if [[ ! "$IP" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+        echo "[Error] 上游 IP 非法: [$IP]" >&2
+        exit 1
+    fi
+    if [[ "$IP" == *:* ]]; then
+        IP="[${IP}]"
+    fi
+fi
+
 trim() {
     local s="$*"
     s="${s#"${s%%[![:space:]]*}"}"
@@ -265,6 +284,7 @@ warn_hostmap_routes_mode() {
                 printf "[WARN] %s: 另有 %d 行格式不符. url 用 http://ip:port，hostport 用 ip:port\n", mapfile, mismatch - 3 > "/dev/stderr"
             else if (mismatch > 0)
                 printf "[WARN] %s: 请改成 %s 格式后再 reload\n", mapfile, mode > "/dev/stderr"
+            if (mismatch > 0) exit 1
         }
     ' "$file"
 }
@@ -425,11 +445,26 @@ elif [[ $GATEWAY_MODE == "hostmap" ]]; then
     gateway_dir_tpl="$sh"/nginx_conf/reverse_proxy/gateway
     gateway_dir="$NGINX_CONF_DIR/gateway"
     gateway_conf="$sh"/nginx_conf/reverse_proxy/gateway.hostmap.template.conf
+    # 在修改/持久化模式前先检查已有 routes.map 格式，错配时中止部署
+    if [[ -f "$gateway_dir/maps/routes.map.conf" ]]; then
+        if ! warn_hostmap_routes_mode "$gateway_dir/maps/routes.map.conf"; then
+            echo "[Error] routes.map.conf 与 proxy-pass-mode=$PROXY_PASS_MODE 不匹配，停止部署. 请先修正 routes.map.conf 或切换 --proxy-pass-mode." >&2
+            exit 1
+        fi
+    fi
     echo "复制[$gateway_conf]配置文件到[$NGINX_CONFD]..."
     cp -fv "$gateway_conf" "$NGINX_CONFD/gateway.conf" || {
         echo "复制失败,退出" >&2
         exit 1
     }
+    reverse_conf="$NGINX_CONFD/gateway.conf"
+    # 避免与 nginx.conf 中已有 map_hash_* 重复；没有时启用模板中的注释行
+    if [[ -f "$NGINX_CONF_DIR/nginx.conf" ]] && grep -Eq '^[[:space:]]*map_hash_(bucket_size|max_size)[[:space:]]+' "$NGINX_CONF_DIR/nginx.conf"; then
+        echo "[INFO] nginx.conf 已定义 map_hash_*，保留 gateway.conf 中对应指令为注释"
+    else
+        sed -i -E 's@^[[:space:]]*#[[:space:]]*(map_hash_(bucket_size|max_size)[[:space:]]+[0-9]+;)@\1@' "$reverse_conf"
+        echo "[INFO] 已在 gateway.conf 启用 map_hash_* 配置"
+    fi
     mkdir -pv "$gateway_dir"
     # 更新时覆盖的部分
     cp -rfv "$gateway_dir_tpl"/snippets "$gateway_dir/"
@@ -442,10 +477,8 @@ elif [[ $GATEWAY_MODE == "hostmap" ]]; then
         cp -rfv "$gateway_dir_tpl/maps" "$gateway_dir/maps/"
     fi
 
-    reverse_conf="$NGINX_CONFD/gateway.conf"
     apply_gateway_proxy_pass_mode "$reverse_conf"
     persist_proxy_pass_mode
-    warn_hostmap_routes_mode "$gateway_dir/maps/routes.map.conf"
 else
     echo "请指定正确的GATEWAY_MODE参数." >&2
     exit 1
@@ -479,8 +512,16 @@ else
     echo "请检查文件:[$reverse_conf]是否存在" >&2 && exit 1
 fi
 
-echo "重载nginx"
-nginx -t && nginx -s reload
+echo "检查 nginx 配置"
+if ! nginx -t; then
+    echo "[Error] nginx -t 失败，停止部署（若提示 duplicate default server，请先禁用默认站点或冲突配置）." >&2
+    exit 1
+fi
+echo "重载 nginx"
+if ! nginx -s reload; then
+    echo "[Error] nginx -s reload 失败，停止部署." >&2
+    exit 1
+fi
 
 run_ports_check || exit 1
 
