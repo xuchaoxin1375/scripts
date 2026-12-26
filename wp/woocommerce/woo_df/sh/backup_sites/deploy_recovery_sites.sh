@@ -1202,6 +1202,7 @@ process_task() {
 		--pack-root "$deploy_pack_root"
 		--ssp ''
 		--yes
+		--disable-tag
 	)
 	if ((REMOVE_AFTER == 1)); then
 		deploy_args+=(--remove-after-deploy)

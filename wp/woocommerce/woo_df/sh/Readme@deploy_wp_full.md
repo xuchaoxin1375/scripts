@@ -16,6 +16,34 @@
   - 我们考虑将提供完整路径情况下,解析其中的所属人员,域名等信息,并生成一个统一表示,再根据这个统一表示进行部署操作;
 为了代码逻辑更加统一,减少代码嵌套深度,即便将内部循环搬出来,在外部遍历任务列表
 
+## 磁盘空间保护
+
+部署脚本在启动预检和部署过程中检查写入路径所在文件系统的使用率，达到阈值时拒绝继续执行，避免在空间紧张时解压或写入临时文件。
+
+- 阈值配置：`--disk-usage-limit PERCENT`，覆盖顺序为**命令行选项 > 环境变量 `DISK_USAGE_LIMIT` > 默认值 `90`**；必须是 `1-100` 的整数百分比，非法值在参数解析阶段报错退出。
+- 检查对象：包目录 `PACK_ROOT`、站点项目目录 `PROJECT_HOME` 与临时目录 `TMPDIR`(未设置时为 `/tmp`)；路径尚不存在时向上取最近存在的祖先目录。通过 `df -Pk` 读取容量列(整数百分比，向上取整)，按挂载点去重；任一文件系统使用率达到或超过阈值即失败，无法读取 `df` 结果时按失败处理。
+- 阶段检查：`main` 启动预检失败时以退出码 `1` 退出，不处理任何站点；批量模式在派发每个站点前检查，失败时拒绝当前站点并停止派发后续站点，已启动任务自然收尾，未派发站点压缩包保持原状，最终以非零退出码结束；单站部署在 `deploy_site` 开始、数据库处理前、站点目录清理与解压前，以及 `extract_archive` 实际解压前再次检查，失败任务不归档、不删除压缩包、不写完成标记。
+- `--dry-run` 只做模拟，不写入部署结果，跳过启动预检和运行中磁盘拒绝检查；阈值参数仍在解析阶段校验。
+- 临时目录纳入检查的原因：zstd、lz4 等归档会先解压为临时 tar 文件后再抽取，临时目录空间不足同样会中断部署。
+
+### 清理建议(按优先级)
+
+| 优先级 | 建议 | 前提与边界 |
+| --- | --- | --- |
+| 高 | 无需追溯原包时启用 `--remove-after-deploy`(别名 `--rm`) | 每站部署成功、写入完成标记后立即删除该站站点包与 SQL 包；删除不可恢复，未完成站点不会删除 |
+| 高 | 清理 `deployed/` 归档旧包、解压残留临时 tar 文件，或把 `--pack-root`、`--project-home` 迁移到容量更大的文件系统 | 删除或迁移前确认站点已上线且不再需要回溯；迁移后保持宝塔站点路径与新 `PROJECT_HOME` 对应 |
+| 中 | 清理过期日志、无用缓存与不再需要的备份归档 | 确认日志与归档无审计或回溯需求后再删除 |
+| 低 | 仍不足时扩容磁盘或调整挂载方案 | 涉及停机或分区调整，先备份并确认维护窗口 |
+
+## 部署进度、完成标记与续跑
+
+- 默认启用逐站完成标记：目录由 `--tag-dir DIR` 指定(默认 `/srv/uploads/uploader/status_tags`)，标记文件以最终域名命名，内容记录源域名、最终域名、用户、数据库名与完成时间；先写同目录临时文件再原子替换。`-N` 改名部署始终按最终目标域名读写标记。
+- 每站完整部署并通过站点地址一致性检查后，先写入完成标记，再按包处理策略归档、原地保留或删除压缩包；先写标记再删包的顺序保证删包后中断仍能判断站点已完成。若在写入标记后、删除压缩包前被强制终止，完成标记仍有效，残留压缩包可在确认站点已上线后手工清理，重跑不会重复部署该站点。
+- 启动计划：派发前输出本批次发现站点数、已完成跳过数、待部署数、用户目录、并发数、磁盘阈值、状态标记开关与包处理策略；已完成站点直接跳过并计入跳过数量。每站派发与单站日志带 `task_x/total` 前缀，每站结束输出成功、失败、跳过与未派发数量，结束汇总输出相同口径与失败站点列表。
+- 续跑：重跑自动跳过已有完成标记的站点，失败或中断站点因没有完成标记会重新尝试；使用 `--disable-tag`(别名 `--no-tag`)关闭状态记录并忽略已有标记重新处理，`--enable-tag` 保留兼容。
+- 中断处理：收到 `INT` 或 `TERM` 后停止派发新站点，等待在途站点完成当前部署(在途任务忽略中断信号直到本站收尾)，输出汇总与未派发站点数后以 `130` 或 `143` 退出；未派发站点压缩包保持原状，重跑可继续处理。`--dry-run` 不写入完成标记。
+- `deploy_recovery_sites.sh` 自带持久状态与续跑，调用 `deploy_wp_full.sh` 时传入 `--disable-tag`，避免两套状态记录互相跳过。
+
 ## 数据库连接参数
 
 `deploy_wp_full.sh` 通过命令行选项指定 MySQL 连接信息，覆盖顺序为**命令行选项 > 同名环境变量 > 内置默认值**：
@@ -87,6 +115,8 @@ if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] )
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_robots.py" -v
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_elementor_migration.py" -v
   python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_recovery_sites_db_args.py" -v
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_disk_space.py" -v
+  python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_deploy_progress.py" -v
   ```
 
 ## robots.txt 模板与 Sitemap 更新
@@ -190,7 +220,7 @@ WordPress 站点迁移（尤其是通过 `-N` 更换域名）后，Elementor 首
 | Elementor 数据与样式缓存 | 导入 SQL 后替换 `wp_postmeta._elementor_data` 中源域名 URL 并删除 `_elementor_css`、`_elementor_element_cache`、`_elementor_page_assets` 元数据；解压站点后删除 `wp-content/uploads/elementor/css/*.css` | 只处理源包域名到最终域名的替换；更早的第三方模板域名、其它缓存目录与其它数据库表不在自动范围，见上文 **Elementor 迁移修复** |
 | Yoast SEO 索引 | 不自动处理。`wp_yoast_indexable` 的 `permalink`、`canonical`、`twitter_image`、`open_graph_image`、`open_graph_image_meta` 等字段与 `wp_yoast_seo_links` 可能保留旧域名或多轮迁移前的旧域名 | 影响 canonical、Open Graph、Twitter Card 与 JSON-LD 的域名一致性；Sitemap 通过 `get_permalink()`/`home_url()` 自动跟随 `home`/`siteurl`，不依赖这些索引行。需要时用 [repair_wp_yoast_migration.py](repair_wp_yoast_migration.py) 定向更新 URL 并重算 `permalink_hash`，只有需要重建派生 SEO 数据时才执行 `wp yoast index --reindex`（耗时高，不纳入默认解压部署） |
 | 伪静态 rewrite | `deploy_recovery_sites.sh` 在部署成功后把伪静态模板复制到 `/www/server/panel/vhost/rewrite/<target>.conf` | `deploy_wp_full.sh` 当前按源域名写入 `<source>.conf`，直接使用 `-N` 时需自行补写目标域名 rewrite 并清理旧域名文件；包装脚本也不删除旧域名 rewrite |
-| 状态标记与历史产物 | 部署状态、已部署包、日志与归档按原有流程保存 | 开启 `--enable-tag` 时存在性检查使用最终域名而创建标记仍使用源域名，状态目录可能保留源域名标记；旧域名备份包、日志和归档目录不会自动清理 |
+| 状态标记与历史产物 | 部署完成标记默认启用，按最终域名原子写入并记录源/目标域名、用户与数据库元数据；成功后先写标记再归档或删除压缩包 | 旧版本按源域名创建的标记不再作为最终域名完成依据，需要重新部署一次或手工调整标记名；旧域名备份包、日志和归档目录不会自动清理 |
 
 ### 手动检查与清理
 

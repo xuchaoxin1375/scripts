@@ -18,7 +18,7 @@
 # 1. 对于多个磁盘的服务器,检测磁盘使用情况自动处理解压位置(为每个盘事先设定一个项目目录)
 # 2. 并发部署中的日志打印在终端容易错乱,改进此问题.
 
-VERSION=20261224.1803
+VERSION=20261226.1046
 shopt -s extglob globstar
 shopt -s nullglob
 # === 配置参数 ===
@@ -33,9 +33,8 @@ UPLOADER_DIR="/srv/uploads/uploader"
 PACK_ROOT="$UPLOADER_DIR/files" # 仅存放人员名目录
 
 STATUS_TAG_DIR="$UPLOADER_DIR/status_tags" # 存放部署状态标记文件的目录(简单起见,将所有标记文件放到统一的目录中,而不分散存放)
-ENABLE_TAG=false                           # 是否启用部署状态标记
+ENABLE_TAG=true                           # 是否启用部署状态标记(默认启用,用于进度记录与续跑跳过;可用--disable-tag关闭)
 
-mkdir -pv "$STATUS_TAG_DIR"
 REMOVE_AFTER_DEPLOY=false # 是否在部署完成后删除压缩包文件(默认false,按需归档),如果是迁移场景,在服务器空间有限的情况下启用此选项.
 
 PLUGINS_HOME="/www"
@@ -44,6 +43,8 @@ SH_SYM="/www/sh"
 SITE_DIR_PACK=""
 FUNCTIONS_PHP="/www/functions.php"
 ARCHIVE_FORMATS=(zip 7z tar lz4 zst)
+# 磁盘使用率阈值(百分比,1-100),达到或超过时拒绝部署;命令行 --disk-usage-limit 覆盖此环境变量/默认值
+DISK_USAGE_LIMIT="${DISK_USAGE_LIMIT:-90}"
 
 # ARCHIVE_FORMATS_STR=$(IFS=,; echo "${ARCHIVE_FORMATS[*]}") #可以配合eval使用
 # 默认的网站压缩包存放目录的共同祖先目录(下面有各个人员名的专属目录)
@@ -72,6 +73,13 @@ DRY_RUN=false
 ASSUME_ANSWER=""
 FAILED=0
 SUCCESSED=0
+INTERRUPTED=false
+INTERRUPT_SIGNAL=""
+STOP_REASON=""
+UNLAUNCHED_COUNT=0
+BATCH_TOTAL=0
+BATCH_SKIPPED=0
+BATCH_PENDING=0
 declare -A PID_TASK_MAP PID_TASK_MAP_FAILED PID_TASK_MAP_SUCCESSED
 
 # wp配置文件编辑标记(首选插入位置)
@@ -135,6 +143,15 @@ show_help() {
           -S, --site-dir-pack-standard FILE  单站模式：设置网站目录压缩包（标准路径）
           -P, --site-dir-pack FILE   单站模式：设置网站目录压缩包路径
 
+        磁盘空间保护:
+          --disk-usage-limit PERCENT 设置磁盘使用率阈值(百分比,范围 1-100;环境变量 DISK_USAGE_LIMIT,默认:$DISK_USAGE_LIMIT)
+                                     启动预检、派发站点、站点开始与解压前检查 PACK_ROOT、PROJECT_HOME 和临时目录
+                                     (TMPDIR,默认 /tmp)所在文件系统,达到或超过阈值时拒绝执行;--dry-run 跳过拒绝检查。
+                                     清理建议(按优先级):
+                                     - 高优先级: 无需追溯原包时启用 --remove-after-deploy(--rm),每站部署成功后立即删除该站压缩包。
+                                     - 高优先级: 清理 deployed/ 归档旧包、解压残留临时文件,或将 --pack-root/--project-home 迁到更大磁盘。
+                                     - 中优先级: 清理过期日志、无用缓存与不用的备份归档(确认无需追溯后再删除);仍不足时扩容磁盘。
+
         数据库配置(覆盖顺序: 命令行选项 > 同名环境变量 > 默认值; 数据库名按 <用户目录>_<最终域名> 生成):
           --db-user USER                            设置数据库用户名 (环境变量 DB_USER,默认:$DB_USER)
           --db-pass, --db-password PASS             设置数据库密码 (环境变量 DB_PASSWORD,默认空,未提供时尝试免密连接)
@@ -149,9 +166,15 @@ show_help() {
         -W, --site-root-name NAME  设置站点根目录名称 (默认:$SITE_ROOT_NAME)
         --append-marker            设置 wp-config.php 文件中追加插入的标记(例如注释行 stop editing),新内容加查到该标记行下方.
         --uploader USER            设置 uploader 用户名 (默认:$UPLOADER)
-        --tag-dir                  存放状态标记文件的目录:对于即时部署模式
-                                    (解压部署一个站后立即删除对应的包文件组),为了记住是否已经部署过的状态,使用标记文件提供判断支持.
-        --enable-tag            是否启用状态标记功能(保存标记到tag-dir)
+        --tag-dir DIR              存放部署状态标记文件的目录(默认:$STATUS_TAG_DIR)
+        --enable-tag               启用部署状态标记(默认已启用,保留兼容)
+        --disable-tag, --no-tag    禁用部署状态标记(不记录逐站完成状态,重跑不自动跳过已完成站点)
+
+        进度与续跑:
+          默认启用持久化逐站完成标记: 启动先打印本批次发现/跳过/待部署站点数与并发、磁盘阈值、包处理策略;
+          每站部署成功并完成收尾校验后先原子写完成标记,再按策略删除或归档压缩包;重跑自动跳过已完成站点,
+          失败或中断站点因无完成标记会被重试。收到 INT/TERM 时停止派发新站点并等待在途站点完成当前部署,
+          输出未派发数量与汇总后以 130/143 退出;未派发站点压缩包保持原状。--dry-run 不写标记。
 
         插件配置:
           -m, --plugin-install-mode MODE  插件安装模式：symlink(符号链接) 或 copy(复制) (默认:$PLUGIN_INSTALL_MODE)
@@ -165,8 +188,8 @@ show_help() {
           --pack-format FORMAT       扫描站点包时限定压缩格式（如：zst,zip,tar 等）
           -K, --keep-pack, --no-move-pack  部署后压缩包原地不动（不移动归档到 deployed 目录）;
                                             若以人员为单位拷贝站点,在该人员所有包传输完毕前不适合使用此选项,否则不利于分辨哪些站已经解压完毕.
-          --rm,--remove-after-deploy      部署完成后删除压缩包文件(默认false,按需归档),如果是迁移场景,在服务器空间有限的情况下启用此选项.
-          
+          --rm,--remove-after-deploy      部署完成后删除该站点的站点包和 SQL 压缩包(默认false,按需归档);
+                                            磁盘空间紧张或迁移场景建议启用,部署成功后释放空间(仍在原处归档的包不会自动删除).
 
         并发与执行:
           -j, --jobs NUM             设置并发数 (默认:$JOBS)
@@ -214,8 +237,11 @@ show_help() {
     ## 解压完即删除压缩包文件,节省空间 (按人员逐个迁移:例如,针对人员username的所有包做部署,包路径示例:/srv/uploads/uploader/recovery/username/deployed/domain.com.zst)
     bash $0 --pack-root /srv/uploads/uploader/recovery --user-dir <username> --ssp '' --remove-after-deploy 
 
+    # 磁盘使用率达到 85% 即拒绝部署(默认阈值为 90%,也可通过环境变量 DISK_USAGE_LIMIT 设置)
+    bash $0 --user-dir zlj --disk-usage-limit 85
+
     # 可选的,覆盖配置文件中数据库配置.
-    # 考虑启用--enable-tag 保存各个备份包的部署状态,避免多次运行造成重复部署浪费时间.
+    # 版本默认启用部署完成标记(--enable-tag 保留兼容);已完成站点重跑自动跳过,如需忽略标记可加 --disable-tag.
     # 注意,正式部署传输过来的所有网站(或按人员逐个处理时)建议启用即时删除,降低存储压力. --remove-after-deploy (但是若还未传输全部包完成,仅测试部署时不建议使用此选项)
     bash $0 --pack-root /srv/uploads/uploader/recovery/z9  --ssp ''  --enable-tag # --db-user <db_user> --db-pass <new_db_password>  # --remove-after-deploy 
 
@@ -351,11 +377,26 @@ parse_args() {
                 shift
                 ;;
             --tag-dir)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "错误: 选项 $1 需要一个非空参数值" >&2
+                    exit 1
+                fi
                 STATUS_TAG_DIR="$2"
                 shift
                 ;;
             --enable-tag)
                 ENABLE_TAG=true
+                ;;
+            --disable-tag | --no-tag)
+                ENABLE_TAG=false
+                ;;
+            --disk-usage-limit)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "错误: 选项 $1 需要一个非空参数值" >&2
+                    exit 1
+                fi
+                DISK_USAGE_LIMIT="$2"
+                shift
                 ;;
             --fast)
                 FAST="true"
@@ -441,7 +482,17 @@ validate_db_config() {
 }
 export -f validate_db_config
 
+# === 函数：校验磁盘使用率阈值参数 ===
+validate_disk_usage_limit() {
+    if ! [[ "$DISK_USAGE_LIMIT" =~ ^[1-9][0-9]{0,2}$ ]] || ((10#$DISK_USAGE_LIMIT > 100)); then
+        echo "错误: 磁盘使用率阈值必须是 1-100 的整数百分比: $DISK_USAGE_LIMIT (--disk-usage-limit 或环境变量 DISK_USAGE_LIMIT)" >&2
+        exit 1
+    fi
+}
+export -f validate_disk_usage_limit
+
 parse_args "$@"
+validate_disk_usage_limit
 validate_db_config
 # 严格模式(也可以用于调试(DEBUG)和故障排查,改进代码质量)
 [[ $STRICT_MODE == "true" ]] && set -euo pipefail
@@ -465,6 +516,207 @@ log() {
     echo "$message"
 }
 export -f log
+
+# === 函数：输出磁盘空间不足时的清理建议(按优先级) ===
+log_disk_space_tip() {
+    log "清理建议[高优先级]: 无需追溯原包时启用 --remove-after-deploy(--rm)，每站成功部署后立即删除该站压缩包释放空间。"
+    log "清理建议[高优先级]: 清理 deployed/ 归档旧包和解压残留临时文件，或将 --pack-root、--project-home 迁到容量更大的磁盘。"
+    log "清理建议[中优先级]: 清理过期日志、无用缓存与不再需要的备份归档(确认无需追溯后再删除)；仍不足时扩容磁盘后重试。"
+}
+export -f log_disk_space_tip
+
+# === 函数：解析磁盘检查路径到最近存在的祖先目录 ===
+resolve_disk_check_path() {
+    local path="$1"
+    local parent
+    if [[ -z "$path" ]]; then
+        return 1
+    fi
+    while [[ ! -e "$path" ]]; do
+        parent=$(dirname -- "$path") || return 1
+        if [[ -z "$parent" || "$parent" == "$path" ]]; then
+            return 1
+        fi
+        path="$parent"
+    done
+    printf '%s\n' "$path"
+}
+export -f resolve_disk_check_path
+
+# === 函数：读取路径所在文件系统的使用率与挂载点 ===
+# 输出格式: <使用率整数百分比>\t<挂载点>
+get_disk_usage_info() {
+    local path="$1"
+    local df_output
+    if ! df_output=$(df -Pk -- "$path" 2>/dev/null); then
+        return 1
+    fi
+    printf '%s\n' "$df_output" | awk '
+        NR == 2 {
+            pct = $5
+            sub(/%$/, "", pct)
+            mount = $6
+            for (i = 7; i <= NF; i++) {
+                mount = mount " " $i
+            }
+            if (pct !~ /^[0-9]+$/ || mount == "") {
+                exit 1
+            }
+            printf "%s\t%s\n", pct, mount
+            found = 1
+            exit 0
+        }
+        END {
+            if (!found) {
+                exit 1
+            }
+        }
+    '
+}
+export -f get_disk_usage_info
+
+# === 函数：检查部署相关路径所在文件系统使用率是否达到阈值 ===
+# 检查 PACK_ROOT、PROJECT_HOME 与临时目录(默认 /tmp)所在文件系统，按挂载点去重；
+# 任一文件系统使用率达到或超过 DISK_USAGE_LIMIT 时返回 1。
+check_disk_space() {
+    local stage="${1:-磁盘空间检查}"
+    local limit="${DISK_USAGE_LIMIT:-90}"
+    local tmp_dir="${TMPDIR:-/tmp}"
+    local -a paths=("$PACK_ROOT" "$PROJECT_HOME" "$tmp_dir")
+    local -A seen_mounts=()
+    local path resolved usage_mount usage mount result=0 checked=0
+    local max_usage=-1 max_mount="" max_path=""
+
+    for path in "${paths[@]}"; do
+        if ! resolved=$(resolve_disk_check_path "$path"); then
+            log "Error❌ 磁盘空间检查[$stage]失败: 无法解析路径[$path]到已存在的目录"
+            result=1
+            continue
+        fi
+        if ! usage_mount=$(get_disk_usage_info "$resolved"); then
+            log "Error❌ 磁盘空间检查[$stage]失败: 无法读取路径[$path](解析为[$resolved])所在文件系统的使用率"
+            result=1
+            continue
+        fi
+        IFS=$'\t' read -r usage mount <<<"$usage_mount"
+        if [[ -n "${seen_mounts[$mount]:-}" ]]; then
+            continue
+        fi
+        seen_mounts[$mount]=1
+        checked=$((checked + 1))
+        usage=$((10#$usage))
+        if ((usage > max_usage)); then
+            max_usage=$usage
+            max_mount=$mount
+            max_path=$path
+        fi
+        if ((usage >= limit)); then
+            log "Error❌ 磁盘空间检查[$stage]未通过: 路径[$path] -> 文件系统[$mount] 使用率 ${usage}% 已达到或超过阈值 ${limit}%"
+            result=1
+        elif [[ "${VERBOSE:-}" == "true" ]]; then
+            log "ℹ️ 磁盘空间检查[$stage]: 路径[$path] -> 文件系统[$mount] 使用率 ${usage}% (< ${limit}%)"
+        fi
+    done
+
+    if ((result != 0)); then
+        log_disk_space_tip
+        return 1
+    fi
+    if ((checked == 0)); then
+        log "Error❌ 磁盘空间检查[$stage]失败: 没有任何可检查的文件系统"
+        log_disk_space_tip
+        return 1
+    fi
+    log "ℹ️ 磁盘空间检查[$stage]通过: 已检查 ${checked} 个文件系统，最高使用率 ${max_usage}% (路径[$max_path]，文件系统[$max_mount]，阈值 ${limit}%)"
+    return 0
+}
+export -f check_disk_space
+
+# === 函数：计算站点完成标记文件路径 ===
+site_tag_file_path() {
+    local final_domain="$1"
+    printf '%s/%s\n' "${STATUS_TAG_DIR%/}" "$final_domain"
+}
+export -f site_tag_file_path
+
+# === 函数：判断站点是否已有完成标记 ===
+is_site_completed() {
+    local final_domain="$1"
+    local tag_file
+    tag_file=$(site_tag_file_path "$final_domain")
+    [[ -f "$tag_file" ]]
+}
+export -f is_site_completed
+
+# === 函数：原子写入站点完成标记 ===
+# 先完整写入同目录临时文件再原子替换；配合删包流程时必须在删除压缩包前成功返回。
+mark_site_completed() {
+    local source_domain="$1"
+    local final_domain="$2"
+    local user_name="$3"
+    local db_name="$4"
+    local tag_file tag_dir tmp_file
+    if [[ -z "$STATUS_TAG_DIR" || -z "$final_domain" ]]; then
+        log "Error❌ 写入部署完成标记失败: 状态目录或域名无效 STATUS_TAG_DIR=[$STATUS_TAG_DIR] final_domain=[$final_domain]"
+        return 1
+    fi
+    tag_file=$(site_tag_file_path "$final_domain")
+    tag_dir=$(dirname -- "$tag_file")
+    if ! mkdir -p -- "$tag_dir"; then
+        log "Error❌ 创建部署状态目录失败: $tag_dir"
+        return 1
+    fi
+    tmp_file=$(mktemp "${tag_file}.tmp.XXXXXX") || {
+        log "Error❌ 创建部署完成标记临时文件失败: $tag_file"
+        return 1
+    }
+    if ! printf 'source_domain=%s\nfinal_domain=%s\nuser_name=%s\ndb_name=%s\ncompleted_at=%s\n' \
+        "$source_domain" "$final_domain" "$user_name" "$db_name" "$(date '+%Y-%m-%d %H:%M:%S')" >"$tmp_file"; then
+        log "Error❌ 写入部署完成标记临时文件失败: $tmp_file"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+    chmod 644 "$tmp_file" 2>/dev/null || true
+    if ! mv -f -- "$tmp_file" "$tag_file"; then
+        log "Error❌ 替换部署完成标记失败: $tag_file"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+    log "🏁 已写入部署完成标记: $tag_file"
+    return 0
+}
+export -f mark_site_completed
+
+# === 函数：中断信号处理(停止派发并等待在途站点完成) ===
+handle_interrupt() {
+    local sig="$1"
+    if [[ "$INTERRUPTED" == "true" ]]; then
+        log "⚠️ 已处于中断收尾流程(再次收到信号 $sig)，继续等待在途站点完成。"
+        return 0
+    fi
+    INTERRUPTED=true
+    INTERRUPT_SIGNAL="$sig"
+    log "⚠️ 收到中断信号($sig)：停止派发新站点，等待在途站点完成当前部署后再退出。"
+}
+export -f handle_interrupt
+
+# === 函数：等待指定子任务完成(被中断信号打断时继续等待子进程退出) ===
+wait_for_job() {
+    local pid="$1"
+    local rc=0
+    while true; do
+        if wait "$pid"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if kill -0 "$pid" 2>/dev/null; then
+            continue
+        fi
+        return "$rc"
+    done
+}
+export -f wait_for_job
 
 export -f confirm
 # === 函数：检查必要的命令是否存在 ===
@@ -1225,6 +1477,10 @@ extract_archive() {
         log "Error❌ 目标目录未指定"
         return 1
     fi
+    if ! check_disk_space "解压前[$(basename -- "$archive_file")]"; then
+        log "Error❌ 解压前磁盘空间检查未通过，拒绝解压: $archive_file"
+        return 1
+    fi
 
     # 确保目标目录存在,否则创建此目录
     mkdir -p "$expanded_under_dir" -v
@@ -1488,7 +1744,8 @@ export -f install_functions_php
 #
 ######################################
 deploy_site() {
-
+    # 在途站点忽略中断信号,由父进程停止派发并等待当前站点完成;避免删包/写状态顺序被信号打断
+    trap '' INT TERM
     local user_name="$1"
     local domain_name="$2"
     local site_dir_archive="$3"
@@ -1537,15 +1794,11 @@ deploy_site() {
         return 1
     fi
     local db_name="${user_name}_${final_domain_name}"
-    if [[ $ENABLE_TAG == true ]]; then
-
+    if [[ $ENABLE_TAG == true ]] && is_site_completed "$final_domain_name"; then
         local tag_file
-        tag_file="$STATUS_TAG_DIR/$final_domain_name"
-        log "[TagFile]检查$tag_file文件是否要跳过网站部署"
-        if [[ -f $tag_file ]]; then
-            log "存在部署状态标记文件[$tag_file],说明已经部署过了,跳过部署.如果需要重新部署,请删除此标记文件后再尝试..."
-            return 0
-        fi
+        tag_file=$(site_tag_file_path "$final_domain_name")
+        log "存在部署状态标记文件[$tag_file],说明已经部署过了,跳过部署.如需重新部署,请删除此标记文件或使用 --disable-tag 后重试..."
+        return 0
     fi
     log "[$task_note][$domain_name]📦 正在处理网站:  ============"
 
@@ -1570,6 +1823,10 @@ deploy_site() {
         log "[DRY_RUN] End for $domain_name "
         return 1
     fi
+    if ! check_disk_space "站点开始[$final_domain_name]"; then
+        log "Error❌ 站点[$final_domain_name]部署前磁盘空间检查未通过，拒绝执行部署"
+        return 1
+    fi
     local URL_MODE_SQL="
 UPDATE wp_options
 SET option_value = 'https://www.${final_domain_name}'
@@ -1577,6 +1834,10 @@ WHERE option_name IN ('home', 'siteurl');
 "
     # START-SQL-IMPORT 检查并导入对应的 SQL 文件
     process_db() {
+        if ! check_disk_space "数据库处理[$final_domain_name]"; then
+            log "Error❌ 站点[$final_domain_name]数据库处理前磁盘空间检查未通过，拒绝执行"
+            return 1
+        fi
         log "检查是否已经有.sql文件(解压过的)"
         if [[ -f $sql_file ]]; then
             log "已找到原sql文件[$sql_file],可能之前解压过"
@@ -1630,6 +1891,10 @@ WHERE option_name IN ('home', 'siteurl');
 
     # START-DIR-EXPAND
     process_site_root() {
+        if ! check_disk_space "站点解压[$final_domain_name]"; then
+            log "Error❌ 站点[$final_domain_name]解压前磁盘空间检查未通过，拒绝执行解压"
+            return 1
+        fi
         log "开始处理网站[$final_domain_name]根目录..."
 
         # 网站根目录所在目录, 例如:/www/wwwroot/zsh/domain.com
@@ -1786,19 +2051,28 @@ WHERE option_name IN ('home', 'siteurl');
         site_root_check="$site_root_check/$SITE_ROOT_NAME"
     fi
     if ! audit_site_url_consistency "$site_root_check/wp-config.php" "$db_name" "$final_domain_name"; then
-        log "Error❌ 站点[$final_domain_name] 站点地址一致性检查失败，本轮未归档压缩包且未创建状态标记；修复后重试"
+        log "Error❌ 站点[$final_domain_name] 站点地址一致性检查失败，本轮不归档压缩包且未创建状态标记；修复后重试"
         return 1
+    fi
+    # 先原子写入完成标记，再删除/归档压缩包；避免删包后中断导致无法判断站点是否已完成
+    if [[ $ENABLE_TAG == true ]]; then
+        if ! mark_site_completed "$domain_name" "$final_domain_name" "$user_name" "$db_name"; then
+            log "Error❌ 站点[$final_domain_name]部署完成标记写入失败，保留压缩包且不归档/不删除；请修复状态目录后重试"
+            return 1
+        fi
     fi
     # ===如果上述操作没有出错(return 1没有执行),则按需执行文件归档或者移除操作
     if [[ $KEEP_PACK == "true" ]]; then
         log "站点包不归档到${deployed_dir}中,留在原地."
     elif [[ $REMOVE_AFTER_DEPLOY == "true" ]]; then
-        log "删除已用过的sql压缩包文件: $site_sql_archive"
-        rm -fv "$site_sql_archive"
-        rm -fv "$site_dir_archive"
-        # local sql_file_name=$(basename "$site_sql_archive")
-        # local site_dir_file_name=$(basename "$site_dir_archive")
-
+        log "按 --remove-after-deploy 立即删除已成功部署站点的压缩包: $site_sql_archive"
+        if ! rm -fv -- "$site_sql_archive"; then
+            log "Warning⚠️ 删除 SQL 压缩包失败: $site_sql_archive"
+        fi
+        log "按 --remove-after-deploy 立即删除已成功部署站点的压缩包: $site_dir_archive"
+        if ! rm -fv -- "$site_dir_archive"; then
+            log "Warning⚠️ 删除站点压缩包失败: $site_dir_archive"
+        fi
     else
         mkdir -p "$deployed_dir" -v
         log "<<<归档:已用过的sql压缩包文件: $site_sql_archive >>>"
@@ -1807,17 +2081,6 @@ WHERE option_name IN ('home', 'siteurl');
         log "<<<归档:顺利解压网站压缩文件[$site_dir_archive]>>>"
         mv "$site_dir_archive" "$deployed_dir" -fv
         # mv "$archive_file" "$DEPLOYED_DIR" -f
-    fi
-    # 按需创建部署状态标记文件:
-    if [[ $ENABLE_TAG == true ]]; then
-        if [[ -d $STATUS_TAG_DIR ]]; then
-            local tag_file="$STATUS_TAG_DIR/${domain_name}"
-            if touch "$tag_file"; then
-                log "创建部署状态标记文件: $tag_file"
-            fi
-        else
-            log "[TagFile]部署状态标记目录不存在: $STATUS_TAG_DIR,无法创建部署状态标记文件"
-        fi
     fi
 
     log "[$task_note][$domain_name]✅ 完成站点部署( 检查/访问: https://www.$final_domain_name )=============="
@@ -1860,11 +2123,27 @@ process_sql_file() {
 export -f process_sql_file
 
 main() {
+    trap 'handle_interrupt INT' INT
+    trap 'handle_interrupt TERM' TERM
 
     log "🚀 ====开始部署 WordPress 站点和数据库..."
 
     # 检查必要的命令
     check_commands
+
+    if [[ $DRY_RUN == "true" ]]; then
+        log "ℹ️ dry-run 模式：跳过磁盘空间预检"
+    elif ! check_disk_space "启动预检"; then
+        log "Error❌ 磁盘空间预检未通过，拒绝执行部署（阈值 ${DISK_USAGE_LIMIT}%）"
+        exit 1
+    fi
+    if [[ $ENABLE_TAG == "true" && $DRY_RUN != "true" ]]; then
+        if ! mkdir -p -- "$STATUS_TAG_DIR"; then
+            log "Error❌ 创建部署状态目录失败: $STATUS_TAG_DIR (可使用 --tag-dir 指定可写目录，或使用 --disable-tag 关闭状态记录)"
+            exit 1
+        fi
+        verbose && log "🏁 部署状态目录: $STATUS_TAG_DIR"
+    fi
 
     # 进入指定的网站备份包存放目录(切换工作目录便于处理)
     cd "$PACK_ROOT" || {
@@ -2093,9 +2372,57 @@ main() {
         # START-C:核心调度部分(按合适的方式部署任务(网站域名)列表中的网站文件组)
         # for domain_name in "${site_names[@]}"; do
         local task_id=0
-        local task_total=${#site_names[@]}
+        local skipped=0
+        local -a pending_indices=()
+        if [[ $ENABLE_TAG == "true" ]]; then
+            for i in "${!site_names[@]}"; do
+                local candidate_domain="${site_names[$i]}"
+                local candidate_final="${UPDATE_DOMAIN_NAME:-$candidate_domain}"
+                if is_site_completed "$candidate_final"; then
+                    skipped=$((skipped + 1))
+                    log "⏭️ 站点[$candidate_domain]已有完成标记(目标[$candidate_final])，跳过部署"
+                else
+                    pending_indices+=("$i")
+                fi
+            done
+        else
+            pending_indices=("${!site_names[@]}")
+        fi
+        BATCH_TOTAL=${#site_names[@]}
+        BATCH_SKIPPED=$skipped
+        BATCH_PENDING=${#pending_indices[@]}
+        local pack_policy="归档到 deployed/"
+        if [[ $KEEP_PACK == "true" ]]; then
+            pack_policy="原地保留(-K)"
+        elif [[ $REMOVE_AFTER_DEPLOY == "true" ]]; then
+            pack_policy="部署成功后立即删除(--remove-after-deploy)"
+        fi
+        local tag_policy="启用"
+        [[ $ENABLE_TAG == "true" ]] || tag_policy="禁用"
+        local user_dirs_desc="全部"
+        [[ ${#USER_DIRS[@]} -gt 0 ]] && user_dirs_desc="${USER_DIRS[*]}"
+        log "📋 本批次部署计划: 发现站点 ${BATCH_TOTAL} 个，已完成跳过 ${BATCH_SKIPPED} 个，待部署 ${BATCH_PENDING} 个；用户目录=${user_dirs_desc}；并发数=${JOBS}；磁盘阈值=${DISK_USAGE_LIMIT}%；状态标记=${tag_policy}；包处理=${pack_policy}"
+        if [[ "$INTERRUPTED" == "true" ]]; then
+            STOP_REASON="interrupted"
+            UNLAUNCHED_COUNT=$BATCH_PENDING
+            log "⚠️ 已收到中断信号，本批次不派发任何站点。"
+            return 0
+        fi
+        if [[ "$BATCH_PENDING" -eq 0 ]]; then
+            log "本批次没有需要部署的站点(全部已完成或无可部署站点)。"
+            return 0
+        fi
+        local task_total=$BATCH_PENDING
+        local batch_pos=0
         # START-for-sitenames
-        for i in "${!site_names[@]}"; do
+        for i in "${pending_indices[@]}"; do
+            batch_pos=$((batch_pos + 1))
+            if [[ "$INTERRUPTED" == "true" ]]; then
+                STOP_REASON="interrupted"
+                UNLAUNCHED_COUNT=$((BATCH_PENDING - batch_pos + 1))
+                log "⚠️ 收到中断信号，停止派发当前及剩余站点(未派发 $UNLAUNCHED_COUNT 个)。"
+                break
+            fi
             local domain_name="${site_names[$i]}"
             local user_name="${user_dir_names[$i]}"
             # 计算合法后缀的网站压缩包相关文件(通常只有2个包),为了支持多种后缀(压缩格式),所以代码会比固定压缩格式的情况要多一些.
@@ -2179,10 +2506,19 @@ main() {
                 if (("$job_cnt" < JOBS)); then
                     break
                 fi
+                if [[ "$INTERRUPTED" == "true" ]]; then
+                    break
+                fi
 
                 log "等待一个任务完成..."
-                wait -n
+                wait -n || true
             done
+            if [[ "$INTERRUPTED" == "true" ]]; then
+                STOP_REASON="interrupted"
+                UNLAUNCHED_COUNT=$((BATCH_PENDING - batch_pos + 1))
+                log "⚠️ 收到中断信号，停止派发当前及剩余站点(未派发 $UNLAUNCHED_COUNT 个)。"
+                break
+            fi
             # debug:
             log "['tips:' user_name='$user_name', domain_name='$domain_name',site_dir_archive='$site_dir_archive', site_sql_archive='$site_sql_archive']"
             # 检查匹配是否出错
@@ -2199,8 +2535,21 @@ main() {
                 # return 1
                 continue
             }
+            if [[ "$INTERRUPTED" == "true" ]]; then
+                STOP_REASON="interrupted"
+                UNLAUNCHED_COUNT=$((BATCH_PENDING - batch_pos + 1))
+                log "⚠️ 收到中断信号，停止派发当前及剩余站点(未派发 $UNLAUNCHED_COUNT 个)。"
+                break
+            fi
+            if [[ $DRY_RUN != "true" ]] && ! check_disk_space "派发前[$domain_name]"; then
+                STOP_REASON="disk"
+                UNLAUNCHED_COUNT=$((BATCH_PENDING - batch_pos + 1))
+                log "Error❌ 站点[$domain_name]因磁盘使用率检查未通过被拒绝执行，停止派发当前及后续站点(未派发 ${UNLAUNCHED_COUNT} 个，压缩包保持原状)"
+                break
+            fi
             # 创建后台作业;
             ((task_id++)) || true
+            log "🚀 派发任务 ${task_id}/${task_total}: 用户[$user_name] 站点[$domain_name] (实际域名:${UPDATE_DOMAIN_NAME:-$domain_name})"
             deploy_site -u "$user_name" -d "$domain_name" -a "$site_dir_archive" -s "$site_sql_archive" "task_$task_id/$task_total" &
 
             local pid=$!
@@ -2212,19 +2561,26 @@ main() {
         #END-for-sitenames
         verbose && log "等待剩余后台任务结束"
         # log "统计失败任务数"
+        local finished_count=0
+        local launched_count=${#PIDS[@]}
         for pid in "${PIDS[@]}"; do
-            wait "$pid"
-            exit_code=$?
+            if wait_for_job "$pid"; then
+                exit_code=0
+            else
+                exit_code=$?
+            fi
             local domain="${PID_TASK_MAP[$pid]}"
+            finished_count=$((finished_count + 1))
             if [[ $exit_code -ne 0 ]]; then
                 ((FAILED++)) || true
-                log "任务[$pid]($domain)失败"
+                log "任务[$pid]($domain)失败 (退出码 $exit_code)"
                 PID_TASK_MAP_FAILED[$pid]="$domain"
             else
                 ((SUCCESSED++)) || true
                 log "任务[$pid]($domain)成功"
                 PID_TASK_MAP_SUCCESSED[$pid]="$domain"
             fi
+            log "📊 部署进度: 已结束 ${finished_count}/${launched_count} (待部署总数 ${BATCH_PENDING}，成功 ${SUCCESSED}，失败 ${FAILED}，已完成跳过 ${BATCH_SKIPPED}，未派发 ${UNLAUNCHED_COUNT})"
         done
         # wait
 
@@ -2267,6 +2623,7 @@ main() {
         log "=====[dry:$DRY_RUN]部署结束！====="
         # log "失败的任务列表: ${PID_TASK_MAP_FAILED[*]}"
         # log "成功任务列表: ${PID_TASK_MAP_SUCCESSED[*]}"
+        log "本批次发现站点数: ${BATCH_TOTAL}，已完成跳过: ${BATCH_SKIPPED}，待部署: ${BATCH_PENDING}"
         log "失败任务数: $FAILED"
         for site in "${PID_TASK_MAP_FAILED[@]}"; do
             log "$site"
@@ -2279,7 +2636,26 @@ main() {
                 log "✅ https://www.$site"
             fi
         done
-        if [ "$FAILED" -gt 0 ]; then
+        if [[ -n "$STOP_REASON" ]]; then
+            case "$STOP_REASON" in
+                disk)
+                    log "⚠️ 磁盘使用率达到阈值(${DISK_USAGE_LIMIT}%)，已停止派发后续站点；未派发/被拒绝站点数: ${UNLAUNCHED_COUNT}，对应压缩包保持原状。"
+                    ;;
+                interrupted)
+                    log "⚠️ 本批次被中断(${INTERRUPT_SIGNAL:-信号})，已停止派发并等待在途站点完成；未派发站点数: ${UNLAUNCHED_COUNT}，未完成站点重跑可续跑。"
+                    ;;
+            esac
+        elif [[ "$INTERRUPTED" == "true" ]]; then
+            log "⚠️ 本批次被中断(${INTERRUPT_SIGNAL:-信号})，在途站点已完成；未完成站点重跑可续跑。"
+        fi
+        if [[ "$INTERRUPTED" == "true" ]]; then
+            log "[dry:$DRY_RUN]⚠️ 部署已中断，未完成站点可直接重跑续跑；已完成站点已记录状态。"
+            if [[ "$INTERRUPT_SIGNAL" == "TERM" ]]; then
+                exit 143
+            fi
+            exit 130
+        fi
+        if [ "$FAILED" -gt 0 ] || [[ "$STOP_REASON" == "disk" ]]; then
             log "[dry:$DRY_RUN]⚠️ 有 $FAILED 个操作失败，请检查日志。"
             exit 1
         fi

@@ -18,6 +18,8 @@ cat <<eof >/dev/null
   --db-pass, --db-password PASS 设置数据库密码 (也可用环境变量 DB_PASSWORD;默认不再内置密码)
   --db-host HOST            设置数据库主机 (默认: localhost;也可用环境变量 DB_HOST)
   --db-port PORT            设置数据库端口 (默认: 3306;也可用环境变量 DB_PORT)
+  --disk-usage-limit PERCENT 设置磁盘使用率阈值(默认: 90;也可用环境变量 DISK_USAGE_LIMIT)
+  --disable-tag             关闭部署完成标记(默认启用,重跑自动跳过已完成站点)
   --user-dir DIR            仅处理指定用户目录
   --deployed-dir DIR        默认存储已部署的包文件(默认: /srv/uploads/uploader/deployed_all)
   -r,--project-home DIR     设置站点所属的项目目录PROJECT_HOME (默认: /www/wwwroot)
