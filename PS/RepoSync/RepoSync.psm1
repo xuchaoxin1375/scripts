@@ -230,6 +230,45 @@ function Invoke-GitCaptureUtf8
     }
 }
 
+function Get-RepoSyncShortSha
+{
+    <#
+    .SYNOPSIS
+    返回提交的短哈希(内部函数)。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoPath,
+        [AllowEmptyString()][string]$Commit = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($Commit)) { return '' }
+    $result = Invoke-GitCaptureUtf8 -Arguments @('rev-parse', '--short', $Commit) -WorkingDirectory $RepoPath
+    if ($result.ExitCode -eq 0)
+    {
+        $text = ([string]$result.Output).Trim()
+        if ($text) { return $text }
+    }
+    if ($Commit.Length -gt 7) { return $Commit.Substring(0, 7) }
+    return $Commit
+}
+
+function Get-RepoSyncGitCommitCount
+{
+    <#
+    .SYNOPSIS
+    统计指定提交区间内的提交数,失败时返回 0(内部函数)。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoPath,
+        [Parameter(Mandatory)][string]$Range
+    )
+    $result = Invoke-GitCaptureUtf8 -Arguments @('rev-list', '--count', $Range) -WorkingDirectory $RepoPath
+    if ($result.ExitCode -eq 0 -and ([string]$result.Output).Trim() -match '^\d+$')
+    {
+        return [int]$Matches[0]
+    }
+    return 0
+}
+
 function Get-RepoSyncMirrorSources
 {
     <#
@@ -499,7 +538,8 @@ function Update-ReposesConfiged
 
     .PARAMETER Force
     拉取前执行 git fetch,再执行 git reset --hard origin/<当前分支>。会丢弃该仓库已跟踪
-    文件的本地未提交改动;未跟踪文件不受影响。
+    文件的本地未提交改动;未跟踪文件不受影响。reset 前核对本次 fetch 写入的 FETCH_HEAD
+    与 origin/<当前分支> 一致;成功时报告 HEAD 是否变化、更新或丢弃的提交数与本次实际线路。
 
     .EXAMPLE
     Update-ReposesConfiged
@@ -881,9 +921,12 @@ function Update-ReposesConfiged
 
                 $exitCode = 0
                 $failureReason = ''
+                $successText = ''
                 if ($Force)
                 {
                     Write-Host "强制对齐:origin/$branch"
+                    $oldHeadResult = Invoke-GitCaptureUtf8 -Arguments @('rev-parse', '--verify', 'HEAD') -WorkingDirectory $repoPath
+                    $oldHead = if ($oldHeadResult.ExitCode -eq 0) { ([string]$oldHeadResult.Output).Trim() } else { '' }
                     $fetchResult = Invoke-RepoSyncGitNetwork -Mode fetch -DirectUrl $directUrl -MirrorPrefixes $repoMirrorPrefixes -RepoSourceName $repoSourceName -Branch $branch -WorkingDirectory $repoPath -BaseArguments $gitUpdateArgs
                     $exitCode = $fetchResult.ExitCode
                     if ($exitCode -ne 0)
@@ -894,12 +937,57 @@ function Update-ReposesConfiged
                     }
                     if ($exitCode -eq 0)
                     {
-                        & git @gitNetworkArgs reset --hard "origin/$branch"
-                        $exitCode = $LASTEXITCODE
-                        if ($exitCode -ne 0)
+                        # fetch 成功不等于 origin/<分支> 已刷新:核对 FETCH_HEAD 与远端跟踪引用一致后再 reset,
+                        # 避免远端跟踪引用陈旧时仍报告已对齐远端
+                        $fetchTipResult = Invoke-GitCaptureUtf8 -Arguments (@($gitNetworkArgs) + @('rev-parse', '--verify', 'FETCH_HEAD')) -WorkingDirectory $repoPath
+                        $remoteTipResult = Invoke-GitCaptureUtf8 -Arguments (@($gitNetworkArgs) + @('rev-parse', '--verify', "refs/remotes/origin/$branch")) -WorkingDirectory $repoPath
+                        $fetchTip = if ($fetchTipResult.ExitCode -eq 0) { ([string]$fetchTipResult.Output).Trim() } else { '' }
+                        $remoteTip = if ($remoteTipResult.ExitCode -eq 0) { ([string]$remoteTipResult.Output).Trim() } else { '' }
+                        if (-not $fetchTip -or $fetchTip -ne $remoteTip)
                         {
-                            # fetch 已成功,失败来自本地工作区(文件被占用或权限不足),与网络无关
+                            $exitCode = 1
                             $failureReason = 'other'
+                            Write-Warning "[$repoName] 已执行 fetch,但无法确认 origin/$branch 已刷新为本次获取的提交,已取消强制对齐。"
+                        }
+                        else
+                        {
+                            $resetResult = Invoke-GitCaptureUtf8 -Arguments (@($gitNetworkArgs) + @('reset', '--hard', '--quiet', "origin/$branch")) -WorkingDirectory $repoPath
+                            $exitCode = $resetResult.ExitCode
+                            if ($exitCode -ne 0)
+                            {
+                                # fetch 已成功,失败来自本地工作区(文件被占用或权限不足),与网络无关
+                                $failureReason = 'other'
+                                $resetError = (([string]$resetResult.Output + "`n" + [string]$resetResult.Error).Trim())
+                                if ($resetError) { Write-Warning "[$repoName] reset --hard 失败：$resetError" }
+                            }
+                            else
+                            {
+                                $fetchRoute = if ($fetchResult.Source -and $fetchResult.Source.IsMirror)
+                                {
+                                    "经镜像 $($fetchResult.Source.Prefix)"
+                                }
+                                else
+                                {
+                                    '经直连'
+                                }
+                                $oldShort = Get-RepoSyncShortSha -RepoPath $repoPath -Commit $oldHead
+                                $newShort = Get-RepoSyncShortSha -RepoPath $repoPath -Commit $remoteTip
+                                if (-not $oldHead)
+                                {
+                                    $successText = "已强制对齐远端：$newShort（$fetchRoute）"
+                                }
+                                elseif ($oldHead -eq $remoteTip)
+                                {
+                                    $successText = "已强制对齐远端：已是远端最新（$oldShort，$fetchRoute，无新提交）"
+                                }
+                                else
+                                {
+                                    $newCount = Get-RepoSyncGitCommitCount -RepoPath $repoPath -Range "$oldHead..$remoteTip"
+                                    $discardCount = Get-RepoSyncGitCommitCount -RepoPath $repoPath -Range "$remoteTip..$oldHead"
+                                    $discardText = if ($discardCount -gt 0) { "，丢弃 $discardCount 个本地提交" } else { '' }
+                                    $successText = "已强制对齐远端：$oldShort → $newShort（$fetchRoute，更新 $newCount 个提交$discardText）"
+                                }
+                            }
                         }
                     }
                 }
@@ -957,19 +1045,53 @@ function Update-ReposesConfiged
                     }
 
                     Write-Host "拉取:origin/$branch"
+                    $beforePullHeadResult = Invoke-GitCaptureUtf8 -Arguments @('rev-parse', '--verify', 'HEAD') -WorkingDirectory $repoPath
+                    $beforePullHead = if ($beforePullHeadResult.ExitCode -eq 0) { ([string]$beforePullHeadResult.Output).Trim() } else { '' }
                     $pullResult = Invoke-RepoSyncGitNetwork -Mode pull -DirectUrl $directUrl -MirrorPrefixes $repoMirrorPrefixes -RepoSourceName $repoSourceName -Branch $branch -WorkingDirectory $repoPath -BaseArguments $gitUpdateArgs
                     $exitCode = $pullResult.ExitCode
                     if ($exitCode -ne 0 -and $pullResult.Info -and $pullResult.Info.IsConflict)
                     {
                         $failureReason = 'conflict'
                     }
+                    if ($exitCode -eq 0)
+                    {
+                        $afterPullHeadResult = Invoke-GitCaptureUtf8 -Arguments @('rev-parse', '--verify', 'HEAD') -WorkingDirectory $repoPath
+                        $afterPullHead = if ($afterPullHeadResult.ExitCode -eq 0) { ([string]$afterPullHeadResult.Output).Trim() } else { '' }
+                        $pullRoute = if ($pullResult.Source -and $pullResult.Source.IsMirror)
+                        {
+                            "经镜像 $($pullResult.Source.Prefix)"
+                        }
+                        else
+                        {
+                            '经直连'
+                        }
+                        if ($beforePullHead -and $afterPullHead -and $beforePullHead -eq $afterPullHead)
+                        {
+                            $pullShort = Get-RepoSyncShortSha -RepoPath $repoPath -Commit $afterPullHead
+                            $successText = "已是远端最新（$pullShort，$pullRoute，无新提交）"
+                        }
+                        elseif ($beforePullHead -and $afterPullHead)
+                        {
+                            $beforeShort = Get-RepoSyncShortSha -RepoPath $repoPath -Commit $beforePullHead
+                            $afterShort = Get-RepoSyncShortSha -RepoPath $repoPath -Commit $afterPullHead
+                            $pulledCount = Get-RepoSyncGitCommitCount -RepoPath $repoPath -Range "$beforePullHead..$afterPullHead"
+                            $successText = "拉取完成：$beforeShort → $afterShort（$pullRoute，更新 $pulledCount 个提交）"
+                        }
+                        else
+                        {
+                            $successText = '拉取完成'
+                        }
+                    }
                 }
 
                 if ($exitCode -eq 0)
                 {
                     $succeeded++
-                    $action = if ($Force) { '已强制对齐远端' } else { '拉取完成' }
-                    Write-Host "[$repoName] $action。" -ForegroundColor Green
+                    if (-not $successText)
+                    {
+                        $successText = if ($Force) { '已强制对齐远端' } else { '拉取完成' }
+                    }
+                    Write-Host "[$repoName] $successText。" -ForegroundColor Green
                 }
                 else
                 {
