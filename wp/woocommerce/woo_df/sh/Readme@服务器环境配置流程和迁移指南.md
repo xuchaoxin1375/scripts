@@ -17,7 +17,7 @@
 - **基础方案**：入口服务器就是后端自身，反代与后端合为一体，Cloudflare 直接回源后端、后端直接暴露；不需要在 `server_config.json` 的 `vps.vps_set` 配置反代条目，也不生成、不上传 `routes.map`。
 - **增强反代方案**：独立反代服务器作为入口，后端只与反代对接，Cloudflare 只看到反代；反代服务器需要具备 nginx、仓库中的 `merge_routes_map.sh`，并在 `server_config.json` 的 `vps.vps_set` 提供条目（`ips`、`ssh`、`nginx.prefix`），由 `wp_site_deploy` 生成并上传 `routes.map`，把域名转发到后端服务器 `ip`。
 
-主表 `服务器` 列指定后端，可选 `反代服务器` 列按行指定入口：留空沿用 `server_config.json` 的 `ip_reverse`（缺省回退 `ip`），填写与 `服务器` 相同的服务器名/IP 表示基础方案，填写独立反代（另一服务器名/IP、`vps.vps_set` 条目名或其 `ips` 中的 IP）表示增强反代；同一张表可按行混用基础方案与不同独立反代，后端服务器仍要求全表唯一。下文“代码下载和管理”中 `update_repos.sh -U -F -R` 的 `-R` 适用于隐藏在反向代理后方的后端服务器；完整列语义、校验与命令行为见 [wp_site_deploy 部署说明](../pys/wp_site_deploy/README.md) 与 [建站命令行说明](../pys/Readme@建站命令行说明.md)。
+主表 `服务器` 列指定后端，核心独立阶段可按行指向不同后端服务器并自动分组，完整部署仍要求单服务器；可选 `反代服务器` 列按行指定入口：留空沿用所属服务器的 `ip_reverse`（缺省回退 `ip`），填写与所属 `服务器` 相同的服务器名/IP 表示基础方案，填写独立反代（另一服务器名/IP、`vps.vps_set` 条目名或其 `ips` 中的 IP）表示增强反代；同一张表可按行混用不同后端服务器、基础方案与不同独立反代。下文“代码下载和管理”中 `update_repos.sh -U -F -R` 的 `-R` 适用于隐藏在反向代理后方的后端服务器；完整列语义、校验与命令行为见 [wp_site_deploy 部署说明](../pys/wp_site_deploy/README.md) 与 [建站命令行说明](../pys/Readme@建站命令行说明.md)。
 
 ## 主线流程
 
@@ -1527,7 +1527,7 @@ bash $sh/backup_sites/rsync_pull_pkgs.sh -f <(echo 'domain.com') -r 192.... -u z
 
 - 常规批量建站推荐使用 Python 主流程 [wp_site_deploy](../pys/wp_site_deploy/README.md)（`Deploy-WpSitesOnline` 或 `wp_site_stage.py bt`），会自动预查已有站点、控制调用间隔、在未安装指定 PHP 版本时回退并写入 WordPress 伪静态；服务器端迁移建站可使用 [backup_sites/create_baota_sites.py](backup_sites/create_baota_sites.py)（`--dry-run` 可预览宝塔批量格式行，实际写入需在目标宝塔服务器上用 `/usr/bin/btpython` 运行）。说明见 [建站命令行说明](../pys/Readme@建站命令行说明.md) 与 [批量建站总览](../pys/Readme@批量建站总览.md)。
 
-- 需要大量新建网站、但希望绕过宝塔 HTTP API 时，可使用服务器端批次路径 `wp_site_stage.py bt-server`：本地读取统一建站主表并上传五列批次文件与脚本，在目标服务器本机用 `/usr/bin/btpython create_baota_sites.py --new-site` 新建站点。该模式不要求站点目录或 `wp-config.php` 已部署，创建后写入 WordPress 伪静态并保留已有 `.user.ini` 条目，支持先建站后部署或先部署后建站；仅支持单台后端服务器与主域、`www` 别名，不创建 FTP/数据库，不修改 SSL/DNS。说明见 [建站命令行说明](../pys/Readme@建站命令行说明.md) 与 [服务器端宝塔建站设计](../pys/wp_site_deploy/DESIGN.bt-server.md)。
+- 需要大量新建网站、但希望绕过宝塔 HTTP API 时，可使用服务器端批次路径 `wp_site_stage.py bt-server`：本地读取统一建站主表并按服务器列分组，上传五列批次文件与脚本，在各目标服务器本机用 `/usr/bin/btpython create_baota_sites.py --new-site` 新建站点。该模式不要求站点目录或 `wp-config.php` 已部署，创建后写入 WordPress 伪静态并保留已有 `.user.ini` 条目，支持先建站后部署或先部署后建站；支持多后端服务器分组与主域、`www` 别名，不创建 FTP/数据库，不修改 SSL/DNS。说明见 [建站命令行说明](../pys/Readme@建站命令行说明.md) 与 [服务器端宝塔建站设计](../pys/wp_site_deploy/DESIGN.bt-server.md)。
 
 - 另一种方案是构造宝塔约定的建站字符串,例如仓库包含专门的powershell命令来生成（仍保留，用于人工粘贴到宝塔面板“批量建站”）：
 

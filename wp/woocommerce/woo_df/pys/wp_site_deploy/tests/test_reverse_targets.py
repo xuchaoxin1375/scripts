@@ -156,6 +156,93 @@ def test_resolve_reverse_targets_mixed_rows_and_groups() -> None:
     assert "反代 vps1(198.51.100.30)=1行" in summary
 
 
+def test_resolve_reverse_targets_for_mixed_backend_servers() -> None:
+    cfg = _server_config()
+    rows = [
+        DomainRow(domain="a.example.com", server="server2", has_server_column=True),
+        DomainRow(domain="b.example.com", server="server5", has_server_column=True),
+        DomainRow(
+            domain="c.example.com",
+            server="server5",
+            has_server_column=True,
+            reverse_server="vps2",
+        ),
+        DomainRow(
+            domain="d.example.com",
+            server="server2",
+            has_server_column=True,
+            reverse_server="server2",
+        ),
+    ]
+    groups = config.resolve_server_groups(rows, cfg)
+    assert [group.server.name for group in groups] == ["server2", "server5"]
+    assert [row.ip for row in rows] == [
+        "192.0.2.20",
+        "192.0.2.50",
+        "192.0.2.50",
+        "192.0.2.20",
+    ]
+    targets = config.resolve_reverse_targets_for_groups(rows, groups, cfg)
+    assert [target.ip for target in targets] == [
+        "198.51.100.30",
+        "192.0.2.50",
+        "203.0.113.40",
+        "192.0.2.20",
+    ]
+    assert [target.is_direct for target in targets] == [
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert [row.domain for row in targets[0].rows] == ["a.example.com"]
+    assert [row.domain for row in targets[1].rows] == ["b.example.com"]
+    assert [row.domain for row in targets[2].rows] == ["c.example.com"]
+    assert [row.domain for row in targets[3].rows] == ["d.example.com"]
+    assert [row.reverse_ip for row in rows] == [
+        "198.51.100.30",
+        "192.0.2.50",
+        "203.0.113.40",
+        "192.0.2.20",
+    ]
+
+
+def test_routes_mixed_backend_servers_use_each_row_ip(tmp_path: Path) -> None:
+    cfg = _server_config()
+    rows = [
+        DomainRow(
+            domain="a.example.com",
+            server="server2",
+            has_server_column=True,
+            reverse_server="vps2",
+        ),
+        DomainRow(
+            domain="b.example.com",
+            server="server5",
+            has_server_column=True,
+            reverse_server="vps2",
+        ),
+    ]
+    groups = config.resolve_server_groups(rows, cfg)
+    targets = config.resolve_reverse_targets_for_groups(rows, groups, cfg)
+    base = tmp_path / "routes.map.conf"
+    route_config = RoutesConfig(
+        map_path=base,
+        scheme="http",
+        reverse_mode="tenants",
+        admin_id="admin1",
+    )
+    maps = routes.write_local_maps(
+        targets=targets, config=route_config, logger=_logger("ROUTES")
+    )
+    assert len(maps) == 1
+    assert maps[0].path == base
+    assert base.read_text(encoding="utf-8") == (
+        ".a.example.com http://192.0.2.20;\n"
+        ".b.example.com http://192.0.2.50;\n"
+    )
+
+
 def test_resolve_reverse_targets_server_without_ip_reverse_defaults_direct() -> None:
     cfg = _server_config()
     rows = [

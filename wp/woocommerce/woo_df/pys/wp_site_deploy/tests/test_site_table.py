@@ -315,10 +315,6 @@ def test_row_with_trailing_empty_extra_fields_is_tolerated(tmp_path: Path) -> No
             "域名\t服务器\nexample.com\tA(192.0.2.20)/192.0.2.21\n",
             "多个 IP",
         ),
-        (
-            "域名\t服务器\nexample.com\t192.0.2.20\nexample.org\t192.0.2.21\n",
-            "多个取值",
-        ),
         ("域名\t服务器\nexample.com\t192.0.2.20\textra\n", "字段数"),
     ],
 )
@@ -378,13 +374,45 @@ def test_table_config_merge_and_override_builtin_alias(tmp_path: Path) -> None:
     assert load_site_table_config(cfg).resolve_registrar("飞船") == "spaceship"
 
 
-def test_resolve_site_server_from_table() -> None:
-    server_config = {
+def test_parse_multi_server_table_defers_server_resolution(tmp_path: Path) -> None:
+    table = tmp_path / "sites.tsv"
+    table.write_text(
+        "域名\t服务器\t反代服务器\n"
+        "a.example.com\t192.0.2.20\t\n"
+        "b.example.com\tserver5\tvps2\n"
+        "c.example.com\tA(192.0.2.20)\tserver2\n",
+        encoding="utf-8",
+    )
+    rows, warnings = tables.parse_domain_table(table)
+    assert warnings == []
+    assert [row.domain for row in rows] == [
+        "a.example.com",
+        "b.example.com",
+        "c.example.com",
+    ]
+    assert [row.server for row in rows] == [
+        "192.0.2.20",
+        "server5",
+        "192.0.2.20",
+    ]
+    assert rows[0].ip == "192.0.2.20"
+    assert rows[1].ip == ""
+    assert rows[1].reverse_server == "vps2"
+    assert all(row.resolved_server == "" for row in rows)
+
+
+def _server_config() -> dict:
+    return {
         "servers": {
             "server2": {"ip": "192.0.2.20", "ip_reverse": "198.51.100.30"},
+            "server5": {"ip": "192.0.2.50"},
             "legacy": {"ip": "192.0.2.21"},
         }
     }
+
+
+def test_resolve_site_server_from_table() -> None:
+    server_config = _server_config()
     rows = [
         DomainRow(
             domain="example.com",
@@ -418,3 +446,59 @@ def test_resolve_site_server_from_table() -> None:
     ]
     with pytest.raises(ConfigError, match="未出现在"):
         config.resolve_site_server(unknown_ip, server_config)
+
+
+def test_resolve_server_groups_mixed_servers_and_filter() -> None:
+    server_config = _server_config()
+    rows = [
+        DomainRow(domain="a.example.com", server="192.0.2.20", has_server_column=True),
+        DomainRow(domain="b.example.com", server="server5", has_server_column=True),
+        DomainRow(domain="c.example.com", server="server2", has_server_column=True),
+    ]
+    groups = config.resolve_server_groups(rows, server_config)
+    assert [group.server.name for group in groups] == ["server2", "server5"]
+    assert [row.domain for row in groups[0].rows] == [
+        "a.example.com",
+        "c.example.com",
+    ]
+    assert [row.domain for row in groups[1].rows] == ["b.example.com"]
+    assert [row.resolved_server for row in rows] == [
+        "server2",
+        "server5",
+        "server2",
+    ]
+    assert [row.ip for row in rows] == ["192.0.2.20", "192.0.2.50", "192.0.2.20"]
+
+    filtered = config.resolve_server_groups(rows, server_config, "server5")
+    assert [group.server.name for group in filtered] == ["server5"]
+    assert [row.domain for row in filtered[0].rows] == ["b.example.com"]
+
+    filtered_ip = config.resolve_server_groups(rows, server_config, "192.0.2.20")
+    assert [group.server.name for group in filtered_ip] == ["server2"]
+
+    with pytest.raises(ConfigError, match="不一致"):
+        config.resolve_server_groups(rows, server_config, "legacy")
+
+    single_rows = [
+        DomainRow(domain="a.example.com", server="server2", has_server_column=True),
+    ]
+    with pytest.raises(ConfigError, match="不一致"):
+        config.resolve_server_groups(single_rows, server_config, "legacy")
+
+    missing_column = [DomainRow(domain="example.com")]
+    with pytest.raises(ConfigError, match="缺少服务器列"):
+        config.resolve_server_groups(missing_column, server_config)
+
+    empty_server = [DomainRow(domain="example.com", has_server_column=True)]
+    with pytest.raises(ConfigError, match="服务器列为空"):
+        config.resolve_server_groups(empty_server, server_config)
+
+    unknown_ip = [
+        DomainRow(
+            domain="example.com",
+            server="192.0.2.99",
+            has_server_column=True,
+        )
+    ]
+    with pytest.raises(ConfigError, match="未出现在"):
+        config.resolve_server_groups(unknown_ip, server_config)

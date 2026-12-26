@@ -41,6 +41,7 @@ BT_SERVER_RESULT_FIELDS: tuple[str, ...] = (
     "path",
     "note",
     "log_file",
+    "server",
 )
 @dataclass
 class SiteResultRow:
@@ -54,6 +55,7 @@ class SiteResultRow:
     path: str = ""
     note: str = ""
     log_file: str = ""
+    server: str = ""
 
     def as_csv_dict(self) -> dict[str, str]:
         return {
@@ -127,6 +129,7 @@ def build_prepared_sites(
                 layer="",
                 bt_status="skipped",
                 note="missing_user",
+                server=row.resolved_server,
             )
             prepared.append(
                 PreparedSite(
@@ -153,6 +156,7 @@ def build_prepared_sites(
             bt_status="pending",
             php=php,
             path=root,
+            server=row.resolved_server,
         )
         prepared.append(
             PreparedSite(

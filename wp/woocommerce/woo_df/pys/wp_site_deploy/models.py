@@ -18,6 +18,7 @@ class DomainRow:
     （兼容中文表头别名）。
 
     ``ip`` 保存线上部署使用的后端目标 IP（服务器列解析后的值），
+    ``resolved_server`` 保存该行所属服务器在 ``server_config.json`` 中的规范名称，
     ``reverse_ip`` 保存该行 Cloudflare 入口目标 IP（反代服务器列解析后的值），
     ``raw`` 保留主表原始行文本；``has_server_column`` 与
     ``has_reverse_server_column`` 标记主表是否包含对应列。
@@ -35,6 +36,7 @@ class DomainRow:
     title: str = ""
     remove_mall: bool = False
     server: str = ""
+    resolved_server: str = ""
     has_server_column: bool = False
     cf_account: str = ""
     reverse_server: str = ""
@@ -51,6 +53,14 @@ class ServerInfo:
     ssh_port: int = 22
     bt_panel: str = ""
     bt_key: str = ""
+
+
+@dataclass
+class ServerGroup:
+    """按服务器聚合的主表行；组顺序按服务器在主表中首次出现的顺序。"""
+
+    server: ServerInfo
+    rows: list[DomainRow] = field(default_factory=list)
 
 
 @dataclass
@@ -82,6 +92,7 @@ class ZoneState:
 
     domain: str
     user: str = ""
+    server: str = ""
     zone_id: str = ""
     zone_action: str = "skipped"
     zone_status: str = ""
@@ -161,4 +172,5 @@ class ZoneState:
             "activation": self.activation,
             "errors": self.error_text(),
             "ledger_skipped": ";".join(self.ledger_skipped),
+            "server": self.server,
         }

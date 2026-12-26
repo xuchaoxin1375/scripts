@@ -8,7 +8,17 @@
 - DNS 记录、zone 功能开关（SSL/基础安全/免费加速等）；
 - 邮箱转发启用状态、catch-all 目标、目标验证与所需 DNS 记录。
 
-本阶段只读：不创建 zone、不写 DNS/设置/邮箱，也不触发 activation_check。
+本阶段没有浅/深分档参数，固定执行上述检查；只读：不创建 zone、
+不写 DNS/设置/邮箱，也不触发 activation_check。
+
+检查边界：
+- 只遍历 ``--table`` 指定的域名，不扫描 CF 账号中未列入主表的 zone；
+  ``zone_status=active`` 仅表示 NS 已生效，不代表 DNS 记录或邮箱已配置；
+- DNS 记录仅列出到 ``dns_records``，不校验 ``@``/``www`` 的 A/AAAA 内容
+  是否等于期望入口 IP；
+- 邮箱部分只检查 catch-all 规则，不检查 prefix-only 白名单规则
+  （名称带 ``wp-site:prefix:`` 的命名规则）；
+- 公共 DNS 只查询 NS，不查询公共 MX/SPF/DKIM 内容。
 """
 
 from __future__ import annotations
@@ -16,6 +26,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import threading
 import urllib.parse
 import urllib.request
@@ -538,13 +549,28 @@ def _extract_required_records(payload: Any) -> list[dict[str, Any]]:
     raise ValueError(f"邮箱路由所需记录格式异常: {type(payload).__name__}")
 
 
+def _normalize_txt_content(content: str) -> str:
+    """归一化 TXT 内容：拼接被拆分的带引号字符串片段并压缩空白。"""
+    text = content.strip()
+    chunks = re.findall(r'"((?:[^"\\]|\\.)*)"', text)
+    if chunks and re.fullmatch(r'(?:\s*"(?:[^"\\]|\\.)*")+\s*', text):
+        text = "".join(chunks)
+    elif len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    return " ".join(text.split()).lower()
+
+
 def _normalize_record_key(record: Mapping[str, Any]) -> tuple[str, str, str]:
     record_type = str(record.get("type") or "").strip().upper()
     name = str(record.get("name") or "").strip().lower().rstrip(".")
     content = str(record.get("content") or "").strip()
-    if len(content) >= 2 and content[0] == '"' and content[-1] == '"':
-        content = content[1:-1]
-    content = " ".join(content.split()).lower()
+    if record_type in {"MX", "CNAME", "NS"}:
+        # Cloudflare 的所需记录接口给 MX 内容带末尾点，实际记录通常不带点。
+        content = content.rstrip(".").lower()
+    elif record_type == "TXT":
+        content = _normalize_txt_content(content)
+    else:
+        content = " ".join(content.split()).lower()
     return (record_type, name, content)
 
 
@@ -595,6 +621,7 @@ def _fetch_dns_and_settings(
         raw_records = updater.get_dns_records(zone_id, record_type=None)
         records = [dict(item) for item in raw_records if isinstance(item, Mapping)]
         status_row.dns_record_count = str(len(records))
+        # 这里只列出记录；不比较 @/www A/AAAA 内容是否符合期望入口 IP。
         status_row.dns_records = _format_dns_records(records)
         cloudflare_module = deps.cloudflare()
         summary, _warnings = cloudflare_module.summarize_dns_proxy(records, zone_name)
@@ -625,6 +652,9 @@ def _fetch_dns_and_settings(
         ("0rtt", "0rtt"),
         ("early_hints", "early_hints"),
     ):
+        if setting_id not in settings:
+            # 接口可能不返回某些历史设置项（如 speed_brain），不能据此判定未开启。
+            continue
         value = settings.get(setting_id, "")
         if value != "on":
             disabled_features.append(f"{label}={value or 'unknown'}")
@@ -677,6 +707,7 @@ def _fetch_email_status(
     if not enabled:
         return
 
+    # 当前只检查 catch-all；prefix-only 白名单规则（wp-site:prefix:）不在本阶段范围。
     targets: tuple[str, ...] = ()
     try:
         rule = updater.get_email_routing_catch_all(zone_id)

@@ -1117,3 +1117,163 @@ def test_pipeline_full_skip_uses_ledger_without_remote_calls(
     assert reloaded.stage_counts(["a.example.com", "b.example.com"])[
         "activation"
     ] == 2
+
+
+def test_ledger_progress_summary_splits_dns_and_substages(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "deploy-ledger.json"
+    booked = ledger.DeployLedger(path, logger=_logger(), autosave_interval=0)
+    cf_params = ledger.cf_params(
+        cf_account="cf10",
+        backend_ip="192.0.2.20",
+        reverse_ip="192.0.2.20",
+        include_wildcard=True,
+    )
+    booked.record_success(
+        "a.example.com", "cf", cf_params, _cf_evidence("a.example.com")
+    )
+    booked.record_success(
+        "a.example.com",
+        "ns",
+        ledger.ns_params(["ns1.example.net", "ns2.example.net"]),
+        {"ns_action": "unchanged", "ns_provider": "spaceship"},
+    )
+    booked.record_success(
+        "a.example.com",
+        "provision",
+        ledger.provision_params(
+            cf_account="cf10",
+            zone_id="zone-a.example.com",
+            reverse_ip="192.0.2.20",
+            ssl_mode="flexible",
+            forward_email="forward@example.com",
+            security=True,
+            optimize=True,
+        ),
+        _provision_evidence(),
+    )
+    booked.record_success(
+        "a.example.com",
+        "bt",
+        ledger.bt_params(
+            server_name="server2",
+            server_ip="192.0.2.20",
+            sites_home="/www/wwwroot",
+            user="张三",
+        ),
+        {"bt_status": "exists"},
+    )
+    booked.record_success(
+        "a.example.com",
+        "activation",
+        ledger.activation_params(cf_account="cf10", zone_id="zone-a.example.com"),
+        {"activation": "active", "zone_status": "active"},
+    )
+    booked.record_success(
+        "b.example.com",
+        "cf",
+        cf_params,
+        {
+            "zone_id": "zone-b.example.com",
+            "zone_status": "active",
+            "zone_action": "reused",
+            "nameservers": ["ns1.example.net", "ns2.example.net"],
+            "dns_status": "@:added",
+        },
+    )
+    booked.flush()
+
+    loaded = ledger.DeployLedger(path, logger=_logger())
+    summary = loaded.progress_summary(["a.example.com", "b.example.com"])
+    assert summary["counts"] == {
+        "zone": 2,
+        "dns": 1,
+        "ns": 1,
+        "provision": 1,
+        "ssl": 1,
+        "security": 1,
+        "email": 1,
+        "bt": 1,
+        "activation": 1,
+    }
+    assert summary["email_statuses"] == {"ok": 1, "missing": 1}
+    a_progress = summary["domains"][0]["progress"]
+    assert a_progress["dns"] is True
+    assert a_progress["dns_source"] == "cf"
+    assert a_progress["missing"] == []
+    b_progress = summary["domains"][1]["progress"]
+    assert b_progress["dns"] is False
+    assert set(b_progress["missing"]) == {
+        "dns",
+        "ns",
+        "provision",
+        "bt",
+        "activation",
+        "email",
+    }
+
+
+def test_stage_cli_ledger_details_lists_missing_stages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    table = _write_table(
+        tmp_path / "sites.csv",
+        [
+            "a.example.com,飞船,张三,1.fr,,0,192.0.2.20,cf10",
+            "b.example.com,飞船,李四,1.fr,,0,192.0.2.20,cf10",
+        ],
+    )
+    path = tmp_path / "deploy-ledger.json"
+    booked = ledger.DeployLedger(path, logger=_logger(), autosave_interval=0)
+    booked.record_success(
+        "a.example.com",
+        "cf",
+        ledger.cf_params(
+            cf_account="cf10",
+            backend_ip="192.0.2.20",
+            reverse_ip="192.0.2.20",
+            include_wildcard=True,
+        ),
+        _cf_evidence("a.example.com"),
+    )
+    booked.record_success(
+        "b.example.com",
+        "cf",
+        ledger.cf_params(
+            cf_account="cf10",
+            backend_ip="192.0.2.20",
+            reverse_ip="192.0.2.20",
+            include_wildcard=True,
+        ),
+        {
+            "zone_id": "zone-b.example.com",
+            "zone_status": "active",
+            "zone_action": "reused",
+            "nameservers": ["ns1.example.net", "ns2.example.net"],
+            "dns_status": "@:added",
+        },
+    )
+    booked.flush()
+
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path / "deploy_configs"))
+    code = stage_cli.main(
+        [
+            "ledger",
+            "--table",
+            str(table),
+            "--ledger",
+            str(path),
+            "--details",
+            "--no-defaults",
+        ]
+    )
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "配置进度（按主表域名）" in output
+    assert "dns（DNS 记录 @/www）=1" in output
+    assert "存在缺失阶段的主表域名=2" in output
+    assert "a.example.com | missing=ns,provision,bt,activation,email" in output
+    assert "b.example.com | missing=dns,ns,provision,bt,activation,email" in output

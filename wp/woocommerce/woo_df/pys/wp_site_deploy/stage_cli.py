@@ -27,7 +27,7 @@ from .errors import ConfigError, DeployError, PreflightError, StageError
 from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
 from .ledger_import import LedgerImportContext, import_result_files
 from .logging_utils import StageLogger, setup_logging
-from .models import DomainRow, ReverseTarget, ServerInfo, ZoneState
+from .models import DomainRow, ReverseTarget, ServerGroup, ServerInfo, ZoneState
 from .paths import (
     default_ledger_path,
     default_ns_table_path,
@@ -363,6 +363,7 @@ def _load_server_context(
     args: argparse.Namespace,
     rows: Sequence[DomainRow],
 ) -> tuple[Any, Any]:
+    """单服务器兼容入口；独立阶段多服务器支持使用 _load_server_groups。"""
     raw = config.load_json(
         config.resolve_server_config_path(getattr(args, "server_config", "")),
         label="服务器配置文件",
@@ -374,17 +375,47 @@ def _load_server_context(
     return server, vps
 
 
-def _resolve_reverse_plan(
+def _load_server_groups(
     args: argparse.Namespace,
     rows: Sequence[DomainRow],
-) -> tuple[ServerInfo, list[ReverseTarget]]:
-    """解析后端服务器与逐行反代目标，并校验 --reverse-ip 与记录类型。"""
+) -> tuple[dict[str, Any], list[ServerGroup]]:
     raw = config.load_json(
         config.resolve_server_config_path(getattr(args, "server_config", "")),
         label="服务器配置文件",
     )
-    server = config.resolve_site_server(rows, raw, getattr(args, "server", ""))
-    targets = config.resolve_reverse_targets(rows, server, raw)
+    groups = config.resolve_server_groups(
+        rows, raw, getattr(args, "server", "")
+    )
+    return raw, groups
+
+
+def _selected_server_rows(
+    rows: Sequence[DomainRow],
+    groups: Sequence[ServerGroup],
+    args: argparse.Namespace,
+) -> list[DomainRow]:
+    """显式 --server 在多服务器表下作为筛选器，未指定时返回全部行。"""
+    if str(getattr(args, "server", "") or "").strip():
+        return list(groups[0].rows)
+    return list(rows)
+
+
+def _resolve_rows_and_reverse_plan(
+    args: argparse.Namespace,
+    rows: Sequence[DomainRow],
+) -> tuple[list[DomainRow], list[ServerGroup], list[ReverseTarget]]:
+    """解析服务器分组、逐行反代目标，并校验 --reverse-ip 与记录类型。"""
+    raw = config.load_json(
+        config.resolve_server_config_path(getattr(args, "server_config", "")),
+        label="服务器配置文件",
+    )
+    groups = config.resolve_server_groups(
+        rows, raw, getattr(args, "server", "")
+    )
+    selected_rows = _selected_server_rows(rows, groups, args)
+    targets = config.resolve_reverse_targets_for_groups(
+        selected_rows, groups, raw
+    )
     explicit = str(getattr(args, "reverse_ip", "") or "").strip()
     if explicit:
         try:
@@ -405,14 +436,31 @@ def _resolve_reverse_plan(
     config.validate_reverse_record_types(
         targets, getattr(args, "record_type", "auto") or "auto"
     )
-    return server, targets
+    return selected_rows, groups, targets
+
+
+def _resolve_reverse_plan(
+    args: argparse.Namespace,
+    rows: Sequence[DomainRow],
+) -> tuple[ServerInfo, list[ReverseTarget]]:
+    """单服务器兼容入口；返回唯一服务器与反代目标。"""
+    _selected_rows, groups, targets = _resolve_rows_and_reverse_plan(
+        args, rows
+    )
+    if len(groups) != 1:
+        raise ConfigError(
+            "该入口只支持单服务器主表；多服务器请使用 _resolve_rows_and_reverse_plan。"
+        )
+    return groups[0].server, targets
 
 
 def _resolve_reverse_ip(
     args: argparse.Namespace,
     rows: Sequence[DomainRow],
 ) -> str:
-    _server, targets = _resolve_reverse_plan(args, rows)
+    _selected_rows, _groups, targets = _resolve_rows_and_reverse_plan(
+        args, rows
+    )
     ips = [target.ip for target in targets]
     if len(ips) != 1:
         raise ConfigError(
@@ -847,7 +895,7 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "CF")
     rows = _load_rows(args, stage_log)
-    server, targets = _resolve_reverse_plan(args, rows)
+    rows, _groups, targets = _resolve_rows_and_reverse_plan(args, rows)
     stage_log.info("反代目标：%s", config.format_reverse_targets(targets))
     reverse_ips = {row.domain: row.reverse_ip for row in rows}
     cf_config = _cf_config_from_args(args)
@@ -866,7 +914,7 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
                     args,
                     row,
                     cf_account=account,
-                    backend_ip=server.ip,
+                    backend_ip=row.ip,
                 )
                 evidence = ledger.get_success(row.domain, "cf", params)
                 if evidence is None or not ledger_module.cf_evidence_ok(
@@ -876,6 +924,7 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
                 state = ZoneState(
                     domain=row.domain,
                     user=row.user,
+                    server=row.resolved_server,
                     registrar_hint=row.registrar,
                     registrar_account=row.registrar_account,
                     email_prefixes=row.email_prefixes,
@@ -905,6 +954,10 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
         except Exception as exc:
             raise StageError(f"Cloudflare 准备失败：{exc}") from exc
         states = context.states
+        for state in states:
+            row = rows_by_domain.get(state.domain)
+            if row is not None and not state.server:
+                state.server = row.resolved_server
 
         def _on_cf_done(state: ZoneState, ok: bool) -> None:
             if ledger is None or not ok:
@@ -918,7 +971,7 @@ def _run_cf_zone_dns(args: argparse.Namespace, logger: logging.Logger) -> int:
                 or args.cf_account
             )
             params = _cf_params_for_row(
-                args, row, cf_account=account, backend_ip=server.ip
+                args, row, cf_account=account, backend_ip=row.ip
             )
             evidence = ledger_module.cf_evidence_from_state(state)
             if ledger_module.cf_evidence_ok(evidence, params):
@@ -979,7 +1032,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
         raise ConfigError("--ttl 必须大于等于 1。")
     stage_log = _logger_for(logger, "PROVISION")
     rows = _load_rows(args, stage_log)
-    server, targets = _resolve_reverse_plan(args, rows)
+    rows, _groups, targets = _resolve_rows_and_reverse_plan(args, rows)
     stage_log.info("反代目标：%s", config.format_reverse_targets(targets))
     reverse_ips = {row.domain: row.reverse_ip for row in rows}
     cf_config = _cf_config_from_args(args)
@@ -1007,7 +1060,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
         return ledger_module.provision_params(
             cf_account=account_name,
             zone_id=state.zone_id,
-            reverse_ip=row.reverse_ip or row.ip or server.ip,
+            reverse_ip=row.reverse_ip or row.ip,
             record_type=str(getattr(args, "record_type", "auto") or "auto"),
             include_wildcard=bool(getattr(args, "include_wildcard", False)),
             proxied=bool(getattr(args, "proxied", True)),
@@ -1032,7 +1085,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
             for row in rows:
                 account = account_names.get(row.domain) or args.cf_account
                 cf_params = _cf_params_for_row(
-                    args, row, cf_account=account, backend_ip=server.ip
+                    args, row, cf_account=account, backend_ip=row.ip
                 )
                 cf_evidence = ledger.get_success(row.domain, "cf", cf_params)
                 if cf_evidence is None or not ledger_module.cf_evidence_ok(
@@ -1042,6 +1095,7 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
                 state = ZoneState(
                     domain=row.domain,
                     user=row.user,
+                    server=row.resolved_server,
                     registrar_hint=row.registrar,
                     registrar_account=row.registrar_account,
                     email_prefixes=row.email_prefixes,
@@ -1110,6 +1164,10 @@ def _run_cf_provision(args: argparse.Namespace, logger: logging.Logger) -> int:
         context_accounts = dict(getattr(context, "accounts", {}) or {})
         account_map = dict(context_accounts)
         states = context.states
+        for state in states:
+            row = rows_by_domain.get(state.domain)
+            if row is not None and not state.server:
+                state.server = row.resolved_server
         if ledger is not None:
             for state in states:
                 if not state.zone_id or state.is_ledger_skipped("provision"):
@@ -1435,35 +1493,34 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
     if args.bt_interval < 0:
         raise ConfigError("--bt-interval 不能为负数。")
     stage_log = _logger_for(logger, "BT")
-    rows = _load_rows(args, stage_log)
-    server, _ = _load_server_context(args, rows)
+    all_rows = _load_rows(args, stage_log)
+    _raw, groups = _load_server_groups(args, all_rows)
+    rows = _selected_server_rows(all_rows, groups, args)
     team_mapping = _load_team_mapping(args)
     ledger = _resolve_stage_ledger(args, Path(args.table), stage_log, stage="bt")
     rows_by_domain = {row.domain: row for row in rows}
     states = [
-        ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
+        ZoneState(
+            domain=row.domain,
+            user=row.user,
+            server=row.resolved_server,
+            cf_account=row.cf_account,
+        )
         for row in rows
     ]
     try:
-        php_version = normalize_php_version(getattr(args, "php_version", DEFAULT_PHP_VERSION))
+        php_version = normalize_php_version(
+            getattr(args, "php_version", DEFAULT_PHP_VERSION)
+        )
     except ValueError as exc:
         raise ConfigError(f"--php-version：{exc}") from exc
-    bt_config = bt.BtConfig(
-        server=server,
-        sites_home=args.sites_home,
-        workers=args.workers,
-        interval=args.bt_interval,
-        progress_interval=args.progress_interval,
-        team_mapping=team_mapping,
-        php_version=php_version,
-    )
     try:
         if ledger is not None:
             for state in states:
                 row = rows_by_domain[state.domain]
                 params = ledger_module.bt_params(
-                    server_name=server.name,
-                    server_ip=server.ip,
+                    server_name=row.resolved_server,
+                    server_ip=row.ip,
                     sites_home=args.sites_home,
                     user=row.user,
                     team_mapping=team_mapping,
@@ -1489,15 +1546,6 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
                 logger=logger,
                 started=started,
             )
-        try:
-            client = bt.make_client(bt_config)
-            check_connection = getattr(client, "check_connection", None)
-            if callable(check_connection):
-                check_connection()
-        except Exception as exc:
-            raise PreflightError(
-                f"宝塔预检失败（{server.name}）：{exc}"
-            ) from exc
 
         def _on_bt_done(state: ZoneState, ok: bool) -> None:
             if ledger is None or not ok:
@@ -1509,24 +1557,76 @@ def _run_bt(args: argparse.Namespace, logger: logging.Logger) -> int:
             if row is None:
                 return
             params = ledger_module.bt_params(
-                server_name=server.name,
-                server_ip=server.ip,
+                server_name=row.resolved_server,
+                server_ip=row.ip,
                 sites_home=args.sites_home,
                 user=row.user,
                 team_mapping=team_mapping,
             )
             ledger.record_success(state.domain, "bt", params, evidence)
 
-        if ledger is not None:
-            for state in pending:
-                ledger.clear(state.domain, "bt")
-        bt.create_sites(
-            client=client,
-            states=states,
-            config=bt_config,
-            logger=stage_log,
-            on_done=_on_bt_done if ledger is not None else None,
-        )
+        multi_server = len(groups) > 1
+        for group in groups:
+            group_states = [
+                state
+                for state in pending
+                if rows_by_domain[state.domain].resolved_server
+                == group.server.name
+            ]
+            if not group_states:
+                continue
+            stage_log.info(
+                "服务器=%s（%s），待处理=%d",
+                group.server.name,
+                group.server.ip,
+                len(group_states),
+            )
+            bt_config = bt.BtConfig(
+                server=group.server,
+                sites_home=args.sites_home,
+                workers=args.workers,
+                interval=args.bt_interval,
+                progress_interval=args.progress_interval,
+                team_mapping=team_mapping,
+                php_version=php_version,
+            )
+            try:
+                client = bt.make_client(bt_config)
+                check_connection = getattr(client, "check_connection", None)
+                if callable(check_connection):
+                    check_connection()
+            except Exception as exc:
+                message = f"宝塔预检失败（{group.server.name}）：{exc}"
+                if not multi_server:
+                    raise PreflightError(message) from exc
+                stage_log.error("%s；跳过该服务器组并继续其他服务器", message)
+                for state in group_states:
+                    state.bt_status = "error"
+                    state.add_error(f"bt preflight: {exc}")
+                continue
+            if ledger is not None:
+                for state in group_states:
+                    ledger.clear(state.domain, "bt")
+            try:
+                bt.create_sites(
+                    client=client,
+                    states=group_states,
+                    config=bt_config,
+                    logger=stage_log,
+                    on_done=_on_bt_done if ledger is not None else None,
+                )
+            except Exception as exc:
+                if not multi_server:
+                    raise
+                stage_log.error(
+                    "服务器 %s 宝塔建站失败：%s；继续其他服务器",
+                    group.server.name,
+                    exc,
+                )
+                for state in group_states:
+                    if state.bt_status not in {"created", "exists"}:
+                        state.bt_status = "error"
+                        state.add_error(f"bt: {exc}")
         return _finish_stage(
             stage="bt",
             states=states,
@@ -1546,10 +1646,11 @@ def _run_bt_server(args: argparse.Namespace, logger: logging.Logger) -> int:
     if args.remote_timeout <= 0:
         raise ConfigError("--remote-timeout 必须大于 0。")
     stage_log = _logger_for(logger, "BT-SERVER")
-    rows = _load_rows(args, stage_log)
+    all_rows = _load_rows(args, stage_log)
     if getattr(args, "only", ""):
-        rows = bt_server.filter_rows_by_only(rows, args.only)
-    server, _ = _load_server_context(args, rows)
+        all_rows = bt_server.filter_rows_by_only(all_rows, args.only)
+    _raw, groups = _load_server_groups(args, all_rows)
+    rows = _selected_server_rows(all_rows, groups, args)
     team_mapping = _load_team_mapping(args)
     try:
         php_preference = normalize_php_version(
@@ -1566,6 +1667,7 @@ def _run_bt_server(args: argparse.Namespace, logger: logging.Logger) -> int:
     for message in warnings:
         stage_log.warning("%s", message)
     active = [item for item in prepared if item.active]
+    mode = "dry-run" if args.dry_run else "report" if args.report else "create"
     result_csv: Path | None
     if args.no_result_csv or args.dry_run:
         result_csv = None
@@ -1581,49 +1683,102 @@ def _run_bt_server(args: argparse.Namespace, logger: logging.Logger) -> int:
         if result_csv is not None:
             written = bt_server.write_result_csv(result_csv, prepared)
             stage_log.info("结果 CSV：%s", written)
-        bt_server.log_summary(
-            prepared,
-            stage_log,
-            mode="report" if args.report else "dry-run" if args.dry_run else "create",
-        )
+        bt_server.log_summary(prepared, stage_log, mode=mode)
         return 0
-    target = SshTarget(
-        host=server.ip, user=server.ssh_user, port=server.ssh_port
-    )
+    bt_server.resolve_remote_run_dir(Path(args.table), args.remote_run_dir)
     require_root = not (args.dry_run or args.report)
-    installed_php = bt_server.preflight_remote(
-        target, stage_log, require_root=require_root
-    )
-    chosen_php = bt_server.resolve_remote_php(
-        installed_php, php_preference, stage_log
-    )
-    for item in active:
-        item.php = chosen_php
-        item.result.php = chosen_php
-    mode = "dry-run" if args.dry_run else "report" if args.report else "create"
-    stage_log.info(
-        "服务器=%s（%s），待处理=%d，跳过=%d，PHP=%s，模式=%s",
-        server.name,
-        server.ip,
-        len(active),
-        len(prepared) - len(active),
-        format_php_version(chosen_php),
-        mode,
-    )
-    code = bt_server.execute_stage(
-        prepared=prepared,
-        server=server,
-        table_path=Path(args.table),
-        php=chosen_php,
-        sites_home=args.sites_home,
-        remote_run_dir=args.remote_run_dir,
-        remote_script=args.remote_script,
-        dry_run=args.dry_run,
-        report=args.report,
-        result_csv=result_csv,
-        timeout=args.remote_timeout,
-        logger=stage_log,
-    )
+    multi_server = len(groups) > 1
+    codes: list[int] = []
+    for group in groups:
+        prepared_group = [
+            item
+            for item in prepared
+            if item.row.resolved_server == group.server.name
+        ]
+        active_group = [item for item in prepared_group if item.active]
+        if not active_group:
+            continue
+        target = SshTarget(
+            host=group.server.ip,
+            user=group.server.ssh_user,
+            port=group.server.ssh_port,
+        )
+        try:
+            installed_php = bt_server.preflight_remote(
+                target, stage_log, require_root=require_root
+            )
+            chosen_php = bt_server.resolve_remote_php(
+                installed_php, php_preference, stage_log
+            )
+        except PreflightError as exc:
+            if not multi_server:
+                raise
+            stage_log.error(
+                "服务器 %s 远端预检失败：%s；跳过该服务器组并继续其他服务器",
+                group.server.name,
+                exc,
+            )
+            for item in active_group:
+                item.php = ""
+                item.result.php = ""
+                item.result.bt_status = "error"
+                item.result.note = f"preflight_failed;{exc}"
+            codes.append(1)
+            continue
+        for item in active_group:
+            item.php = chosen_php
+            item.result.php = chosen_php
+        stage_log.info(
+            "服务器=%s（%s），待处理=%d，跳过=%d，PHP=%s，模式=%s",
+            group.server.name,
+            group.server.ip,
+            len(active_group),
+            len(prepared_group) - len(active_group),
+            format_php_version(chosen_php),
+            mode,
+        )
+        try:
+            code = bt_server.execute_stage(
+                prepared=prepared_group,
+                server=group.server,
+                table_path=Path(args.table),
+                php=chosen_php,
+                sites_home=args.sites_home,
+                remote_run_dir=args.remote_run_dir,
+                remote_script=args.remote_script,
+                dry_run=args.dry_run,
+                report=args.report,
+                result_csv=None,
+                timeout=args.remote_timeout,
+                logger=stage_log,
+            )
+        except ConfigError:
+            raise
+        except Exception as exc:  # 多服务器按组隔离失败
+            if not multi_server:
+                raise
+            stage_log.error(
+                "服务器 %s 建站执行失败：%s；继续其他服务器",
+                group.server.name,
+                exc,
+            )
+            for item in active_group:
+                if item.result.bt_status == "pending":
+                    item.result.bt_status = "error"
+                    item.result.note = f"stage_failed;{exc}"
+            codes.append(1)
+            continue
+        codes.append(code)
+    if result_csv is not None:
+        written = bt_server.write_result_csv(result_csv, prepared)
+        stage_log.info("结果 CSV：%s", written)
+    bt_server.log_summary(prepared, stage_log, mode=mode)
+    if any(code == 130 for code in codes):
+        code = 130
+    elif any(code != 0 for code in codes):
+        code = 1
+    else:
+        code = 0
     stage_log.info("耗时 %.1f 秒，退出码 %d", time.monotonic() - started, code)
     return code
 
@@ -1633,10 +1788,10 @@ def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "ROUTES")
     rows = _load_rows(args, stage_log)
-    server, targets = _resolve_reverse_plan(args, rows)
+    rows, groups, targets = _resolve_rows_and_reverse_plan(args, rows)
     stage_log.info(
         "服务器=%s，反代目标：%s",
-        server.name,
+        "、".join(f"{group.server.name}({group.server.ip})" for group in groups),
         config.format_reverse_targets(targets),
     )
     routes_config = routes.RoutesConfig(
@@ -1651,7 +1806,12 @@ def _run_routes(args: argparse.Namespace, logger: logging.Logger) -> int:
         args, Path(args.table), stage_log, stage="routes"
     )
     states = [
-        ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
+        ZoneState(
+            domain=row.domain,
+            user=row.user,
+            server=row.resolved_server,
+            cf_account=row.cf_account,
+        )
         for row in rows
     ]
     states_by_domain = {state.domain: state for state in states}
@@ -1746,59 +1906,81 @@ def _run_nginx(args: argparse.Namespace, logger: logging.Logger) -> int:
     started = time.monotonic()
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "NGINX")
-    rows = _load_rows(args, stage_log)
-    server, _ = _load_server_context(args, rows)
+    all_rows = _load_rows(args, stage_log)
+    _raw, groups = _load_server_groups(args, all_rows)
+    rows = _selected_server_rows(all_rows, groups, args)
     ledger = _resolve_stage_ledger(args, Path(args.table), stage_log, stage="nginx")
-    states = [
-        ZoneState(domain=row.domain, user=row.user, cf_account=row.cf_account)
-        for row in rows
-    ]
-    nginx_key = f"nginx:{server.name}:{args.remote_site_table}"
-    nginx_params = ledger_module.nginx_params(
-        server_name=server.name,
-        server_ip=server.ip,
-        remote_site_table=args.remote_site_table,
-        domains=[row.domain for row in rows],
-    )
-    try:
-        if (
-            ledger is not None
-            and not bool(args.force_nginx)
-            and ledger.batch_get_success(nginx_key, nginx_params) is not None
-        ):
-            for state in states:
-                state.mark_ledger_skipped("nginx")
-            stage_log.info("部署记录跳过 nginx vhost 维护：%s", nginx_key)
-            return _finish_stage(
-                stage="nginx",
-                states=states,
-                args=args,
-                source=Path(args.table),
-                logger=logger,
-                started=started,
-            )
-        if ledger is not None:
-            ledger.batch_clear(nginx_key)
-        nginx_config = nginx.NginxConfig(
-            server=server,
-            remote_site_table=args.remote_site_table,
-            force=bool(args.force_nginx),
+    states_by_domain = {
+        row.domain: ZoneState(
+            domain=row.domain,
+            user=row.user,
+            server=row.resolved_server,
+            cf_account=row.cf_account,
         )
-        with tempfile.TemporaryDirectory(prefix="wp_stage_nginx_") as temp_dir:
-            site_table = tables.write_legacy_site_table(
-                Path(temp_dir) / "site_table.conf", rows
+        for row in rows
+    }
+    states = list(states_by_domain.values())
+    multi_server = len(groups) > 1
+    try:
+        for group in groups:
+            group_rows = [
+                row
+                for row in rows
+                if row.resolved_server == group.server.name
+            ]
+            if not group_rows:
+                continue
+            group_states = [states_by_domain[row.domain] for row in group_rows]
+            nginx_key = f"nginx:{group.server.name}:{args.remote_site_table}"
+            nginx_params = ledger_module.nginx_params(
+                server_name=group.server.name,
+                server_ip=group.server.ip,
+                remote_site_table=args.remote_site_table,
+                domains=[row.domain for row in group_rows],
             )
-            nginx.update_nginx_vhosts(
-                local_table=site_table,
-                config=nginx_config,
-                logger=stage_log,
+            if (
+                ledger is not None
+                and not bool(args.force_nginx)
+                and ledger.batch_get_success(nginx_key, nginx_params) is not None
+            ):
+                for state in group_states:
+                    state.mark_ledger_skipped("nginx")
+                stage_log.info("部署记录跳过 nginx vhost 维护：%s", nginx_key)
+                continue
+            if ledger is not None:
+                ledger.batch_clear(nginx_key)
+            nginx_config = nginx.NginxConfig(
+                server=group.server,
+                remote_site_table=args.remote_site_table,
+                force=bool(args.force_nginx),
             )
-        if ledger is not None:
-            ledger.batch_record_success(
-                nginx_key,
-                nginx_params,
-                {"server": server.name, "domains": len(rows)},
-            )
+            try:
+                with tempfile.TemporaryDirectory(prefix="wp_stage_nginx_") as temp_dir:
+                    site_table = tables.write_legacy_site_table(
+                        Path(temp_dir) / "site_table.conf", group_rows
+                    )
+                    nginx.update_nginx_vhosts(
+                        local_table=site_table,
+                        config=nginx_config,
+                        logger=stage_log,
+                    )
+            except Exception as exc:  # 多服务器按组隔离失败
+                if not multi_server:
+                    raise
+                stage_log.error(
+                    "服务器 %s nginx vhost 维护失败：%s；继续其他服务器",
+                    group.server.name,
+                    exc,
+                )
+                for state in group_states:
+                    state.add_error(f"nginx: {exc}")
+                continue
+            if ledger is not None:
+                ledger.batch_record_success(
+                    nginx_key,
+                    nginx_params,
+                    {"server": group.server.name, "domains": len(group_rows)},
+                )
         return _finish_stage(
             stage="nginx",
             states=states,
@@ -1889,6 +2071,58 @@ def _build_ledger_import_context(
     )
 
 
+def _log_ledger_progress(
+    ledger: ledger_module.DeployLedger,
+    rows: Sequence[Any],
+    stage_log: StageLogger,
+    *,
+    details: bool = False,
+) -> None:
+    summary = ledger.progress_summary([row.domain for row in rows])
+    stage_log.info(
+        "主表域名=%d；已记录域名=%d（含表外）",
+        len(rows),
+        ledger.domain_count(),
+    )
+    stage_log.info("配置进度（按主表域名）：")
+    for key, label in ledger_module.DETAIL_STAGE_LABELS:
+        line = f"  {label}={summary['counts'][key]}"
+        if key == "email":
+            states = "、".join(
+                f"{name}={count}"
+                for name, count in sorted(summary["email_statuses"].items())
+            )
+            line += f"（{states}）"
+        stage_log.info("%s", line)
+    incomplete = [
+        item for item in summary["domains"] if item["progress"]["missing"]
+    ]
+    if incomplete:
+        stage_log.info(
+            "存在缺失阶段的主表域名=%d；加 --details 查看逐域名缺失项",
+            len(incomplete),
+        )
+    else:
+        stage_log.info("全部主表域名的阶段均完整")
+    if not details:
+        return
+    for item in summary["domains"]:
+        progress = item["progress"]
+        stage_log.info(
+            "%s | missing=%s | dns=%s | email=%s | ns=%s | ssl=%s | "
+            "security=%s | bt=%s | activation=%s",
+            item["domain"],
+            ",".join(progress["missing"]) or "-",
+            progress["dns_source"] or "-",
+            progress["email_status"] or "-",
+            "ok" if progress["ns"] else "-",
+            progress["ssl_status"] or "-",
+            progress["security_status"] or "-",
+            progress["bt_status"] or "-",
+            progress["activation_status"] or "-",
+        )
+
+
 def _run_ledger(args: argparse.Namespace, logger: logging.Logger) -> int:
     _validate_common_numbers(args)
     stage_log = _logger_for(logger, "LEDGER")
@@ -1905,6 +2139,7 @@ def _run_ledger(args: argparse.Namespace, logger: logging.Logger) -> int:
     )
     import_paths = list(args.import_result or [])
     dry_run = bool(getattr(args, "dry_run", False))
+    details = bool(getattr(args, "details", False))
     if import_paths:
         context = _build_ledger_import_context(args, rows, stage_log)
         ledger = ledger_module.DeployLedger(
@@ -1921,7 +2156,6 @@ def _run_ledger(args: argparse.Namespace, logger: logging.Logger) -> int:
         )
         if not dry_run:
             ledger.flush()
-        counts = ledger.stage_counts([row.domain for row in rows])
         stage_log.info(
             "部署记录：%s%s",
             ledger_path,
@@ -1938,34 +2172,16 @@ def _run_ledger(args: argparse.Namespace, logger: logging.Logger) -> int:
             )
             or "无",
         )
-        stage_log.info(
-            "阶段覆盖（按主表域名）：cf=%d，ns=%d，provision=%d，bt=%d，activation=%d",
-            counts["cf"],
-            counts["ns"],
-            counts["provision"],
-            counts["bt"],
-            counts["activation"],
-        )
+        _log_ledger_progress(ledger, rows, stage_log, details=details)
         return 0
 
     ledger = ledger_module.DeployLedger(
         ledger_path, enabled=True, logger=stage_log
     )
-    counts = ledger.stage_counts([row.domain for row in rows])
     stage_log.info("部署记录：%s", ledger_path)
     if not ledger_path.exists() and ledger.domain_count() == 0:
         stage_log.info("尚无部署记录（文件不存在）")
-    stage_log.info(
-        "主表域名=%d；已记录域名=%d（含表外）；阶段覆盖：cf=%d，ns=%d，"
-        "provision=%d，bt=%d，activation=%d",
-        len(rows),
-        ledger.domain_count(),
-        counts["cf"],
-        counts["ns"],
-        counts["provision"],
-        counts["bt"],
-        counts["activation"],
-    )
+    _log_ledger_progress(ledger, rows, stage_log, details=details)
     batch_keys = ledger.batch_keys()
     if batch_keys:
         stage_log.info("批次记录：%s", "、".join(batch_keys))
@@ -2125,7 +2341,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_cf_identity_options(zone)
     _add_table_options(zone)
-    zone.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导，显式提供时必须与主表一致。")
+    zone.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
     zone.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     zone.add_argument(
         "--reverse-ip",
@@ -2175,7 +2391,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_cf_identity_options(prov)
     _add_table_options(prov)
-    prov.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导，显式提供时必须与主表一致。")
+    prov.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
     prov.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     prov.add_argument(
         "--reverse-ip",
@@ -2331,9 +2547,9 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser = sub.add_parser(
         "bt",
         help="只在宝塔创建站点并写入 WordPress 伪静态",
-        description="读取域名表与 server_config.json，在指定服务器宝塔面板批量创建空站点；已存在站点跳过，不写 CF/nginx。",
+        description="读取域名表与 server_config.json，按主表服务器列分组，在各服务器宝塔面板批量创建空站点；已存在站点跳过，不写 CF/nginx。",
     )
-    bt_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
+    bt_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
     bt_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     _add_table_options(bt_parser)
     bt_parser.add_argument("--team-json", default="", help="人员到目录名映射 JSON；默认自动发现。")
@@ -2362,15 +2578,14 @@ def build_parser() -> argparse.ArgumentParser:
         "bt-server",
         help="上传建站批次并在目标宝塔服务器本机新建网站（btpython，不走 HTTP API）",
         description=(
-            "读取统一建站主表，生成宝塔五列批量文件并上传到目标服务器，通过 "
-            "/usr/bin/btpython 执行 create_baota_sites.py --new-site 新建站点；"
-            "单后端服务器、主域与 www 别名，不要求站点文件已部署，创建后写入 "
-            "WordPress 伪静态并保留已有 .user.ini 条目，不创建 FTP/数据库，"
-            "不修改 SSL/DNS。--dry-run 做远端只读预检，--report 做远端只读对账；"
-            "默认上传当前仓库服务端脚本到稳定运行目录以支持续跑。"
+            "读取统一建站主表，按主表服务器列分组，为每台服务器生成宝塔五列批量文件并上传，"
+            "通过 /usr/bin/btpython 执行 create_baota_sites.py --new-site 新建站点；"
+            "主域与 www 别名，不要求站点文件已部署，创建后写入 WordPress 伪静态并保留已有 "
+            ".user.ini 条目，不创建 FTP/数据库，不修改 SSL/DNS。--dry-run 做远端只读预检，"
+            "--report 做远端只读对账；默认上传当前仓库服务端脚本到稳定运行目录以支持续跑。"
         ),
     )
-    bt_server_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
+    bt_server_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
     bt_server_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     _add_table_options(bt_server_parser)
     bt_server_parser.add_argument("--team-json", default="", help="人员到目录名映射 JSON；默认自动发现。")
@@ -2433,7 +2648,7 @@ def build_parser() -> argparse.ArgumentParser:
             "不生成路由；每个独立反代生成只含其域名的 routes.map 并上传合并、reload nginx。"
         ),
     )
-    routes_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
+    routes_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
     routes_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     _add_table_options(routes_parser)
     routes_parser.add_argument(
@@ -2463,9 +2678,9 @@ def build_parser() -> argparse.ArgumentParser:
     nginx_parser = sub.add_parser(
         "nginx",
         help="只上传站点表并维护目标机 nginx vhost",
-        description="上传兼容站点表到目标服务器，执行现有远端 vhost 维护脚本并 reload nginx。",
+        description="按主表服务器列分组上传兼容站点表到各目标服务器，执行现有远端 vhost 维护脚本并 reload nginx。",
     )
-    nginx_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
+    nginx_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
     nginx_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     _add_table_options(nginx_parser)
     nginx_parser.add_argument("--remote-site-table", default="/www/site_table.conf", help="远端站点表路径；默认 /www/site_table.conf。")
@@ -2481,10 +2696,12 @@ def build_parser() -> argparse.ArgumentParser:
         "ledger",
         help="查看部署记录进度，或从历史结果 CSV 导入成功记录",
         description=(
-            "不带 --import-result 时只读显示部署记录各阶段覆盖数量；"
+            "不带 --import-result 时只读显示部署记录各阶段覆盖数量及细分进度"
+            "（zone、DNS 记录、NS、provision、SSL、安全/加速、邮箱、宝塔、激活）；"
             "带 --import-result 时读取历史结果 CSV，把当前主表域名中仍满足"
             "参数指纹的成功阶段写入部署记录。导入前基于当前服务器、CF 账号、"
             "反代目标和 provision 生效参数计算指纹；默认写回，--dry-run 仅预览。"
+            "加 --details 可逐域名列出缺失阶段、DNS 来源与各阶段状态，便于审计和续接。"
         ),
     )
     ledger_parser.add_argument(
@@ -2522,13 +2739,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只预览导入结果与阶段计数，不写入部署记录。",
     )
+    ledger_parser.add_argument(
+        "--details",
+        action="store_true",
+        help="逐域名输出细分阶段缺失项、DNS 来源、邮箱与激活状态，便于审计和续接。",
+    )
     _add_cf_identity_options(ledger_parser)
     ledger_parser.add_argument(
         "--cf-defaults",
         default="",
         help="Cloudflare 默认参数 JSON 路径；省略时若账号配置为 CSV/Excel 则读取同目录 cf_config.json。",
     )
-    ledger_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导。")
+    ledger_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导；ledger 导入仍要求单服务器主表。")
     ledger_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
     ledger_parser.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     ledger_proxied = ledger_parser.add_mutually_exclusive_group()

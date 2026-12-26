@@ -405,6 +405,7 @@ def test_bt_server_create_uploads_executes_downloads_and_writes_result_csv(
     assert rows[0]["php"] == "85"
     assert rows[0]["path"] == "/www/wwwroot/zs/example.com/wordpress"
     assert rows[0]["log_file"].endswith("example.com.log")
+    assert rows[0]["server"] == "server2"
     assert rows[1]["note"] == "missing_user"
 
 
@@ -559,6 +560,242 @@ def test_bt_server_report_reads_remote_tsv_without_persistent_upload(
     assert rows[0]["bt_status"] == "exists"
     assert rows[0]["site_id"] == "301"
     assert rows[0]["note"] == "ok;existing_ok"
+
+
+def _write_multi_server_setup(
+    tmp_path: Path, rows: list[str]
+) -> tuple[Path, Path, Path]:
+    table = _write_table(tmp_path / "sites.csv", rows)
+    server_config = tmp_path / "server_config.json"
+    server_config.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "server2": {
+                        "ip": "192.0.2.20",
+                        "ip_reverse": "198.51.100.30",
+                    },
+                    "server3": {
+                        "ip": "192.0.2.30",
+                        "ip_reverse": "198.51.100.31",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    team_json = tmp_path / "team.json"
+    team_json.write_text(json.dumps({"张三": "zs"}), encoding="utf-8")
+    return table, server_config, team_json
+
+
+def test_bt_server_multi_server_groups_batches_php_and_result_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table, server_config, team_json = _write_multi_server_setup(
+        tmp_path,
+        [
+            "example.com,spaceship,,张三,1.fr,,0,192.0.2.20,",
+            "example.org,spaceship,,张三,1.fr,,0,192.0.2.30,",
+            "example.net,spaceship,,张三,1.fr,,0,192.0.2.20,",
+        ],
+    )
+    uploaded: dict[str, dict[str, str]] = {}
+    preflight_hosts: list[str] = []
+    results_header = (
+        "source_domain\ttarget_domain\tuser\tlayer\tstatus\tsite_id\tphp\tpath\tnote\tlog_file"
+    )
+    remote_results = {
+        "192.0.2.20": (
+            results_header
+            + "\n\texample.com\t\t\tsuccess\t201\t85\t"
+            "/www/wwwroot/zs/example.com/wordpress\tcreated\t\n"
+            + "\texample.net\t\t\tsuccess\t202\t85\t"
+            "/www/wwwroot/zs/example.net/wordpress\tcreated\t\n"
+        ),
+        "192.0.2.30": (
+            results_header
+            + "\n\texample.org\t\t\tsuccess\t301\t74\t"
+            "/www/wwwroot/zs/example.org/wordpress\tcreated\t\n"
+        ),
+    }
+
+    def fake_run_ssh_script(
+        target: SshTarget,
+        script: str,
+        logger: Any,
+        *,
+        timeout: float = 0,
+        check: bool = True,
+    ) -> CommandResult:
+        if script.startswith("set -eu"):
+            preflight_hosts.append(target.host or "")
+            if target.host == "192.0.2.20":
+                return CommandResult(0, ["php=85"], [])
+            return CommandResult(0, ["php=74"], [])
+        return CommandResult(0, [], [])
+
+    def fake_upload(
+        target: SshTarget,
+        local_path: str | Path,
+        remote_path: str,
+        logger: Any,
+        *,
+        timeout: float = 0,
+    ) -> None:
+        source = Path(local_path)
+        content = (
+            source.read_text(encoding="utf-8")
+            if source.suffix == ".txt"
+            else "script"
+        )
+        uploaded.setdefault(target.host or "", {})[remote_path] = content
+
+    def fake_download(
+        target: SshTarget,
+        remote_path: str,
+        local_path: str | Path,
+        logger: Any,
+        *,
+        timeout: float = 0,
+    ) -> Path:
+        destination = Path(local_path)
+        destination.write_text(
+            remote_results[target.host or ""], encoding="utf-8"
+        )
+        return destination
+
+    monkeypatch.setattr(remote, "check_ssh", lambda *a, **k: None)
+    monkeypatch.setattr(remote, "run_ssh_script", fake_run_ssh_script)
+    monkeypatch.setattr(remote, "upload_file", fake_upload)
+    monkeypatch.setattr(remote, "download_file", fake_download)
+
+    result_csv = tmp_path / "multi-result.csv"
+    code = stage_cli.main(
+        [
+            "bt-server",
+            "--no-defaults",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--team-json",
+            str(team_json),
+            "--remote-run-dir",
+            "/www/bt_server/test",
+            "--result-csv",
+            str(result_csv),
+        ]
+    )
+    assert code == 0
+    assert preflight_hosts == ["192.0.2.20", "192.0.2.30"]
+    server2_batch = uploaded["192.0.2.20"]["/www/bt_server/test/sites.txt"]
+    server3_batch = uploaded["192.0.2.30"]["/www/bt_server/test/sites.txt"]
+    assert "example.com,www.example.com|" in server2_batch
+    assert "example.net,www.example.net|" in server2_batch
+    assert "example.org" not in server2_batch
+    assert all(line.endswith("|85") for line in server2_batch.splitlines())
+    assert "example.org,www.example.org|" in server3_batch
+    assert "example.com" not in server3_batch
+    assert "example.net" not in server3_batch
+    assert all(line.endswith("|74") for line in server3_batch.splitlines())
+    rows = _read_csv(result_csv)
+    assert [(row["target_domain"], row["server"], row["bt_status"], row["php"]) for row in rows] == [
+        ("example.com", "server2", "created", "85"),
+        ("example.org", "server3", "created", "74"),
+        ("example.net", "server2", "created", "85"),
+    ]
+
+
+def test_bt_server_multi_server_preflight_failure_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table, server_config, team_json = _write_multi_server_setup(
+        tmp_path,
+        [
+            "example.com,spaceship,,张三,1.fr,,0,192.0.2.20,",
+            "example.org,spaceship,,张三,1.fr,,0,192.0.2.30,",
+        ],
+    )
+    uploaded_hosts: list[str] = []
+    results_header = (
+        "source_domain\ttarget_domain\tuser\tlayer\tstatus\tsite_id\tphp\tpath\tnote\tlog_file"
+    )
+
+    def fake_run_ssh_script(
+        target: SshTarget,
+        script: str,
+        logger: Any,
+        *,
+        timeout: float = 0,
+        check: bool = True,
+    ) -> CommandResult:
+        if script.startswith("set -eu"):
+            if target.host == "192.0.2.30":
+                raise StageError("远端脚本失败：btpython missing")
+            return CommandResult(0, ["php=85"], [])
+        return CommandResult(0, [], [])
+
+    def fake_upload(
+        target: SshTarget,
+        local_path: str | Path,
+        remote_path: str,
+        logger: Any,
+        *,
+        timeout: float = 0,
+    ) -> None:
+        uploaded_hosts.append(target.host or "")
+
+    def fake_download(
+        target: SshTarget,
+        remote_path: str,
+        local_path: str | Path,
+        logger: Any,
+        *,
+        timeout: float = 0,
+    ) -> Path:
+        destination = Path(local_path)
+        destination.write_text(
+            results_header
+            + "\n\texample.com\t\t\tsuccess\t201\t85\t"
+            "/www/wwwroot/zs/example.com/wordpress\tcreated\t\n",
+            encoding="utf-8",
+        )
+        return destination
+
+    monkeypatch.setattr(remote, "check_ssh", lambda *a, **k: None)
+    monkeypatch.setattr(remote, "run_ssh_script", fake_run_ssh_script)
+    monkeypatch.setattr(remote, "upload_file", fake_upload)
+    monkeypatch.setattr(remote, "download_file", fake_download)
+
+    result_csv = tmp_path / "multi-failed.csv"
+    code = stage_cli.main(
+        [
+            "bt-server",
+            "--no-defaults",
+            "--table",
+            str(table),
+            "--server-config",
+            str(server_config),
+            "--team-json",
+            str(team_json),
+            "--remote-run-dir",
+            "/www/bt_server/test",
+            "--result-csv",
+            str(result_csv),
+        ]
+    )
+    assert code == 1
+    assert set(uploaded_hosts) == {"192.0.2.20"}
+    rows = _read_csv(result_csv)
+    by_domain = {row["target_domain"]: row for row in rows}
+    assert by_domain["example.com"]["server"] == "server2"
+    assert by_domain["example.com"]["bt_status"] == "created"
+    assert by_domain["example.org"]["server"] == "server3"
+    assert by_domain["example.org"]["bt_status"] == "error"
+    assert by_domain["example.org"]["note"].startswith("preflight_failed;")
+    assert "远端建站环境预检失败" in by_domain["example.org"]["note"]
+    assert "btpython missing" in by_domain["example.org"]["note"]
 
 
 def test_bt_server_parser_requires_table_and_excludes_dry_run_report(

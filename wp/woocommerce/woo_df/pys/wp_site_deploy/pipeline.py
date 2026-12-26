@@ -704,11 +704,18 @@ class Deployment:
                     )
 
     def _ledger_skip_text(self) -> str:
+        labels = {
+            "cf": "cf(zone+DNS)",
+            "ns": "ns",
+            "provision": "provision(DNS/SSL/安全/邮箱)",
+            "bt": "bt",
+            "activation": "activation",
+        }
         parts: list[str] = []
         for stage in ("cf", "ns", "provision", "bt", "activation"):
             count = self.ledger_skip_counts.get(stage, 0)
             if count:
-                parts.append(f"{stage}={count}")
+                parts.append(f"{labels[stage]}={count}")
         if self.routes_skip_keys:
             parts.append(f"routes={self.ledger_skip_counts.get('routes', 0)}行")
         if self.nginx_skip:

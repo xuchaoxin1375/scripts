@@ -493,7 +493,6 @@ def _parse_unified_text(
     seen: dict[str, int] = {}
     header: list[str] | None = None
     mapped: dict[str, int] = {}
-    server_values: dict[str, tuple[int, str]] = {}
 
     try:
         reader = csv.reader(io.StringIO(text), delimiter=delimiter, strict=True)
@@ -575,19 +574,6 @@ def _parse_unified_text(
             except ConfigError as exc:
                 errors.append(f"第 {line_no} 行 {exc}")
                 continue
-            if server_value and server_value not in server_values:
-                if server_values:
-                    first_value, (first_line, first_domain) = next(
-                        iter(server_values.items())
-                    )
-                    errors.append(
-                        f"服务器列存在多个取值：第 {first_line} 行 "
-                        f"{first_domain}={first_value}，第 {line_no} 行 "
-                        f"{domain}={server_value}；同一张表只能指向一个服务器，"
-                        "请按服务器拆表"
-                    )
-                    break
-                server_values[server_value] = (line_no, domain)
 
             reverse_raw = values.get("reverse_server", "")
             reverse_value = ""

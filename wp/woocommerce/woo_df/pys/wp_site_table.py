@@ -253,7 +253,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     )
     warning_messages = list(warnings)
 
-    server = None
+    server_groups = None
     reverse_targets = None
     try:
         server_config_path = config.resolve_server_config_path(
@@ -266,8 +266,10 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         server_config_path = None
     if server_config_path is not None:
         raw = config.load_json(server_config_path, label="服务器配置文件")
-        server = config.resolve_site_server(rows, raw, "")
-        reverse_targets = config.resolve_reverse_targets(rows, server, raw)
+        server_groups = config.resolve_server_groups(rows, raw, "")
+        reverse_targets = config.resolve_reverse_targets_for_groups(
+            rows, server_groups, raw
+        )
         config.validate_reverse_record_types(reverse_targets, "auto")
 
     cf_account_summary: str | None = None
@@ -316,10 +318,21 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     print(f"建站表：{Path(args.table).expanduser()}")
     print("格式：统一建站主表（默认英文表头，兼容中文别名）")
     print(f"解析行数：{len(rows)}")
-    if server is not None:
-        print(
-            f"服务器：{server.name}（ip={server.ip}，ip_reverse={server.reverse_ip}）"
-        )
+    if server_groups is not None:
+        if len(server_groups) == 1:
+            server = server_groups[0].server
+            print(
+                f"服务器：{server.name}（ip={server.ip}，"
+                f"ip_reverse={server.reverse_ip}）"
+            )
+        else:
+            print(f"服务器分组：{len(server_groups)} 台")
+            for group in server_groups:
+                server = group.server
+                print(
+                    f"服务器：{server.name}（ip={server.ip}，"
+                    f"ip_reverse={server.reverse_ip}，行数={len(group.rows)}）"
+                )
     if reverse_targets is not None:
         print(f"反代目标：{config.format_reverse_targets(reverse_targets)}")
     registrar_counts = Counter(row.registrar or "(空)" for row in rows)

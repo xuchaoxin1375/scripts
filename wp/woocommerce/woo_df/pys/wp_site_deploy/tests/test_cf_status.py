@@ -877,3 +877,52 @@ def test_cf_status_parser_requires_table() -> None:
     with pytest.raises(SystemExit) as exc:
         parser.parse_args(["cf-status"])
     assert exc.value.code == 2
+
+
+def test_cf_status_normalizes_mx_dot_and_split_dkim_txt() -> None:
+    required = [
+        {
+            "type": "MX",
+            "name": "example.com",
+            "content": "route1.mx.cloudflare.net.",
+            "priority": 10,
+        },
+        {
+            "type": "TXT",
+            "name": "cf2024-1._domainkey.example.com",
+            "content": '"v=DKIM1; k=rsa; p=ABC"',
+        },
+    ]
+    actual = [
+        {
+            "type": "MX",
+            "name": "example.com",
+            "content": "route1.mx.cloudflare.net",
+            "priority": 10,
+        },
+        {
+            "type": "TXT",
+            "name": "cf2024-1._domainkey.example.com",
+            "content": '"v=DKIM1; k=rsa; " "p=ABC"',
+        },
+    ]
+    assert {cf_status._normalize_record_key(item) for item in required} == {
+        cf_status._normalize_record_key(item) for item in actual
+    }
+
+
+def test_cf_status_missing_speed_brain_setting_is_not_warned() -> None:
+    settings = [
+        entry
+        for entry in _settings_entries()
+        if entry.get("id") != "speed_brain"
+    ]
+    updater = FakeUpdater(
+        [_active_zone("example.com")],
+        dns_records={"zone-1": []},
+        settings={"zone-1": settings},
+    )
+    row = cf_status.CfStatusRow(domain="example.com", zone_status="active")
+    cf_status._fetch_dns_and_settings(row, updater, "zone-1", "example.com")
+    assert row.speed_brain == ""
+    assert row.warnings == []

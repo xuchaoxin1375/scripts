@@ -360,6 +360,7 @@ def test_write_result_csv(tmp_path: Path) -> None:
     state = ZoneState(
         domain="example.com",
         user="张三",
+        server="server2",
         registrar_hint="spaceship",
         cf_account="account2",
     )
@@ -379,6 +380,7 @@ def test_write_result_csv(tmp_path: Path) -> None:
     assert rows[0]["ns_provider"] == "spaceship:account1"
     assert rows[0]["ns_manual_reason"] == ""
     assert "bt: boom" in rows[0]["errors"]
+    assert rows[0]["server"] == "server2"
 
 
 def test_write_manual_ns_todo_only_includes_manual_rows(tmp_path: Path) -> None:

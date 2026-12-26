@@ -65,7 +65,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv --local-debug
 ```
 
-统一建站主表路径通过 `--table` 显式传入，或在统一部署默认参数 `deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `server`/`服务器` 列映射到 `server_config.json`，`--server` 可省略，显式提供时必须与主表推导结果一致；可选的 `reverse_server`/`反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”。
+统一建站主表路径通过 `--table` 显式传入，或在统一部署默认参数 `deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `server`/`服务器` 列逐行映射到 `server_config.json`，核心独立阶段支持同表多服务器自动分组，显式 `--server` 作为服务器筛选器；完整部署仍要求单服务器表，`--server` 必须与主表一致。可选的 `reverse_server`/`反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”，多服务器分组见 [同表多服务器设计](DESIGN.multi-server-table.md)。
 
 只重跑某个环节时，使用同一目录下的独立阶段入口：
 
@@ -265,9 +265,9 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 每行入口目标按下列优先级解析：
 
 - 显式 `反代服务器` 列优先：可填 `servers` 的服务器名/IP（取该服务器的 `ip`）或 `vps.vps_set` 条目名/其 `ips` 中的 IP；解析结果等于后端 `ip` 时即为基础方案，例如填与 `服务器` 相同的名称或 IP，可覆盖该服务器默认的独立 `ip_reverse`；
-- 该列留空或整列缺省时沿用 `servers.<name>.ip_reverse`（缺省回退 `ip`），与旧表行为一致；
-- 显式填写独立反代（解析出的 IP 不是后端 `ip`）时，必须能在 `vps.vps_set` 匹配到 SSH 与 nginx 配置，否则在解析/预检阶段报错；留空继承 `ip_reverse` 且指向独立反代但缺少配置时，在执行 routes 的写入前报错（可用 `--skip-routes` 跳过）；
-- 同一张表允许按行混合基础方案与不同的独立反代；`服务器` 列仍要求全表指向同一个后端服务器，多后端仍需按服务器拆表。
+- 该列留空或整列缺省时沿用该行所属服务器的 `servers.<name>.ip_reverse`（缺省回退 `ip`），与旧表行为一致；
+- 显式填写独立反代（解析出的 IP 不是该行后端 `ip`）时，必须能在 `vps.vps_set` 匹配到 SSH 与 nginx 配置，否则在解析/预检阶段报错；留空继承 `ip_reverse` 且指向独立反代但缺少配置时，在执行 routes 的写入前报错（可用 `--skip-routes` 跳过）；
+- 同一张表允许按行混合不同后端服务器、基础方案与不同的独立反代：核心独立阶段（`bt`、`bt-server`、`nginx`、`routes`、`cf-zone-dns`、`cf-provision`）按服务器分组执行，`--server` 作为筛选器；完整部署仍要求 `服务器` 列全表指向同一台后端服务器。
 
 ```mermaid
 flowchart TD
@@ -317,13 +317,13 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 - `cf_account`（兼容 `CF账号`）：可选列，也可整列缺省；填 Cloudflare 配置中的账号名，非空时该行查询与写入使用此账号，优先于 `--cf-account`；空白或没有该列的行使用默认账号（部署/阶段为 `--cf-account`，默认 `account1`；`cf-status` 未指定时还可使用环境变量凭据）；只接受配置账号名，不接受邮箱/序号；未知账号名在阶段预检或联网前报错；可用 `wp_site_table.py validate --table ... --cf-config ...` 提前校验；
 - `user`（兼容 `数据采集员`）：人员名，用于人员映射与宝塔站点目录；
 - `template`、`title`、`remove_mall`（兼容 `模板`、`网站标题`、`限制品类等级`）：本地建站字段；线上部署不使用；网站标题空白时本地建站视图以域名替代；限制品类等级仅允许空白、`0`、`1`；
-- `server`（兼容 `服务器`、`server_ip`、`backend_ip`、`ip`）：批次后端服务器地址或 `server_config.json` 中的服务器名；支持纯 IP 与带修饰噪音的写法（如 `A(192.0.2.20)`、`A192.0.2.20`、`1(192.0.2.20)`），解析时提取唯一 IP 并去掉噪音；同一表内解析结果必须指向同一后端服务器，解析后的服务器 `ip` 用于宝塔与目标机 nginx，并在增强反代时写入 `routes.map` 作为后端目标；
-- `reverse_server`（兼容 `反代服务器`）：可选列，也可整列缺省；每行可留空（沿用该服务器 `ip_reverse`，缺省回退 `ip`）或填写 `servers` 中的服务器名/IP、`vps.vps_set` 条目名或其 `ips` 中的 IP，同样支持带修饰噪音的 IP 值；填写与 `server` 相同的取值表示基础方案（覆盖服务器默认 `ip_reverse`），填写独立反代表示增强方案；同一张表可按行混用基础方案与不同反代；格式非法、多个不同 IP、无法匹配配置、显式独立反代未在 `vps.vps_set` 配置或 `vps.vps_set` 条目名含多个 IP 时在预检报错；
-- 缺少 `domain` 列、重复语义列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、非法反代服务器地址、同表多服务器或数据行存在非空额外字段时，均在联网写入前报错并给出行号或域名；未识别列与空表头列只产生警告；
+- `server`（兼容 `服务器`、`server_ip`、`backend_ip`、`ip`）：后端服务器地址或 `server_config.json` 中的服务器名；支持纯 IP 与带修饰噪音的写法（如 `A(192.0.2.20)`、`A192.0.2.20`、`1(192.0.2.20)`），解析时提取唯一 IP 并去掉噪音；独立阶段逐行解析所属服务器并分组，解析后的服务器 `ip` 用于宝塔、目标机 nginx 与该行在 `routes.map` 中的后端目标；完整部署仍要求同一表内指向同一后端服务器；
+- `reverse_server`（兼容 `反代服务器`）：可选列，也可整列缺省；每行可留空（沿用所属服务器 `ip_reverse`，缺省回退 `ip`）或填写 `servers` 中的服务器名/IP、`vps.vps_set` 条目名或其 `ips` 中的 IP，同样支持带修饰噪音的 IP 值；填写与所属 `server` 相同的取值表示基础方案（覆盖服务器默认 `ip_reverse`），填写独立反代表示增强方案；同一张表可按行混用不同后端服务器、基础方案与不同反代；格式非法、多个不同 IP、无法匹配配置、显式独立反代未在 `vps.vps_set` 配置或 `vps.vps_set` 条目名含多个 IP 时在预检报错；
+- 缺少 `domain` 列、重复语义列、空域名、非法域名、重复域名、非法注册商别名、非法限制品类等级、非法服务器地址、非法反代服务器地址或数据行存在非空额外字段时，均在联网写入前报错并给出行号或域名；未识别列与空表头列只产生警告；
 - `cf_account` 非空值必须存在于账号配置（CSV/Excel 的 `account` 列或旧版 JSON 的 `accounts`）中，由 CF 阶段在联网写入/查询前校验；`wp_site_table.py validate --cf-config` 可在本地预检阶段提前校验；账号列仅支持账号名，空白表示使用默认账号；
-- 线上部署需要的阶段要求主表存在 `server` 列且每行非空；显式 `--server` 与主表推导结果不一致时在写入前中止；`reverse_server` 列可整列缺省，旧表行为不变；
+- 需要目标服务器的独立阶段要求主表存在 `server` 列且每行值非空并可映射到 `server_config.json`；多服务器表按服务器首次出现顺序分组，显式 `--server` 作为筛选器只处理该服务器行，未传时处理全部分组；完整部署与 `ledger --import-result` 仍要求单服务器表，单服务器表显式 `--server` 不一致时在写入前中止；`reverse_server` 列可整列缺省，旧表行为不变；
 - 目标机站点表上传前由已解析域名重新生成每行一个根域名的兼容文件，不直接上传原始主表；
-- `wp_site_table.py validate` 会输出 `服务器` 与 `反代目标` 摘要（基础方案与各独立反代 IP/vps 条目及行数），并校验显式反代配置与 `vps.vps_set`；`export` 的 JSON 记录包含 `registrar_account`、`email_prefixes`、`email_prefixes_explicit` 与 `reverse_server`（表列规范化后的取值，不解析为 IP）。
+- `wp_site_table.py validate` 会输出 `服务器`（多服务器时输出分组）与 `反代目标` 摘要（基础方案与各独立反代 IP/vps 条目及行数），并校验显式反代配置与 `vps.vps_set`；`export` 的 JSON 记录包含 `registrar_account`、`email_prefixes`、`email_prefixes_explicit` 与 `reverse_server`（表列规范化后的取值，不解析为 IP）。
 
 只读预检与跨语言导出使用 `pys/wp_site_table.py`：
 
@@ -345,7 +345,7 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--server` | 由主表 `server` 列推导 | `server_config.json` 中的服务器名称，例如 `server2`；显式提供时必须与主表推导结果一致 |
+| `--server` | 由主表 `server` 列推导 | `server_config.json` 中的服务器名称或 IP，例如 `server2`；核心独立阶段在多服务器表下作为筛选器（只处理该服务器行），未提供时处理全部分组；完整部署与 `ledger --import-result` 仍要求单服务器表且显式值必须与主表一致 |
 | `--cf-account` | `account1`；`deploy_defaults.json` 的 `deploy.cf_account` 可覆盖为空 | 主表 `cf_account`/`CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `cf_account` 非空的行按表列账号执行；默认参数明确留空时完整部署/CF 写阶段不再回退 `account1`，空账号行需显式传 `--cf-account`（`cf-status` 保留环境变量/account1 兜底） |
 | `--table` | 必填，可在部署默认参数中配置 `table` | 统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列不影响读取）；无表头旧表会被拒绝 |
 | `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON（`columns` 映射表头到规范字段、`registrars` 映射注册商别名）；优先级：显式参数 > `deploy_defaults.json` 的 `paths.table_config` > `deploy_configs/site_table.json` > 内置别名；模板见 [Config/deploy_configs_templates/site_table.json](../../../../../Config/deploy_configs_templates/site_table.json) |
@@ -465,16 +465,16 @@ API 域名商阶段在 `--ss-workers` 域名并发之外，还会有适配器内
 | `ns` | 按 NS 表更新 API 域名商 NS，未命中适配器或未配置适配器时记 `manual` | `--ns-table`（NS 表或结果 CSV）、可选 `--table` 补充注册商提示、域名商配置（可选） | 结果 CSV | 支持 `--dry-run`、`--offset/--limit`、`--allow-dnssec-risk`；OpenProvider 启用/未知 DNSSEC 默认记 `blocked`；不需要 CF 或服务器配置 |
 | `activation` | 只轮询 CF 账号中现有 zone 的激活状态 | `--cf-config`、`--cf-account`、`--table` | 结果 CSV | 支持主表 `CF账号` 列逐行指定账号；不创建 zone、不写 DNS；缺失 zone 记 `missing-zone` 错误；可用 `--trigger-check` |
 | `cf-status` | 按建站表只读批量核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关 | `--table`、CF 凭据（配置文件或环境变量，见下文）、可选域名商配置 | 只读检查结果 CSV 与控制台汇总；不修改任何远端配置 | 支持主表 `CF账号` 列逐行指定账号；默认先查指定/环境变量/表列主账号，可用 `--fallback-other-accounts` 回退其他账号；支持跳过公共 DNS 或注册商 NS 查询 |
-| `cf-zone-dns` | 创建/复用 zone 并按每行入口目标补齐 `@`/`www` DNS，输出 NS 表 | `--table`、CF 配置、服务器与反代目标（由主表推导或 `--server` 校验） | CF zone/DNS、NS 表、结果 CSV | 支持主表 `CF账号` 列逐行指定账号与 `反代服务器` 列逐行目标；与完整部署的 CF 阶段共用实现；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启；`--reverse-ip` 仅用于全表目标一致时核对 |
+| `cf-zone-dns` | 创建/复用 zone 并按每行入口目标补齐 `@`/`www` DNS，输出 NS 表 | `--table`、CF 配置、服务器与反代目标（由主表逐行解析，`--server` 可筛选单台服务器） | CF zone/DNS、NS 表、结果 CSV（追加 `server` 列） | 支持主表 `CF账号` 列逐行指定账号、多服务器表与 `反代服务器` 列逐行目标；与完整部署的 CF 阶段共用实现；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启；`--reverse-ip` 仅用于全表目标一致时核对 |
 | `cf-remove-moved` | 预览或删除 CF 账号中 `status=moved` 的 zone，释放 zone 名额 | `--cf-account`（必须显式指定单个账号）、`--cf-config`、可选 `--offset/--limit` | 默认只读预览并写结果 CSV；加 `--execute` 才逐个回读确认 `moved` 后删除 | 不触碰 `active`/`pending` 等其它状态；删除前状态变化记 `skipped-not-moved`；仅处理 `moved` 占用名额，待激活 zone 达到上限时需先激活已有 zone 后分批重跑 |
-| `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器与逐行入口目标（由主表推导或 `--server` 校验） | CF 配置、结果 CSV | 支持主表 `CF账号`、`反代服务器` 与 `邮箱前缀` 列逐行指定账号、入口目标与邮箱前缀白名单；不创建 zone；缺失 zone 记错误；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启；`--reverse-ip` 仅用于全表目标一致时核对 |
-| `bt` | 只在宝塔创建空站并写 WordPress 伪静态 | `--table`、人员映射、服务器（由主表推导） | 宝塔站点、结果 CSV | 预查现有站点；受 `--bt-interval` 与并发控制 |
-| `bt-server` | 上传建站批次并在目标宝塔服务器本机新建网站（`btpython`，不走 HTTP API） | `--table`、`server_config.json`、人员映射、SSH/SCP | 远端运行目录（批次、脚本、状态、日志）、本地结果 CSV | 单后端服务器；别名为主域与 `www.<主域>`；支持 `--dry-run`/`--report`/`--only`、`--remote-run-dir`、`--remote-script`、`--remote-timeout`；不参与部署记录 |
-| `routes` | 按独立反代目标生成并推送 `routes.map`，合并后 reload 各反代 nginx | `--table`、`--admin-id`（tenants 模式）、服务器与反代目标（由主表推导） | 各反代配置、本地分组 map、结果 CSV | 基础方案行不参与；全表基础方案时跳过；多目标按 `<基名>.<反代IP>.conf` 生成本地文件 |
-| `nginx` | 上传站点表并维护目标机 nginx vhost | `--table`、服务器（由主表推导） | 远端站点表与 nginx、结果 CSV | 同完整部署的 nginx 阶段 |
-| `ledger` | 查看部署记录各阶段覆盖数量，或从历史结果 CSV 导入成功记录 | `--table`；导入时需可解析 CF 配置、服务器配置、反代目标与 provision 生效参数；`--import-result`（可重复）、`--dry-run` | 部署记录 JSON | 不带 `--import-result` 时只读；导入只写入参数一致的成功状态；失败状态不会写入或覆盖已有成功记录 |
+| `cf-provision` | 只对已存在 zone 执行 DNS/SSL/邮箱/安全/加速 provision | `--table`、CF 配置、服务器与逐行入口目标（由主表逐行解析，`--server` 可筛选单台服务器） | CF 配置、结果 CSV（追加 `server` 列） | 支持主表 `CF账号`、`反代服务器` 与 `邮箱前缀` 列逐行指定账号、入口目标与邮箱前缀白名单，支持多服务器表；不创建 zone；缺失 zone 记错误；默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启；`--reverse-ip` 仅用于全表目标一致时核对 |
+| `bt` | 只在宝塔创建空站并写 WordPress 伪静态 | `--table`、人员映射、服务器（由主表逐行解析，`--server` 可筛选） | 宝塔站点、结果 CSV（追加 `server` 列） | 按服务器分组创建客户端、预检与 PHP 回退；多服务器远端预检失败按组隔离；预查现有站点；受 `--bt-interval` 与并发控制 |
+| `bt-server` | 按服务器分组上传建站批次并在各目标宝塔服务器本机新建网站（`btpython`，不走 HTTP API） | `--table`、`server_config.json`、人员映射、SSH/SCP | 各服务器远端运行目录（批次、脚本、状态、日志）、本地合并结果 CSV（追加 `server` 列） | 支持多后端服务器分组；别名为主域与 `www.<主域>`；支持 `--dry-run`/`--report`/`--only`、`--server` 筛选、`--remote-run-dir`、`--remote-script`、`--remote-timeout`；不参与部署记录 |
+| `routes` | 按独立反代目标生成并推送 `routes.map`，合并后 reload 各反代 nginx | `--table`、`--admin-id`（tenants 模式）、服务器与反代目标（由主表逐行解析） | 各反代配置、本地分组 map、结果 CSV（追加 `server` 列） | 支持多后端服务器，各行以自己的后端 `ip` 作为路由目标；基础方案行不参与；全表基础方案时跳过；多目标按 `<基名>.<反代IP>.conf` 生成本地文件 |
+| `nginx` | 按服务器分组上传站点表并维护目标机 nginx vhost | `--table`、服务器（由主表逐行解析，`--server` 可筛选） | 各服务器远端站点表与 nginx、结果 CSV（追加 `server` 列） | 多服务器分组执行，单组失败隔离；ledger key 含服务器名 |
+| `ledger` | 查看部署记录细分进度或从历史结果 CSV 导入成功记录 | `--table`；导入时需可解析 CF 配置、服务器配置、反代目标与 provision 生效参数；`--import-result`（可重复）、`--dry-run`、`--details`（逐域名缺失阶段） | 部署记录 JSON | 不带 `--import-result` 时只读；导入只写入参数一致的成功状态；失败状态不会写入或覆盖已有成功记录 |
 
-所有子命令支持 `--result-csv` / `--no-result-csv`、`--verbose`/`--quiet`/`--log-file`、`--offset`/`--limit` 与 `--progress-interval`（按阶段适用）。`ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx` 同时支持部署记录选项 `--deploy-ledger`/`--ledger`/`-L`、`--no-deploy-ledger`、`--force-stages`/`-F`；`dnssec`、`cf-status`、`cf-remove-moved` 不参与部署记录。默认结果 CSV 位于输入表同目录，命名为 `stage_<阶段>-<输入表名>-<时间戳>.csv`；退出码约定与完整部署一致。`cf-zone-dns`、`cf-provision`、`activation`、`cf-status` 与完整部署均支持主表可选 `CF账号` 列：表列非空时按行使用对应配置账号，空白行使用 `--cf-account` 默认账号（`cf-status` 还支持环境变量凭据）；账号名在联网前统一校验，结果 CSV 的 `cf_account` 列记录实际使用的账号。`cf-zone-dns`、`cf-provision`、`routes` 与完整部署共用行级反代拓扑解析：`反代服务器` 列与 `server_config.json` 的 `vps.vps_set` 校验及错误提示与完整部署一致；`--reverse-ip` 只在全表入口目标一致时用于核对，多目标批次请使用 `反代服务器` 列。
+所有子命令支持 `--result-csv` / `--no-result-csv`、`--verbose`/`--quiet`/`--log-file`、`--offset`/`--limit` 与 `--progress-interval`（按阶段适用）。`ns`、`activation`、`cf-zone-dns`、`cf-provision`、`bt`、`routes`、`nginx` 同时支持部署记录选项 `--deploy-ledger`/`--ledger`/`-L`、`--no-deploy-ledger`、`--force-stages`/`-F`；`dnssec`、`cf-status`、`cf-remove-moved` 不参与部署记录。默认结果 CSV 位于输入表同目录，命名为 `stage_<阶段>-<输入表名>-<时间戳>.csv`；通用阶段结果 CSV（`bt`、`routes`、`nginx`、`cf` 等共享结果模型，`cf-status` 独立字段除外，`bt-server` 字段见下节）字段末尾追加 `server`（规范服务器名，不适用服务器的阶段为空），多服务器表输出一份合并结果并保持主表行顺序；退出码约定与完整部署一致。`cf-zone-dns`、`cf-provision`、`activation`、`cf-status` 与完整部署均支持主表可选 `CF账号` 列：表列非空时按行使用对应配置账号，空白行使用 `--cf-account` 默认账号（`cf-status` 还支持环境变量凭据）；账号名在联网前统一校验，结果 CSV 的 `cf_account` 列记录实际使用的账号。`cf-zone-dns`、`cf-provision`、`routes` 与完整部署共用行级反代拓扑解析：`反代服务器` 列与 `server_config.json` 的 `vps.vps_set` 校验及错误提示与完整部署一致；`--reverse-ip` 只在全表入口目标一致时用于核对，多目标批次请使用 `反代服务器` 列。多服务器表在 `bt`、`bt-server`、`nginx` 中按服务器首次出现顺序执行，某台服务器远端预检失败只隔离该组并记 `error`，其余服务器继续，最终退出码为 1。
 
 ```powershell
 # 仅检查 NS 表中域名的 DNSSEC 状态（当前仅 OpenProvider 支持），不修改
@@ -514,13 +514,13 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 
 ### 服务器端建站 bt-server
 
-`bt-server` 是宝塔建站的服务器端并行路径：本地读取统一建站主表，生成宝塔五列批量文件（`主域,www.<主域>|根目录|0|0|PHP版本`），上传到目标服务器后通过 `/usr/bin/btpython` 执行 `create_baota_sites.py --new-site` 新建站点；不经过宝塔 HTTP API。它不要求站点文件或 `wp-config.php` 已部署，创建后写入 WordPress 伪静态，并在站点目录已有 `.user.ini` 时快照并保留原条目（空站保持宝塔默认）；不创建 FTP/数据库，不修改 SSL/DNS。
+`bt-server` 是宝塔建站的服务器端并行路径：本地读取统一建站主表，按主表服务器列分组，为每组生成宝塔五列批量文件（`主域,www.<主域>|根目录|0|0|PHP版本`），上传到对应服务器后通过 `/usr/bin/btpython` 执行 `create_baota_sites.py --new-site` 新建站点；不经过宝塔 HTTP API。它不要求站点文件或 `wp-config.php` 已部署，创建后写入 WordPress 伪静态，并在站点目录已有 `.user.ini` 时快照并保留原条目（空站保持宝塔默认）；不创建 FTP/数据库，不修改 SSL/DNS。
 
-- 主表所有有效行必须指向同一台后端服务器；目录为 `<sites-home>/<映射后人员目录>/<主域>/wordpress`，`sites-home` 默认 `/www/wwwroot`。缺少人员列的行跳过并记 `bt_status=skipped`；人员映射缺失时按原值作目录名并输出警告。
-- PHP 版本优先使用 `--php-version` 或 `deploy_defaults.json` 的 `deploy.php_version`；本地先通过只读 SSH 检查服务器已安装版本，未安装时回退到已安装的最高版本（跳过纯静态 `00`），没有可用版本时预检失败。
-- 默认上传当前仓库的 `sh/backup_sites/create_baota_sites.py` 到远端稳定运行目录（按主表路径派生的 `/www/bt_server/<表名>-<短哈希>`，可用 `--remote-run-dir` 覆盖），重跑同一张表复用远端状态目录、日志与结果以支持续跑；`--remote-script <path>` 可改用服务器上已安装且支持 `--new-site` 的脚本。
-- `--dry-run` 上传到远端临时目录执行只读预检，不写站点或状态，也不写本地结果 CSV；`--report` 同样使用临时目录只读对账远端面板站点、vhost、域名绑定、伪静态与状态标记，并把对账结果写到本地结果 CSV；默认创建模式写本地结果 CSV，失败时仍尽量取回远端结果。
-- 本地结果 CSV 字段为 `source_domain,target_domain,user,layer,bt_status,site_id,php,path,note,log_file`；`bt_status` 取值为 `created`（新建成功）、`exists`（已存在跳过或补齐，`note` 记 `skipped`/`repaired`）、`skipped`（缺少人员等跳过）与 `error`（冲突或失败）。`--report` 将远端 `ok` 映射为 `exists`、`missing` 映射为 `skipped`、`incomplete`/`conflict` 映射为 `error`。
+- 主表按 `server` 列逐行解析并分组，组顺序按服务器首次出现顺序；显式 `--server` 只处理该服务器组。目录为 `<sites-home>/<映射后人员目录>/<主域>/wordpress`，`sites-home` 默认 `/www/wwwroot` 且由所有服务器统一使用。缺少人员列的行跳过并记 `bt_status=skipped`；人员映射缺失时按原值作目录名并输出警告。
+- 每台服务器独立执行只读 SSH 预检与 PHP 版本选择：优先使用 `--php-version` 或 `deploy_defaults.json` 的 `deploy.php_version`，该服务器未安装时回退到其已安装的最高版本（跳过纯静态 `00`），没有可用版本时仅该服务器组预检失败；不同服务器实际可使用不同 PHP。
+- 默认上传当前仓库的 `sh/backup_sites/create_baota_sites.py` 到远端稳定运行目录（按主表路径派生的 `/www/bt_server/<表名>-<短哈希>`，可用 `--remote-run-dir` 覆盖），重跑同一张表复用远端状态目录、日志与结果以支持续跑；多服务器表在每台服务器上独立复用该目录。`--remote-script <path>` 可改用服务器上已安装且支持 `--new-site` 的脚本。
+- `--dry-run` 上传到远端临时目录执行只读预检，不写站点或状态，也不写本地结果 CSV；`--report` 同样使用临时目录只读对账远端面板站点、vhost、域名绑定、伪静态与状态标记，并把对账结果写到本地结果 CSV；默认创建模式写本地结果 CSV，失败时仍尽量取回远端结果。多服务器表某台服务器远端预检失败只把该组记为 `error`（`note` 以 `preflight_failed` 开头），其余服务器继续，最终退出码为 1。
+- 本地结果 CSV 字段为 `source_domain,target_domain,user,layer,bt_status,site_id,php,path,note,log_file,server`；一次运行输出一份合并结果，`server` 为规范服务器名，`bt_status` 取值为 `created`（新建成功）、`exists`（已存在跳过或补齐，`note` 记 `skipped`/`repaired`）、`skipped`（缺少人员等跳过）与 `error`（冲突、预检失败或创建失败）。`--report` 将远端 `ok` 映射为 `exists`、`missing` 映射为 `skipped`、`incomplete`/`conflict` 映射为 `error`。
 - 远端脚本继续使用单写者锁、写前预检、逐站进度/心跳、状态标记、`nginx -t` 后统一重载一次，不自动删除站点或文件；`--remote-timeout` 默认 `3600` 秒。目标机需具有 `/usr/bin/btpython`、宝塔面板目录与已安装 PHP；创建模式需要 root。
 
 ```powershell
@@ -567,8 +567,10 @@ flowchart LR
 - `registrar_ns`、`registrar_ns_provider`、`registrar_ns_status`：通过已配置 API 域名商适配器读取的当前 NS，状态为 `match` / `mismatch` / `unknown` / `not-found` / `no-cf-ns` / `error` / `skipped:no-provider` / `skipped:disabled`；未配置适配器或域名商未接入 API 时不会修改任何内容；`--skip-registrar-ns` 可跳过；可用 `--registrar-config`、`--registrar-account` 或兼容的 `--spaceship-config` / `--ss-account` 指定配置；
 - `dns_record_count`、`dns_proxy`、`dns_records`：DNS 记录数量、`@`/`www` 代理状态摘要与完整记录列表（`类型 名称 内容 proxied=yes/no ttl=...`，多条用 `; ` 分隔）；
 - `email_routing_enabled`、`email_routing_status`、`email_catch_all_enabled`、`email_catch_all_targets`、`email_target_verified`、`email_required_dns`：邮箱路由启用状态、catch-all 规则与目标、目标邮箱验证状态、所需 MX/SPF/DKIM 记录是否齐全；非 `active` zone 跳过邮箱检查并记 `skipped:zone-not-active`；未启用时不继续读取 catch-all 与所需记录；
-- `ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`development_mode`：zone 功能开关当前值；未返回的项留空并在 `warnings` 提示；
-- `result` 为 `ok` / `warn` / `error`，`warnings` 列出缺失 zone、未激活、NS 不一致、功能开关未开启、邮箱未启用/未验证/所需记录缺失等发现项，`errors` 只记录读取失败或阶段错误。
+- `ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`development_mode`：zone 功能开关当前值；接口未返回的项留空，不按未开启告警（例如当前 API 不返回 `speed_brain`）；返回但未开启的项写入 `warnings`；
+- `result` 为 `ok` / `warn` / `error`，`warnings` 列出缺失 zone、未激活、NS 不一致、功能开关未开启、邮箱未启用/未验证/所需记录缺失等发现项，`errors` 只记录读取失败或阶段错误；
+- **检查深度与范围**：本阶段没有浅/深分档参数，固定执行本节列出的只读检查；`--skip-public-ns`、`--skip-registrar-ns` 只跳过对应查询，`--summary-only` 只影响输出。检查只遍历 `--table` 中的域名，不会扫描其它 CF 账号中未列入主表的 zone；外部清单中多出的域名要先补进主表后再核对，`zone_status=active` 仅表示 NS 已生效，不代表 DNS 记录和邮箱转发已配置；
+- **当前未覆盖项**：`dns_records` 只列出记录，不校验 `@`/`www` A/AAAA 内容是否等于期望入口 IP；邮箱检查只覆盖 catch-all，不检查 prefix-only 白名单规则（`wp-site:prefix:` 命名规则）；公共 DNS 只查询 NS，不查询公共 MX/SPF/DKIM；所需记录比对基于 CF zone 内的记录。
 
 **退出码与边界**：
 
@@ -694,19 +696,24 @@ flowchart TB
 - `routes`：按独立反代目标记录指纹，包含目标 IP、远端 map 路径、scheme/reverse-mode/admin-id 与 map 行内容；基础方案行不参与。
 - `nginx`：按整批记录指纹，包含服务器名称/IP、远端站点表路径与排序后的域名列表；`--force-nginx` 总是重跑且不跳过。
 
+**细分配置进度（审计与续接）**：`wp_site_stage.py ledger` 在阶段记录基础上派生更细的进度，不改变记录文件结构：`zone`（CF zone/分配 NS）、`dns`（DNS 记录 `@`/`www` 配置，取 `cf` 阶段 `dns_status` 或 `provision` 阶段 `record_status` 中覆盖所需记录的一项）、`ns`（自动 NS 成功）、`provision`、`ssl`、`security`（基础安全/加速）、`email`（仅 `ok` 记为完成，`deferred:requires-active-zone` 等单独统计）、`bt`、`activation`。默认输出各细项覆盖数量与邮箱状态分布；加 `--details` 会逐域名列出 `missing=` 缺失阶段以及 `dns` 来源、`email`、`ns`、`ssl`、`security`、`bt`、`activation` 状态，可直接用于审计和续接。只统计主表中的域名；主表没有 ledger 记录的域名会全部记为缺失。
+
 记录行为与边界：
 
 - 参数变化、无记录、强制重跑或记录格式异常时不跳过；真正执行前会清除该阶段旧记录，失败或中断不会留下成功记录。记录文件损坏时先备份为 `<文件名>.corrupt-<时间戳>` 再忽略旧内容。
 - `--force-stages` 可用短选项 `-F`，阶段名可写 `cf`、`ns`、`provision`、`bt`、`activation`、`routes`、`nginx` 或 `all`；记录路径可用 `--deploy-ledger` / `--ledger` / `-L`。
 - **分批表共享记录**：记录默认按输入表名生成；`wp_site_table.py diff` 生成的批次子表若未显式传 `--deploy-ledger /path/to/deploy_results/<主表名>.deploy-ledger.json`，会使用 `<批次表名>.deploy-ledger.json` 而无法命中主表进度，跨批次续跑和最终完整主表收口应指向同一份记录。
 - **未激活域名与邮箱补配收口**：激活等待超时的域名不写 `activation` 记录，`provision` 保留 `deferred:requires-active-zone`；若 zone 之后已变为 `active`，带共享记录用同一张批次表重跑完整部署即可跳过已成功阶段，只检查剩余未激活域名并补记 `activation`、自动补配邮箱和更新 `provision` 记录；仍在等待时可加 `--trigger-check`。
-- `ledger` 子命令不带 `--import-result` 时只读显示各阶段覆盖数量；带一个或多个 `--import-result` 时按当前主表、CF账号、服务器、反代目标与 provision 生效参数计算指纹并导入历史结果 CSV 中的成功状态，`--dry-run` 只预览。导入只接受含 `domain` 列的结果文件，空值、`manual`、`unverified`、`blocked`、`error`、`pending_verification` 等状态不会导入；已有记录会被同阶段的新成功结果覆盖。
+- `ledger` 子命令不带 `--import-result` 时只读显示细分阶段覆盖数量（含 `dns`/`ssl`/`security`/`email` 等）与邮箱状态分布，加 `--details` 输出逐域名缺失阶段；带一个或多个 `--import-result` 时按当前主表、CF账号、服务器、反代目标与 provision 生效参数计算指纹并导入历史结果 CSV 中的成功状态，`--dry-run` 只预览。导入只接受含 `domain` 列的结果文件，空值、`manual`、`unverified`、`blocked`、`error`、`pending_verification` 等状态不会导入；已有记录会被同阶段的新成功结果覆盖。
 - 部署记录只是“本机记录过的成功”，不会发现远端被手工改动、zone 被删除或域名转到其它账号等外部变化；需要重新核对时删除对应记录、使用 `--force-stages`，或运行 `cf-status` 只读检查。
 - `--log-file` 未指定时不写日志文件；建议与其他运行记录一起放入专门的目录（例如 `deploy_results/logs/`），避免与源码、输入表和配置混放。
 
 ```powershell
-# 查看当前部署记录进度
+# 查看当前部署记录进度（细分阶段覆盖）
 python $pys/wp_site_stage.py ledger --table /path/to/table.csv
+
+# 逐域名列出缺失阶段与 DNS/邮箱/激活状态（审计与续接）
+python $pys/wp_site_stage.py ledger --table /path/to/table.csv --details
 
 # 预览并导入历史结果（导入前只读预览）
 python $pys/wp_site_stage.py ledger --table /path/to/table.csv `
@@ -789,13 +796,14 @@ python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
 ```
 
-现有离线测试覆盖统一建站主表解析（默认英文表头、列顺序与多余列忽略、中文别名兼容、带修饰噪音的服务器值 IP 提取、TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器解析、CF账号预检与导出）、行级反代目标解析（留空继承 `ip_reverse`、显式与后端同值的基础方案、独立反代与 `vps.vps_set` 校验、按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost/Wix 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁、部署记录参数指纹/原子写回/损坏备份/强制阶段、历史结果导入与完整流程跳过，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
+现有离线测试覆盖统一建站主表解析（默认英文表头、列顺序与多余列忽略、中文别名兼容、带修饰噪音的服务器值 IP 提取、TSV/CSV、编码、表头与注册商/CF账号/反代服务器别名、字段校验、服务器分组与 `--server` 筛选、CF账号预检与导出）、行级反代目标解析（留空继承所属服务器 `ip_reverse`、显式与所属后端同值的基础方案、独立反代与 `vps.vps_set` 校验、多服务器表按行混合与分组）、按独立反代分组的 `routes.map` 生成与路径派生（多服务器行使用各自后端 IP）、按行 Cloudflare DNS 目标与混合 A/AAAA 记录类型、`bt`/`bt-server`/`nginx` 多服务器分组执行与远端预检失败隔离、结果 CSV `server` 列、NS 表读取、远端站点表生成、配置解析、CLI 参数、NS/结果 CSV，以及 Cloudflare、Spaceship、宝塔与激活阶段的基础流程，包括 provision 配置优先级、激活后邮箱补配、Cloudflare `moved` zone 预览/回读确认后删除与异常记录、`cf-status` 只读批量检查（账号与环境变量优先级、主表 CF账号 列逐行路由、跨账号回退与账号不一致警告、公共 NS DoH 解析与回退、注册商 NS 状态、DNS/设置/邮箱转发/功能开关字段、警告与读取错误退出码）、主表 CF账号 驱动的 zone/DNS、provision、激活与邮箱补配多账号路由、宝塔预查与已有站点跳过伪静态、域名商适配器注册/默认发现/错误分类/无效默认配置跳过、Hostinger/NameSilo/OpenProvider/Ultahost/Wix 适配器、批量列表索引与账号限定、回读与未确认语义、读请求有界重试与写请求不自动重发、写后回读对账、请求节流熔断、OpenProvider DNSSEC 状态解析/幂等关闭/回读与 NS 门禁、部署记录参数指纹/原子写回/损坏备份/强制阶段、历史结果导入与完整流程跳过，以及独立阶段入口；测试不访问真实 API。真实 Cloudflare、各域名商 API（包括 OpenProvider DNSSEC 关闭真实写入）与宝塔接口的完整端到端行为仍需在测试环境验证；接入真实账号时建议先执行 `ns --dry-run --table /path/to/table.csv` 与 `--limit` 小批量验证，删除 moved zone 前先运行 `cf-remove-moved` 预览核对清单；`cf-status` 建议先用 `--limit` 小批量核对结果列与权限。
 
 ## 相关文档
 
 - [建站命令行说明](../Readme@建站命令行说明.md)
 - [批量建站总览：流程、域名商接入与阶段独立执行](../Readme@批量建站总览.md)
 - [服务器端宝塔建站阶段（bt-server）设计](DESIGN.bt-server.md)
+- [同表多服务器阶段设计](DESIGN.multi-server-table.md)
 - [本地建站阶段 wp_site_local](local/README.md)
 - [域名商适配器开发约定](registrars/README.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)

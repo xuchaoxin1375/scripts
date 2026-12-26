@@ -13,6 +13,7 @@ import os
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,17 @@ PER_DOMAIN_STAGES = ("cf", "ns", "provision", "bt", "activation")
 BATCH_STAGES = ("routes", "nginx")
 ALL_STAGES = PER_DOMAIN_STAGES + BATCH_STAGES
 DNS_OK_STATUSES = {"added", "updated", "unchanged"}
+DETAIL_STAGE_LABELS: tuple[tuple[str, str], ...] = (
+    ("zone", "zone（CF zone/分配 NS）"),
+    ("dns", "dns（DNS 记录 @/www）"),
+    ("ns", "ns（注册商 NS 更新）"),
+    ("provision", "provision（CF provision）"),
+    ("ssl", "ssl（SSL 模式）"),
+    ("security", "security（基础安全/加速）"),
+    ("email", "email（邮箱转发）"),
+    ("bt", "bt（宝塔站点）"),
+    ("activation", "activation（CF 激活）"),
+)
 
 STAGE_ALIASES: dict[str, str] = {
     "cf": "cf",
@@ -438,6 +450,118 @@ def hydrate_activation_state(state: ZoneState, evidence: Mapping[str, Any]) -> b
     return True
 
 
+def _entry_mapping(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _record_names(params: Mapping[str, Any]) -> list[str]:
+    names = params.get("record_names")
+    if isinstance(names, list) and names:
+        return [str(item) for item in names if str(item).strip()]
+    return ["@", "www"]
+
+
+def domain_progress(stages: Mapping[str, Any] | None) -> dict[str, Any]:
+    """把单域名阶段记录拆成更细的配置进度，供审计与续接展示。
+
+    细分项均从已有 ledger 证据派生，不改变记录文件结构：
+    zone（CF zone）、dns（DNS 记录配置）、ns（自动 NS 成功）、provision、
+    ssl、security、email、bt、activation。``dns`` 取 CF 阶段
+    ``dns_status`` 或 provision 阶段 ``record_status`` 的并集，二者任一
+    覆盖所需记录即视为已执行；邮箱只有 ``ok`` 记为完成，``deferred``
+    等状态保留在 ``email_status`` 中。
+    """
+    entries = _entry_mapping(stages)
+    cf_entry = _entry_mapping(entries.get("cf"))
+    cf_evidence = _entry_mapping(cf_entry.get("evidence"))
+    cf_params = _entry_mapping(cf_entry.get("params"))
+    prov_entry = _entry_mapping(entries.get("provision"))
+    prov_evidence = _entry_mapping(prov_entry.get("evidence"))
+    prov_values = _entry_mapping(prov_evidence.get("provision"))
+    prov_params = _entry_mapping(prov_entry.get("params"))
+
+    zone = bool(str(cf_evidence.get("zone_id") or "").strip())
+    dns_from_cf = zone and dns_status_ok(
+        str(cf_evidence.get("dns_status") or ""), _record_names(cf_params)
+    )
+    dns_from_provision = bool(prov_values) and dns_status_ok(
+        str(prov_values.get("record_status") or ""), _record_names(prov_params)
+    )
+    dns = bool(dns_from_cf or dns_from_provision)
+    dns_source = "cf" if dns_from_cf else ("provision" if dns_from_provision else "")
+
+    ns_entry = _entry_mapping(entries.get("ns"))
+    ns_evidence = _entry_mapping(ns_entry.get("evidence"))
+    ns_ok = ns_evidence_ok(ns_evidence)
+
+    provision = bool(prov_values)
+    ssl_status = str(prov_values.get("ssl_status") or "")
+    ssl_expected = bool(str(prov_params.get("ssl_mode") or "").strip())
+    ssl_ok = bool(ssl_status and not ssl_status.startswith("error:"))
+    security_status = str(prov_values.get("security_status") or "")
+    if "security" in prov_params or "optimize" in prov_params:
+        security_expected = bool(prov_params.get("security")) or bool(
+            prov_params.get("optimize")
+        )
+    else:
+        security_expected = bool(security_status)
+    security_ok = bool(
+        security_status.startswith("ok=") and "errors=" not in security_status
+    )
+    email_status = str(prov_values.get("email_status") or "")
+    email_ok = email_status == "ok"
+
+    bt_entry = _entry_mapping(entries.get("bt"))
+    bt_evidence = _entry_mapping(bt_entry.get("evidence"))
+    bt_status = str(bt_evidence.get("bt_status") or "")
+    bt_ok = bt_status in {"created", "exists"}
+
+    activation_entry = _entry_mapping(entries.get("activation"))
+    activation_evidence = _entry_mapping(activation_entry.get("evidence"))
+    activation_status = str(activation_evidence.get("activation") or "")
+    activation_ok = activation_status == "active"
+
+    missing: list[str] = []
+    checks = (
+        ("zone", zone),
+        ("dns", dns),
+        ("ns", ns_ok),
+        ("provision", provision),
+        ("bt", bt_ok),
+        ("activation", activation_ok),
+    )
+    for name, ok in checks:
+        if not ok:
+            missing.append(name)
+    if ssl_expected and not ssl_ok:
+        missing.append("ssl")
+    if security_expected and not security_ok:
+        missing.append("security")
+    if not email_ok:
+        missing.append("email")
+
+    return {
+        "zone": zone,
+        "dns": dns,
+        "dns_source": dns_source,
+        "ns": ns_ok,
+        "provision": provision,
+        "ssl": ssl_ok,
+        "ssl_status": ssl_status,
+        "ssl_expected": ssl_expected,
+        "security": security_ok,
+        "security_status": security_status,
+        "security_expected": security_expected,
+        "email": email_ok,
+        "email_status": email_status,
+        "bt": bt_ok,
+        "bt_status": bt_status,
+        "activation": activation_ok,
+        "activation_status": activation_status,
+        "missing": missing,
+    }
+
+
 def _now_text() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -756,6 +880,36 @@ class DeployLedger:
                     if stage in counts:
                         counts[stage] += 1
         return counts
+
+    def progress_summary(self, domains: Sequence[str] | None = None) -> dict[str, Any]:
+        """返回细分阶段覆盖与逐域名缺失项，用于部署记录的审计和续接。
+
+        ``domains`` 指定要检查的域名集合（保持传入顺序）；为 None 时统计
+        记录内的全部域名。表内没有记录的域名会全部记为缺失，便于发现漏配。
+        """
+        if domains is None:
+            with self._lock:
+                names = sorted(self._data["entries"].keys())
+        else:
+            names = [str(item).strip().lower() for item in domains]
+        counts = {key: 0 for key, _label in DETAIL_STAGE_LABELS}
+        email_statuses: Counter[str] = Counter()
+        rows: list[dict[str, Any]] = []
+        with self._lock:
+            for domain in names:
+                progress = domain_progress(self._data["entries"].get(domain, {}))
+                for key in counts:
+                    if progress.get(key):
+                        counts[key] += 1
+                email_status = progress.get("email_status") or "missing"
+                email_statuses[email_status] += 1
+                rows.append({"domain": domain, "progress": progress})
+        return {
+            "total": len(names),
+            "counts": counts,
+            "email_statuses": dict(email_statuses),
+            "domains": rows,
+        }
 
     def batch_keys(self) -> list[str]:
         with self._lock:

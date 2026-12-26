@@ -8,12 +8,12 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from .errors import ConfigError
-from .models import DomainRow, ReverseTarget, ServerInfo, VpsInfo
+from .models import DomainRow, ReverseTarget, ServerGroup, ServerInfo, VpsInfo
 from .paths import (
     default_cf_config_candidates,
     default_server_config_candidates,
@@ -211,11 +211,13 @@ def resolve_site_server(
     server_config: dict[str, Any],
     explicit_server: str = "",
 ) -> ServerInfo:
-    """按统一主表的服务器列解析批次目标服务器。
+    """按统一主表的服务器列解析批次目标服务器（完整部署单服务器语义）。
 
     - 统一主表要求服务器列存在且所有行指向同一个服务器；解析后把每行
       ``ip`` 设为该服务器的 ``ip``，用于 routes.map 后端目标；
-    - 显式 ``--server`` 必须与主表推导结果一致。
+    - 显式 ``--server`` 必须与主表推导结果一致；
+    - 完整部署暂不支持单表多服务器；独立阶段使用 ``resolve_server_groups``
+      按服务器分组，显式 ``--server`` 作为服务器筛选器。
     """
     if not rows:
         raise ConfigError("域名表为空，无法解析服务器。")
@@ -237,6 +239,7 @@ def resolve_site_server(
         raise ConfigError(
             f"统一主表指向多个服务器：{'、'.join(resolved_names)}；"
             "同一批只能部署到一个服务器，请按服务器拆表执行。"
+            "完整部署暂不支持单表多服务器，独立阶段可自动按服务器分组。"
         )
     server_name = resolved_names[0]
     if explicit and explicit != server_name:
@@ -248,6 +251,60 @@ def resolve_site_server(
     for row in rows:
         row.ip = server.ip
     return server
+
+
+def resolve_server_groups(
+    rows: Sequence[DomainRow],
+    server_config: dict[str, Any],
+    explicit_server: str = "",
+) -> list[ServerGroup]:
+    """按统一主表逐行解析所属服务器并分组。
+
+    - 每行 ``server`` 必须非空且能匹配 ``server_config.json``；
+    - 按服务器在主表中首次出现的顺序返回分组，组内行保持原表相对顺序；
+    - 解析后把每行 ``resolved_server`` 设为规范服务器名、``ip`` 设为该服务器 IP；
+    - 显式 ``--server`` 作为筛选器，仅返回该服务器组；主表不包含该服务器时
+      在联网写入前报错。
+    """
+    if not rows:
+        raise ConfigError("域名表为空，无法解析服务器。")
+    if not rows[0].has_server_column:
+        raise ConfigError("统一主表缺少服务器列；该阶段需要服务器列。")
+    groups: dict[str, ServerGroup] = {}
+    order: list[str] = []
+    for row in rows:
+        if not str(row.server or "").strip():
+            raise ConfigError(
+                f"统一主表中域名 {row.domain} 的服务器列为空；"
+                "该阶段要求每一行填写服务器地址。"
+            )
+        name = _match_server_name(server_config, row.server)
+        if name not in groups:
+            server = resolve_server(server_config, name)
+            groups[name] = ServerGroup(server=server, rows=[])
+            order.append(name)
+        server = groups[name].server
+        row.resolved_server = server.name
+        row.ip = server.ip
+        groups[name].rows.append(row)
+    result = [groups[name] for name in order]
+    explicit = str(explicit_server or "").strip()
+    if explicit:
+        explicit_name = _match_server_name(server_config, explicit)
+        for group in result:
+            if group.server.name == explicit_name:
+                return [group]
+        if len(result) == 1:
+            raise ConfigError(
+                f"--server={explicit} 与主表服务器解析结果 {result[0].server.name} 不一致；"
+                "请修正表格或命令参数。"
+            )
+        available = "、".join(group.server.name for group in result)
+        raise ConfigError(
+            f"--server={explicit} 与主表服务器解析结果不一致；"
+            f"主表服务器：{available}；请修正表格或命令参数。"
+        )
+    return result
 
 
 def _normalize_ip_text(value: str) -> str:
@@ -428,26 +485,17 @@ def _resolve_explicit_reverse_target(
     )
 
 
-def resolve_reverse_targets(
+def _resolve_reverse_targets_rows(
     rows: Sequence[DomainRow],
-    server: ServerInfo,
+    server_for_row: Callable[[DomainRow], ServerInfo],
     server_config: dict[str, Any],
 ) -> list[ReverseTarget]:
-    """按行解析 Cloudflare 入口目标并按反代 IP 分组。
-
-    - 行内 ``reverse_server`` 留空：沿用 ``server.reverse_ip``
-      （服务器配置的 ``ip_reverse``，缺省已回退为 ``ip``）；
-    - 显式填写：匹配 ``servers`` 名称/IP 或 ``vps.vps_set`` 条目名/IP；
-      解析结果等于后端服务器 IP 时为基础方案；显式指定独立反代时要求能在
-      ``vps.vps_set`` 找到反代配置；
-    - 同步把解析结果写入每行 ``reverse_ip``；
-    - 返回顺序按目标在表中首次出现的顺序排列。
-    """
     if not rows:
         return []
-    server_ip = _normalize_ip_text(server.ip)
     targets: dict[str, ReverseTarget] = {}
     for row in rows:
+        server = server_for_row(row)
+        server_ip = _normalize_ip_text(server.ip)
         manual = str(row.reverse_server or "").strip()
         if not manual:
             ip = _normalize_ip_text(server.reverse_ip)
@@ -477,6 +525,55 @@ def resolve_reverse_targets(
             target.vps = vps
         target.rows.append(row)
     return list(targets.values())
+
+
+def resolve_reverse_targets(
+    rows: Sequence[DomainRow],
+    server: ServerInfo,
+    server_config: dict[str, Any],
+) -> list[ReverseTarget]:
+    """按行解析 Cloudflare 入口目标并按反代 IP 分组（单服务器兼容入口）。
+
+    - 行内 ``reverse_server`` 留空：沿用 ``server.reverse_ip``
+      （服务器配置的 ``ip_reverse``，缺省已回退为 ``ip``）；
+    - 显式填写：匹配 ``servers`` 名称/IP 或 ``vps.vps_set`` 条目名/IP；
+      解析结果等于后端服务器 IP 时为基础方案；显式指定独立反代时要求能在
+      ``vps.vps_set`` 找到反代配置；
+    - 同步把解析结果写入每行 ``reverse_ip``；
+    - 返回顺序按目标在表中首次出现的顺序排列。
+    """
+    return _resolve_reverse_targets_rows(
+        rows, lambda _row: server, server_config
+    )
+
+
+def resolve_reverse_targets_for_groups(
+    rows: Sequence[DomainRow],
+    groups: Sequence[ServerGroup],
+    server_config: dict[str, Any],
+) -> list[ReverseTarget]:
+    """按行所属服务器解析 Cloudflare 入口目标并按反代 IP 分组。
+
+    ``rows`` 保持主表原始顺序；每个分组需已由 ``resolve_server_groups``
+    解析并把行的 ``resolved_server``/``ip`` 写回。``reverse_server`` 留空
+    时按该行所属服务器的 ``ip_reverse`` 解析，显式填写与所属服务器 IP
+    相同值时仍判为基础方案。
+    """
+    if not rows:
+        return []
+    by_name = {group.server.name: group.server for group in groups}
+
+    def server_for_row(row: DomainRow) -> ServerInfo:
+        name = str(row.resolved_server or "").strip()
+        server = by_name.get(name)
+        if server is None:
+            raise ConfigError(
+                f"域名 {row.domain} 的服务器 {row.server!r} 尚未解析；"
+                "请先运行服务器分组解析。"
+            )
+        return server
+
+    return _resolve_reverse_targets_rows(rows, server_for_row, server_config)
 
 
 def validate_reverse_record_types(

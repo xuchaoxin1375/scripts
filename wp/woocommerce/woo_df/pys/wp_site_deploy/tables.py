@@ -347,6 +347,7 @@ RESULT_FIELDS = [
     "activation",
     "errors",
     "ledger_skipped",
+    "server",
 ]
 
 MANUAL_NS_FIELDS = [
