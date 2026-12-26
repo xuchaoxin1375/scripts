@@ -61,6 +61,7 @@
 - 默认不安装 PowerShell 7，需要时加 `-InstallPwsh7`。
 - 下载默认走 `https://gh-proxy.org`，可用 `-GithubMirror` 或 `$env:PsGithubMirror` 覆盖；更新命令 `Update-ReposesConfiged` 支持 `-NoMirror` 直连。镜像与代理细节见 [Deploy-Guide.md](PS/docs/Deploy-Guide.md)。
 - 旧设备停留在早期 `Update-ReposesConfiged`（旧镜像 403、提示私有仓库或 remote 含嵌套镜像前缀）时，使用 [repair_mirror_remotes.py](PS/Git/scripts/repair_mirror_remotes.py) 的 `--update-scripts` 统一修复与升级；旧设备还没有该脚本时，先按 [Deploy-Guide.md](PS/docs/Deploy-Guide.md) 的「旧版本修复与升级」执行引导命令。
+- 有可用 HTTP(S) 代理时，部署脚本支持 `-Proxy http://127.0.0.1:7897`（`-NoProxy` 忽略代理环境变量）：代理生效时优先经代理直连原站，镜像作备用；`origin` 始终保存标准原站地址并自动修复旧镜像 remote，代理仅作用于本次执行，后续拉取继续设置代理环境变量或给 `Update-ReposesConfiged` 传 `-Proxy`。详见 [PS/Deploy/readme.md](PS/Deploy/readme.md)。
 - 参数较多时建议写进哈希表，完整参数、离线安装与沙箱调试见 [PS/Deploy/readme.md](PS/Deploy/readme.md)。
 
 ```powershell

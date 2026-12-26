@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 import shutil
 import subprocess
 import tempfile
@@ -130,6 +131,42 @@ def test_default_scripts_fetch_urls_bypass_mirror() -> None:
     assert "https://gitee.com/xuchaoxin1375/scripts.git" in urls
 
 
+def test_proxy_resolution_and_git_args() -> None:
+    saved = {name: os.environ.get(name) for name in module.PROXY_ENV_NAMES}
+    try:
+        for name in module.PROXY_ENV_NAMES:
+            os.environ.pop(name, None)
+        assert module.resolve_proxy_url(None, False) == ""
+        assert module.resolve_proxy_url("http://127.0.0.1:7898/", False) == "http://127.0.0.1:7898/"
+        assert module.resolve_proxy_url("http://127.0.0.1:7898", True) == ""
+        os.environ["HTTPS_PROXY"] = " http://127.0.0.1:7897 "
+        assert module.resolve_proxy_url(None, False) == "http://127.0.0.1:7897"
+        assert module.resolve_proxy_url(None, True) == ""
+        assert module.git_proxy_args("") == []
+        assert module.git_proxy_args("", True) == [
+            "-c",
+            "http.proxy=",
+            "-c",
+            "https.proxy=",
+            "-c",
+            "http.https://github.com.proxy=",
+            "-c",
+            "http.https://gitee.com.proxy=",
+        ]
+        assert module.git_proxy_args("http://127.0.0.1:7897") == [
+            "-c",
+            "http.proxy=http://127.0.0.1:7897",
+            "-c",
+            "https.proxy=http://127.0.0.1:7897",
+        ]
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def test_update_scripts_safe_force_and_fallback() -> None:
     if shutil.which("git") is None:
         print("skip: git missing")
@@ -248,6 +285,22 @@ def test_update_scripts_safe_force_and_fallback() -> None:
         assert tip == remote_v4
         assert used_url == bare.as_uri()
         assert len(failures) == 1 and bad_uri in failures[0]
+
+        # 显式代理参数会作为 git -c 传入；本地 file:// 仍可完成获取。
+        tip_proxy, used_proxy, failures_proxy = module.fetch_scripts_tip(
+            work,
+            "main",
+            [bare.as_uri()],
+            proxy_url="http://127.0.0.1:9",
+        )
+        assert tip_proxy == remote_v4 and used_proxy == bare.as_uri() and failures_proxy == []
+        tip_no_proxy, used_no_proxy, failures_no_proxy = module.fetch_scripts_tip(
+            work,
+            "main",
+            [bare.as_uri()],
+            no_proxy=True,
+        )
+        assert tip_no_proxy == remote_v4 and used_no_proxy == bare.as_uri() and failures_no_proxy == []
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

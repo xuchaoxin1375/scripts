@@ -6,6 +6,8 @@
 - 模块面向 PowerShell 7 编写（`CxxuPredictor` 需 7.5+，7.6 可直接用），部署脚本同时支持 Windows PowerShell 5.1 与 PowerShell 7，允许先部署模块再安装 PowerShell 7。
 - 默认不安装 PowerShell 7；需要时显式加 `-InstallPwsh7`。
 - 默认下载前缀为 `https://gh-proxy.org`，用于 git 克隆、raw 脚本与离线包；可用 `-GithubMirror` 或 `$env:PsGithubMirror` 替换。克隆失败会自动回退离线包。
+- 有可用 HTTP(S) 代理时用 `-Proxy <地址>`（如 `-Proxy http://127.0.0.1:7897`），未指定时读取 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`（兼容小写），`-NoProxy` 忽略代理环境变量与 `-Proxy`。代理生效时优先经代理直连 GitHub 原站，镜像作为备用；代理只作用于本次执行，不写入 remote URL 或全局 git 配置。该参数覆盖仓库克隆/更新及本脚本的 raw/离线包下载；Git for Windows 或 PowerShell 7 安装包由对应独立脚本下载，安装阶段受限时仍需配置系统代理或代理环境变量。
+- `remote.origin.url` 始终保存标准原站地址（如 `https://github.com/xuchaoxin1375/scripts.git`），镜像或代理只用于当前传输；更新已有仓库时会先归一旧版写入的镜像前缀 `origin`/`pushurl`，避免过期镜像 fetch 链接干扰拉取。后续拉取需要代理时继续设置代理环境变量，或给 `Update-ReposesConfiged` 传 `-Proxy`。
 - 目标目录已存在时默认尝试更新：git 部署 `fetch` 后 `reset --hard` 对齐远端；离线包部署先备份旧目录再重新下载最新包。保留本地改动用 `-SafeUpdate`，重装用 `-Force`。
 - 部署或更新完成后需重开终端并执行 `init`；若包含 dll 变更，按脚本提示运行 `Deploy-CompletionStack` 或 `Update-ReposesConfiged` 同步活件。Windows PowerShell 5.1 的可用功能与限制见 [Feature-Guide.md](../docs/Feature-Guide.md) 的 5.1 兼容章节。
 - 查看功能依赖与安装状态：运行 `Get-CxxuDependencyReport`，只读、默认零网络；完整清单与安装建议见 [Feature-Dependencies.md](../docs/Feature-Dependencies.md)。
@@ -94,6 +96,8 @@ $deployParams = @{
 |---|---|---|
 | `-RepoSource` | `github` | 仓库源；`gitee` 仅为兼容保留 |
 | `-GithubMirror`（别名 `-Mirror`） | `$env:PsGithubMirror`；未设置时 `https://gh-proxy.org` | 克隆、raw 与离线包共用的加速前缀；传空字符串表示直连 |
+| `-Proxy` | 空（读取代理环境变量） | 本次 git clone/fetch 与 raw/离线包下载使用的 HTTP(S) 代理；显式指定或环境变量生效时优先经代理直连原站，镜像作备用；仅作用于本次执行 |
+| `-NoProxy` | 关 | 忽略 `-Proxy` 与代理环境变量，Git 操作显式清空通用及 GitHub/gitee 代理配置；PowerShell Web 下载仍可能使用系统代理 |
 | `-Mode` | `Default` | `Default`：本地包 → git 克隆 → 离线包；`FromPackage`：重新下载离线包；`FromRemoteGit`：只走克隆 |
 | `-PackagePath` | 空 | 本地 zip 文件路径；与 `-Mode Default` 配合时优先使用，配合 `-Sandbox` 可完全离线 |
 | `-RepoPath` | `$env:SystemDrive\repos\scripts` | 仓库解压或克隆的目标目录 |
@@ -126,6 +130,8 @@ Deploy-CxxuPsModules -RepoPath 'D:\repos\scripts' -SafeUpdate -Verbose
 - 重新部署默认目录：`& $deployScript -Force`
 - 完全离线（已下载 zip）：`& $deployScript -Mode Default -PackagePath D:\downloads\scripts-main.zip`
 - 指定镜像：`& $deployScript -GithubMirror 'https://gh-proxy.org'`
+- 使用本机代理：`& $deployScript -Proxy 'http://127.0.0.1:7897'`
+- 使用代理且不回退镜像：`& $deployScript -Proxy 'http://127.0.0.1:7897' -GithubMirror ''`
 - 部署到其他目录：`& $deployScript -RepoPath D:\repos\scripts`
 - 沙箱回归：`& $deployScript -Sandbox -Mode FromPackage -KeepSandbox`
 
@@ -199,7 +205,8 @@ C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox
 |---|---|---|
 | 提示 Git 不可用 | 未安装 git | 按提示选择安装 Git 后重开终端重试，或选 2 直接下载压缩包；也可改用 `-Light` |
 | 目标目录已存在 | 之前部署残留 | 默认执行会尝试更新；需要重装时加 `-Force` 重命名旧目录，或用 `-RepoPath` 指定新目录 |
-| 镜像超时或返回错误页 | 镜像不可用或网络受限 | 换 `-GithubMirror`；或手动下载 zip 后用 `-PackagePath` |
+| 镜像超时或返回错误页 | 镜像不可用或网络受限 | 换 `-GithubMirror`；有代理时改用 `-Proxy http://127.0.0.1:7897` 直连原站；或手动下载 zip 后用 `-PackagePath` |
+| 旧 remote 含过期镜像前缀（403/429） | 旧版部署或旧版 `Update-ReposesConfiged` 把镜像写进 `origin` | 更新时脚本会自动把 `origin`/`pushurl` 归一为标准原站地址；也可先跑 `PS/Git/scripts/repair_mirror_remotes.py --root C:/repos`（见 [Deploy-Guide.md](../docs/Deploy-Guide.md) 的「旧版本修复与升级」） |
 | 执行策略拒绝运行 | 用户级策略为 Restricted/AllSigned | 先执行 `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`；临时一次性也可用 `powershell -ExecutionPolicy Bypass -File $deployScript`（只影响本次进程） |
 | 解压后提示模块未签名 | 下载的 zip 带 Mark-of-the-Web | 对解压目录执行 `Get-ChildItem -Recurse` 再接 `Unblock-File` |
 | 5.1 下部分功能不可用 | 模块要求 PowerShell 7 | 见 [Feature-Guide.md](../docs/Feature-Guide.md) 的 5.1 兼容章节 |
@@ -207,6 +214,7 @@ C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox
 ### 提高成功率的方式
 
 - 安装 Git for Windows：最简单，部署命令与参数都不改。安装后关闭所有 PowerShell 终端，重新打开再执行部署命令。
+- 使用代理：有可用 HTTP(S) 代理时执行 `& $deployScript -Proxy 'http://127.0.0.1:7897'`；代理覆盖本次仓库克隆/更新与 raw/离线包下载，不改写 remote URL。
 - 使用离线包：不依赖 git。到仓库的 gitee 或 github 页面下载 zip，记下文件路径，执行 `& $deployScript -Mode Default -PackagePath D:\downloads\scripts-main.zip`。
 
 > gitee 下载仓库压缩包可能需要登录；github 免登录，但直连不一定通，不通时用上文的 `$mirror` 拼出镜像地址，例如 `"$mirror/https://github.com/xuchaoxin1375/scripts/archive/refs/heads/main.zip"`。

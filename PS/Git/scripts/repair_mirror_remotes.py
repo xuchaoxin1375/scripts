@@ -8,6 +8,7 @@
     - 保留 gitee 等非 GitHub 推送地址；不提交、不修改工作区。
     - 加 --update-scripts 时，在修复 remote 后更新根目录下的 scripts 仓库：依次尝试
       https://github.com:443/...（绕过 includeIf/insteadOf 镜像改写）与 gitee 获取远端；
+      --proxy/--no-proxy 控制本次 git 获取是否走代理（默认读取 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY）；
       默认只快进并拒绝覆盖本地改动、本地提交或分叉，--force 才 reset --hard 丢弃已跟踪改动与本地提交。
 
 不做什么
@@ -21,6 +22,7 @@
     python -X utf8 PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts --dry-run
     python -X utf8 PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts
     python -X utf8 PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts --force
+    python -X utf8 PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts --proxy http://127.0.0.1:7897
     python3 -X utf8 PS/Git/scripts/repair_mirror_remotes.py --dry-run
 
     --root 省略时默认 Windows 为 C:/repos，Linux/macOS 为 ~/repos。
@@ -48,6 +50,43 @@ DEFAULT_SCRIPTS_FETCH_URLS = (
     "https://github.com:443/xuchaoxin1375/scripts.git",
     "https://gitee.com/xuchaoxin1375/scripts.git",
 )
+PROXY_ENV_NAMES = (
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
+
+
+def resolve_proxy_url(explicit: str | None, no_proxy: bool) -> str:
+    if no_proxy:
+        return ""
+    if explicit and explicit.strip():
+        return explicit.strip()
+    for name in PROXY_ENV_NAMES:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def git_proxy_args(proxy_url: str, no_proxy: bool = False) -> list[str]:
+    if no_proxy:
+        return [
+            "-c",
+            "http.proxy=",
+            "-c",
+            "https.proxy=",
+            "-c",
+            "http.https://github.com.proxy=",
+            "-c",
+            "http.https://gitee.com.proxy=",
+        ]
+    if not proxy_url:
+        return []
+    return ["-c", f"http.proxy={proxy_url}", "-c", f"https.proxy={proxy_url}"]
 
 
 def configure_stdio() -> None:
@@ -95,15 +134,25 @@ def rewrite_remote_url(url: str, mirror_prefix: str = "") -> str:
     return f"{mirror_prefix.rstrip('/')}/{target}"
 
 
-def run_git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def run_git(
+    repo: Path,
+    *args: str,
+    timeout: int = 30,
+    proxy_url: str = "",
+    no_proxy: bool = False,
+) -> subprocess.CompletedProcess[str]:
     env = dict(
         os.environ,
         GIT_TERMINAL_PROMPT="0",
         GIT_HTTP_LOW_SPEED_LIMIT="1000",
         GIT_HTTP_LOW_SPEED_TIME="20",
     )
+    if no_proxy:
+        for name in PROXY_ENV_NAMES:
+            env.pop(name, None)
+    command = ["git", "-C", str(repo), *git_proxy_args(proxy_url, no_proxy), *args]
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
+        command,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -247,7 +296,13 @@ def short_sha(repo: Path, commit: str) -> str:
         return commit[:7]
 
 
-def fetch_scripts_tip(repo: Path, branch: str, fetch_urls: list[str]) -> tuple[str, str, list[str]]:
+def fetch_scripts_tip(
+    repo: Path,
+    branch: str,
+    fetch_urls: list[str],
+    proxy_url: str = "",
+    no_proxy: bool = False,
+) -> tuple[str, str, list[str]]:
     failures: list[str] = []
     target_ref = f"refs/remotes/origin/{branch}"
     for url in fetch_urls:
@@ -258,6 +313,8 @@ def fetch_scripts_tip(repo: Path, branch: str, fetch_urls: list[str]) -> tuple[s
                 url,
                 f"refs/heads/{branch}:{target_ref}",
                 timeout=180,
+                proxy_url=proxy_url,
+                no_proxy=no_proxy,
             )
         except subprocess.TimeoutExpired:
             failures.append(f"{url}：超时")
@@ -290,12 +347,20 @@ def update_scripts_repo(
     branch: str = "main",
     force: bool = False,
     fetch_urls: list[str] | None = None,
+    proxy_url: str = "",
+    no_proxy: bool = False,
 ) -> dict[str, Any]:
     urls = list(fetch_urls) if fetch_urls else list(DEFAULT_SCRIPTS_FETCH_URLS)
     old_head_proc = run_git(repo, "rev-parse", "--verify", "HEAD")
     old_head = old_head_proc.stdout.strip() if old_head_proc.returncode == 0 else ""
     dirty_count = tracked_dirty_count(repo)
-    tip, used_url, failures = fetch_scripts_tip(repo, branch, urls)
+    tip, used_url, failures = fetch_scripts_tip(
+        repo,
+        branch,
+        urls,
+        proxy_url=proxy_url,
+        no_proxy=no_proxy,
+    )
     result: dict[str, Any] = {
         "status": "",
         "old": old_head,
@@ -393,6 +458,16 @@ def build_parser() -> argparse.ArgumentParser:
             "（默认直连 https://github.com:443/... 后回退 gitee）"
         ),
     )
+    parser.add_argument(
+        "--proxy",
+        metavar="URL",
+        help="与 --update-scripts 配合：经该 HTTP(S) 代理获取；未指定时读取 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY",
+    )
+    parser.add_argument(
+        "--no-proxy",
+        action="store_true",
+        help="与 --update-scripts 配合：忽略 --proxy 与代理环境变量",
+    )
     return parser
 
 
@@ -407,9 +482,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
     root = Path(args.root).expanduser() if args.root else default_root()
+    proxy_url = resolve_proxy_url(args.proxy, args.no_proxy) if args.update_scripts else ""
     mode = f"更新镜像前缀 -> {mirror_prefix}" if mirror_prefix else "移除镜像前缀（恢复原站 URL）"
     print(f"根目录：{root}")
-    print(f"模式：{mode}{'（预览，不写入）' if args.dry_run else ''}")
+    proxy_text = "；代理已启用" if proxy_url else ""
+    print(f"模式：{mode}{'（预览，不写入）' if args.dry_run else ''}{proxy_text}")
     try:
         changes = repair_root(root, mirror_prefix=mirror_prefix, dry_run=args.dry_run)
         scripts_repo = resolve_scripts_repo(root) if args.update_scripts else None
@@ -440,6 +517,8 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             force=args.force,
             fetch_urls=args.fetch_url,
+            proxy_url=proxy_url,
+            no_proxy=args.no_proxy,
         )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"错误：{exc}", file=sys.stderr)

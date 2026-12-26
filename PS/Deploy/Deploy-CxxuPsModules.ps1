@@ -26,6 +26,8 @@ PS> C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Dev -Light -Verbose
 本地调试(不碰真实环境,产物落用户下载目录,失败或加 -KeepSandbox 时保留):
 PS> C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox -Mode FromPackage -KeepSandbox
 PS> C:/repos/scripts/PS/Deploy/Deploy-CxxuPsModules.ps1 -Sandbox -Mode Default -PackagePath ./scripts-main.zip
+需要经代理加速 GitHub 时传 -Proxy http://127.0.0.1:7897(或设置 HTTPS_PROXY/HTTP_PROXY,-NoProxy 忽略代理):
+代理生效时优先经代理直连 GitHub 原站,镜像作为备用;代理只作用于本次执行,不写入 remote URL。
 #>
 [CmdletBinding()]
 param(
@@ -35,6 +37,10 @@ param(
     # 下载加速镜像:默认 gh-proxy,$env:PsGithubMirror 可覆盖;git clone 与 raw/包下载都用它
     [Alias('Mirror')]
     $GithubMirror = $(if ($env:PsGithubMirror) { ([string]$env:PsGithubMirror).TrimEnd('/') } else { 'https://gh-proxy.org' }),
+    # 本次拉取/下载使用的 HTTP(S) 代理(如 http://127.0.0.1:7897);未指定时读取 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY
+    [string]$Proxy = '',
+    # 本次忽略 -Proxy 与代理环境变量(Git 显式清空代理配置;PowerShell Web 下载仍可能使用系统代理)
+    [switch]$NoProxy,
     # 适用于开发(维护调整)的测试模式(用本地最新代码,不拉远程;仓库根自动从脚本位置推导)
     [switch]$Dev,
     $DevRoot = '',
@@ -60,6 +66,142 @@ param(
     # 本地调试:保留沙箱目录(失败时也会保留),便于检查解压/克隆结果
     [switch]$KeepSandbox
 )
+function Get-CxxuDeployProxyUrl
+{
+    param(
+        [string]$Proxy = '',
+        [switch]$NoProxy
+    )
+    if ($NoProxy) { return '' }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy)) { return $Proxy.Trim() }
+    foreach ($name in @('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'))
+    {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if (-not [string]::IsNullOrWhiteSpace($value)) { return ([string]$value).Trim() }
+    }
+    return ''
+}
+
+function Format-CxxuProxyDisplay
+{
+    param([string]$ProxyUrl = '')
+    if ([string]::IsNullOrWhiteSpace($ProxyUrl)) { return '未使用' }
+    try
+    {
+        $uri = [System.Uri]$ProxyUrl
+        if ($uri.UserInfo)
+        {
+            return ($ProxyUrl -replace [regex]::Escape($uri.UserInfo + '@'), '***@')
+        }
+    }
+    catch
+    {
+        return $ProxyUrl
+    }
+    return $ProxyUrl
+}
+
+function Get-CxxuGitProxyArguments
+{
+    param(
+        [string]$ProxyUrl = '',
+        [switch]$NoProxy
+    )
+    if ($NoProxy)
+    {
+        # 显式清空通用与按主机配置的代理，避免进程继承的代理环境变量或旧 git proxy 配置继续生效
+        return @(
+            '-c', 'http.proxy=',
+            '-c', 'https.proxy=',
+            '-c', 'http.https://github.com.proxy=',
+            '-c', 'http.https://gitee.com.proxy='
+        )
+    }
+    if ([string]::IsNullOrWhiteSpace($ProxyUrl)) { return @() }
+    return @('-c', "http.proxy=$ProxyUrl", '-c', "https.proxy=$ProxyUrl")
+}
+
+function ConvertTo-CxxuMirrorFreeUrl
+{
+    param([string]$Url = '')
+    $text = ([string]$Url).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    $current = $text
+    while ($current -match '^(?i)https?://[^/\s]+/(?<target>https?://github\.com/.+)$')
+    {
+        $current = $Matches['target'].TrimEnd('/')
+    }
+    return $current
+}
+
+function Get-CxxuScriptsUrlPlatform
+{
+    param([string]$Url = '')
+    if ($Url -match '^(?i)https?://gitee\.com/xuchaoxin1375/scripts(?:\.git)?/?$') { return 'gitee' }
+    if ($Url -match '^(?i)https?://github\.com/xuchaoxin1375/scripts(?:\.git)?/?$') { return 'github' }
+    return ''
+}
+
+function Repair-CxxuScriptsRemote
+{
+    param([string]$RepoPath)
+    $canonical = @{
+        github = 'https://github.com/xuchaoxin1375/scripts.git'
+        gitee  = 'https://gitee.com/xuchaoxin1375/scripts.git'
+    }
+    $originRaw = [string](& git -C $RepoPath config --get remote.origin.url 2>$null)
+    $origin = $originRaw.Trim()
+    if ($origin)
+    {
+        $rewritten = ConvertTo-CxxuMirrorFreeUrl -Url $origin
+        $platform = Get-CxxuScriptsUrlPlatform -Url $rewritten
+        if ($platform)
+        {
+            $desired = $canonical[$platform]
+            if ($origin -ne $desired)
+            {
+                & git -C $RepoPath remote set-url origin $desired
+                if ($LASTEXITCODE -eq 0)
+                {
+                    Write-Host "已归一 origin：$origin -> $desired" -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+    $pushUrls = @(& git -C $RepoPath config --get-all remote.origin.pushurl 2>$null |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { ([string]$_).Trim() })
+    if ($pushUrls.Count -gt 0)
+    {
+        $normalizedPush = @()
+        foreach ($pushUrl in $pushUrls)
+        {
+            $rewritten = ConvertTo-CxxuMirrorFreeUrl -Url $pushUrl
+            $pushPlatform = Get-CxxuScriptsUrlPlatform -Url $rewritten
+            if ($pushPlatform) { $rewritten = $canonical[$pushPlatform] }
+            if ($rewritten -and ($normalizedPush -notcontains $rewritten)) { $normalizedPush += $rewritten }
+        }
+        if (($pushUrls -join "`n") -ne ($normalizedPush -join "`n"))
+        {
+            & git -C $RepoPath config --unset-all remote.origin.pushurl 2>$null
+            foreach ($pushUrl in $normalizedPush)
+            {
+                & git -C $RepoPath config --add remote.origin.pushurl $pushUrl
+            }
+            Write-Host "已归一 pushurl：$($pushUrls -join ', ') -> $($normalizedPush -join ', ')" -ForegroundColor Yellow
+        }
+    }
+    $currentOrigin = ([string](& git -C $RepoPath config --get remote.origin.url 2>$null)).Trim()
+    $currentPlatform = ''
+    if ($currentOrigin)
+    {
+        $currentPlatform = Get-CxxuScriptsUrlPlatform -Url (ConvertTo-CxxuMirrorFreeUrl -Url $currentOrigin)
+    }
+    return [pscustomobject]@{
+        Origin   = $currentOrigin
+        Platform = $currentPlatform
+    }
+}
 if ($Force -and $SafeUpdate)
 {
     throw '-Force（备份后重装）与 -SafeUpdate（保留本地改动的更新）不能同时使用。'
@@ -130,7 +272,9 @@ if ($Sandbox)
     Write-Host "[Sandbox] target: $sandboxRoot" -ForegroundColor Cyan
 }
 $mirrorDisplay = if ([string]::IsNullOrWhiteSpace($GithubMirror)) { '未使用(直连)' } else { $GithubMirror }
-Write-Host "[Deploy-CxxuPsModules] 开始部署:仓库来源 ${RepoSource},下载镜像 ${mirrorDisplay}" -ForegroundColor Cyan
+$proxyUrl = Get-CxxuDeployProxyUrl -Proxy $Proxy -NoProxy:$NoProxy
+$proxyDisplay = Format-CxxuProxyDisplay -ProxyUrl $proxyUrl
+Write-Host "[Deploy-CxxuPsModules] 开始部署:仓库来源 ${RepoSource},下载镜像 ${mirrorDisplay},代理 ${proxyDisplay}" -ForegroundColor Cyan
 # 导入 Deploy-GitForWindows 命令(适合独立部署用户使用),分开放置确保灵活性
 # Light 模式免 git,跳过导入(其尾部会直接执行安装,不跳过就装上了)
 if ($Light -or $Sandbox)
@@ -163,29 +307,57 @@ if (!$Light -and !$Dev -and !$Sandbox -and (Get-Command git -ErrorAction Silentl
 elseif (!$Light -and !$Dev -and !$Sandbox)
 {
     # 正式版(github 走加速前缀,gitee 直连;raw 一律用 raw.githubusercontent 形式)
+    # 有代理时优先直连原站(经代理),镜像作为备用;无代理时保持镜像优先、直连回退
+    $mirrorPrefix = if ($RepoSource -eq 'github') { ([string]$GithubMirror).TrimEnd('/') } else { '' }
     if ($RepoSource -eq 'github')
     {
         $dgwRaw = 'https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/main/PS/Deploy/Deploy-GitForWindows.ps1'
-        $mirrorPrefix = ([string]$GithubMirror).TrimEnd('/')
-        $dgwUrl = if ($mirrorPrefix) { "$mirrorPrefix/$dgwRaw" } else { $dgwRaw }
-        Write-Verbose "GithubMirror:[$mirrorPrefix]"
+        $dgwUrls = @()
+        if ($proxyUrl)
+        {
+            $dgwUrls += $dgwRaw
+            if ($mirrorPrefix) { $dgwUrls += "$mirrorPrefix/$dgwRaw" }
+        }
+        else
+        {
+            if ($mirrorPrefix) { $dgwUrls += "$mirrorPrefix/$dgwRaw" }
+            $dgwUrls += $dgwRaw
+        }
     }
     else
     {
         $dgwRaw = 'https://gitee.com/xuchaoxin1375/scripts/raw/main/PS/Deploy/Deploy-GitForWindows.ps1'
-        $dgwUrl = $dgwRaw
+        $dgwUrls = @($dgwRaw)
     }
-
-    Write-Host "拉取Deploy-GitForWindows 命令:[$dgwUrl]..."
+    $dgwUrls = @($dgwUrls | Select-Object -Unique)
+    Write-Host "拉取Deploy-GitForWindows 命令(按顺序尝试):$($dgwUrls -join ' , ')..."
     # 用 -OutFile 直存原始字节:5.1 的 ">" 会把内容写成 UTF-16,叠加内容自带的 BOM 变成双 BOM,脚本随即解析失败
-    try
+    $dgwDownloaded = $false
+    $dgwErrors = @()
+    foreach ($dgwUrl in $dgwUrls)
     {
-        Invoke-RestMethod $dgwUrl -OutFile ~/dgw.ps1 -TimeoutSec 60
+        try
+        {
+            if ($proxyUrl)
+            {
+                Invoke-RestMethod $dgwUrl -OutFile (Join-Path $HOME 'dgw.ps1') -TimeoutSec 60 -Proxy $proxyUrl -ErrorAction Stop
+            }
+            else
+            {
+                Invoke-RestMethod $dgwUrl -OutFile (Join-Path $HOME 'dgw.ps1') -TimeoutSec 60 -ErrorAction Stop
+            }
+            $dgwDownloaded = $true
+            break
+        }
+        catch
+        {
+            $dgwErrors += "$dgwUrl : $($_.Exception.Message)"
+            Write-Warning "下载 Deploy-GitForWindows 失败($dgwUrl)：$($_.Exception.Message)"
+        }
     }
-    catch
+    if (-not $dgwDownloaded)
     {
-        Write-Warning "从镜像下载 Deploy-GitForWindows 失败($($_.Exception.Message)),改为直连重试..."
-        Invoke-RestMethod $dgwRaw -OutFile ~/dgw.ps1 -TimeoutSec 60
+        throw "下载 Deploy-GitForWindows 失败：$($dgwErrors -join '；')"
     }
     # 兼容旧版 dgw(尚未声明 -GithubMirror):有参数才透传,没有就只传 RepoSource
     $dgwCmd = Get-Command ~/dgw.ps1 -ErrorAction SilentlyContinue
@@ -246,6 +418,12 @@ function Update-CxxuPsModulesRepo
     .PARAMETER GithubMirror
     GitHub 加速前缀；仅 RepoSource 为 github 时参与备用地址。
 
+    .PARAMETER Proxy
+    本次 Git 网络操作使用的 HTTP(S) 代理；未指定时读取 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY。
+
+    .PARAMETER NoProxy
+    本次忽略 -Proxy 与代理环境变量；Git 操作显式清空代理配置，PowerShell Web 下载仍可能使用系统代理。
+
     .PARAMETER SafeUpdate
     安全更新：不执行 reset --hard，不丢弃本地改动与本地提交。
     #>
@@ -256,6 +434,8 @@ function Update-CxxuPsModulesRepo
         [ValidateSet('gitee', 'github')]
         [string]$RepoSource = 'github',
         [string]$GithubMirror = '',
+        [string]$Proxy = '',
+        [switch]$NoProxy,
         [switch]$SafeUpdate
     )
 
@@ -296,15 +476,9 @@ function Update-CxxuPsModulesRepo
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $dirtyCount = $dirtyLines.Count
 
-    $directUrl = "https://$RepoSource.com/xuchaoxin1375/scripts.git"
-    $mirror = ([string]$GithubMirror).TrimEnd('/')
-    $fetchUrls = @()
-    if ($RepoSource -eq 'github' -and -not [string]::IsNullOrWhiteSpace($mirror))
-    {
-        $fetchUrls += "$mirror/$directUrl"
-    }
-    $fetchUrls += $directUrl
-    $fetchUrls = @($fetchUrls | Select-Object -Unique)
+    $proxyUrl = Get-CxxuDeployProxyUrl -Proxy $Proxy -NoProxy:$NoProxy
+    $gitProxyArgs = @(Get-CxxuGitProxyArguments -ProxyUrl $proxyUrl -NoProxy:$NoProxy)
+    $proxyHint = if ($proxyUrl) { "，代理：$(Format-CxxuProxyDisplay -ProxyUrl $proxyUrl)" } elseif ($NoProxy) { '，已禁用代理参数' } else { '' }
 
     Write-Host "检测到已有 git 部署，尝试更新：$RepoPath（分支 $branch）" -ForegroundColor Cyan
     if ($SafeUpdate)
@@ -319,34 +493,93 @@ function Update-CxxuPsModulesRepo
         Write-Warning "本地有 $dirtyCount 个已跟踪文件未提交；若远端有新提交，默认更新会 reset --hard 丢弃这些改动；需要保留时改用 -SafeUpdate。"
     }
 
-    # 先尊重现有 origin（可能是自定义远端或历史镜像地址），失败再按镜像/直连地址回退
-    $fetchRef = ''
-    $fetchOk = $false
-    & git -C $RepoPath fetch --quiet origin $branch 2>$null
-    if ($LASTEXITCODE -eq 0)
+    # 旧版部署/更新可能把镜像前缀写进 origin/pushurl；先归一到原站地址，避免过期镜像继续拦截拉取动作
+    $remoteInfo = Repair-CxxuScriptsRemote -RepoPath $RepoPath
+    $storedOrigin = [string]$remoteInfo.Origin
+    $originPlatform = [string]$remoteInfo.Platform
+    if ([string]::IsNullOrWhiteSpace($storedOrigin))
     {
-        # 统一用 FETCH_HEAD，避免依赖自定义/缺失的 remote-tracking refspec
-        $fetchRef = 'FETCH_HEAD'
-        $fetchOk = $true
+        $desiredOrigin = if ($RepoSource -eq 'gitee') { 'https://gitee.com/xuchaoxin1375/scripts.git' } else { 'https://github.com/xuchaoxin1375/scripts.git' }
+        & git -C $RepoPath remote add origin $desiredOrigin 2>$null
+        if ($LASTEXITCODE -eq 0)
+        {
+            $storedOrigin = $desiredOrigin
+            $originPlatform = $RepoSource
+            Write-Host "已补充标准 origin：$desiredOrigin" -ForegroundColor Yellow
+        }
+    }
+    $effectiveSource = if ($originPlatform) { $originPlatform } else { $RepoSource }
+    $canonicalGithub = 'https://github.com/xuchaoxin1375/scripts.git'
+    $canonicalGitee = 'https://gitee.com/xuchaoxin1375/scripts.git'
+    $directStoredUrl = if ($effectiveSource -eq 'gitee') { $canonicalGitee } else { $canonicalGithub }
+    # GitHub 直连显式使用 443 端口形式，绕过全局 includeIf/insteadOf 对 https://github.com/ 的镜像改写
+    $directFetchUrl = if ($effectiveSource -eq 'github') { 'https://github.com:443/xuchaoxin1375/scripts.git' } else { $canonicalGitee }
+    $mirror = if ($effectiveSource -eq 'github') { ([string]$GithubMirror).TrimEnd('/') } else { '' }
+
+    $fetchSources = @()
+    if (-not $originPlatform -and $storedOrigin)
+    {
+        $fetchSources += @{ Url = $storedOrigin; Label = '自定义 origin' }
+    }
+    $mirrorSource = $null
+    if ($mirror)
+    {
+        $mirrorSource = @{ Url = "$mirror/$directStoredUrl"; Label = "镜像 $mirror" }
+    }
+    $directSource = @{
+        Url   = $directFetchUrl
+        Label = if ($effectiveSource -eq 'gitee') { '直连 gitee' } else { '直连 GitHub' }
+    }
+    # 显式代理或代理环境变量生效时，优先直连原站（经代理），避免过期镜像先失败；无代理时保持镜像优先
+    if ($proxyUrl)
+    {
+        $fetchSources += $directSource
+        if ($mirrorSource) { $fetchSources += $mirrorSource }
     }
     else
     {
-        foreach ($url in $fetchUrls)
+        if ($mirrorSource) { $fetchSources += $mirrorSource }
+        $fetchSources += $directSource
+    }
+    $uniqueSources = @()
+    $seenSource = @{}
+    foreach ($source in $fetchSources)
+    {
+        if ($null -eq $source -or [string]::IsNullOrWhiteSpace([string]$source.Url)) { continue }
+        $key = ([string]$source.Url).ToLowerInvariant()
+        if ($seenSource.ContainsKey($key)) { continue }
+        $seenSource[$key] = $true
+        $uniqueSources += $source
+    }
+
+    $fetchRef = ''
+    $fetchOk = $false
+    $fetchSourceLabel = ''
+    foreach ($source in $uniqueSources)
+    {
+        $fetchArgs = @($gitProxyArgs) + @('-C', $RepoPath, 'fetch', '--quiet', [string]$source.Url, $branch)
+        & git @fetchArgs 2>$null
+        $fetchExit = $LASTEXITCODE
+        if ($fetchExit -eq 0)
         {
-            & git -C $RepoPath fetch --quiet $url $branch 2>$null
-            if ($LASTEXITCODE -eq 0)
+            # 统一用 FETCH_HEAD，避免依赖自定义/缺失的 remote-tracking refspec；同时核对本次 fetch 确实产出提交
+            $fetchTip = [string](& git -C $RepoPath rev-parse --verify FETCH_HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($fetchTip))
             {
                 $fetchRef = 'FETCH_HEAD'
                 $fetchOk = $true
+                $fetchSourceLabel = [string]$source.Label
                 break
             }
         }
+        Write-Verbose "获取失败（$($source.Label)）：$($source.Url)"
     }
     if (-not $fetchOk)
     {
-        Write-Warning '获取远端更新失败（origin 与备用地址均不可用）；请检查网络、镜像或凭据后重试。需要重装时加 -Force。'
+        Write-Warning "获取远端更新失败（已尝试 $($uniqueSources.Count) 条线路$proxyHint）；请检查网络、镜像、代理或凭据后重试。需要重装时加 -Force。"
         return $result
     }
+    Write-Verbose "获取线路：$fetchSourceLabel$proxyHint"
 
     $behind = 0
     $behindText = [string](& git -C $RepoPath rev-list --count "HEAD..$fetchRef" 2>$null)
@@ -365,7 +598,7 @@ function Update-CxxuPsModulesRepo
 
     if ($behind -eq 0)
     {
-        Write-Host '仓库已是远端最新。' -ForegroundColor Green
+        Write-Host "仓库已是远端最新（获取线路：$fetchSourceLabel）。" -ForegroundColor Green
         $result.Success = $true
         return $result
     }
@@ -389,7 +622,7 @@ function Update-CxxuPsModulesRepo
             Write-Warning '快进失败（可能有本地提交或冲突）；请手动处理，或确认丢弃本地改动后加 -Force 重装。'
             return $result
         }
-        Write-Host "仓库已安全更新（$behind 个新提交）。" -ForegroundColor Green
+        Write-Host "仓库已安全更新（$behind 个新提交，获取线路：$fetchSourceLabel）。" -ForegroundColor Green
         $result.Success = $true
         $result.Updated = $true
         return $result
@@ -401,7 +634,7 @@ function Update-CxxuPsModulesRepo
         Write-Warning '对齐远端失败（文件可能被占用或权限不足）。'
         return $result
     }
-    Write-Host "仓库已强制对齐远端（$behind 个新提交）。" -ForegroundColor Green
+    Write-Host "仓库已强制对齐远端（$behind 个新提交，获取线路：$fetchSourceLabel）。" -ForegroundColor Green
     $result.Success = $true
     $result.Updated = $true
     return $result
@@ -426,6 +659,12 @@ function Deploy-CxxuPsModules
     FromPackage 重新下载离线包后安装(不使用 -PackagePath);FromRemoteGit 只从远程仓库克隆(要求已安装 git)。
     .PARAMETER GithubMirror
     下载加速镜像,默认 https://gh-proxy.org;用于 git clone、raw 脚本与离线包下载。
+    .PARAMETER Proxy
+    本次 git clone/fetch 与 raw/离线包下载使用的 HTTP(S) 代理;未指定时读取
+    HTTPS_PROXY/HTTP_PROXY/ALL_PROXY(兼容小写)。代理生效时优先经代理直连 GitHub 原站,
+    镜像作为备用;代理仅作用于本次执行,不写入 remote URL 或全局 git 配置。
+    .PARAMETER NoProxy
+    本次忽略 -Proxy 与代理环境变量;Git 操作显式清空代理配置,PowerShell Web 下载仍可能使用系统代理。
     .PARAMETER SafeUpdate
     已有 git 部署时只做安全更新:不执行 reset --hard,保留本地未提交改动与本地提交;
     有未提交改动且远端有更新时跳过。与 -Force(备份后重装)互斥。
@@ -515,6 +754,10 @@ function Deploy-CxxuPsModules
         # 下载加速镜像:显式指定时不测速、不弹窗;为空则回退脚本级参数/环境变量
         [Alias('Mirror')]
         $GithubMirror = '',
+        # 本次拉取/下载使用的 HTTP(S) 代理;为空时读取代理环境变量
+        [string]$Proxy = '',
+        # 本次忽略代理参数与环境变量(Git 清空代理配置;Web 下载可能仍用系统代理)
+        [switch]$NoProxy,
         # 轻量部署(仅 Windows PowerShell 5.1):无 git 时不提示安装,直走离线包;改写 5.1 profile
         [switch]$Light,
         # 可选:安装 PowerShell 7 portable(默认不装)
@@ -535,6 +778,9 @@ function Deploy-CxxuPsModules
         $GithubMirror = $script:GithubMirror
     }
     $GithubMirror = ([string]$GithubMirror).TrimEnd('/')
+    $proxyUrl = Get-CxxuDeployProxyUrl -Proxy $Proxy -NoProxy:$NoProxy
+    $proxyDisplay = Format-CxxuProxyDisplay -ProxyUrl $proxyUrl
+    $gitProxyArgs = @(Get-CxxuGitProxyArguments -ProxyUrl $proxyUrl -NoProxy:$NoProxy)
     if ($Sandbox)
     {
         # 沙箱不安装任何持久组件
@@ -553,6 +799,7 @@ function Deploy-CxxuPsModules
         Force        = $Force
         SafeUpdate   = $SafeUpdate
         GithubMirror = $GithubMirror
+        Proxy        = $proxyDisplay
     }
     Write-Verbose "check deploy params (by user):"
     $PSBoundParameters | Format-Table
@@ -603,7 +850,7 @@ function Deploy-CxxuPsModules
         }
         elseif (Test-Path -LiteralPath (Join-Path $RepoPath '.git'))
         {
-            $update = Update-CxxuPsModulesRepo -RepoPath $RepoPath -RepoSource $RepoSource -GithubMirror $GithubMirror -SafeUpdate:$SafeUpdate
+            $update = Update-CxxuPsModulesRepo -RepoPath $RepoPath -RepoSource $RepoSource -GithubMirror $GithubMirror -Proxy $Proxy -NoProxy:$NoProxy -SafeUpdate:$SafeUpdate
             if (-not $update.Success)
             {
                 return $false
@@ -638,13 +885,26 @@ function Deploy-CxxuPsModules
         {
             throw 'Git 不可用。请先安装 Git,或改用离线包(-Mode FromPackage 或 -PackagePath)。'
         }
-        $directUrl = "https://${RepoSource}.com/xuchaoxin1375/scripts.git"
-        $cloneUrls = @()
+        $canonicalUrl = "https://${RepoSource}.com/xuchaoxin1375/scripts.git"
+        $directCloneUrl = if ($RepoSource -eq 'github') { 'https://github.com:443/xuchaoxin1375/scripts.git' } else { $canonicalUrl }
+        $mirrorCloneUrl = ''
         if ($RepoSource -eq 'github' -and -not [string]::IsNullOrWhiteSpace($GithubMirror))
         {
-            $cloneUrls += "$GithubMirror/$directUrl"
+            $mirrorCloneUrl = "$GithubMirror/$canonicalUrl"
         }
-        $cloneUrls += $directUrl
+        $cloneUrls = @()
+        # 代理生效时优先经代理直连原站,镜像作备用;无代理时保持镜像优先、直连回退
+        if ($proxyUrl)
+        {
+            $cloneUrls += $directCloneUrl
+            if ($mirrorCloneUrl) { $cloneUrls += $mirrorCloneUrl }
+        }
+        else
+        {
+            if ($mirrorCloneUrl) { $cloneUrls += $mirrorCloneUrl }
+            $cloneUrls += $directCloneUrl
+        }
+        $cloneUrls = @($cloneUrls | Select-Object -Unique)
         Write-Verbose "RepoPath: $RepoPath"
 
         foreach ($url in $cloneUrls)
@@ -662,7 +922,8 @@ function Deploy-CxxuPsModules
             # --progress:git 在输出被重定向时默认不打印进度,需要显式打开;逐行转成字符串再转发,
             # 既保留实时进度,又避免 5.1 把 git 的 stderr 当成红色错误刷屏
             $progressState = @{}
-            & git clone --progress --recursive --depth 1 --shallow-submodules $url $RepoPath 2>&1 | ForEach-Object {
+            $cloneArgs = @($gitProxyArgs) + @('clone', '--progress', '--recursive', '--depth', '1', '--shallow-submodules', $url, $RepoPath)
+            & git @cloneArgs 2>&1 | ForEach-Object {
                 # 进度行用 \r 原地刷新,重定向后可能挤在同一条记录里,只取最后一段
                 $parts = @("$_" -split "`r" | Where-Object { $_.Trim() })
                 if ($parts.Count -gt 0)
@@ -689,6 +950,16 @@ function Deploy-CxxuPsModules
             $gitExitCode = $LASTEXITCODE
             if ($gitExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $RepoPath 'PS')))
             {
+                # 镜像/直连绕过地址只用于本次 clone;remote.origin.url 始终保存标准原站地址,避免今后的拉取被过期镜像绑定
+                & git -C $RepoPath remote set-url origin $canonicalUrl
+                if ($LASTEXITCODE -eq 0)
+                {
+                    Write-Host "已设置标准 origin：$canonicalUrl" -ForegroundColor Yellow
+                }
+                else
+                {
+                    Write-Warning "克隆成功但设置标准 origin 失败(退出码 $LASTEXITCODE)；当前 origin 为 [$url]。"
+                }
                 return $true
             }
             Write-Warning "从 [$url] 克隆失败(退出码 $gitExitCode),尝试下一个下载源..."
@@ -828,7 +1099,7 @@ function Deploy-CxxuPsModules
                 {
                     Write-Warning 'Git 克隆在所有源上都失败,回退到离线包。'
                     & $ResetRepoPath
-                    $PackagePath = Get-CxxuPsModulePackage -Silent:$true -Directory $packageDirectory
+                    $PackagePath = Get-CxxuPsModulePackage -Silent:$true -Directory $packageDirectory -Proxy $Proxy -NoProxy:$NoProxy
                     & $LocalScript | Out-Null
                 }
             }
@@ -839,7 +1110,7 @@ function Deploy-CxxuPsModules
                 #没有Git且不想安装git的用户使用此方案(前面检测过了没有本地包,git又不可用,所以从云端仓库clone代码)
                 # Light 模式 -Silent:不弹窗选源,直走 codeload + 中央镜像
                 & $ResetRepoPath
-                $PackagePath = Get-CxxuPsModulePackage -Silent:($Light -or $Sandbox) -Directory $packageDirectory
+                $PackagePath = Get-CxxuPsModulePackage -Silent:($Light -or $Sandbox) -Directory $packageDirectory -Proxy $Proxy -NoProxy:$NoProxy
                 & $LocalScript | Out-Null
             } 
         }
@@ -849,7 +1120,7 @@ function Deploy-CxxuPsModules
         # 自动调用默认的下载行为
         # 您也可以手动调用Get-CxxuPsModulePackage下载包到指定位置,然后通过外部传递包的目录
         & $ResetRepoPath
-        $PackagePath = Get-CxxuPsModulePackage -Silent:($Light -or $Sandbox) -Directory $packageDirectory
+        $PackagePath = Get-CxxuPsModulePackage -Silent:($Light -or $Sandbox) -Directory $packageDirectory -Proxy $Proxy -NoProxy:$NoProxy
         & $LocalScript | Out-Null
     }
     elseif (-not $repoReady -and $Mode -eq 'FromRemoteGit')
@@ -981,23 +1252,52 @@ function Deploy-CxxuPsModules
                 if ($RepoSource -eq 'github')
                 {
                     $dp7Raw = 'https://raw.githubusercontent.com/xuchaoxin1375/scripts/refs/heads/main/PS/Deploy/Deploy-Pwsh7Portable.ps1'
-                    $dp7Url = if ($GithubMirror) { "$GithubMirror/$dp7Raw" } else { $dp7Raw }
+                    $dp7Urls = @()
+                    if ($proxyUrl)
+                    {
+                        $dp7Urls += $dp7Raw
+                        if ($GithubMirror) { $dp7Urls += "$GithubMirror/$dp7Raw" }
+                    }
+                    else
+                    {
+                        if ($GithubMirror) { $dp7Urls += "$GithubMirror/$dp7Raw" }
+                        $dp7Urls += $dp7Raw
+                    }
                 }
                 else
                 {
                     $dp7Raw = 'https://gitee.com/xuchaoxin1375/scripts/raw/main/PS/Deploy/Deploy-Pwsh7Portable.ps1'
-                    $dp7Url = $dp7Raw
+                    $dp7Urls = @($dp7Raw)
                 }
-                Write-Verbose "Downloading Deploy-Pwsh7Portable.ps1 from $dp7Url"
+                $dp7Urls = @($dp7Urls | Select-Object -Unique)
+                Write-Verbose "Downloading Deploy-Pwsh7Portable.ps1 from: $($dp7Urls -join ' , ')"
                 # 同上:统一 -OutFile,避免 5.1 的 ">" 写出双 BOM
-                try
+                $dp7Downloaded = $false
+                $dp7Errors = @()
+                foreach ($dp7Url in $dp7Urls)
                 {
-                    Invoke-RestMethod $dp7Url -OutFile ~/dp7.ps1 -TimeoutSec 60
+                    try
+                    {
+                        if ($proxyUrl)
+                        {
+                            Invoke-RestMethod $dp7Url -OutFile (Join-Path $HOME 'dp7.ps1') -TimeoutSec 60 -Proxy $proxyUrl -ErrorAction Stop
+                        }
+                        else
+                        {
+                            Invoke-RestMethod $dp7Url -OutFile (Join-Path $HOME 'dp7.ps1') -TimeoutSec 60 -ErrorAction Stop
+                        }
+                        $dp7Downloaded = $true
+                        break
+                    }
+                    catch
+                    {
+                        $dp7Errors += "$dp7Url : $($_.Exception.Message)"
+                        Write-Warning "下载 Deploy-Pwsh7Portable 失败($dp7Url)：$($_.Exception.Message)"
+                    }
                 }
-                catch
+                if (-not $dp7Downloaded)
                 {
-                    Write-Warning "从镜像下载 Deploy-Pwsh7Portable 失败($($_.Exception.Message)),改为直连重试..."
-                    Invoke-RestMethod $dp7Raw -OutFile ~/dp7.ps1 -TimeoutSec 60
+                    throw "下载 Deploy-Pwsh7Portable 失败：$($dp7Errors -join '；')"
                 }
                 $dp7Cmd = Get-Command ~/dp7.ps1 -ErrorAction SilentlyContinue
                 if ($dp7Cmd -and $dp7Cmd.Parameters.ContainsKey('GithubMirror'))
@@ -1070,6 +1370,10 @@ function Get-CxxuPsModulePackage
         $outputFile = "scripts-$( Get-Date -Format 'yyyy-MM-dd--HH-mm-ss').zip",
         # 下载加速镜像:为空则继承脚本级 $GithubMirror
         [string]$Mirror = '',
+        # 本次下载使用的 HTTP(S) 代理;未指定时读取代理环境变量
+        [string]$Proxy = '',
+        # 本次忽略代理参数与环境变量(Git 清空代理配置;Web 下载可能仍用系统代理)
+        [switch]$NoProxy,
         # 静默:不弹窗选源,按镜像→直连→gitcode 顺序自动重试(给 -Light 轻量部署用)
         [switch]$Silent
     )
@@ -1078,13 +1382,20 @@ function Get-CxxuPsModulePackage
         $Mirror = $GithubMirror
     }
     $Mirror = ([string]$Mirror).TrimEnd('/')
+    $proxyUrl = Get-CxxuDeployProxyUrl -Proxy $Proxy -NoProxy:$NoProxy
     $codeload = 'https://codeload.github.com/xuchaoxin1375/scripts/zip/refs/heads/main'
     $candidates = @()
-    if ($Mirror)
+    # 代理生效时优先直连 codeload(经代理),镜像作备用;无代理时保持镜像优先
+    if ($proxyUrl)
     {
-        $candidates += "$Mirror/$codeload"
+        $candidates += $codeload
+        if ($Mirror) { $candidates += "$Mirror/$codeload" }
     }
-    $candidates += $codeload
+    else
+    {
+        if ($Mirror) { $candidates += "$Mirror/$codeload" }
+        $candidates += $codeload
+    }
     $candidates += 'https://gitcode.net/xuchaoxin1375/scripts/-/archive/SourceCodePackage/scripts-SourceCodePackage.zip'
     $candidates = @($candidates | Select-Object -Unique)
 
@@ -1120,7 +1431,14 @@ function Get-CxxuPsModulePackage
         try
         {
             # 5.1 用 -UseBasicParsing 避开 IE 解析器;包不大,超时给足
-            Invoke-WebRequest -Uri $dlUrl -OutFile $PackagePath -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+            if ($proxyUrl)
+            {
+                Invoke-WebRequest -Uri $dlUrl -OutFile $PackagePath -UseBasicParsing -TimeoutSec 300 -Proxy $proxyUrl -ErrorAction Stop
+            }
+            else
+            {
+                Invoke-WebRequest -Uri $dlUrl -OutFile $PackagePath -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+            }
             if ((Test-Path -LiteralPath $PackagePath) -and (Get-Item -LiteralPath $PackagePath).Length -gt 0)
             {
                 # 只认 zip 签名(PK),避免把镜像返回的 HTML 错误页当成包
@@ -1183,6 +1501,8 @@ if ($Sandbox)
         PackagePath  = if ([string]::IsNullOrWhiteSpace($PackagePath)) { Join-Path $sandboxRoot 'packages/scripts*.zip' } else { $PackagePath }
         RepoSource   = $RepoSource
         GithubMirror = $GithubMirror
+        Proxy        = $Proxy
+        NoProxy      = $NoProxy
         Sandbox      = $true
         KeepSandbox  = $KeepSandbox
         Force        = $Force
@@ -1213,6 +1533,8 @@ else
     $deployArgs = @{
         RepoSource   = $RepoSource
         GithubMirror = $GithubMirror
+        Proxy        = $Proxy
+        NoProxy      = $NoProxy
         Force        = $Force
         SafeUpdate   = $SafeUpdate
         Light        = $Light

@@ -466,8 +466,8 @@ zoxide 缓存（`~/.zoxide_init_cache.ps1`）都是“二进制更新才重建�
   clone 清理本次半成品目录）。
   `Get-GitMirrorStatus` 展示冷却；`Clear-GitMirrorCooldown` 提前解除；`Repair-GitMirrorRemoteUrls` 清理旧 remote 的嵌套镜像前缀（origin 与 pushurl）。
 - **老镜像失效/旧 remote 带前缀**：先看 `git -C C:/repos/<repo> config --get remote.origin.url` 原值；若为 `https://<旧镜像>/https://github.com/...`，只改 `.inc` 不会生效。先跑 `Repair-GitMirrorRemoteUrls -Root C:/repos -WhatIf` 核对，再去掉 `-WhatIf` 执行（`-Root` 可直接指向单个仓库）；检查 `$env:PsGithubMirror` 是否仍固定旧前缀（优先于候选列表），再按需 `Update-GitMirrorConfig -Force -Candidates ...` 或 `-Prefix ''` 直连，并用 `Get-GitMirrorStatus`、`git ls-remote origin` 验证。完整步骤见 [Git/readme.md](../Git/readme.md) 的「旧镜像失效时切换」；旧 clone 未更新模块时，可用跨平台 Python 3 脚本 [PS/Git/scripts/repair_mirror_remotes.py](../Git/scripts/repair_mirror_remotes.py)（Windows/Linux/macOS，默认根目录 Windows `C:/repos`、其他平台 `~/repos`），需要同时升级旧版 `scripts` 仓库时加 `--update-scripts`（见下方「旧版本修复与升级」）。
-- **一键部署的镜像**：`Deploy-CxxuPsModules -GithubMirror 'https://gh-proxy.org'` 显式指定，
-  同一前缀用于 git clone、raw 脚本与离线包下载；克隆失败会自动回退离线包，直连失败不再让部署中断。
+- **一键部署的镜像与代理**：`Deploy-CxxuPsModules -GithubMirror 'https://gh-proxy.org'` 显式指定，
+  同一前缀用于 git clone、raw 脚本与离线包下载；克隆失败会自动回退离线包，直连失败不再让部署中断。有可用 HTTP(S) 代理时用 `-Proxy <地址>`（未指定时读 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`），`-NoProxy` 忽略代理参数与环境变量；代理生效时优先经代理直连 GitHub 原站（`github.com:443` 绕过 `includeIf` 改写），镜像作为备用。git clone 完成后 `remote.origin.url` 统一写回标准原站地址，更新已有仓库前会归一旧版写入的镜像 `origin`/`pushurl`，避免过期镜像 fetch 链接干扰拉取；代理只作用于本次执行，不写入 remote 或全局 git 配置，后续拉取继续用代理环境变量或 `Update-ReposesConfiged -Proxy`。参数细节见 [Deploy/readme.md](../Deploy/readme.md)。
 - **统一出口**：模块内拼 raw 地址一律 `Get-RepoRawUrl -Path 'PS/...'`（自动套前缀），
   别手拼；独立脚本（`Deploy-*.ps1`，模块还没加载）内联同策略三行（见 `Deploy-GitForWindows.ps1`）。
 
@@ -483,7 +483,7 @@ Sync-CxxuPredictor            # 单点操作（首次安装生成/手动修复/�
 - 直接重跑部署脚本也会更新已有部署：git 部署默认 `fetch` + `reset --hard`，保留本地改动用 `-SafeUpdate`；离线包部署先备份旧目录再重新下载。部署脚本只提示 dll 变更，不自动同步活件；需要同步时用 `Update-ReposesConfiged` 或重开终端后运行 `Deploy-CompletionStack`。
 - 入口 loader 只静默装载（旧版照常使用，无警告）：版本检查使用 `Test-PsEnvReadiness` 备注列。活件并排版本存放（只新增版本目录，从不覆盖），同步不受锁限制，任何会话都可执行。
 - 源域名与镜像：`Update-ReposesConfiged` 默认按名单选源——`$CommonRepos` 内的仓库走 GitHub，其余仓库（含 `$CxxuRepos`）走 gitee；`-RepoSource github|gitee` 本次强制统一源，`$PrivateRepos` 名单内仓库始终按 gitee 处理。GitHub 镜像候选顺序：显式 `-GithubMirror` > `$env:PsGithubMirror` > `-GithubMirrorCandidates` > `$env:PsGithubMirrorCandidates` > 内置候选列表（gh-proxy.org 起始）；镜像失败按 429/403/5xx/网络错误写入共享冷却并自动切换下一候选或直连，冲突与本地错误不重试。`-NoMirror` 或 `-GithubMirror ''` 直连。代理默认依次读 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`（兼容小写形式），也可用 `-Proxy <地址>` 指定、用 `-NoProxy` 忽略环境变量。命令会把指向 `xuchaoxin1375/<仓库>` 的 http(s) `origin` 归一为 canonical 原站地址（不再把镜像前缀写进 remote），并清理旧 pushurl 中的镜像前缀、保留 gitee 等其他推送地址；SSH 与自定义远端不改写。gitee 源在凭据缺失时快速失败，不会停在交互式输入。
-- 更新范围：默认处理 `$CommonRepos`，本机在 `CxxuComputers` 名单内时追加 `$CxxuRepos`；`-RepoDirs 'blogs','scripts'` 只处理列出的仓库。`-Force` 先执行 `fetch`，再执行 `reset --hard origin/<当前分支>`，会丢弃该仓库已跟踪文件的本地未提交改动；未跟踪文件不受影响。`reset` 前会核对本次 `fetch` 写入的 `FETCH_HEAD` 与 `origin/<当前分支>` 一致，不一致时取消对齐并报告失败；成功输出会说明本次实际线路（经镜像或经直连）以及 HEAD 是否变化（“已是远端最新”或旧、新提交与更新/丢弃的提交数），常规拉取同样显示是否更新及提交数。
+- 更新范围：默认处理 `$CommonRepos`，本机在 `CxxuComputers` 名单内时追加 `$CxxuRepos`；`-RepoDirs 'blogs','scripts'` 只处理列出的仓库。`-Force` 先执行 `fetch`，再执行 `reset --hard origin/<当前分支>`，会丢弃该仓库已跟踪文件的本地未提交改动；未跟踪文件不受影响。`reset` 前会核对本次 `fetch` 写入的 `FETCH_HEAD` 与 `origin/<当前分支>` 一致，不一致时取消对齐并报告失败；成功输出会说明本次实际线路（经镜像或经直连）以及 HEAD 是否变化（“已是远端最新”或旧、新提交与更新/丢弃的提交数），常规拉取同样显示是否更新及提交数。部署脚本的更新路径同样支持 `-Proxy`/`-NoProxy`，会先归一旧镜像 `origin`/`pushurl` 并用显式获取地址拉取，避免旧镜像 remote 与代理直连冲突；代理仅作用于本次调用，不写入 remote。
 - 未提交改动：常规拉取前检查已跟踪文件的未提交改动，因为 `pull --rebase` 遇到这类改动会直接失败。命令改为先 `fetch` 核对远端：远端无新提交时报告“已是远端最新”并保留改动；有新提交时跳过该仓库并提示先提交或执行 `git stash`。需要丢弃这些改动时改用 `-Force`。拉取失败后按原因分别给出处理建议（本地 rebase 未完成、gitee 凭据、网络或镜像）。
 - 拉取期间的 pack 维护：`fetch`/`pull` 带 `gc.auto=0` 与 `maintenance.auto=false`，不触发自动 gc/repack。原因是 repack 要删除被替换的旧 pack，Windows 上该文件被其他进程（并发 git、编辑器集成、杀毒扫描）占用时，git 会停在 `Unlink of file ... failed. Should I try again?` 的交互询问，阻塞批量更新；`-Force` 走同一条 `fetch`，不能规避。需要压缩时，在没有其他 git 操作的情况下进仓库目录执行 `git gc`。
 - 拉取含 dll 变更：活件已同步完成，**重新打开终端** → 执行 `init` 即可；只有 psm1 变更：执行 `ipmox` 即可，会话变量不丢失。
@@ -505,7 +505,7 @@ python -X utf8 C:/repos/scripts/PS/Git/scripts/repair_mirror_remotes.py --root C
 python -X utf8 C:/repos/scripts/PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts
 ```
 
-- `scripts` 仓库默认按 `https://github.com:443/xuchaoxin1375/scripts.git`（绕过 `includeIf`/`insteadOf` 改写）获取，失败回退 gitee；`--branch` 可改目标分支，`--fetch-url` 可重复指定自定义获取地址。
+- `scripts` 仓库默认按 `https://github.com:443/xuchaoxin1375/scripts.git`（绕过 `includeIf`/`insteadOf` 改写）获取，失败回退 gitee；`--branch` 可改目标分支，`--fetch-url` 可重复指定自定义获取地址，`--proxy <地址>` 可让 git 获取走 HTTP(S) 代理（未指定时读代理环境变量），`--no-proxy` 忽略代理参数与环境变量。
 - 默认只快进：有已跟踪文件未提交、本地领先或分叉于远端时拒绝更新并给出提示；确认丢弃 `scripts` 的已跟踪改动与本地提交时加 `--force`（未跟踪文件保留）。
 - 脚本不修改全局 `.inc`、`github-mirror.json` 或环境变量；`--mirror-prefix` 仅用于临时替换旧前缀，旧设备优先使用默认的移除前缀模式。
 
