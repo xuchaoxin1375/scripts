@@ -60,6 +60,7 @@
 - 脚本会检查 git：已安装则用镜像克隆仓库；未安装时提示选择安装 Git 或直接下载仓库压缩包；克隆失败自动回退离线包。
 - 默认不安装 PowerShell 7，需要时加 `-InstallPwsh7`。
 - 下载默认走 `https://gh-proxy.org`，可用 `-GithubMirror` 或 `$env:PsGithubMirror` 覆盖；更新命令 `Update-ReposesConfiged` 支持 `-NoMirror` 直连。镜像与代理细节见 [Deploy-Guide.md](PS/docs/Deploy-Guide.md)。
+- 旧设备停留在早期 `Update-ReposesConfiged`（旧镜像 403、提示私有仓库或 remote 含嵌套镜像前缀）时，使用 [repair_mirror_remotes.py](PS/Git/scripts/repair_mirror_remotes.py) 的 `--update-scripts` 统一修复与升级；旧设备还没有该脚本时，先按 [Deploy-Guide.md](PS/docs/Deploy-Guide.md) 的「旧版本修复与升级」执行引导命令。
 - 参数较多时建议写进哈希表，完整参数、离线安装与沙箱调试见 [PS/Deploy/readme.md](PS/Deploy/readme.md)。
 
 ```powershell

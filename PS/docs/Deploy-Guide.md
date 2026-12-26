@@ -465,7 +465,7 @@ zoxide 缓存（`~/.zoxide_init_cache.ps1`）都是“二进制更新才重建�
   `Retry-After` 也不在原镜像重试（默认最多 3 次尝试，`$env:PsGithubMirrorMaxAttempts` 可调；冲突/本地错误不重试；
   clone 清理本次半成品目录）。
   `Get-GitMirrorStatus` 展示冷却；`Clear-GitMirrorCooldown` 提前解除；`Repair-GitMirrorRemoteUrls` 清理旧 remote 的嵌套镜像前缀（origin 与 pushurl）。
-- **老镜像失效/旧 remote 带前缀**：先看 `git -C C:/repos/<repo> config --get remote.origin.url` 原值；若为 `https://<旧镜像>/https://github.com/...`，只改 `.inc` 不会生效。先跑 `Repair-GitMirrorRemoteUrls -Root C:/repos -WhatIf` 核对，再去掉 `-WhatIf` 执行（`-Root` 可直接指向单个仓库）；检查 `$env:PsGithubMirror` 是否仍固定旧前缀（优先于候选列表），再按需 `Update-GitMirrorConfig -Force -Candidates ...` 或 `-Prefix ''` 直连，并用 `Get-GitMirrorStatus`、`git ls-remote origin` 验证。完整步骤见 [Git/readme.md](../Git/readme.md) 的「旧镜像失效时切换」；旧 clone 未更新模块时，可用跨平台 Python 3 脚本 [PS/Git/scripts/repair_mirror_remotes.py](../Git/scripts/repair_mirror_remotes.py)（Windows/Linux/macOS，默认根目录 Windows `C:/repos`、其他平台 `~/repos`）。
+- **老镜像失效/旧 remote 带前缀**：先看 `git -C C:/repos/<repo> config --get remote.origin.url` 原值；若为 `https://<旧镜像>/https://github.com/...`，只改 `.inc` 不会生效。先跑 `Repair-GitMirrorRemoteUrls -Root C:/repos -WhatIf` 核对，再去掉 `-WhatIf` 执行（`-Root` 可直接指向单个仓库）；检查 `$env:PsGithubMirror` 是否仍固定旧前缀（优先于候选列表），再按需 `Update-GitMirrorConfig -Force -Candidates ...` 或 `-Prefix ''` 直连，并用 `Get-GitMirrorStatus`、`git ls-remote origin` 验证。完整步骤见 [Git/readme.md](../Git/readme.md) 的「旧镜像失效时切换」；旧 clone 未更新模块时，可用跨平台 Python 3 脚本 [PS/Git/scripts/repair_mirror_remotes.py](../Git/scripts/repair_mirror_remotes.py)（Windows/Linux/macOS，默认根目录 Windows `C:/repos`、其他平台 `~/repos`），需要同时升级旧版 `scripts` 仓库时加 `--update-scripts`（见下方「旧版本修复与升级」）。
 - **一键部署的镜像**：`Deploy-CxxuPsModules -GithubMirror 'https://gh-proxy.org'` 显式指定，
   同一前缀用于 git clone、raw 脚本与离线包下载；克隆失败会自动回退离线包，直连失败不再让部署中断。
 - **统一出口**：模块内拼 raw 地址一律 `Get-RepoRawUrl -Path 'PS/...'`（自动套前缀），
@@ -490,6 +490,37 @@ Sync-CxxuPredictor            # 单点操作（首次安装生成/手动修复/�
 - 自编译活件（`local-build.txt` 标记为 local）：`Update-ReposesConfiged` 保持活件不动并提示，不会换回仓库源；若同时有 5.1 Tab 活件更新，更新流程会用 `Sync-CxxuPredictor -Ps51Only` 只同步那一套。想跟进仓库源时，重编后重新 `Sync-CxxuPredictor -DllPath`（net9）或 `-Ps51DllPath`（5.1 Tab），或裸 `Sync-CxxuPredictor` 切回（流程见 `Live-Versions.md §10`）。
 - 守护进程（报时/IP）用不上 predictor：`$env:PsPredictor='False'` 门已置（`Start-StartupBgProcesses` 继承 + 两个守护函数按 `-Command` 自断），它们永不加载/锁定 dll， `-Force` 关它们无压力（无状态，重起即回）；交互会话手动调守护函数不受影响。
 - 顺序：更新函数（活件已同步）→（dll 变更时重开终端/`-Force`）→ `init` → `Test-PsEnvReadiness` 收尾。
+
+### 旧版本修复与升级
+
+**现象与原因**：2026-12-24 之前版本的 `Update-ReposesConfiged` 在镜像失败时只提示“改为直连重试”，并把公开仓库误提示为私有仓库；同时会把镜像前缀写进 `remote.origin.url`（如 `https://<旧镜像>/https://github.com/<owner>/<repo>.git`），有的设备还启用了旧的 `includeIf`/`insteadOf` 镜像改写，使旧版“直连”使用的 `https://github.com/...` 再次被改写到失效镜像。遇到这类旧设备不要只调整 `$PrivateRepos`，按本节统一修复。
+
+**统一修复脚本**：使用跨平台脚本 [PS/Git/scripts/repair_mirror_remotes.py](../Git/scripts/repair_mirror_remotes.py)（Python 3 标准库，Windows/Linux/macOS 通用）。它先修复 `--root` 下所有仓库旧镜像 remote（`origin` 与 `pushurl` 归一到原站地址，保留 gitee 推送地址），再按 `--update-scripts` 要求把 `scripts` 仓库更新到远端最新：
+
+```powershell
+# 预览：只打印 remote 修复与 scripts 更新计划，不写入、不执行 fetch
+python -X utf8 C:/repos/scripts/PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts --dry-run
+
+# 执行：修复 remote 并更新 scripts 仓库
+python -X utf8 C:/repos/scripts/PS/Git/scripts/repair_mirror_remotes.py --root C:/repos --update-scripts
+```
+
+- `scripts` 仓库默认按 `https://github.com:443/xuchaoxin1375/scripts.git`（绕过 `includeIf`/`insteadOf` 改写）获取，失败回退 gitee；`--branch` 可改目标分支，`--fetch-url` 可重复指定自定义获取地址。
+- 默认只快进：有已跟踪文件未提交、本地领先或分叉于远端时拒绝更新并给出提示；确认丢弃 `scripts` 的已跟踪改动与本地提交时加 `--force`（未跟踪文件保留）。
+- 脚本不修改全局 `.inc`、`github-mirror.json` 或环境变量；`--mirror-prefix` 仅用于临时替换旧前缀，旧设备优先使用默认的移除前缀模式。
+
+**旧设备首次引导**：停留在更早版本、本机还没有上述脚本时，先用下面的 PowerShell 命令更新 `scripts` 仓库（不依赖旧模块；`git fetch` 显式使用 `github.com:443` 绕过旧镜像改写，失败回退 gitee；`reset --hard` 会丢弃已跟踪改动，需要保留时先提交或执行 `git stash`）：
+
+```powershell
+$repo = 'C:/repos/scripts'
+git -C $repo fetch https://github.com:443/xuchaoxin1375/scripts.git refs/heads/main:refs/remotes/origin/main
+if ($LASTEXITCODE -ne 0) {
+    git -C $repo fetch https://gitee.com/xuchaoxin1375/scripts.git refs/heads/main:refs/remotes/origin/main
+}
+if ($LASTEXITCODE -eq 0) { git -C $repo reset --hard origin/main }
+```
+
+引导更新完成后，重新打开终端并执行 `init` 加载新版模块，再运行 `Update-ReposesConfiged -NoMirror` 更新其余仓库：新版会自动把旧的嵌套镜像 remote 归一到原站地址，并正确处理镜像 403/429 等失败回退；网络正常时也可直接使用默认命令。若普通 `git fetch`/`git pull` 仍走失效镜像，执行 `Update-GitMirrorConfig -Prefix ''` 强制直连，或按 [Git/readme.md](../Git/readme.md) 的「旧镜像失效时切换」重新选择镜像。
 
 ## 14. 时效性资源清单（会过期的东西都在这里）
 
