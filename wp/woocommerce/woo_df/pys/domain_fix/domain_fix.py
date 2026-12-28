@@ -33,9 +33,18 @@ DNS 记录指定方式(优先级从高到低):
     若以上都缺,则跳过 DNS 步骤(不会写入错误记录)。
 
 配置兼容:
-    - cf 配置(JSON)顶层: default_forward_email / ssl_mode / security_mode
-    - cf 账号(JSON)字段: default_server_ip
-    - --zones-file 兼容旧 cf_domains 表格列: domain,ip,forward,security,ssl,Note
+    - cf 配置(JSON)顶层: default_forward_email / default_email_prefixes / ssl_mode / security_mode
+    - cf 账号(JSON/CSV)字段: cf_api_email / forward_email / default_server_ip
+    - --zones-file 兼容旧 cf_domains 表格列:
+      domain,ip,forward,email_prefixes,security,ssl,Note
+
+邮箱转发解析:
+    - 目标邮箱: zones-file 行内 forward > --forward-email >
+      账号 forward_email > 账号注册邮箱 cf_api_email >
+      默认参数 JSON 顶层 default_forward_email（仅兜底）
+    - 邮箱前缀: zones-file 行内 email_prefixes/邮箱前缀（含
+      catch-all/all/*）> 默认参数 JSON 顶层 default_email_prefixes；
+      两者均为空时使用 catch-all
 """
 
 from __future__ import annotations
@@ -316,6 +325,8 @@ FIX_CSV_FIELDNAMES = [
     "activation",
     "record_status",
     "email_status",
+    "email_mode",
+    "email_prefixes",
     "ssl_status",
     "security_status",
     "error",
@@ -658,7 +669,12 @@ def load_cf_legacy_defaults(
         if not path.lower().endswith(".json") or not os.path.exists(path):
             continue
         data = _read_json_file(path)
-        for key in ("default_forward_email", "ssl_mode", "security_mode"):
+        for key in (
+            "default_forward_email",
+            "default_email_prefixes",
+            "ssl_mode",
+            "security_mode",
+        ):
             value = data.get(key)
             if value not in (None, ""):
                 globals_[key] = value
@@ -689,11 +705,70 @@ def load_cf_legacy_defaults(
     return globals_, server_ip
 
 
+_CATCH_ALL_EMAIL_PREFIX_TOKENS = frozenset({"catch-all", "catchall", "all", "*"})
+
+
+def normalize_email_prefixes_value(value: Any) -> str:
+    """规范化邮箱前缀配置为逗号分隔的本地部分字符串；catch-all 标记返回空串。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.lower() in _CATCH_ALL_EMAIL_PREFIX_TOKENS:
+        return ""
+    return ",".join(cf.normalize_email_prefixes(text))
+
+
+def parse_row_email_prefixes(value: Any) -> tuple[bool, str]:
+    """解析行级邮箱前缀，返回 (是否显式配置, 规范化前缀字符串)。"""
+    text = str(value or "").strip()
+    if not text:
+        return False, ""
+    if text.lower() in _CATCH_ALL_EMAIL_PREFIX_TOKENS:
+        return True, ""
+    return True, ",".join(cf.normalize_email_prefixes(text))
+
+
+def resolve_domain_email_prefixes(
+    zone_cfg: dict[str, str], default_prefixes: str
+) -> str:
+    """解析单域名的邮箱前缀配置；zones-file 行内显式配置优先于默认值。"""
+    if str(zone_cfg.get("email_prefixes_explicit") or "") == "1":
+        return str(zone_cfg.get("email_prefixes") or "")
+    return str(default_prefixes or "")
+
+
+def resolve_default_forward_email(
+    account: dict[str, Any],
+    cli_override: str = "",
+    globals_: dict[str, Any] | None = None,
+) -> str:
+    """解析默认邮箱转发目标；zones-file 行内 forward 另行优先覆盖。"""
+    candidates = (
+        str(cli_override or "").strip(),
+        str(account.get("forward_email") or "").strip(),
+        str(account.get("email") or "").strip(),
+        str((globals_ or {}).get("default_forward_email") or "").strip(),
+    )
+    for value in candidates:
+        if value:
+            return value.lower()
+    return ""
+
+
+def resolve_domain_forward_email(
+    zone_cfg: dict[str, str], default_forward: str
+) -> str:
+    """解析单域名的邮箱转发目标；zones-file 行内 forward 优先于默认值。"""
+    value = str(zone_cfg.get("forward") or "").strip()
+    return (value or str(default_forward or "")).lower()
+
+
 def load_zones_config(path: str) -> dict[str, dict[str, str]]:
-    """读取旧格式域名配置(domain,ip,forward,security,ssl,Note)。
+    """读取旧格式域名配置(domain,ip,forward,email_prefixes,security,ssl,Note)。
 
     兼容 csv/xlsx 表格与简单 conf/txt(每行第一个 token 视为域名)。
-    返回 domain -> {ip, forward, security, ssl}。
+    返回 domain -> {ip, forward, email_prefixes, email_prefixes_explicit,
+    security, ssl}；前缀非法时抛 ValueError。
     """
     result: dict[str, dict[str, str]] = {}
     if not path or not os.path.exists(path):
@@ -718,9 +793,26 @@ def load_zones_config(path: str) -> dict[str, dict[str, str]]:
             domain = normalize_domain(lowered.get("domain"))
             if not domain:
                 continue
+            raw_prefixes = (
+                lowered.get("email_prefixes")
+                or lowered.get("邮箱前缀")
+                or lowered.get("邮箱白名单前缀")
+                or lowered.get("邮件前缀")
+                or ""
+            )
+            try:
+                prefixes_explicit, prefixes = parse_row_email_prefixes(
+                    raw_prefixes
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"域名 {domain} 的邮箱前缀配置无效: {exc}"
+                ) from exc
             result[domain] = {
                 "ip": lowered.get("ip", ""),
                 "forward": lowered.get("forward", ""),
+                "email_prefixes": prefixes,
+                "email_prefixes_explicit": "1" if prefixes_explicit else "",
                 "security": lowered.get("security", ""),
                 "ssl": lowered.get("ssl", ""),
             }
@@ -734,7 +826,15 @@ def load_zones_config(path: str) -> dict[str, dict[str, str]]:
             domain = normalize_domain(line.split()[0])
             if domain:
                 result.setdefault(
-                    domain, {"ip": "", "forward": "", "security": "", "ssl": ""}
+                    domain,
+                    {
+                        "ip": "",
+                        "forward": "",
+                        "email_prefixes": "",
+                        "email_prefixes_explicit": "",
+                        "security": "",
+                        "ssl": "",
+                    },
                 )
     return result
 
@@ -870,6 +970,7 @@ class ProvisionOptions:
     records_by_domain: dict[str, list[dict[str, Any]]]
     global_records: list[dict[str, Any]]
     zones_config: dict[str, dict[str, str]]
+    default_email_prefixes: str = ""
     revisit_timeout: float = 1800.0
     ss_auth: dict = field(default_factory=dict)
     # 第一遍是否在单域内等待激活。默认 False：第一遍只建站/NS/DNS（快），
@@ -992,6 +1093,8 @@ def provision_one(
         "activation": "skipped",
         "record_status": "skipped",
         "email_status": "skipped",
+        "email_mode": "",
+        "email_prefixes": "",
         "ssl_status": "skipped",
         "security_status": "skipped",
         "error": "",
@@ -1090,7 +1193,12 @@ def provision_one(
         )
         cf_options = cf.ZoneProvisionOptions(
             records=records,
-            forward_email=zone_cfg.get("forward") or opt.forward_email,
+            forward_email=resolve_domain_forward_email(
+                zone_cfg, opt.forward_email
+            ),
+            email_prefixes=resolve_domain_email_prefixes(
+                zone_cfg, opt.default_email_prefixes
+            ),
             ssl_mode=zone_cfg.get("ssl") or opt.ssl_mode,
             do_dns=opt.do_dns,
             do_activation=opt.first_pass_wait,
@@ -1115,6 +1223,8 @@ def provision_one(
         )
         row["record_status"] = statuses["record_status"]
         row["email_status"] = statuses["email_status"]
+        row["email_mode"] = statuses.get("email_mode", "")
+        row["email_prefixes"] = statuses.get("email_prefixes", "")
         row["ssl_status"] = statuses["ssl_status"]
         row["security_status"] = statuses["security_status"]
         if statuses["error"]:
@@ -1176,7 +1286,12 @@ def _revisit_row(
         zone_cfg = opt.zones_config.get(domain, {}) or {}
         email_opt = cf.ZoneProvisionOptions(
             records=[],
-            forward_email=zone_cfg.get("forward") or opt.forward_email,
+            forward_email=resolve_domain_forward_email(
+                zone_cfg, opt.forward_email
+            ),
+            email_prefixes=resolve_domain_email_prefixes(
+                zone_cfg, opt.default_email_prefixes
+            ),
             ssl_mode="",
             do_dns=False,
             do_activation=False,
@@ -1189,6 +1304,8 @@ def _revisit_row(
         try:
             statuses = cf.provision_zone(updater, zone_id, domain, domain, email_opt)
             row["email_status"] = statuses["email_status"]
+            row["email_mode"] = statuses.get("email_mode", "")
+            row["email_prefixes"] = statuses.get("email_prefixes", "")
             if statuses.get("error"):
                 row["error"] = statuses["error"]
         except Exception as exc:  # noqa: BLE001
@@ -1409,6 +1526,8 @@ def provision_domains(
                             "activation": "skipped",
                             "record_status": "skipped",
                             "email_status": "skipped",
+                            "email_mode": "",
+                            "email_prefixes": "",
                             "ssl_status": "skipped",
                             "security_status": "skipped",
                             "error": f"任务异常: {exc}",
@@ -1523,9 +1642,9 @@ def parse_args() -> argparse.Namespace:
         "--cf-defaults",
         default="",
         help=(
-            "Cloudflare 默认参数 JSON 路径（顶层 default_forward_email/ssl_mode/"
-            "security_mode），与账号配置独立；省略时若 --cf-config 为 CSV/Excel "
-            "则读取同目录 cf_config.json"
+            "Cloudflare 默认参数 JSON 路径（顶层 default_forward_email/"
+            "default_email_prefixes/ssl_mode/security_mode），与账号配置独立；"
+            "省略时若 --cf-config 为 CSV/Excel 则读取同目录 cf_config.json"
         ),
     )
     parser.add_argument(
@@ -1680,13 +1799,19 @@ def parse_args() -> argparse.Namespace:
         "--zones-file",
         default="",
         metavar="PATH",
-        help="旧格式域名配置: domain,ip,forward,security,ssl,Note(兼容 conf/txt 每行一个域名)",
+        help=(
+            "旧格式域名配置: domain,ip,forward,email_prefixes,security,ssl,Note"
+            "(兼容 conf/txt 每行一个域名)"
+        ),
     )
     # 邮箱 / SSL / 安全相关
     parser.add_argument(
         "--forward-email",
         default="",
-        help="邮箱转发目标地址(默认取 cf 配置 default_forward_email)",
+        help=(
+            "邮箱转发目标地址；省略时按目标账号解析：账号 forward_email 列 > "
+            "账号注册邮箱 cf_api_email > 默认参数 JSON 顶层 default_forward_email"
+        ),
     )
     parser.add_argument(
         "--ssl-mode",
@@ -1937,9 +2062,15 @@ def main() -> None:
         or str(account.get("default_server_ip") or "")
         or legacy_server_ip
     )
-    forward_email = args.forward_email or str(
-        cf_globals.get("default_forward_email") or ""
+    forward_email = resolve_default_forward_email(
+        account, args.forward_email, cf_globals
     )
+    try:
+        default_email_prefixes = normalize_email_prefixes_value(
+            cf_globals.get("default_email_prefixes") or ""
+        )
+    except ValueError as exc:
+        raise RuntimeError(f"Cloudflare 默认邮箱前缀配置无效: {exc}") from exc
     ssl_mode = args.ssl_mode or str(cf_globals.get("ssl_mode") or "")
     do_security = (
         bool(cf_globals.get("security_mode", 0))
@@ -1948,7 +2079,10 @@ def main() -> None:
     )
     do_optimize = True if args.optimize is None else args.optimize
 
-    zones_config = load_zones_config(args.zones_file) if args.zones_file else {}
+    try:
+        zones_config = load_zones_config(args.zones_file) if args.zones_file else {}
+    except ValueError as exc:
+        raise RuntimeError(f"zones 文件配置无效: {exc}") from exc
     records_by_domain = (
         load_records_config(args.records_file) if args.records_file else {}
     )
@@ -1982,7 +2116,8 @@ def main() -> None:
         f"security={'on' if do_security else 'off'}, "
         f"optimize={'on' if do_optimize else 'off'}, "
         f"server-ip={server_ip or '-'}, "
-        f"forward-email={forward_email or '-'}"
+        f"forward-email={forward_email or '-'}, "
+        f"email-prefixes={default_email_prefixes or 'catch-all'}"
     )
 
     opt = ProvisionOptions(
@@ -1992,6 +2127,7 @@ def main() -> None:
         request_interval=args.request_interval,
         server_ip=server_ip,
         forward_email=forward_email,
+        default_email_prefixes=default_email_prefixes,
         ssl_mode=ssl_mode,
         do_dns=not args.no_dns,
         do_activation=args.activation,

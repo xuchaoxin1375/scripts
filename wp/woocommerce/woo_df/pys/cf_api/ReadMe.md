@@ -767,7 +767,7 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
 | `create_email_routing_rule(zone_id, address, forward_email=.../drop=...)` | 创建 literal 匹配的转发/丢弃命名规则 |
 | `update_email_routing_rule(zone_id, rule_id, enabled=..., forward_email=...)` | 读取当前规则后合并更新启停或转发目标 |
 | `delete_email_routing_rule(zone_id, rule_id)` | 删除命名路由规则 |
-| `configure_email_routing(zone_id, name, email, catch_all=True, email_prefixes="")` | 目标邮箱验证通过后补齐 MX/SPF/DKIM、启用路由；`email_prefixes` 为空时可选设置 catch-all，非空时创建/维护带 `wp-site:prefix:` 标记的托管前缀规则、回读确认后在确认禁用 catch-all；未验证时只确保目标地址存在并返回 pending |
+| `configure_email_routing(zone_id, name, email, catch_all=True, email_prefixes="")` | 目标邮箱验证通过后补齐 MX/SPF/DKIM（任一条写入失败返回 `error:` 且不继续启用或修改路由）、启用路由；`email_prefixes` 为空时可选设置 catch-all，非空时创建/维护带 `wp-site:prefix:` 标记的托管前缀规则、回读确认后在确认禁用 catch-all；未验证时只确保目标地址存在并返回 pending |
 | `load_cf_globals(config_path)` | 读取默认参数 JSON 顶层默认值 |
 | `resolve_cf_defaults_path(accounts_path, defaults_path="")` | 解析与账号配置独立的默认参数 JSON 路径 |
 
@@ -830,11 +830,11 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 - 基础安全：`always_use_https=on`、`browser_check=on`。`security_level` 已不再写入；Cloudflare 当前只保留 Under Attack 开关，需要在受攻击时手动临时开启。
 - 免费加速：`speed_brain=on`、`0rtt=on`、`early_hints=on`。
 - 单项设置失败记录在结果 CSV 的 `security_status` 中（共 5 项，例如 `ok=4/5;errors=...`），不会中断其它项目。
-- 邮箱转发：按域名所属账号解析出非空 `forward_email` 时执行；默认使用账号注册邮箱（`cf_api_email`），可在表格 `forward` 列、账号 `forward_email` 列或命令行 `--forward-email` 手动指定。Email Routing 要求 zone 为 `active` 且目标邮箱在当前 CF 账号已验证；额外指定的个人邮箱未在该账号验证时会返回 `pending_verification`，不修改 DNS/MX/路由。开启激活等待时，先等待到 `active` 或超时（默认 300 秒、每 5 秒轮询）再配置邮箱；zone 未激活时记 `deferred:requires-active-zone`。已知限制：MX/SPF/DKIM 某条写入失败只在 `verbose` 详情日志体现，不会改变 `email_status` 的 `ok` 状态。
+- 邮箱转发：按域名所属账号解析出非空 `forward_email` 时执行；默认使用账号注册邮箱（`cf_api_email`），可在表格 `forward` 列、账号 `forward_email` 列或命令行 `--forward-email` 手动指定。Email Routing 要求 zone 为 `active` 且目标邮箱在当前 CF 账号已验证；额外指定的个人邮箱未在该账号验证时会返回 `pending_verification`，不修改 DNS/MX/路由。开启激活等待时，先等待到 `active` 或超时（默认 300 秒、每 5 秒轮询）再配置邮箱；zone 未激活时记 `deferred:requires-active-zone`。邮箱所需的 MX/SPF/DKIM 逐条幂等写入；任一条写入失败时返回 `error:邮箱路由所需 DNS 记录写入失败...`，不继续启用路由或修改规则，`email_status` 记为错误且不会写入成功部署记录，重跑幂等重试。
 - 默认参数从 JSON 读取（`--cf-defaults` 显式指定、CSV/Excel 同目录 `cf_config.json` 自动配对，或旧版内联账号 JSON 自身）；其中 `default_forward_email` 仅作账号无注册邮箱时的兜底。只有账号 CSV/Excel 且没有 `cf_config.json` 时，`ssl_mode`/`security_mode` 等需用命令行参数显式提供；邮箱转发默认使用账号注册邮箱。
 - 建站流程中的“网站域名邮箱转发”与“Cloudflare 投诉通知邮件发往 CF 账号注册邮箱”的区别见 [`../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md`](../ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md)。
 
-库层面对应 `ZoneProvisionOptions` + `provision_zone(updater, zone_id, zone_name, domain, options)`，供 `../domain_fix/domain_fix.py` 与 PS 模块复用；结果 CSV 列见 `PROVISION_CSV_FIELDNAMES`。DNS 记录默认逐条打印（名/类型/内容/状态与原因）；`ZoneProvisionOptions.verbose=True` 时额外打印邮箱所需记录与结果，便于审计（默认关闭，不影响 CLI/PS 复用）。
+库层面对应 `ZoneProvisionOptions` + `provision_zone(updater, zone_id, zone_name, domain, options)`，供 `../domain_fix/domain_fix.py` 与 PS 模块复用（`domain_fix` 同时传递按 `zones-file` 行级覆盖或默认参数解析出的 `forward_email` 与 `email_prefixes`）；结果 CSV 列见 `PROVISION_CSV_FIELDNAMES`。DNS 记录默认逐条打印（名/类型/内容/状态与原因）；`ZoneProvisionOptions.verbose=True` 时额外打印邮箱所需记录与结果，便于审计（默认关闭，不影响 CLI/PS 复用）。
 
 ---
 
@@ -1497,7 +1497,7 @@ python -m unittest cf_api.tests.test_cf_dns_reliability
 | `trigger_activation_check()`  | 触发一次 zone 激活检查（催激活，`PUT .../activation_check`） |
 | `ensure_dns_record()`         | 幂等写入单条 DNS 记录                        |
 | `update_zone_setting()` / `apply_zone_settings()` | 更新 zone 设置（SSL/加速/安全） |
-| `configure_email_routing()`   | 补齐 DNS、启用邮箱路由；默认设置 catch-all，传入 `email_prefixes` 时维护托管前缀规则并在确认后禁用 catch-all（返回的 records_status 含每条记录状态与原因） |
+| `configure_email_routing()`   | 补齐 DNS（任一条写入失败返回 `error:` 且不继续启用或修改路由）、启用邮箱路由；默认设置 catch-all，传入 `email_prefixes` 时维护托管前缀规则并在确认后禁用 catch-all（返回的 records_status 含每条记录状态与原因） |
 | `load_cf_globals()`           | 读取默认参数 JSON 顶层默认值                   |
 | `resolve_cf_defaults_path()`  | 解析独立默认参数 JSON 路径                     |
 | `install_ctrl_c_handler()`    | 安装 Ctrl+C 多线程停止信号处理              |

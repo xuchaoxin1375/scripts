@@ -9,7 +9,7 @@
 5. `--apply` 时把最终域名重新添加（`create_zone`）到指定 Cloudflare 账号，并按需：
    - 写入 **DNS 记录**（默认根域名 `@` + `www` 两条 A/AAAA 记录）；
    - **等待 zone 激活**（可选顺带在 spaceship 侧把 NS 指向新 zone 分配的 nameservers）；
-   - **重建邮箱转发**（补齐 MX/SPF/DKIM、启用 Email Routing、设置 catch-all）；
+   - **重建邮箱转发**（按账号解析目标邮箱、补齐 MX/SPF/DKIM、启用 Email Routing，设置 catch-all 或邮箱前缀白名单）；
    - 设置 **SSL 模式**；
    - 启用**基础安全**（`always_use_https` / `browser_check`，不含反机器人/RUM）；
    - 启用**免费加速增益**（`speed_brain` / `0rtt` / `early_hints`）。
@@ -155,8 +155,9 @@ python domain_fix.py --missing-csv "<配置目录>/domain_fix/missing_domains_wh
 看 `fix_results.csv` 收尾：`zone_status`（zone 当前状态 `pending`/`active`/`moved`/`exists`）、
 `activation`（`active` 为已激活，`pending:<status>` 为待激活）、`record_status`（如
 `@:added;www:added`）、`email_status`（`pending_verification` 表示目标邮箱未验证，需收件人点击
-验证邮件后重跑；`deferred` 表示 zone 未激活，待激活后重跑补配）、`error` 列非空即致命失败
-（只计 zone 级错误；NS/记录/邮箱/SSL/安全的非致命错误见汇总行的“部分失败”）。
+验证邮件后重跑；`deferred` 表示 zone 未激活，待激活后重跑补配）、`email_mode`/`email_prefixes`
+（本次邮箱模式与托管前缀）、`error` 列非空即致命失败（只计 zone 级错误；NS/记录/邮箱/SSL/安全的
+非致命错误见汇总行的“部分失败”）。
 
 新 zone 通常是 `pending`：NS 默认由脚本自动改好，可用 `Get-CFZoneInfoFromTable` 自行查询
 激活进度；坚持手动改 NS 则加 `--no-set-nameservers`，此时需到 spaceship 把该域名的 NS
@@ -164,7 +165,7 @@ python domain_fix.py --missing-csv "<配置目录>/domain_fix/missing_domains_wh
 
 控制台输出：每行行首带本地时间戳（`YYYY-MM-DD HH:MM:SS`）；启动打印脚本版本
 （自身文件修改时间，`YYYY.MM.DD-HHMM`）、`[4/4]` 行打印选中的 CF 账号（含邮箱）、
-`修复步骤` 行打印 `server-ip` 与 `forward-email` 的实际取值、逐域行打印 `activation` 状态。
+`修复步骤` 行打印 `server-ip`、`forward-email` 与 `email-prefixes` 的实际取值、逐域行打印 `activation` 状态。
 **详情日志（默认开启，`--no-detail` 关闭）**：每个 DNS 记录与邮箱步骤单独打印，便于逐条核对：
 
 ```text
@@ -234,7 +235,7 @@ python domain_fix.py --apply --record @:A:1.2.3.4 --record www:A:1.2.3.4
 | 改 NS     | 通过 spaceship API 把 NS 指向新 zone 的 nameservers（默认开启）                                 | `--no-set-nameservers` |
 | DNS 记录  | 按上一节规则写入，幂等（存在且一致则跳过）                                                      | `--no-dns`             |
 | 等待激活  | 第一遍不等；批量回访轮询 `status` 到 `active`，并对未激活 zone 触发一次激活检查（默认开启） | `--no-activation`      |
-| 邮箱转发  | 补齐 MX/SPF/DKIM、启用路由、设置 catch-all                                                      | `--no-email`           |
+| 邮箱转发  | 按账号解析目标邮箱，补齐 MX/SPF/DKIM、启用路由，设置 catch-all 或前缀白名单                        | `--no-email`           |
 | SSL 模式  | 取 cf 配置 `ssl_mode` 或 `--ssl-mode`                                                       | `--no-ssl`             |
 | 基础安全  | `always_use_https` / `browser_check`                                                      | `--no-security`        |
 | 加速增益  | `speed_brain` / `0rtt` / `early_hints`                                                    | `--no-optimize`        |
@@ -255,9 +256,16 @@ python domain_fix.py --apply --record @:A:1.2.3.4 --record www:A:1.2.3.4
   通常数分钟到数小时，不保证立即生效。预算耗尽仍未激活的行保持 `deferred`，下次重跑继续补。
   一次运行、尽量不跑第二遍；退避避免了每轮全量重扫，大幅削减无效轮询，也避免工作线程
   被单个域名的激活轮询占满，并发吞吐更高。
-- 邮箱转发：若目标邮箱未验证，脚本会创建目标地址、启用路由并补齐 MX，但**暂不设置 catch-all**，
-  结果标记 `pending_verification`，需收件人点击验证邮件后重跑。
-  若 zone 尚未激活则记 `deferred:requires-active-zone`（Email Routing 要求 active），待激活后重跑补配。
+- 邮箱转发目标解析：`--zones-file` 行内 `forward` 优先，其次 `--forward-email` >
+  账号配置 `forward_email` 列 > 账号注册邮箱 `cf_api_email` > 默认参数 JSON 顶层
+  `default_forward_email`（仅无注册邮箱账号时兜底）。邮箱前缀解析：`--zones-file` 行内
+  `email_prefixes`/`邮箱前缀`（显式 `catch-all`/`all`/`*` 可切回 catch-all）优先，其次默认参数
+  JSON 顶层 `default_email_prefixes`；都为空时为 catch-all。
+- 邮箱转发状态：目标邮箱未验证时只确保目标地址存在并记 `pending_verification`，**不修改
+  DNS/MX/路由**，需收件人点击验证邮件后重跑；zone 尚未激活则记
+  `deferred:requires-active-zone`（Email Routing 要求 active），由批量回访在激活后补配。
+  前缀白名单模式会创建/维护带 `wp-site:prefix:` 标记的托管规则，回读确认后禁用 catch-all；
+  存在启用中的非托管冲突规则时保持 catch-all 并报错，托管规则停用不删除。
 - 安全/加速：逐项容错，免费套餐不支持某项时只记录该项失败，不影响其它步骤。
 
 ### 全流程示意
@@ -286,7 +294,7 @@ flowchart TD
 
 结论：**激活前设不上，激活后重跑即生效**。依据是 `configure_email_routing` 的调用链（`cf_api/cloudflare_dns_tool.py`）与一次真实 403（`Active zone required`，code 2009）：
 
-1. 建目标收件地址（账号级，与 zone 无关）：创建并查询验证状态，未验证则后继只配路由、不设 catch-all。
+1. 建目标收件地址（账号级，与 zone 无关）：创建并查询验证状态；未验证时返回 `pending_verification`，不修改 DNS、MX 或路由。
 2. 查启用路由所需的 DNS 记录（`GET /zones/{id}/email/routing/dns`，zone 级，返回记录数组）：
    `pending` 在此直接 403（`Active zone required`，code 2009），这是整步被门控卡住的位置。
    注意：`POST` 同路径是“启用路由”端点（返回 settings 对象），不可用于取记录——此前误调即为用户实测裸错的根因。
@@ -325,24 +333,24 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 
 ## 六、兼容旧配置
 
-`--zones-file` 兼容旧 `cf_domains` 表格列：`domain,ip,forward,security,ssl,Note`（也支持
-`conf`/`txt` 每行一个域名）；`ip`/`forward`/`ssl`/`security` 按域名覆盖全局默认值。
+`--zones-file` 兼容旧 `cf_domains` 表格列：`domain,ip,forward,email_prefixes,security,ssl,Note`（也支持
+`conf`/`txt` 每行一个域名）；`ip`/`forward`/`email_prefixes`/`ssl`/`security` 按域名覆盖全局默认值。
 
 全局默认值优先从独立的默认参数 JSON 读取（与账号配置分离）：
 
 | 来源        | 字段                                                       |
 | ----------- | ---------------------------------------------------------- |
-| 默认参数 JSON | `default_forward_email`、`ssl_mode`、`security_mode` |
-| cf 账号     | `default_server_ip`                                      |
+| 默认参数 JSON | `default_forward_email`、`default_email_prefixes`、`ssl_mode`、`security_mode` |
+| cf 账号     | `default_server_ip`、`cf_api_email`（默认转发目标）、可选 `forward_email`（按账号覆盖） |
 
-默认参数 JSON 按以下顺序解析：显式 `--cf-defaults` 路径；未指定时若 `--cf-config` 为旧版 JSON 则读取其自身顶层字段，若 `--cf-config` 为 CSV/Excel 则读取同目录 `cf_config.json`（存在才使用）。账号来源始终以 `--cf-config` 为准。命令行 `--server-ip`、`--forward-email`、`--ssl-mode`、`--security/--no-security`、`--optimize/--no-optimize` 优先级最高。
+默认参数 JSON 按以下顺序解析：显式 `--cf-defaults` 路径；未指定时若 `--cf-config` 为旧版 JSON 则读取其自身顶层字段，若 `--cf-config` 为 CSV/Excel 则读取同目录 `cf_config.json`（存在才使用）。账号来源始终以 `--cf-config` 为准。命令行 `--server-ip`、`--forward-email`、`--ssl-mode`、`--security/--no-security`、`--optimize/--no-optimize` 优先级最高；邮箱转发目标最终按 `zones-file` 行内 `forward` > `--forward-email` > 账号 `forward_email` > 账号注册邮箱 `cf_api_email` > 默认参数 JSON `default_forward_email` 解析，邮箱前缀按 `zones-file` 行内 `email_prefixes` > 默认参数 JSON `default_email_prefixes` 解析。
 
 ## 七、参数速查
 
 | 参数                                                              | 默认值                     | 说明                                                                        |
 | ----------------------------------------------------------------- | -------------------------- | --------------------------------------------------------------------------- |
 | `--ss-config` / `--cf-config`                                 | 自动探测                   | spaceship / Cloudflare 账号配置（CSV/Excel 或旧版 JSON）                    |
-| `--cf-defaults`                                                 | 同目录 `cf_config.json`   | Cloudflare 默认参数 JSON（与账号配置独立）                                  |
+| `--cf-defaults`                                                 | 同目录 `cf_config.json`   | Cloudflare 默认参数 JSON（与账号配置独立，含 `default_forward_email`、`default_email_prefixes`、`ssl_mode`、`security_mode`） |
 | `--output-dir`                                                  | `<配置目录>/domain_fix`  | CSV 输出目录                                                                |
 | `--ss-status` / `--zone-status`                               | `normal` / `active`    | 两侧状态过滤；`normal` = 未停用且未过期                                      |
 | `--exclude-expired`                                             | 关闭                       | 额外剔除过期域名；`normal` 已默认剔除，主要用于 `suspended`/`all` 或复用 CSV |
@@ -357,8 +365,8 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 | `--proxied` / `--no-proxied`                                  | 开启                       | 新增记录默认代理状态                                                        |
 | `--ttl N`                                                       | `1`                      | 新增记录默认 TTL                                                            |
 | `--allow-multi-value`                                           | 关闭                       | 允许同名 A/AAAA 多值（默认同名只保留一条）                                  |
-| `--zones-file PATH`                                             | 空                         | 旧格式域名配置表                                                            |
-| `--forward-email`                                               | cf 配置默认值              | 邮箱转发目标地址                                                            |
+| `--zones-file PATH`                                             | 空                         | 旧格式域名配置表（支持 `forward`、`email_prefixes` 行级覆盖）                |
+| `--forward-email`                                               | 账号转发目标解析结果       | 邮箱转发目标地址；省略时按账号 `forward_email` > 注册邮箱 `cf_api_email` > 默认参数 JSON `default_forward_email` 解析 |
 | `--ssl-mode`                                                    | cf 配置 `ssl_mode`       | `flexible`/`full`/`strict`/`off`                                    |
 | `--security` / `--no-security`                                | 取 `security_mode`       | 基础安全开关                                                                |
 | `--optimize` / `--no-optimize`                                | 开启                       | 加速增益开关                                                                |
@@ -375,7 +383,7 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 
 ## 八、fix_results.csv 列
 
-`account,domain,zone_status,zone_id,nameservers,activation,record_status,email_status,ssl_status,security_status,error,timestamp`
+`account,domain,zone_status,zone_id,nameservers,activation,record_status,email_status,email_mode,email_prefixes,ssl_status,security_status,error,timestamp`
 
 常见状态值：
 
@@ -384,7 +392,9 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 | `zone_status`     | `pending`/`active`/`exists`                                                                                | zone 当前状态；回访确认为 active 时会刷新（不再出现“pending 却 activation=active”的矛盾）；`exists` 为已存在但回查不到状态                                                                     |
 | `activation`      | `active`/`pending:<status>`/`skipped`/`error:<msg>`（可带 `nameservers-set`/`unchanged` 前缀，见下） | 激活结果                                                                                                                                                                                           |
 | `record_status`   | `@:added;www:unchanged`                                                                                        | 每条记录状态（added/updated/unchanged/error）                                                                                                                                                      |
-| `email_status`    | `ok`/`pending_verification:<msg>`/`deferred:requires-active-zone`/`error:<msg>`/`no-forward-email`     | 邮箱转发结果（`deferred` 为 zone 未激活，待激活后重跑补配）。注意：邮箱所需 MX/SPF/DKIM 若某条写入失败，目前只在详情日志的 `[邮箱] …: error（原因）` 体现，不改变本列（见第九节“已知限制”） |
+| `email_status`    | `ok`/`pending_verification:<msg>`/`deferred:requires-active-zone`/`error:<msg>`/`no-forward-email`     | 邮箱转发结果（`deferred` 为 zone 未激活，待激活后重跑补配；`error:` 包含目标/规则失败及 MX/SPF/DKIM 写入失败） |
+| `email_mode`      | `catch-all`/`prefix-only`/`skipped`                                                                        | 本次邮箱转发模式（回访补配后更新） |
+| `email_prefixes`  | `support,contact`/空                                                                                       | 本次启用的邮箱前缀白名单（catch-all 模式为空） |
 | `ssl_status`      | `flexible`/`no-ssl-mode`/`error:<msg>`                                                                     | SSL 结果                                                                                                                                                                                           |
 | `security_status` | `ok=5/5`/`ok=3/5;errors=...`                                                                                 | 安全/加速设置结果（共 5 项）                                                                                                                                                                       |
 | `timestamp`       | ISO8601(UTC)                                                                                                     | 统一为**完成时间**：第一遍收尾时间，被回访刷新后为最近一次回访时间                                                                                                                           |
@@ -422,7 +432,7 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 - 依赖同仓库的 `spaceship_api` 与 `cf_api`，二者已被本工具自动加入 `sys.path`。
 - Python 依赖：`requests`；若 Cloudflare 使用 CSV/Excel 配置或 Excel 版 `--zones-file`，还需 `pandas`。
 - **默认直接执行**（`--apply`），只有显式加 `--dry-run` 才只预览；动真格前建议先核对 `missing_domains.csv`。
-- 邮箱转发要求目标邮箱**已验证**；未验证时会创建地址并提示，需人工完成验证后重跑。
+- 邮箱转发要求目标邮箱**已验证**；未验证时会创建地址、返回 `pending_verification` 并提示，不修改 DNS/MX/路由，需人工完成验证后重跑。
 - Cloudflare 不允许同一用户重复添加同一 zone：重复项记为 `exists`，不影响其它步骤。
 - `--set-nameservers` 会改动域名在注册商侧的 NS，默认开启；坚持手动改 NS 则加 `--no-set-nameservers`。
 - 并发与限流（已按官方配额审计，2026-10-02）：Cloudflare 官方配额为每凭证 1200 请求/5 分钟
@@ -457,9 +467,12 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
   “Check nameservers now”；与回访时的自动触发等价，都只是把 zone 放进优先重查队列，不保证立即激活。
 - 续跑/补配：已重新添加并激活的域名不再属于“差集”，**重算差集不会包含它**；要补邮箱或
   续跑，务必用 `--missing-csv <清单>` 喂回（详见第三节“续跑 / 补配必须用 --missing-csv 喂回”）。
-- 已知限制：邮箱所需记录（MX/SPF/DKIM）在 `configure_email_routing` 内逐条 upsert，某条失败
-  只在详情日志 `[邮箱] …: error（原因）` 体现，暂不计入 `email_status` 与“部分失败”；若遇
-  邮件不通，请结合 `[邮箱]` 详情行排查（该问题已记录，后续可纳入统计）。
+- 邮箱记录写入：`configure_email_routing` 逐条 upsert 邮箱所需的 MX/SPF/DKIM；任一条写入失败
+  会返回 `error:邮箱路由所需 DNS 记录写入失败...`，不继续启用/修改路由，计入 `email_status`
+  与“部分失败”，重跑会幂等重试。前缀白名单模式只维护托管规则（停用不删除），存在启用的非托管
+  冲突规则时保持 catch-all 并返回错误，需人工处理后重跑。
+- 测试：邮箱解析、前缀白名单与回访补配的离线测试位于 `domain_fix/tests/test_domain_fix_email.py`，
+  在 `pys` 目录运行 `python -X utf8 -m pytest domain_fix/tests -q`。
 
 ## 十、相关文档
 

@@ -6,7 +6,8 @@
 - 公共 DNS 实际生效的 NS（DoH 查询，可选）；
 - 注册商 API 中的当前 NS（复用已配置的域名商适配器，可选）；
 - DNS 记录、zone 功能开关（SSL/基础安全/免费加速等）；
-- 邮箱转发启用状态、catch-all 目标、目标验证与所需 DNS 记录。
+- 邮箱转发启用状态、模式（catch-all / prefix-only / custom / none）、
+  catch-all 目标、托管前缀规则（``wp-site:prefix:``）、目标验证与所需 DNS 记录。
 
 本阶段没有浅/深分档参数，固定执行上述检查；只读：不创建 zone、
 不写 DNS/设置/邮箱，也不触发 activation_check。
@@ -16,8 +17,10 @@
   ``zone_status=active`` 仅表示 NS 已生效，不代表 DNS 记录或邮箱已配置；
 - DNS 记录仅列出到 ``dns_records``，不校验 ``@``/``www`` 的 A/AAAA 内容
   是否等于期望入口 IP；
-- 邮箱部分只检查 catch-all 规则，不检查 prefix-only 白名单规则
-  （名称带 ``wp-site:prefix:`` 的命名规则）；
+- 期望邮箱前缀按主表 ``邮箱前缀``/``email_prefixes`` 显式值解析，缺失时回退
+  ``deploy_defaults.json`` 的 ``cloudflare.default_email_prefixes`` 与
+  ``--cf-defaults``/同目录 ``cf_config.json`` 的 ``default_email_prefixes``；
+  已启用托管前缀规则与期望不一致、或存在启用的非托管命名规则时给出警告；
 - 公共 DNS 只查询 NS，不查询公共 MX/SPF/DKIM 内容。
 """
 
@@ -67,6 +70,8 @@ CF_STATUS_FIELDS: tuple[str, ...] = (
     "dns_records",
     "email_routing_enabled",
     "email_routing_status",
+    "email_mode",
+    "email_prefixes",
     "email_catch_all_enabled",
     "email_catch_all_targets",
     "email_target_verified",
@@ -102,6 +107,7 @@ class CfStatusConfig:
     include_public_ns: bool = True
     include_registrar_ns: bool = True
     fallback_other_accounts: bool = False
+    default_email_prefixes: str = ""
 
 
 @dataclass
@@ -152,6 +158,8 @@ class CfStatusRow:
     dns_records: str = ""
     email_routing_enabled: str = ""
     email_routing_status: str = ""
+    email_mode: str = ""
+    email_prefixes: str = ""
     email_catch_all_enabled: str = ""
     email_catch_all_targets: str = ""
     email_target_verified: str = ""
@@ -204,6 +212,8 @@ class CfStatusRow:
             "dns_records": self.dns_records,
             "email_routing_enabled": self.email_routing_enabled,
             "email_routing_status": self.email_routing_status,
+            "email_mode": self.email_mode,
+            "email_prefixes": self.email_prefixes,
             "email_catch_all_enabled": self.email_catch_all_enabled,
             "email_catch_all_targets": self.email_catch_all_targets,
             "email_target_verified": self.email_target_verified,
@@ -574,14 +584,45 @@ def _normalize_record_key(record: Mapping[str, Any]) -> tuple[str, str, str]:
     return (record_type, name, content)
 
 
-def _catch_all_state(rule: Any) -> tuple[bool, tuple[str, ...]]:
-    if not isinstance(rule, dict):
-        return False, ()
-    enabled = bool(rule.get("enabled"))
+MANAGED_EMAIL_PREFIX_RULE_PREFIX = "wp-site:prefix:"
+
+
+def _split_expected_prefixes(value: object) -> list[str]:
+    """把主表/默认配置中的邮箱前缀字符串拆成去重的小写列表。"""
+    result: list[str] = []
+    for token in re.split(r"[,，;；\s]+", str(value or "").strip()):
+        token = token.strip().lower()
+        if token and token not in result:
+            result.append(token)
+    return result
+
+
+def _email_rule_enabled(rule: Mapping[str, Any]) -> bool:
+    return rule.get("enabled") is True
+
+
+def _email_rule_name(rule: Mapping[str, Any]) -> str:
+    return str(rule.get("name") or "")
+
+
+def _email_rule_is_managed_prefix(rule: Mapping[str, Any]) -> bool:
+    return _email_rule_name(rule).startswith(MANAGED_EMAIL_PREFIX_RULE_PREFIX)
+
+
+def _email_rule_literal_address(rule: Mapping[str, Any]) -> str:
+    for matcher in rule.get("matchers") or []:
+        if isinstance(matcher, Mapping) and matcher.get("type") == "literal":
+            address = str(matcher.get("value") or "").strip().lower()
+            if address:
+                return address
+    return ""
+
+
+def _email_action_forward_targets(rule: Mapping[str, Any]) -> list[str]:
     targets: list[str] = []
     actions = rule.get("actions")
     for action in actions if isinstance(actions, list) else []:
-        if not isinstance(action, dict):
+        if not isinstance(action, Mapping):
             continue
         if str(action.get("type") or "") != "forward":
             continue
@@ -596,7 +637,13 @@ def _catch_all_state(rule: Any) -> tuple[bool, tuple[str, ...]]:
             email = str(item or "").strip().lower()
             if email and email not in targets:
                 targets.append(email)
-    return enabled, tuple(targets)
+    return targets
+
+
+def _catch_all_state(rule: Any) -> tuple[bool, tuple[str, ...]]:
+    if not isinstance(rule, Mapping):
+        return False, ()
+    return bool(rule.get("enabled")), tuple(_email_action_forward_targets(rule))
 
 
 def _zone_map(zones: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -680,10 +727,14 @@ def _fetch_email_status(
     zone_id: str,
     records: Sequence[Mapping[str, Any]] | None,
     email_cache: _EmailAddressCache,
+    *,
+    expected_prefixes: str = "",
 ) -> None:
+    expected = _split_expected_prefixes(expected_prefixes)
     if status_row.zone_status != "active":
         status_row.email_routing_status = "skipped:zone-not-active"
         status_row.email_routing_enabled = "unknown"
+        status_row.email_mode = "unknown"
         status_row.email_catch_all_enabled = "unknown"
         status_row.email_required_dns = "unknown"
         return
@@ -700,25 +751,128 @@ def _fetch_email_status(
         status_row.add_error(f"email-routing: {exc}")
 
     if enabled is False:
+        status_row.email_mode = "disabled"
         status_row.add_warning("邮箱转发未启用")
         status_row.email_catch_all_enabled = "unknown"
         status_row.email_required_dns = "unknown"
         return
     if not enabled:
+        status_row.email_mode = "unknown"
         return
 
-    # 当前只检查 catch-all；prefix-only 白名单规则（wp-site:prefix:）不在本阶段范围。
+    catch_enabled: bool | None = None
     targets: tuple[str, ...] = ()
     try:
         rule = updater.get_email_routing_catch_all(zone_id)
         catch_enabled, targets = _catch_all_state(rule)
         status_row.email_catch_all_enabled = "yes" if catch_enabled else "no"
         status_row.email_catch_all_targets = ";".join(targets)
-        if not catch_enabled or not targets:
-            status_row.add_warning("邮箱转发 catch-all 未启用或未配置目标")
     except Exception as exc:  # noqa: BLE001
         status_row.email_catch_all_enabled = "unknown"
         status_row.add_error(f"email-catch-all: {exc}")
+
+    rules: list[dict[str, Any]] = []
+    rules_error = ""
+    try:
+        raw_rules = updater.list_email_routing_rules(zone_id)
+        rules = [
+            dict(item)
+            for item in (raw_rules or [])
+            if isinstance(item, Mapping)
+        ]
+    except Exception as exc:  # noqa: BLE001
+        rules_error = str(exc)
+        status_row.add_error(f"email-rules: {exc}")
+    enabled_rules = [rule for rule in rules if _email_rule_enabled(rule)]
+    managed_rules = [
+        rule for rule in enabled_rules if _email_rule_is_managed_prefix(rule)
+    ]
+    other_rules = [
+        rule for rule in enabled_rules if not _email_rule_is_managed_prefix(rule)
+    ]
+
+    if catch_enabled is True:
+        status_row.email_mode = "catch-all"
+    elif catch_enabled is False:
+        if rules_error:
+            status_row.email_mode = "unknown"
+        elif not enabled_rules:
+            status_row.email_mode = "none"
+        elif other_rules:
+            status_row.email_mode = "custom"
+        elif managed_rules:
+            status_row.email_mode = "prefix-only"
+        else:
+            status_row.email_mode = "none"
+    else:
+        status_row.email_mode = "unknown"
+
+    zone_name = str(zone.get("name") or "").strip().lower()
+    actual_prefixes: list[str] = []
+    managed_rule_issues: list[str] = []
+    for rule in managed_rules:
+        address = _email_rule_literal_address(rule)
+        if not address:
+            managed_rule_issues.append(
+                f"{_email_rule_name(rule) or '(未命名规则)'}缺少 literal 地址"
+            )
+            continue
+        prefix = address.split("@", 1)[0]
+        if prefix not in actual_prefixes:
+            actual_prefixes.append(prefix)
+        if zone_name and not address.endswith(f"@{zone_name}"):
+            managed_rule_issues.append(f"{address} 不属于域名 {zone_name}")
+        if not _email_action_forward_targets(rule):
+            managed_rule_issues.append(f"{address} 未配置 forward 目标")
+    actual_prefixes.sort()
+    status_row.email_prefixes = ",".join(actual_prefixes)
+    if managed_rule_issues:
+        status_row.add_warning(
+            "托管前缀规则异常: " + "；".join(managed_rule_issues)
+        )
+
+    if not rules_error:
+        if expected:
+            if catch_enabled is True:
+                status_row.add_warning(
+                    "期望邮箱前缀白名单（"
+                    + ",".join(expected)
+                    + "），但 catch-all 仍处于启用状态"
+                )
+            elif catch_enabled is False:
+                missing = [p for p in expected if p not in actual_prefixes]
+                extra = [p for p in actual_prefixes if p not in expected]
+                if missing:
+                    status_row.add_warning(
+                        "邮箱转发缺少已启用的托管前缀规则: " + ",".join(missing)
+                    )
+                if extra:
+                    status_row.add_warning(
+                        "存在不在期望前缀名单中的已启用托管规则: "
+                        + ",".join(extra)
+                    )
+                if other_rules:
+                    addresses = [
+                        _email_rule_literal_address(rule)
+                        or _email_rule_name(rule)
+                        or "(未命名)"
+                        for rule in other_rules
+                    ]
+                    status_row.add_warning(
+                        "存在启用的非托管命名规则，无法保证仅接受指定前缀: "
+                        + ",".join(addresses)
+                    )
+        elif catch_enabled is False:
+            if enabled_rules:
+                status_row.add_warning(
+                    f"邮箱转发 catch-all 未启用（实际模式={status_row.email_mode}）"
+                )
+            else:
+                status_row.add_warning(
+                    "邮箱转发 catch-all 未启用且没有启用的命名规则"
+                )
+        elif catch_enabled is True and not targets:
+            status_row.add_warning("邮箱转发 catch-all 未启用或未配置目标")
 
     if records is None:
         status_row.email_required_dns = "unknown"
@@ -750,7 +904,16 @@ def _fetch_email_status(
             status_row.email_required_dns = "unknown"
             status_row.add_error(f"email-required-dns: {exc}")
 
-    if not targets:
+    active_targets: list[str] = []
+    if catch_enabled is True:
+        for target in targets:
+            if target not in active_targets:
+                active_targets.append(target)
+    for rule in enabled_rules:
+        for target in _email_action_forward_targets(rule):
+            if target not in active_targets:
+                active_targets.append(target)
+    if not active_targets:
         return
     account_info = zone.get("account")
     account_id = (
@@ -769,7 +932,7 @@ def _fetch_email_status(
         return
     parts: list[str] = []
     unverified: list[str] = []
-    for target in targets:
+    for target in active_targets:
         state = address_map.get(target, "not-found")
         parts.append(f"{target}={state}")
         if state != "yes":
@@ -876,6 +1039,11 @@ def _inspect_domain(
     cf_nameservers: tuple[str, ...] = ()
     zone_id = ""
     records: Sequence[Mapping[str, Any]] | None = None
+    expected_prefixes = (
+        row.email_prefixes
+        if row.email_prefixes_explicit
+        else (row.email_prefixes or status_config.default_email_prefixes)
+    )
 
     if context is not None:
         status_row.account = context.name
@@ -919,6 +1087,7 @@ def _inspect_domain(
                 zone_id,
                 records,
                 email_cache,
+                expected_prefixes=expected_prefixes,
             )
 
     _check_public_ns(
@@ -1159,7 +1328,9 @@ def format_domain_details(row: CfStatusRow) -> str:
             f"catch_all={_text(row.email_catch_all_enabled)} | "
             f"targets={_text(row.email_catch_all_targets)} | "
             f"verified={_text(row.email_target_verified)} | "
-            f"required_dns={_text(row.email_required_dns)}"
+            f"required_dns={_text(row.email_required_dns)} | "
+            f"mode={_text(row.email_mode)} | "
+            f"prefixes={_text(row.email_prefixes)}"
         ),
         (
             f"  FEATURES: ssl={_text(row.ssl_mode)} | "

@@ -3259,6 +3259,7 @@ class CloudflareDNSUpdater:
             )
         required = normalized
 
+        failed_records: list[str] = []
         for record in required:
             name = str(record.get("name", ""))
             record_type = str(record.get("type", ""))
@@ -3276,6 +3277,16 @@ class CloudflareDNSUpdater:
             )
             detail = f"（{msg}）" if msg else ""
             records_status.append(f"{record_type} {name}: {status}{detail}")
+            if status == "error":
+                failed_records.append(
+                    f"{record_type} {name}: {msg or status}"
+                )
+        if failed_records:
+            return (
+                "error",
+                "邮箱路由所需 DNS 记录写入失败: " + "; ".join(failed_records),
+                records_status,
+            )
 
         # 已启用则跳过启用调用（幂等）；settings 查不到时按未启用继续走启用流程。
         if not self.get_email_routing_settings(zone_id).get("enabled"):

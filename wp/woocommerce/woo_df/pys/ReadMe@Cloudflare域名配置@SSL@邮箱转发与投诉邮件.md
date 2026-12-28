@@ -34,7 +34,7 @@ Cloudflare 配置拆成两个相互独立的来源，可分别保存、分别指
 - **账号配置**（`--cf-config` / `--config`）：推荐使用 CSV/Excel（如 `cf_config.csv`），便于用表格批量维护账号；除 `account`、`cf_api_email`、`cf_api_key` 等列外，可用可选列 `forward_email` 为该账号手动指定额外转发目标（留空即可，默认使用该账号注册邮箱 `cf_api_email`）。旧版包含 `accounts` 对象的 `cf_config.json` 仍可继续作为账号配置使用。账号配置默认按 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json` 顺序查找。
 - **默认参数配置**（`--cf-defaults`）：使用 JSON 文件（通常命名为 `cf_config.json`），只放顶层默认参数 `ssl_mode`、`security_mode`、`default_forward_email`、`default_email_prefixes`，不放账号密码；其中 `default_forward_email` 仅作无注册邮箱账号的旧全局兜底，不再覆盖各账号注册邮箱默认目标；`default_email_prefixes` 为可选邮箱前缀白名单默认值，未配置行内前缀时生效，空值表示 catch-all。模板见 [deploy_configs_templates/cf_config.json](../../../../Config/deploy_configs_templates/cf_config.json)，账号表示例见 [deploy_configs_templates/cf_config_accounts.csv](../../../../Config/deploy_configs_templates/cf_config_accounts.csv)。
 - 未显式传 `--cf-defaults` 时的自动配对规则：账号配置为 CSV/Excel 时，读取其同目录下的 `cf_config.json`（存在才使用）；账号配置为旧版 JSON 时，读取该 JSON 自身的顶层字段。显式 `--cf-defaults` 始终优先。
-- 项目内其他入口（`wp_site_stage.py` 的 `cf-provision`、`cloudflare_dns_tool.py --provision`、`domain_fix/domain_fix.py`）采用相同的独立配置规则。
+- 项目内其他入口（`wp_site_stage.py` 的 `cf-provision`、`cloudflare_dns_tool.py --provision`、`domain_fix/domain_fix.py`）采用相同的独立配置规则；`domain_fix` 也支持相同的邮箱转发目标解析（域名行 `forward` > `--forward-email` > 账号 `forward_email` > 注册邮箱 > `default_forward_email`）与邮箱前缀白名单（域名行 `email_prefixes` > `default_email_prefixes`）。
 
 默认参数 JSON 示例（不包含账号）：
 
@@ -211,7 +211,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 3. 完成目标邮箱验证。`configure_email_routing` 会先检查目标邮箱是否已在当前 Cloudflare Email Routing 地址列表中验证；目标地址是账号级资源，在一个账号已验证不适用于其它账号：
    - 未验证时会创建或保留该地址，返回 `pending_verification`，不会修改 MX/SPF/DKIM、不会启用路由、不会设置 catch-all，转发配置保持无效/待验证；
    - 普通目标邮箱会收到验证邮件，需要人工点击验证链接后重新运行配置；若目标就是当前 CF 账号的注册邮箱，Cloudflare 通常会自动视为已验证而无需点击验证邮件，实际以目标地址 API 状态为准。
-4. 目标邮箱验证通过后，脚本会查询 Cloudflare 要求的 MX/SPF/DKIM 记录并逐条幂等写入并启用 Email Routing。未配置邮箱前缀时把 catch-all 转发规则指向目标邮箱；配置了邮箱前缀白名单时，为每个前缀创建/启用带 `wp-site:prefix:` 标记的 literal forward 规则，先回读确认前缀规则生效，再停用旧托管前缀规则（停用不删除），最后禁用 catch-all。规则创建/更新失败或存在非托管冲突时保持 catch-all 原状态并返回错误；从白名单切回 catch-all 时先恢复 catch-all 再停用托管规则。详见 [Cloudflare 域名邮箱说明](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
+4. 目标邮箱验证通过后，脚本会查询 Cloudflare 要求的 MX/SPF/DKIM 记录并逐条幂等写入，任一条写入失败即返回 `error:邮箱路由所需 DNS 记录写入失败...` 且不继续启用或修改路由；全部写入成功后启用 Email Routing。未配置邮箱前缀时把 catch-all 转发规则指向目标邮箱；配置了邮箱前缀白名单时，为每个前缀创建/启用带 `wp-site:prefix:` 标记的 literal forward 规则，先回读确认前缀规则生效，再停用旧托管前缀规则（停用不删除），最后禁用 catch-all。规则创建/更新失败或存在非托管冲突时保持 catch-all 原状态并返回错误；从白名单切回 catch-all 时先恢复 catch-all 再停用托管规则。详见 [Cloudflare 域名邮箱说明](ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 
 ### 在完整部署中的时序
 
@@ -231,9 +231,9 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 | `pending_verification:<信息>` | 目标邮箱尚未验证，未修改 DNS/MX/路由 | 在目标邮箱点击验证邮件后重跑 |
 | `deferred:requires-active-zone` | zone 尚未激活，整步延期 | 等待 zone 变为 `active`；完整部署会在激活等待结束后自动补配一次，并沿用该行的邮箱前缀模式 |
 | `no-forward-email` | 账号无注册邮箱，且未配置 `forward_email` 列、`--forward-email` 或 `default_forward_email` | 在账号配置中填 `cf_api_email`/`forward_email`，或使用 `--forward-email`/默认参数 JSON |
-| `error:<信息>` | 调用接口、设置 catch-all、创建/更新前缀规则、回读确认或关闭 catch-all 失败 | 根据错误信息排查后重跑；白名单模式失败时 catch-all 未被关闭，托管规则沿用停用不删除语义 |
+| `error:<信息>` | 调用接口、写入邮箱所需 DNS 记录、设置 catch-all、创建/更新前缀规则、回读确认或关闭 catch-all 失败 | 根据错误信息排查后重跑；邮箱所需 DNS 记录写入失败时不继续启用或修改路由；白名单模式失败时 catch-all 未被关闭，托管规则沿用停用不删除语义 |
 
-已知限制：邮箱路由需要的 MX/SPF/DKIM 记录在 `configure_email_routing` 中逐条 upsert，某一条写入失败时只在 `--verbose` 的详细日志或 `--provision` 的详情中体现，不会改变 `email_status`/`provision_email` 的 `ok` 结果。收信异常时请使用 `--verbose` 重跑，或直接检查该 zone 的 DNS 记录。
+说明：邮箱路由需要的 MX/SPF/DKIM 记录在 `configure_email_routing` 中逐条 upsert；任一条写入失败时返回 `error:邮箱路由所需 DNS 记录写入失败...`，不继续启用路由或修改转发规则，也不写入成功部署记录，重跑会幂等重试缺失记录。
 
 ## SSL 生效等待与更换 Cloudflare 账号
 

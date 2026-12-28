@@ -55,6 +55,7 @@ class FakeUpdater:
         settings: dict[str, list[dict[str, Any]]] | None = None,
         email_settings: dict[str, dict[str, Any]] | None = None,
         catch_all: dict[str, dict[str, Any]] | None = None,
+        rules: dict[str, list[dict[str, Any]]] | None = None,
         required_records: dict[str, list[dict[str, Any]]] | None = None,
         addresses: list[dict[str, Any]] | None = None,
         failures: dict[str, str] | None = None,
@@ -65,6 +66,7 @@ class FakeUpdater:
         self.settings = settings or {}
         self.email_settings = email_settings or {}
         self.catch_all = catch_all or {}
+        self.rules = rules or {}
         self.required_records = required_records or {}
         self.addresses = addresses if addresses is not None else []
         self.failures = failures or {}
@@ -106,6 +108,12 @@ class FakeUpdater:
         if "get_email_routing_catch_all" in self.failures:
             raise RuntimeError(self.failures["get_email_routing_catch_all"])
         return dict(self.catch_all.get(zone_id, {}))
+
+    def list_email_routing_rules(self, zone_id: str) -> list[dict[str, Any]]:
+        self.calls.append("list_email_routing_rules")
+        if "list_email_routing_rules" in self.failures:
+            raise RuntimeError(self.failures["list_email_routing_rules"])
+        return [dict(item) for item in self.rules.get(zone_id, [])]
 
     def get_email_routing_required_records(
         self, zone_id: str
@@ -329,6 +337,8 @@ def test_cf_status_reports_full_readonly_state(
     assert "MX example.com route1.mx.cloudflare.net" in row["dns_records"]
     assert row["email_routing_enabled"] == "yes"
     assert row["email_routing_status"] == "enabled"
+    assert row["email_mode"] == "catch-all"
+    assert row["email_prefixes"] == ""
     assert row["email_catch_all_enabled"] == "yes"
     assert row["email_catch_all_targets"] == "inbox@example.com"
     assert row["email_target_verified"] == "inbox@example.com=yes"
@@ -926,3 +936,267 @@ def test_cf_status_missing_speed_brain_setting_is_not_warned() -> None:
     cf_status._fetch_dns_and_settings(row, updater, "zone-1", "example.com")
     assert row.speed_brain == ""
     assert row.warnings == []
+
+
+def _managed_prefix_rule(
+    prefix: str,
+    domain: str = "example.com",
+    target: str = "inbox@example.com",
+) -> dict[str, Any]:
+    return {
+        "id": f"rule-{prefix}",
+        "name": f"wp-site:prefix:{prefix}",
+        "enabled": True,
+        "matchers": [
+            {"type": "literal", "field": "to", "value": f"{prefix}@{domain}"}
+        ],
+        "actions": [{"type": "forward", "value": [target]}],
+    }
+
+
+def _prefix_only_fixture(
+    rules: list[dict[str, Any]],
+) -> dict[str, Any]:
+    fixture = _dns_and_email_fixture()
+    fixture["catch_all"] = {
+        "zone-1": {
+            "enabled": False,
+            "actions": [{"type": "forward", "value": ["inbox@example.com"]}],
+        }
+    }
+    fixture["rules"] = {"zone-1": rules}
+    return fixture
+
+
+def test_cf_status_verifies_prefix_only_managed_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        '域名,邮箱前缀\nexample.com,"support,contact"\n',
+        encoding="utf-8",
+    )
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1"])
+    updater = FakeUpdater(
+        [_active_zone("example.com")],
+        **_prefix_only_fixture(
+            [_managed_prefix_rule("support"), _managed_prefix_rule("contact")]
+        ),
+    )
+    monkeypatch.setattr(
+        cloudflare, "make_updater", lambda account, config, stop_event: updater
+    )
+    result_csv = tmp_path / "prefix-only.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "account1",
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    row = _read_csv(result_csv)[0]
+    assert row["result"] == "ok"
+    assert row["email_mode"] == "prefix-only"
+    assert row["email_prefixes"] == "contact,support"
+    assert row["email_catch_all_enabled"] == "no"
+    assert row["email_target_verified"] == "inbox@example.com=yes"
+    assert row["warnings"] == ""
+    assert row["errors"] == ""
+
+
+def test_cf_status_prefix_mismatch_and_non_managed_conflict_warn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        '域名,邮箱前缀\nexample.com,"support,contact"\n',
+        encoding="utf-8",
+    )
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1"])
+    non_managed = {
+        "id": "rule-sales",
+        "name": "manual sales rule",
+        "enabled": True,
+        "matchers": [
+            {"type": "literal", "field": "to", "value": "sales@example.com"}
+        ],
+        "actions": [{"type": "forward", "value": ["inbox@example.com"]}],
+    }
+    updater = FakeUpdater(
+        [_active_zone("example.com")],
+        **_prefix_only_fixture(
+            [
+                _managed_prefix_rule("support"),
+                _managed_prefix_rule("old"),
+                non_managed,
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        cloudflare, "make_updater", lambda account, config, stop_event: updater
+    )
+    result_csv = tmp_path / "prefix-mismatch.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "account1",
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    row = _read_csv(result_csv)[0]
+    assert row["result"] == "warn"
+    assert row["email_mode"] == "custom"
+    assert row["email_prefixes"] == "old,support"
+    assert row["email_target_verified"] == "inbox@example.com=yes"
+    assert "邮箱转发缺少已启用的托管前缀规则: contact" in row["warnings"]
+    assert "存在不在期望前缀名单中的已启用托管规则: old" in row["warnings"]
+    assert (
+        "存在启用的非托管命名规则，无法保证仅接受指定前缀: sales@example.com"
+        in row["warnings"]
+    )
+
+
+def test_cf_status_uses_default_email_prefixes_from_cf_config_and_option(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text("域名\nexample.com\n", encoding="utf-8")
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1"])
+    data = json.loads(cf_config.read_text(encoding="utf-8"))
+    data["default_email_prefixes"] = "support"
+    cf_config.write_text(json.dumps(data), encoding="utf-8")
+    updater = FakeUpdater(
+        [_active_zone("example.com")],
+        **_prefix_only_fixture([_managed_prefix_rule("support")]),
+    )
+    monkeypatch.setattr(
+        cloudflare, "make_updater", lambda account, config, stop_event: updater
+    )
+    result_csv = tmp_path / "default-prefix.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "account1",
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    row = _read_csv(result_csv)[0]
+    assert row["result"] == "ok"
+    assert row["email_mode"] == "prefix-only"
+    assert row["email_prefixes"] == "support"
+    assert row["warnings"] == ""
+
+    defaults = tmp_path / "defaults.json"
+    defaults.write_text(
+        json.dumps({"default_email_prefixes": "support,contact"}),
+        encoding="utf-8",
+    )
+    override_csv = tmp_path / "defaults-prefix.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--cf-defaults",
+            str(defaults),
+            "--cf-account",
+            "account1",
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--result-csv",
+            str(override_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    override_row = _read_csv(override_csv)[0]
+    assert override_row["result"] == "warn"
+    assert (
+        "邮箱转发缺少已启用的托管前缀规则: contact"
+        in override_row["warnings"]
+    )
+
+
+def test_cf_status_prefix_expected_but_catch_all_enabled_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text(
+        "域名,邮箱前缀\nexample.com,support\n",
+        encoding="utf-8",
+    )
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1"])
+    updater = FakeUpdater(
+        [_active_zone("example.com")],
+        **_dns_and_email_fixture(),
+    )
+    monkeypatch.setattr(
+        cloudflare, "make_updater", lambda account, config, stop_event: updater
+    )
+    result_csv = tmp_path / "catch-all-expected-prefix.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "account1",
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    row = _read_csv(result_csv)[0]
+    assert row["result"] == "warn"
+    assert row["email_mode"] == "catch-all"
+    assert "期望邮箱前缀白名单（support），但 catch-all 仍处于启用状态" in row["warnings"]

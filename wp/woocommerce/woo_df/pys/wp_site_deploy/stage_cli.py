@@ -23,6 +23,7 @@ from typing import Any
 
 from . import config, defaults, report, tables
 from . import ledger as ledger_module
+from .email_prefixes import normalize_email_prefixes
 from .errors import ConfigError, DeployError, PreflightError, StageError
 from .exit_codes import EXIT_ACTIVATION_TIMEOUT, EXIT_FAILED, EXIT_INTERRUPTED
 from .ledger_import import LedgerImportContext, import_result_files
@@ -1335,9 +1336,25 @@ def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
         if args.fallback_other_accounts
         else "(未启用)"
     )
+    cf_defaults_path = config.resolve_cf_defaults_path(
+        getattr(args, "cf_defaults", "") or None,
+        accounts_path=plan.config_path or None,
+    )
+    cf_globals = cloudflare.load_globals(
+        Path(plan.config_path) if plan.config_path else None,
+        cf_defaults_path,
+    )
+    raw_default_prefixes = (
+        defaults.effective_default_email_prefixes(args)
+        or str(cf_globals.get("default_email_prefixes") or "")
+    )
+    try:
+        default_email_prefixes = normalize_email_prefixes(raw_default_prefixes)
+    except ValueError as exc:
+        raise ConfigError(f"Cloudflare 默认邮箱前缀配置无效：{exc}") from exc
     stage_log.info(
         "默认账号=%s，来源=%s；主查询账号=%s；回退候选=%s；配置=%s；"
-        "zone 并发=%d，请求间隔=%.2fs，公共NS=%s，注册商NS=%s",
+        "zone 并发=%d，请求间隔=%.2fs，公共NS=%s，注册商NS=%s；默认邮箱前缀=%s",
         default_name,
         plan.source,
         "、".join(f"{name}={count}" for name, count in account_counts.items()),
@@ -1347,6 +1364,7 @@ def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
         args.cf_rate_interval,
         "跳过" if args.skip_public_ns else "DoH 查询",
         "跳过" if args.skip_registrar_ns else "按已配置适配器查询",
+        default_email_prefixes or "catch-all",
     )
     cf_config = cloudflare.CloudflareConfig(
         config_path=(Path(plan.config_path) if plan.config_path else Path(".")),
@@ -1373,6 +1391,7 @@ def _run_cf_status(args: argparse.Namespace, logger: logging.Logger) -> int:
         include_public_ns=not bool(args.skip_public_ns),
         include_registrar_ns=not bool(args.skip_registrar_ns),
         fallback_other_accounts=bool(args.fallback_other_accounts),
+        default_email_prefixes=default_email_prefixes,
     )
     try:
         result = cf_status.run_status_check(
@@ -2452,8 +2471,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="按建站表只读批量核对 CF zone、NS、DNS、邮箱转发与功能开关",
         description=(
             "读取统一建站主表（默认英文表头，兼容中文别名），对每个域名只读查询：Cloudflare zone 状态与分配 NS、"
-            "公共 DNS 实际 NS、注册商账号当前 NS、DNS 记录、邮箱转发与目标验证、"
-            "SSL/基础安全/免费加速等功能开关；终端默认逐域名打印检查明细并输出汇总，"
+            "公共 DNS 实际 NS、注册商账号当前 NS、DNS 记录、邮箱转发模式（catch-all / prefix-only）与托管前缀规则、"
+            "目标验证、SSL/基础安全/免费加速等功能开关；终端默认逐域名打印检查明细并输出汇总，"
             "同时写结果 CSV（可用 --summary-only 只显示汇总，或用 --no-result-csv 不写文件）。"
             "不创建 zone、不修改 DNS/设置/邮箱，也不触发激活检查。"
             "账号优先级：主表 CF账号 列非空时按账号名解析并优先于 --cf-account；"
@@ -2487,6 +2506,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--fallback-other-accounts",
         action="store_true",
         help="主账号未找到域名时，依次回退查询配置文件中的其他 CF 账号（需要配置文件且存在其他账号）。",
+    )
+    status.add_argument(
+        "--cf-defaults",
+        default="",
+        help=(
+            "Cloudflare 默认参数 JSON 路径；用于读取 default_email_prefixes 作为主表未显式配置邮箱前缀时的期望值。"
+            "省略时若账号配置为 CSV/Excel 则读取同目录 cf_config.json，旧版 JSON 账号配置则读取自身。"
+        ),
     )
     _add_table_options(status)
     _add_registrar_options(status)

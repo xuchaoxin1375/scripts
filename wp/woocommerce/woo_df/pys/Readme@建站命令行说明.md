@@ -436,11 +436,11 @@ python $pys/wp_site_stage.py cf-status --table /path/to/table.csv `
 ```
 
 - 终端默认逐域名打印检查明细（NS、DNS 记录、邮箱转发、功能开关与警告/错误）并输出汇总，同时写结果 CSV；只需要汇总时加 `--summary-only`，不需要报告文件时加 `--no-result-csv`，`--quiet` 只保留警告与错误。
-- 每个域名输出一行结果 CSV，包含 `cf_account` 与 `account`、`zone_status`、`cf_ns`、`public_ns`/`public_ns_status`、`registrar_ns`/`registrar_ns_status`、`dns_records`、`email_routing_*`、`ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`warnings`、`errors` 与 `result` 等字段。
+- 每个域名输出一行结果 CSV，包含 `cf_account` 与 `account`、`zone_status`、`cf_ns`、`public_ns`/`public_ns_status`、`registrar_ns`/`registrar_ns_status`、`dns_records`、`email_routing_*`、`email_mode`、`email_prefixes`、`ssl_mode`、`always_use_https`、`browser_check`、`speed_brain`、`0rtt`、`early_hints`、`security_level`、`warnings`、`errors` 与 `result` 等字段。
 - 账号优先级：主表 `CF账号` 列非空的行按表列账号名查询并优先于 `--cf-account`；空白行或没有该列时，显式 `--cf-account` 从配置选择，未指定账号且存在完整环境变量凭据时使用环境变量账号，否则使用配置中的 `account1`。`--fallback-other-accounts` 仅对主账号未命中的域名回退查询其他账号，实际账号与表列不一致时记入 `warnings`。
 - 公共 DNS NS 通过 DoH 查询，可用 `--skip-public-ns` 跳过；注册商当前 NS 复用已配置 API 域名商适配器，可用 `--skip-registrar-ns` 跳过；未配置适配器或域名商未接入 API 时对应状态为 `skipped:no-provider` / `not-found`。
 - 检查深度固定，没有浅/深档位参数；上述跳过参数只缩小查询范围，`--summary-only` 只影响输出。脚本只检查主表内的域名，不会发现其它 CF 账号中未列入主表的 active zone；`zones_all` 类外部清单需先与主表对齐并补进表再核对，且 `zone_status=active` 不代表 DNS 记录和邮箱转发已配置。
-- 当前边界：DNS 记录只列出不校验 `@`/`www` A/AAAA 是否指向期望入口 IP；邮箱只检查 catch-all，不检查 prefix-only 白名单规则；公共 DNS 只核对 NS，不核对公共 MX/SPF/DKIM；接口未返回的开关项（如 `speed_brain`）留空，不按未开启告警。
+- 当前边界：DNS 记录只列出不校验 `@`/`www` A/AAAA 是否指向期望入口 IP；邮箱核对模式、已启用 `wp-site:prefix:` 托管前缀规则与期望前缀（主表 `邮箱前缀` 优先，缺失时回退 `deploy_defaults.json` / `--cf-defaults` / 同目录 `cf_config.json` 的 `default_email_prefixes`）、非托管冲突和目标验证，不发送或接收测试邮件；公共 DNS 只核对 NS，不核对公共 MX/SPF/DKIM；接口未返回的开关项（如 `speed_brain`）留空，不按未开启告警。
 - 退出码 `0` 表示检查完成且无读取/阶段错误，允许 `result=warn` 发现项（缺失 zone、未激活、NS 不一致、功能未开启、邮箱未启用等）；存在读取错误或阶段错误时退出码为 `1`。请同时查看结果 CSV 的 `result`、`warnings` 与 `errors`。
 - 完整字段、权限与边界说明见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 的 **CF 只读批量状态检查**；安全与爬虫配置审计继续使用 `cloudflare_dns_tool.py --audit-security`。
 

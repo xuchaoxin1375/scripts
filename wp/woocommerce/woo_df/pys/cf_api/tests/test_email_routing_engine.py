@@ -14,7 +14,12 @@ from cloudflare_dns_tool import CloudflareDNSUpdater  # noqa: E402
 
 
 class EmailRoutingEngineSafetyTest(unittest.TestCase):
-    def make_updater(self, verified: bool):
+    def make_updater(
+        self,
+        verified: bool,
+        *,
+        dns_result: tuple[str, str] = ("added", ""),
+    ):
         updater = object.__new__(CloudflareDNSUpdater)
         calls: list[str] = []
 
@@ -35,7 +40,7 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
 
         def ensure_dns(*args, **kwargs) -> tuple[str, str]:
             calls.append("dns")
-            return "added", ""
+            return dns_result
 
         def settings(zone_id: str) -> dict:
             calls.append("settings")
@@ -108,6 +113,21 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
         self.assertEqual(message, "邮箱转发目标为空")
         self.assertEqual(records, [])
         self.assertEqual(calls, [])
+
+    def test_dns_record_failure_returns_error_before_enabling_routing(self):
+        updater, calls = self.make_updater(
+            verified=True, dns_result=("error", "API 写入失败")
+        )
+
+        status, message, records = CloudflareDNSUpdater.configure_email_routing(
+            updater, "z1", "example.com", "owner@example.com"
+        )
+
+        self.assertEqual(status, "error")
+        self.assertIn("邮箱路由所需 DNS 记录写入失败", message)
+        self.assertIn("MX example.com", message)
+        self.assertEqual(records, ["MX example.com: error（API 写入失败）"])
+        self.assertEqual(calls, ["ensure", "records", "dns"])
 
 
 class EmailPrefixWhitelistTest(unittest.TestCase):
@@ -342,6 +362,34 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
         self.assertEqual(status, "error")
         self.assertIn("邮箱前缀配置无效", message)
         self.assertEqual(state["calls"], [])
+
+    def test_dns_record_failure_keeps_prefix_rules_and_catch_all_unchanged(self):
+        updater, state = self.make_updater()
+        updater.get_email_routing_required_records = lambda zone_id: [  # type: ignore[method-assign]
+            {
+                "type": "MX",
+                "name": "example.com",
+                "content": "route1.mx.cloudflare.net",
+                "priority": 10,
+            }
+        ]
+        updater.ensure_dns_record = lambda *args, **kwargs: (  # type: ignore[method-assign]
+            "error",
+            "DNS 写入失败",
+        )
+        status, message, records = CloudflareDNSUpdater.configure_email_routing(
+            updater,
+            "z1",
+            "example.com",
+            "owner@example.com",
+            email_prefixes="support",
+        )
+        self.assertEqual(status, "error")
+        self.assertIn("DNS 记录写入失败", message)
+        self.assertTrue(state["catch_all"]["enabled"])
+        self.assertEqual(state["rules"], [])
+        self.assertEqual(state["calls"], [("ensure", "owner@example.com")])
+        self.assertTrue(any("error" in item for item in records))
 
 
 class EmailRoutingReadTest(unittest.TestCase):
