@@ -73,6 +73,15 @@ def normalize_rule_address(raw: str, zone_name: str) -> str:
     return normalize_email(text)
 
 
+def reject_same_zone_target(zone_name: str, email: str) -> None:
+    """拒绝目标邮箱与当前 zone 同域的转发配置（会形成 Email Routing 循环）。"""
+    if cf.email_target_matches_zone(zone_name, email):
+        raise ValueError(
+            f"转发目标 {email} 与当前域名 {zone_name} 相同，会形成转发循环；"
+            "请改用当前域名之外的已验证目标邮箱"
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cloudflare_email_routing_tool.py",
@@ -95,6 +104,8 @@ def build_parser() -> argparse.ArgumentParser:
   python cloudflare_email_routing_tool.py -s account1 catch-all set example.com --forward-to inbox@example.org
   python cloudflare_email_routing_tool.py -s account1 status example.com
   python cloudflare_email_routing_tool.py -s account1 --json --quiet status example.com
+
+限制：转发目标邮箱不能与当前 zone 同域（会形成转发循环）；配置命令会直接拒绝。
         """,
     )
     parser.add_argument(
@@ -590,6 +601,7 @@ def handle_rules(
             )
         else:
             forward_email = normalize_email(args.forward_to)
+            reject_same_zone_target(zone_name, forward_email)
             require_verified_target(updater, forward_email)
             payload = updater.create_email_routing_rule(
                 zone_id,
@@ -630,6 +642,7 @@ def handle_rules(
             else None
         )
         if forward_email is not None:
+            reject_same_zone_target(zone_name, forward_email)
             require_verified_target(updater, forward_email)
         if args.dry_run:
             current = updater.get_email_routing_rule(zone_id, args.rule_id)
@@ -771,6 +784,8 @@ def handle_status(
                 if key and key not in target_emails:
                     target_emails.append(key)
     for target in target_emails:
+        if cf.email_target_matches_zone(zone_name, target):
+            warnings.append(f"转发目标使用当前域名下的地址，会形成转发循环: {target}")
         if address_error:
             continue
         if target not in address_map:
@@ -905,6 +920,7 @@ def handle_catch_all(
     forward_email: Optional[str] = None
     if args.forward_to is not None:
         forward_email = normalize_email(args.forward_to)
+        reject_same_zone_target(zone_name, forward_email)
         require_verified_target(updater, forward_email)
     payload = updater.set_email_routing_catch_all(
         zone_id,

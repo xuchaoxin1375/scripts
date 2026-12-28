@@ -18,6 +18,7 @@ Cloudflare 当前文档已将 Email Routing 归入 **Cloudflare Email Service**(
 - **Email Routing 是收信转发服务，不是独立邮箱。** Cloudflare 接收发往域名的邮件，按路由规则转发到账号内已验证的目标邮箱或交给 Worker 处理；Cloudflare 不提供可登录的邮箱账号，也不提供 IMAP/POP 收信、邮件存储、搜索、日历或联系人功能。
 - **转发目标邮箱是账号级资源。** 同一个 Cloudflare 账号下只需添加并验证一次目标邮箱，即可被该账号下多个域名复用；不同 Cloudflare 账号之间不共享，一个账号已验证的地址在另一个账号中仍为未验证，域名转移到另一个账号后需要在新账号重新添加并验证目标邮箱。若目标地址就是该 Cloudflare 账号自身的注册邮箱，Cloudflare 通常会直接视为已验证并跳过单独的验证邮件；官方文档未单独承诺该例外，实际以目标地址 API 的 `verified` 字段或 `cf-status` 为准。
 - **“创建多个同域名后缀邮箱”通常是指创建多个转发地址或别名。** 可以用命名路由规则、catch-all 规则或子地址(`+` 后缀)实现；这些地址最终都转发到已验证的目标邮箱，并不是多个独立邮箱。用于接收验证码在技术上可行，也是常见的域名别名用法，但存在平台风控、垃圾邮件、账号找回和合规风险，不适合作为批量注册或规避平台限制的工具。
+- **转发目标不能是当前 zone 同域地址。** Email Routing 不是本地邮箱，把某域名的 catch-all 或规则指向同域地址会再次进入同一 zone 的路由并形成循环退信；自动配置会拒绝此类目标，`cf-status` 会告警。用专用中转域名批量提供地址时，中转域名应托管在独立账号并用外部真实邮箱作为目标，见下文 **专用中转域名与衍生账号架构**。
 - **Cloudflare API 已覆盖主要管理能力。** 支持账号级目标地址的增删查改、zone 级启用/停用/设置、按收件人匹配的命名规则、catch-all 规则和所需 DNS 记录查询；普通目标邮箱仍需收件人点击 Cloudflare 验证邮件（账号注册邮箱通常自动验证），当前 API 参考未列出独立的重发验证接口。
 - **邮件发送是另一项能力。** Email Routing 只负责入站；对外发信或回信需要 **Email Sending**([邮件发送](https://developers.cloudflare.com/email-service/get-started/send-emails/))，其域名接入配置、DNS 记录、套餐限制和额度独立于 Email Routing，且当前仍为 Beta。
 - **本仓库已接入 Email Routing 常用管理能力。** `cloudflare_dns_tool.py` 提供目标地址、规则、设置与 catch-all 底层方法；`--provision`、`wp_site_deploy` 与 `Add-CFZoneConfig` 可自动配置网站域名 catch-all 转发；`cf-status` 可只读核对建站表状态；独立的 `cloudflare_email_routing_tool.py` 支持目标邮箱列表/添加/删除、命名规则列表/创建/更新/删除、catch-all 设置、子地址开关、仅邮箱路由 setup 与只读 status。重发验证（API 参考未提供）、停用路由/解锁记录、Worker 动作管理和 Email Sending 仍未接入 CLI。`cf_dashboard` 提供账号级目标邮箱和 zone 级 catch-all 的 WebUI 管理。
@@ -83,6 +84,52 @@ Cloudflare 侧不创建独立邮箱账号；多个同域名后缀地址通过以
 - 个人隐私和反垃圾：为不同网站分配不同别名，统一转发到一个专用收件箱。
 - 开发测试：临时域名或子域名接收测试邮件，配合 Worker 处理或存档。
 - 不建议把承载现有企业邮箱的主域名根 MX 直接切换为 Email Routing；如只是想要别名，优先使用专用域名或子域名，避免影响现有业务邮件。
+
+## 专用中转域名与衍生账号架构
+
+这组概念用于说明“用一个专用域名接收一批账号的验证码，再把各业务域名的邮件汇入同一个真实邮箱”的常见链路。以下均使用脱敏标识。
+
+| 角色 | 脱敏示例 | 说明 |
+| --- | --- | --- |
+| 专用中转域名 `T` | `t.example` | 专门注册用于接收转发邮件的域名；它本身不承载真实邮箱，靠 Email Routing 把任意 `*@t.example` 转到外部真实邮箱 |
+| 独立 Cloudflare 账号 `A` | 用 `G` 注册的独立账号 | 托管 `T` 的账号；必须独立于依赖 `*@t.example` 地址的衍生账号，避免账号找回、安全通知和管理控制依赖自身域名邮箱 |
+| 真实邮箱 `G` | `g@example.org` | 管理员控制的真实外部收件箱(如个人 Gmail)；作为账号 `A` 的注册邮箱和 `T` 的最终转发目标 |
+| 衍生地址与衍生账号 | `a1@t.example`、`a2@t.example` | 借助 `T` 的 catch-all 生成的别名，用于注册平台账号或衍生 Cloudflare 账号；邮件经 `T` 转到 `G` |
+| 衍生 Cloudflare 账号 | 以 `a1@t.example` 为注册邮箱的账号 | 用来托管业务域名；其账号注册邮箱本身是 `T` 的别名，因此验证码和通知也走 `T` 到 `G` |
+| 业务域名 `d1.example` | `d1.example` | 添加到衍生 Cloudflare 账号的网站域名；在其上启用 Email Routing，把 `info@d1.example` 等收件地址转发到 `a1@t.example` |
+
+**正确链路**：管理员先让 `T` 独立可控，再基于 `T` 创建衍生地址，最后让业务域名逐层汇入最终真实邮箱。
+
+```mermaid
+flowchart LR
+    S["外部发件人"] --> D["业务域名 d1.example<br>info@d1.example"]
+    D --> E1["衍生 CF 账号<br>d1.example 的 Email Routing"]
+    E1 --> A1["中转地址 a1@t.example"]
+    A1 --> E2["独立账号 A<br>t.example 的 catch-all"]
+    E2 --> G["真实邮箱 G<br>管理员最终收件箱"]
+```
+
+图中每个箭头表示一次邮件转发。`d1.example` 的转发目标 `a1@t.example` 与 `d1.example` 不同域；`t.example` 的转发目标是独立账号 `A` 注册邮箱 `G`，与 `t.example` 不同域，链路最终落到真实邮箱，不会循环。
+
+**配置顺序**：
+
+1. 先准备独立 Cloudflare 账号 `A`(注册邮箱为真实邮箱 `G`)，把专用中转域名 `T` 加入 `A` 并激活。不要把 `T` 加入使用 `*@t.example` 邮箱的衍生账号。
+2. 在账号 `A` 中确认 `G` 已验证(若 `G` 就是账号注册邮箱通常自动验证)，为 `T` 启用 Email Routing，补齐 MX/SPF/DKIM，并把 catch-all 目标设为 `G`。此时任意 `*@t.example` 地址都会转发到 `G`。
+3. 用 `T` 的别名(如 `a1@t.example`、`a2@t.example`)注册平台账号或衍生 Cloudflare 账号。收到这些地址的邮件会先经过 `T` 的 catch-all，再到达 `G`。
+4. 把业务域名 `d1.example` 添加到对应衍生 Cloudflare 账号并激活；在该衍生账号中为 `d1.example` 启用 Email Routing，将转发目标设为 `a1@t.example`(通常就是该账号注册邮箱，可自动视为已验证)。需要指定前缀时再创建 `info@d1.example` 等命名规则或前缀白名单。
+5. 从另一个邮箱向 `info@d1.example` 发送测试邮件，确认最终 `G` 收到；用 `cf-status` 同时核对 `d1.example` 与 `t.example` 的路由、目标验证和 `warnings`。
+
+**必须避免的循环**：
+
+- **同域自转发**：Email Routing 不是本地邮箱，把某域名的规则或 catch-all 目标设为该域名下的地址(例如给 `t.example` 配 `a1@t.example`，或给 `d1.example` 配 `info@d1.example`)不会本地投递，而是再次进入同一 zone 的路由规则，形成转发循环并退信。上游把邮件转到 `a1@t.example` 时，`t.example` 的 catch-all 若仍指向任意 `*@t.example` 地址，就会在 `t.example` 这一跳循环，最终导致上游业务域名乃至原始发件人发送失败。
+- **控制面自指**：`T` 应托管在独立账号 `A` 并指向真实邮箱 `G`；如果把 `T` 放进注册邮箱为 `a1@t.example` 的衍生账号，`T` 的账号控制、找回与安全通知都要依赖 `T` 自己的邮件链路，架构上形成自指。若暂时无法迁移，至少也要把该账号中 `T` 的 catch-all 与规则目标改为外部已验证真实邮箱，绝不能再指向 `*@t.example`。
+- **多跳链路逐跳检查**：每个转发目标必须与当前 zone 不同域，且最终落到真实邮箱；不要只看第一跳 `d1.example` 到 `a1@t.example` 成功就认为链路可用，还要核对 `t.example` 的规则与目标验证。
+
+**本仓库的防护**：
+
+- `configure_email_routing` 在写入 DNS、启用路由或修改规则前，发现目标邮箱与当前 zone 同域会直接返回 `error:邮箱转发目标 ... 与当前域名 ... 相同，会形成转发循环...`。
+- `cloudflare_email_routing_tool.py` 的 `setup`(沿用 `configure_email_routing`)、`rules add/update --forward-to` 与 `catch-all set --forward-to` 同样拒绝同域目标；`status` 会把已有规则或 catch-all 中的同域目标写入 `warnings`。
+- `cf-status` 只读检查时，会对启用中的 catch-all 与命名规则转发目标检查同域地址，在 `warnings` 中报告 `邮箱转发目标使用当前域名下的地址，会形成转发循环: ...`，`result` 记为 `warn`。
 
 ## 启用与配置步骤
 
@@ -198,6 +245,7 @@ python $pys/cf_api/cloudflare_dns_tool.py --provision `
 
 - 批量部署默认使用域名所属 CF 账号的注册邮箱作为目标，无需额外填写；手动指定时可用 `--forward-email`（整批覆盖）或账号配置 `forward_email` 列（按账号覆盖）。独立默认参数 JSON(如 `cf_config.json`) 中的 `default_forward_email` 只作账号无注册邮箱时的旧全局兜底，`default_email_prefixes` 可作为未配置行内前缀时的默认邮箱前缀白名单；额外目标必须在当前 CF 账号中先完成验证。
 - 目标邮箱未验证时，结果为 `pending_verification`，工具不会修改 DNS、MX 或路由；需到目标邮箱点击验证后重跑。
+- 目标邮箱与当前域名同域时，结果为 `error:邮箱转发目标 ... 与当前域名 ... 相同，会形成转发循环...`，工具不会修改 DNS、MX、路由或规则；需改为外部已验证真实邮箱后重跑。
 - zone 未激活时，邮箱步骤记为 `deferred:requires-active-zone`，待激活后重跑或由完整部署在激活等待后自动补配。
 - 只读核对状态可使用 `wp_site_stage.py cf-status`(不修改远端配置)，例如：
 
@@ -220,6 +268,7 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 - 启用后 Cloudflare 会锁定它管理的 MX、SPF、DKIM 记录；禁用 Email Routing 或删除配置会移除 Cloudflare 添加的相关记录，停用前要确认不会中断仍在使用的邮件链路。
 - 已有 SPF 记录时必须合并为一条，不能出现多个 `v=spf1` 记录；超过 10 次 DNS lookup 会导致 SPF 失败。路由 DKIM 选择器 `cf2024-1._domainkey` 与发送用 `cf-bounce._domainkey` 不同，不要互相覆盖。
 - 启用 Email Routing 后到 DNS 生效前可能暂时无法收信；如果 catch-all 关闭且没有匹配规则，邮件会被拒收且发件人通常不会重试。
+- 不要将转发目标配置为当前 zone 内的地址(例如给 `t.example` 配 `owner@t.example`)；Email Routing 没有本地邮箱，同域目标会形成转发循环并导致退信。自动配置入口会拒绝同域目标，`cf-status` 与 `cloudflare_email_routing_tool.py status` 会对已有配置告警；专用中转域名架构见上文 **专用中转域名与衍生账号架构**。
 
 ### 数量、大小与行为限制
 
@@ -349,11 +398,11 @@ python $pys/wp_site_stage.py cf-status --cf-config /path/to/cf_config.csv `
 | `create_email_routing_rule()` | 创建命名转发/丢弃规则 | literal 匹配完整收件地址；forward 与 drop 二选一 |
 | `update_email_routing_rule()` | 更新规则启停或转发目标 | 先读取当前规则合并 actions/matchers 后 PUT |
 | `delete_email_routing_rule()` | 删除命名路由规则 | 对应 `DELETE /zones/{zone_id}/email/routing/rules/{rule_id}` |
-| `configure_email_routing()` | 完整配置流程 | 先确保目标邮箱已验证；未验证时不改 DNS/MX/路由；验证通过后补齐所需记录、启用路由；`email_prefixes` 为空时设置 catch-all，非空时创建/维护托管前缀规则并在回读确认后禁用 catch-all |
+| `configure_email_routing()` | 完整配置流程 | 目标邮箱与当前 zone 同域时直接返回 `error:` 拒绝(防循环)；先确保目标邮箱已验证，未验证时不改 DNS/MX/路由；验证通过后补齐所需记录、启用路由；`email_prefixes` 为空时设置 catch-all，非空时创建/维护托管前缀规则并在回读确认后禁用 catch-all |
 | `--provision` / `wp_site_deploy` / `Add-CFZoneConfig` | 建站流程中的自动配置 | 默认使用所属 CF 账号注册邮箱，可按 `--forward-email`/账号 `forward_email` 列/旧全局 `default_forward_email` 兜底配置转发目标；未激活记 `deferred:requires-active-zone`，目标未验证记 `pending_verification`；配置 `邮箱前缀` 或 `default_email_prefixes` 时进入前缀白名单模式并输出 `email_mode`/`email_prefixes` |
 | `domain_fix.py` | 差集修复与激活后回访补配 | 目标邮箱按 `--zones-file` 行内 `forward` > `--forward-email` > 账号 `forward_email` > 注册邮箱 > `default_forward_email` 解析；前缀按行内 `email_prefixes` > `default_email_prefixes` 解析；同样输出 `email_mode`/`email_prefixes` |
-| `cf-status` | 只读状态核对 | 输出 `email_routing_enabled`、`email_routing_status`、`email_mode`、`email_prefixes`、`email_catch_all_enabled`、`email_catch_all_targets`、`email_target_verified`、`email_required_dns` 等字段；按主表/默认前缀核对已启用托管前缀规则与目标验证 |
-| `cloudflare_email_routing_tool.py` | 独立邮箱路由 CLI | 封装目标邮箱列表/添加/删除、命名规则管理、catch-all 设置、子地址开关、仅邮箱路由 setup 与只读 status；使用 `-s` 指定账号，支持 `--json`、`--quiet`、`--dry-run` |
+| `cf-status` | 只读状态核对 | 输出 `email_routing_enabled`、`email_routing_status`、`email_mode`、`email_prefixes`、`email_catch_all_enabled`、`email_catch_all_targets`、`email_target_verified`、`email_required_dns` 等字段；按主表/默认前缀核对已启用托管前缀规则与目标验证，并对启用规则或 catch-all 中的同域转发目标告警 |
+| `cloudflare_email_routing_tool.py` | 独立邮箱路由 CLI | 封装目标邮箱列表/添加/删除、命名规则管理、catch-all 设置、子地址开关、仅邮箱路由 setup 与只读 status；`setup`、`rules add/update --forward-to` 与 `catch-all set --forward-to` 拒绝同域目标，`status` 对同域目标告警；使用 `-s` 指定账号，支持 `--json`、`--quiet`、`--dry-run` |
 
 使用边界与已知限制：
 

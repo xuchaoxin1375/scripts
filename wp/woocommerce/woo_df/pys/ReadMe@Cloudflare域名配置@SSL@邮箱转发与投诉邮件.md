@@ -196,17 +196,18 @@ DNS 记录、SSL 模式、基础安全与免费加速在 `pending` zone 上即�
 
 ## 网站域名邮箱转发
 
-Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按规则转发到目标邮箱。默认实现设置 catch-all 规则，把所有收件地址转发到按行所属 CF 账号解析出的目标邮箱（默认该账号注册邮箱；可用 `--forward-email` 或账号配置 `forward_email` 列覆盖）。配置主表 `邮箱前缀` / `email_prefixes` 或默认 `default_email_prefixes` 后进入前缀白名单模式：只接受列出的前缀，流程会自动创建托管命名规则并禁用 catch-all；具体配置与顺序见 [Cloudflare 域名邮箱(Email Routing)：用法、限制、API 与工具支持](ReadMe@Cloudflare域名邮箱@EmailRouting.md)；需要单独管理目标邮箱、任意命名规则、catch-all、子地址或只配置邮箱路由时，可使用配套 [cloudflare_email_routing_tool.py](cf_api/cloudflare_email_routing_tool.py)，用法见 [cf_api/ReadMe.md](cf_api/ReadMe.md)。
+Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按规则转发到目标邮箱。默认实现设置 catch-all 规则，把所有收件地址转发到按行所属 CF 账号解析出的目标邮箱（默认该账号注册邮箱；可用 `--forward-email` 或账号配置 `forward_email` 列覆盖）。配置主表 `邮箱前缀` / `email_prefixes` 或默认 `default_email_prefixes` 后进入前缀白名单模式：只接受列出的前缀，流程会自动创建托管命名规则并禁用 catch-all；具体配置与顺序见 [Cloudflare 域名邮箱(Email Routing)：用法、限制、API 与工具支持](ReadMe@Cloudflare域名邮箱@EmailRouting.md)；用专用中转域名集中接收一批账号邮件时的账号归属、多跳链路和同域循环坑见该文 **专用中转域名与衍生账号架构**。需要单独管理目标邮箱、任意命名规则、catch-all、子地址或只配置邮箱路由时，可使用配套 [cloudflare_email_routing_tool.py](cf_api/cloudflare_email_routing_tool.py)，用法见 [cf_api/ReadMe.md](cf_api/ReadMe.md)。
 
 需要注意它的边界：
 
 - 它是转发规则，不创建可登录的独立邮箱，也不负责网站发送外发邮件。
 - 它只处理收件地址属于该 zone 域名的邮件，不会处理发往 Cloudflare 账号注册邮箱的通知邮件。
 - 只有 zone 状态为 `active` 且目标邮箱已经完成验证时，邮箱转发才会真正配置完成。
+- 转发目标不能与当前 zone 同域（例如给 `t.example` 配 `owner@t.example`）：Email Routing 没有本地邮箱，同域目标会再次进入本 zone 路由并形成循环退信；自动配置会在写入前返回 `error:` 拒绝，`cf-status` 会对已有配置告警。
 
 ### 前置条件与配置步骤
 
-1. 转发目标默认使用该行所属 CF 账号的注册邮箱（`cf_api_email`），无需手工填写；需要手动指定时可用 `--forward-email`（整批覆盖）或账号配置 `forward_email` 列（按账号覆盖）；只有账号没有注册邮箱时才回退到默认参数 JSON 的 `default_forward_email`。额外指定的个人邮箱（如 Gmail）必须在当前 CF 账号中完成验证，否则不能作为该账号的转发目标。
+1. 转发目标默认使用该行所属 CF 账号的注册邮箱（`cf_api_email`），无需手工填写；需要手动指定时可用 `--forward-email`（整批覆盖）或账号配置 `forward_email` 列（按账号覆盖）；只有账号没有注册邮箱时才回退到默认参数 JSON 的 `default_forward_email`。额外指定的个人邮箱（如 Gmail）必须在当前 CF 账号中完成验证，否则不能作为该账号的转发目标。目标邮箱与当前 zone 同域时会在写入前直接返回 `error:` 拒绝（防转发循环），不修改 DNS/MX/路由或规则。
 2. 确保 zone 已激活。Email Routing 要求 zone 为 `active`，未激活时 Cloudflare 返回 403/code 2009；当前实现会先把状态记为 `deferred:requires-active-zone`，不修改 DNS、MX 或路由。
 3. 完成目标邮箱验证。`configure_email_routing` 会先检查目标邮箱是否已在当前 Cloudflare Email Routing 地址列表中验证；目标地址是账号级资源，在一个账号已验证不适用于其它账号：
    - 未验证时会创建或保留该地址，返回 `pending_verification`，不会修改 MX/SPF/DKIM、不会启用路由、不会设置 catch-all，转发配置保持无效/待验证；
@@ -231,7 +232,7 @@ Cloudflare Email Routing 用于接收发往网站域名地址的邮件，并按�
 | `pending_verification:<信息>` | 目标邮箱尚未验证，未修改 DNS/MX/路由 | 在目标邮箱点击验证邮件后重跑 |
 | `deferred:requires-active-zone` | zone 尚未激活，整步延期 | 等待 zone 变为 `active`；完整部署会在激活等待结束后自动补配一次，并沿用该行的邮箱前缀模式 |
 | `no-forward-email` | 账号无注册邮箱，且未配置 `forward_email` 列、`--forward-email` 或 `default_forward_email` | 在账号配置中填 `cf_api_email`/`forward_email`，或使用 `--forward-email`/默认参数 JSON |
-| `error:<信息>` | 调用接口、写入邮箱所需 DNS 记录、设置 catch-all、创建/更新前缀规则、回读确认或关闭 catch-all 失败 | 根据错误信息排查后重跑；邮箱所需 DNS 记录写入失败时不继续启用或修改路由；白名单模式失败时 catch-all 未被关闭，托管规则沿用停用不删除语义 |
+| `error:<信息>` | 目标与当前域名同域（防转发循环）、调用接口、写入邮箱所需 DNS 记录、设置 catch-all、创建/更新前缀规则、回读确认或关闭 catch-all 失败 | 根据错误信息排查后重跑；同域目标需改为外部已验证真实邮箱；邮箱所需 DNS 记录写入失败时不继续启用或修改路由；白名单模式失败时 catch-all 未被关闭，托管规则沿用停用不删除语义 |
 
 说明：邮箱路由需要的 MX/SPF/DKIM 记录在 `configure_email_routing` 中逐条 upsert；任一条写入失败时返回 `error:邮箱路由所需 DNS 记录写入失败...`，不继续启用路由或修改转发规则，也不写入成功部署记录，重跑会幂等重试缺失记录。
 

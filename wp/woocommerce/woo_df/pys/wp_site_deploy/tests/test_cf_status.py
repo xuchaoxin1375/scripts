@@ -224,7 +224,7 @@ def _dns_and_email_fixture() -> dict[str, Any]:
             "zone-1": {
                 "enabled": True,
                 "actions": [
-                    {"type": "forward", "value": ["inbox@example.com"]}
+                    {"type": "forward", "value": ["inbox@example.org"]}
                 ],
             }
         },
@@ -243,7 +243,7 @@ def _dns_and_email_fixture() -> dict[str, Any]:
                 },
             ]
         },
-        "addresses": [{"email": "inbox@example.com", "verified": True}],
+        "addresses": [{"email": "inbox@example.org", "verified": True}],
     }
 
 
@@ -340,8 +340,8 @@ def test_cf_status_reports_full_readonly_state(
     assert row["email_mode"] == "catch-all"
     assert row["email_prefixes"] == ""
     assert row["email_catch_all_enabled"] == "yes"
-    assert row["email_catch_all_targets"] == "inbox@example.com"
-    assert row["email_target_verified"] == "inbox@example.com=yes"
+    assert row["email_catch_all_targets"] == "inbox@example.org"
+    assert row["email_target_verified"] == "inbox@example.org=yes"
     assert row["email_required_dns"] == "present"
     assert row["ssl_mode"] == "flexible"
     assert row["always_use_https"] == "on"
@@ -941,7 +941,7 @@ def test_cf_status_missing_speed_brain_setting_is_not_warned() -> None:
 def _managed_prefix_rule(
     prefix: str,
     domain: str = "example.com",
-    target: str = "inbox@example.com",
+    target: str = "inbox@example.org",
 ) -> dict[str, Any]:
     return {
         "id": f"rule-{prefix}",
@@ -961,7 +961,7 @@ def _prefix_only_fixture(
     fixture["catch_all"] = {
         "zone-1": {
             "enabled": False,
-            "actions": [{"type": "forward", "value": ["inbox@example.com"]}],
+            "actions": [{"type": "forward", "value": ["inbox@example.org"]}],
         }
     }
     fixture["rules"] = {"zone-1": rules}
@@ -1012,7 +1012,7 @@ def test_cf_status_verifies_prefix_only_managed_rules(
     assert row["email_mode"] == "prefix-only"
     assert row["email_prefixes"] == "contact,support"
     assert row["email_catch_all_enabled"] == "no"
-    assert row["email_target_verified"] == "inbox@example.com=yes"
+    assert row["email_target_verified"] == "inbox@example.org=yes"
     assert row["warnings"] == ""
     assert row["errors"] == ""
 
@@ -1035,7 +1035,7 @@ def test_cf_status_prefix_mismatch_and_non_managed_conflict_warn(
         "matchers": [
             {"type": "literal", "field": "to", "value": "sales@example.com"}
         ],
-        "actions": [{"type": "forward", "value": ["inbox@example.com"]}],
+        "actions": [{"type": "forward", "value": ["inbox@example.org"]}],
     }
     updater = FakeUpdater(
         [_active_zone("example.com")],
@@ -1073,7 +1073,7 @@ def test_cf_status_prefix_mismatch_and_non_managed_conflict_warn(
     assert row["result"] == "warn"
     assert row["email_mode"] == "custom"
     assert row["email_prefixes"] == "old,support"
-    assert row["email_target_verified"] == "inbox@example.com=yes"
+    assert row["email_target_verified"] == "inbox@example.org=yes"
     assert "邮箱转发缺少已启用的托管前缀规则: contact" in row["warnings"]
     assert "存在不在期望前缀名单中的已启用托管规则: old" in row["warnings"]
     assert (
@@ -1157,6 +1157,59 @@ def test_cf_status_uses_default_email_prefixes_from_cf_config_and_option(
         "邮箱转发缺少已启用的托管前缀规则: contact"
         in override_row["warnings"]
     )
+
+
+def test_cf_status_warns_when_forward_target_uses_same_zone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "table.csv"
+    table.write_text("域名\nexample.com\n", encoding="utf-8")
+    cf_config = tmp_path / "cf_config.json"
+    _write_cf_config(cf_config, ["account1"])
+    fixture = _dns_and_email_fixture()
+    fixture["catch_all"] = {
+        "zone-1": {
+            "enabled": True,
+            "actions": [{"type": "forward", "value": ["root@example.com"]}],
+        }
+    }
+    fixture["rules"] = {
+        "zone-1": [_managed_prefix_rule("support", target="alias@example.com")]
+    }
+    fixture["addresses"] = [
+        {"email": "root@example.com", "verified": True},
+        {"email": "alias@example.com", "verified": True},
+    ]
+    updater = FakeUpdater([_active_zone("example.com")], **fixture)
+    monkeypatch.setattr(
+        cloudflare, "make_updater", lambda account, config, stop_event: updater
+    )
+    result_csv = tmp_path / "same-zone-target.csv"
+    code = stage_cli.main(
+        [
+            "cf-status",
+            "--cf-config",
+            str(cf_config),
+            "--cf-account",
+            "account1",
+            "--table",
+            str(table),
+            "--skip-public-ns",
+            "--skip-registrar-ns",
+            "--result-csv",
+            str(result_csv),
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert code == 0
+    row = _read_csv(result_csv)[0]
+    assert row["result"] == "warn"
+    assert "当前域名下的地址" in row["warnings"]
+    assert "转发循环" in row["warnings"]
+    assert "root@example.com" in row["warnings"]
+    assert "alias@example.com" in row["warnings"]
 
 
 def test_cf_status_prefix_expected_but_catch_all_enabled_warns(

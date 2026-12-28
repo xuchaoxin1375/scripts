@@ -7,7 +7,8 @@
 - 注册商 API 中的当前 NS（复用已配置的域名商适配器，可选）；
 - DNS 记录、zone 功能开关（SSL/基础安全/免费加速等）；
 - 邮箱转发启用状态、模式（catch-all / prefix-only / custom / none）、
-  catch-all 目标、托管前缀规则（``wp-site:prefix:``）、目标验证与所需 DNS 记录。
+  catch-all 目标、托管前缀规则（``wp-site:prefix:``）、目标验证与所需 DNS 记录；
+  转发目标使用当前域名下的地址时给出同域循环警告。
 
 本阶段没有浅/深分档参数，固定执行上述检查；只读：不创建 zone、
 不写 DNS/设置/邮箱，也不触发 activation_check。
@@ -646,6 +647,14 @@ def _catch_all_state(rule: Any) -> tuple[bool, tuple[str, ...]]:
     return bool(rule.get("enabled")), tuple(_email_action_forward_targets(rule))
 
 
+def _email_target_matches_zone(zone_name: str, target: str) -> bool:
+    zone = str(zone_name or "").strip().lower().rstrip(".")
+    text = str(target or "").strip().lower()
+    if not zone or "@" not in text:
+        return False
+    return text.rsplit("@", 1)[1].strip().rstrip(".") == zone
+
+
 def _zone_map(zones: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     mapping: dict[str, dict[str, Any]] = {}
     for zone in zones:
@@ -913,6 +922,16 @@ def _fetch_email_status(
         for target in _email_action_forward_targets(rule):
             if target not in active_targets:
                 active_targets.append(target)
+    same_zone_targets = [
+        target
+        for target in active_targets
+        if _email_target_matches_zone(zone_name, target)
+    ]
+    if same_zone_targets:
+        status_row.add_warning(
+            "邮箱转发目标使用当前域名下的地址，会形成转发循环: "
+            + ", ".join(same_zone_targets)
+        )
     if not active_targets:
         return
     account_info = zone.get("account")

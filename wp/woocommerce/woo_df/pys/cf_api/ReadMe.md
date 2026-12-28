@@ -767,13 +767,14 @@ python $pys/wp_site_stage.py cf-remove-moved --cf-account cf20 `
 | `create_email_routing_rule(zone_id, address, forward_email=.../drop=...)` | 创建 literal 匹配的转发/丢弃命名规则 |
 | `update_email_routing_rule(zone_id, rule_id, enabled=..., forward_email=...)` | 读取当前规则后合并更新启停或转发目标 |
 | `delete_email_routing_rule(zone_id, rule_id)` | 删除命名路由规则 |
-| `configure_email_routing(zone_id, name, email, catch_all=True, email_prefixes="")` | 目标邮箱验证通过后补齐 MX/SPF/DKIM（任一条写入失败返回 `error:` 且不继续启用或修改路由）、启用路由；`email_prefixes` 为空时可选设置 catch-all，非空时创建/维护带 `wp-site:prefix:` 标记的托管前缀规则、回读确认后在确认禁用 catch-all；未验证时只确保目标地址存在并返回 pending |
+| `configure_email_routing(zone_id, name, email, catch_all=True, email_prefixes="")` | 目标邮箱与当前 zone 同域时直接返回 `error:` 拒绝(防循环，不修改任何远端配置)；验证通过后补齐 MX/SPF/DKIM（任一条写入失败返回 `error:` 且不继续启用或修改路由）、启用路由；`email_prefixes` 为空时可选设置 catch-all，非空时创建/维护带 `wp-site:prefix:` 标记的托管前缀规则、回读确认后在确认禁用 catch-all；未验证时只确保目标地址存在并返回 pending |
 | `load_cf_globals(config_path)` | 读取默认参数 JSON 顶层默认值 |
 | `resolve_cf_defaults_path(accounts_path, defaults_path="")` | 解析与账号配置独立的默认参数 JSON 路径 |
 
 说明：
 
 - 邮箱转发目标地址必须在当前 Cloudflare 账号完成验证（验证状态不跨账号共享；目标为该账号注册邮箱时通常自动验证）；未验证时 `configure_email_routing` 只确保目标地址存在并返回 `pending_verification`，不修改 DNS、MX 或路由，避免 catch-all 未生效就切换收信。
+- 目标邮箱不能与当前 zone 同域（例如给 `example.com` 配 `owner@example.com`）：Email Routing 不是本地邮箱，同域目标会再次进入本 zone 路由并形成循环退信；`configure_email_routing` 会在写入任何 DNS/路由前返回 `error:` 拒绝。专用中转域名与衍生账号架构见 [`../ReadMe@Cloudflare域名邮箱@EmailRouting.md`](../ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 - 邮箱前缀白名单模式：前缀只填写本地部分，多个用逗号/分号/空白分隔；流程创建/启用名称带 `wp-site:prefix:<前缀>` 的 literal forward 规则，回读确认后停用不在名单内的托管规则（停用不删除），最后禁用 catch-all；任一步失败或存在启用中的非托管冲突规则时保持 catch-all 原状态并报错。切回 catch-all 时先恢复 catch-all 再停用托管规则；不修改用户自建规则。完整说明见 [`../ReadMe@Cloudflare域名邮箱@EmailRouting.md`](../ReadMe@Cloudflare域名邮箱@EmailRouting.md)。
 - DNS 记录、SSL 模式、基础安全与加速在 `pending` zone 上即可写入，不等待激活；只有 **Email Routing 要求 zone 为 `active`**（否则 API 报 403/code 2009）。`provision_zone` 的顺序是 DNS → SSL → 基础安全/加速 → 可选激活等待 → 邮箱；邮箱配置前会检查 zone 状态，未激活时记 `deferred:requires-active-zone` 而非 error，待激活后重跑补配。
 - `provision_zone` 的 `do_activation` 只控制配置写入之后的激活等待：开启时先写入 DNS、SSL、基础安全与加速，再轮询到 `active` 或超时，随后尝试邮箱；关闭时跳过等待，邮箱在 `pending` 状态下直接记延期。PS 的 `Add-CFZoneConfig` 与 `wp_site_deploy` 均关闭该等待，完整部署由后续 activation 阶段等待并在激活后补配邮箱。
@@ -845,7 +846,7 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 ### 前置条件与账号范围
 
 - Python >= 3.9 且安装 `requests`；账号配置与 `cloudflare_dns_tool.py` 相同（`-C/--config`，支持 CSV/Excel 或旧版 JSON，也支持 `-t`、`-e`+`-k`）。
-- 目标邮箱、规则与 catch-all 转发校验：目标邮箱必须已在同一 Cloudflare 账号中添加并完成 Cloudflare 验证邮件；删除目标地址后，指向它的规则会被自动停用。
+- 目标邮箱、规则与 catch-all 转发校验：目标邮箱必须已在同一 Cloudflare 账号中添加并完成 Cloudflare 验证邮件；删除目标地址后，指向它的规则会被自动停用。转发目标不能与当前 zone 同域（会形成转发循环）：`setup`、`rules add/update --forward-to` 与 `catch-all set --forward-to` 会在调用 API 前拒绝并报错；`status` 会把已有同域目标写入 `warnings`。
 - `rules add/update/delete`、`rules list`、`status`、`setup`、`catch-all set`、`subaddress` 以及 `addresses add/delete` 均需要定位到单个 Cloudflare 账号；连接了多个账号时必须用 `-s/--select-account` 指定，仅配置一个账号时可省略。`addresses list` 未指定 `-s` 时列出全部账号。
 - `setup` 需要 zone 已 `active` 且域名使用 Cloudflare DNS；它会写入路由所需 MX/SPF/DKIM 记录、启用 Email Routing 并可选设置 catch-all，不会修改 SSL、基础安全或加速。`--provision` / `wp_site_deploy` 的整站流程不受影响。
 - 全局参数需放在子命令之前，例如 `-s account1 --json rules list example.com`。
@@ -857,13 +858,13 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 | 列出目标邮箱 | `addresses list` | 只读；可跨全部账号 | 打印/JSON 输出目标邮箱、验证状态与 ID |
 | 添加目标邮箱 | `addresses add EMAIL` | 写：`POST` 创建并触发验证邮件；已存在不重复创建 | 已存在且已验证返回 0；新添加或待验证返回 2；错误返回 1 |
 | 删除目标邮箱 | `addresses delete EMAIL [--dry-run]` | 写：`DELETE`；`--dry-run` 只读查找并打印将删除项 | 成功 0；不存在/缺 ID/接口失败 1 |
-| 仅配置邮箱路由 | `setup DOMAIN --forward-to EMAIL [--no-catch-all]` | 写：确保目标存在、补齐所需 DNS、启用路由、可选设置 catch-all | 成功 0；目标待验证或 zone 未激活 2；错误 1 |
-| 只读状态 | `status DOMAIN` | 只读：设置、catch-all、命名规则、所需 DNS 与目标验证状态汇总 | 成功 0；设置读取失败 1；部分读取失败写入 `warnings` |
+| 仅配置邮箱路由 | `setup DOMAIN --forward-to EMAIL [--no-catch-all]` | 写：确保目标存在、补齐所需 DNS、启用路由、可选设置 catch-all；目标与 `DOMAIN` 同域时拒绝 | 成功 0；目标待验证或 zone 未激活 2；错误 1 |
+| 只读状态 | `status DOMAIN` | 只读：设置、catch-all、命名规则、所需 DNS 与目标验证状态汇总；同域目标写入 `warnings` | 成功 0；设置读取失败 1；部分读取失败写入 `warnings` |
 | 列出命名规则 | `rules list DOMAIN` | 只读 | 输出规则 ID、地址、动作与启停状态 |
-| 添加命名规则 | <code>rules add DOMAIN --address ADDRESS (--forward-to EMAIL &#124; --drop) [--name NAME] [--disabled]</code> | 写：`POST` 创建 literal 规则；只写本地部分自动补 `@DOMAIN`；转发目标须已验证 | 成功 0；目标未验证/接口失败 1 |
-| 更新命名规则 | <code>rules update DOMAIN RULE_ID [--forward-to EMAIL] [--enable &#124; --disable] [--dry-run]</code> | 写：读取当前规则后 `PUT` 合并更新启停或 forward 目标；`--dry-run` 只读 | 成功 0；未提供变更/目标未验证/非 forward 规则 1 |
+| 添加命名规则 | <code>rules add DOMAIN --address ADDRESS (--forward-to EMAIL &#124; --drop) [--name NAME] [--disabled]</code> | 写：`POST` 创建 literal 规则；只写本地部分自动补 `@DOMAIN`；转发目标须已验证且不能与 `DOMAIN` 同域 | 成功 0；目标未验证/同域/接口失败 1 |
+| 更新命名规则 | <code>rules update DOMAIN RULE_ID [--forward-to EMAIL] [--enable &#124; --disable] [--dry-run]</code> | 写：读取当前规则后 `PUT` 合并更新启停或 forward 目标；`--dry-run` 只读；转发目标不能与 `DOMAIN` 同域 | 成功 0；未提供变更/目标未验证/同域/非 forward 规则 1 |
 | 删除命名规则 | `rules delete DOMAIN RULE_ID [--dry-run]` | 写：`DELETE`；`--dry-run` 只读确认并打印将删除项 | 成功 0；规则不存在/接口失败 1 |
-| 设置 catch-all | <code>catch-all set DOMAIN (--forward-to EMAIL &#124; --drop &#124; --disable)</code> | 写：`PUT`；转发目标须已验证；`--disable` 保留现有动作仅关闭开关 | 成功 0；目标未验证/接口失败 1 |
+| 设置 catch-all | <code>catch-all set DOMAIN (--forward-to EMAIL &#124; --drop &#124; --disable)</code> | 写：`PUT`；转发目标须已验证且不能与 `DOMAIN` 同域；`--disable` 保留现有动作仅关闭开关 | 成功 0；目标未验证/同域/接口失败 1 |
 | 开关子地址匹配 | <code>subaddress DOMAIN on&#124;off</code> | 写：`PATCH` zone 设置 `support_subaddress` | 成功 0；接口失败 1 |
 
 ### 通用选项与输出
@@ -872,7 +873,7 @@ python cloudflare_dns_tool.py --provision --provision-table table.csv \
 - `-P/--proxy`：HTTP/HTTPS 出口代理，可多次指定；`--request-interval SECONDS`：相邻 API 请求最小间隔，默认 0.5 秒，0 表示不额外限速。
 - `--dry-run`：只在 `addresses delete`、`rules delete`、`rules update` 上提供，先读取远端对象并打印计划，不调用写接口。
 - 退出码：`0` 成功；`1` 参数、API 或状态错误；`2` 操作已受理但需要人工跟进（目标邮箱待验证或 zone 未激活）；`130` 用户中断。
-- 删除目标地址、删除规则、禁用 catch-all、修改转发目标都会改变实际收信行为；先使用 `status`、`--dry-run` 或控制台核对影响范围。
+- 删除目标地址、删除规则、禁用 catch-all、修改转发目标都会改变实际收信行为；先使用 `status`、`--dry-run` 或控制台核对影响范围。转发目标与当前 zone 同域属于自转发循环，配置命令会直接拒绝，需改用外部已验证真实邮箱。
 
 ### 常用示例
 
@@ -1497,7 +1498,7 @@ python -m unittest cf_api.tests.test_cf_dns_reliability
 | `trigger_activation_check()`  | 触发一次 zone 激活检查（催激活，`PUT .../activation_check`） |
 | `ensure_dns_record()`         | 幂等写入单条 DNS 记录                        |
 | `update_zone_setting()` / `apply_zone_settings()` | 更新 zone 设置（SSL/加速/安全） |
-| `configure_email_routing()`   | 补齐 DNS（任一条写入失败返回 `error:` 且不继续启用或修改路由）、启用邮箱路由；默认设置 catch-all，传入 `email_prefixes` 时维护托管前缀规则并在确认后禁用 catch-all（返回的 records_status 含每条记录状态与原因） |
+| `configure_email_routing()`   | 目标与当前 zone 同域时直接返回 `error:` 拒绝；补齐 DNS（任一条写入失败返回 `error:` 且不继续启用或修改路由）、启用邮箱路由；默认设置 catch-all，传入 `email_prefixes` 时维护托管前缀规则并在确认后禁用 catch-all（返回的 records_status 含每条记录状态与原因） |
 | `load_cf_globals()`           | 读取默认参数 JSON 顶层默认值                   |
 | `resolve_cf_defaults_path()`  | 解析独立默认参数 JSON 路径                     |
 | `install_ctrl_c_handler()`    | 安装 Ctrl+C 多线程停止信号处理              |

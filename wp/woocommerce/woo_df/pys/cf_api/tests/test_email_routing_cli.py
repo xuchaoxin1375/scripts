@@ -600,6 +600,89 @@ class EmailRoutingCliTest(unittest.TestCase):
         self.assertEqual(payload["rules"][0]["id"], "rule1")
         self.assertEqual(payload["warnings"], [])
 
+    def test_rejects_same_zone_targets_and_warns_in_status(self):
+        cases = [
+            (
+                cli.handle_rules,
+                [
+                    "-s",
+                    "acct1",
+                    "rules",
+                    "add",
+                    "example.com",
+                    "--address",
+                    "support",
+                    "--forward-to",
+                    "loop@example.com",
+                ],
+                "create_email_routing_rule",
+            ),
+            (
+                cli.handle_rules,
+                [
+                    "-s",
+                    "acct1",
+                    "rules",
+                    "update",
+                    "example.com",
+                    "rule1",
+                    "--forward-to",
+                    "loop@example.com",
+                ],
+                "update_email_routing_rule",
+            ),
+            (
+                cli.handle_catch_all,
+                [
+                    "-s",
+                    "acct1",
+                    "catch-all",
+                    "set",
+                    "example.com",
+                    "--forward-to",
+                    "loop@example.com",
+                ],
+                "set_email_routing_catch_all",
+            ),
+        ]
+        for handler, argv, forbidden_call in cases:
+            with self.subTest(argv=argv):
+                args = self.parse(argv)
+                fake = FakeUpdater()
+                with mock.patch.object(cli, "build_updater", return_value=fake):
+                    with self.assertRaisesRegex(ValueError, "转发循环"):
+                        handler(args, self.accounts(), Event(), None, None)
+                self.assertNotIn(
+                    "find_email_routing_address", [c[0] for c in fake.calls]
+                )
+                self.assertNotIn(forbidden_call, [c[0] for c in fake.calls])
+
+        fake = FakeUpdater()
+        fake.addresses.append(
+            {
+                "id": "addr_loop",
+                "email": "loop@example.com",
+                "verified": "2026-01-01T00:00:00Z",
+            }
+        )
+        fake.catch_all["actions"] = [
+            {"type": "forward", "value": ["loop@example.com"]}
+        ]
+        args = self.parse(["--json", "-s", "acct1", "status", "example.com"])
+        output = io.StringIO()
+        with mock.patch.object(
+            cli, "build_updater", return_value=fake
+        ), redirect_stdout(output):
+            code = cli.handle_status(args, self.accounts(), Event(), None, None)
+        self.assertEqual(code, cli.EXIT_OK)
+        payload = json.loads(output.getvalue())
+        self.assertTrue(
+            any(
+                "转发循环" in warning and "loop@example.com" in warning
+                for warning in payload["warnings"]
+            )
+        )
+
     def test_multiple_accounts_rejected_for_single_account_commands(self):
         args = self.parse(
             [

@@ -71,7 +71,7 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
         updater, calls = self.make_updater(verified=False)
 
         status, message, records = CloudflareDNSUpdater.configure_email_routing(
-            updater, "z1", "example.com", "new@example.com"
+            updater, "z1", "example.com", "new@example.org"
         )
 
         self.assertEqual(status, "pending_verification")
@@ -83,11 +83,11 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
         updater, calls = self.make_updater(verified=True)
 
         status, message, records = CloudflareDNSUpdater.configure_email_routing(
-            updater, "z1", "example.com", "owner@example.com"
+            updater, "z1", "example.com", "owner@example.org"
         )
 
         self.assertEqual(status, "ok")
-        self.assertIn("owner@example.com", message)
+        self.assertIn("owner@example.org", message)
         self.assertEqual(records, ["MX example.com: added"])
         self.assertEqual(
             calls,
@@ -114,13 +114,32 @@ class EmailRoutingEngineSafetyTest(unittest.TestCase):
         self.assertEqual(records, [])
         self.assertEqual(calls, [])
 
+    def test_same_zone_target_rejected_without_touching_network(self):
+        updater, calls = self.make_updater(verified=True)
+        for zone, target in (
+            ("example.com", "owner@example.com"),
+            ("Example.COM.", "Owner@Example.com"),
+            ("t.top", "a1@t.top"),
+        ):
+            with self.subTest(zone=zone, target=target):
+                status, message, records = (
+                    CloudflareDNSUpdater.configure_email_routing(
+                        updater, "z1", zone, target
+                    )
+                )
+                self.assertEqual(status, "error")
+                self.assertIn("转发循环", message)
+                self.assertIn("当前域名之外", message)
+                self.assertEqual(records, [])
+        self.assertEqual(calls, [])
+
     def test_dns_record_failure_returns_error_before_enabling_routing(self):
         updater, calls = self.make_updater(
             verified=True, dns_result=("error", "API 写入失败")
         )
 
         status, message, records = CloudflareDNSUpdater.configure_email_routing(
-            updater, "z1", "example.com", "owner@example.com"
+            updater, "z1", "example.com", "owner@example.org"
         )
 
         self.assertEqual(status, "error")
@@ -144,7 +163,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             "catch_all": {
                 "enabled": catch_all_enabled,
                 "actions": [
-                    {"type": "forward", "value": ["owner@example.com"]}
+                    {"type": "forward", "value": ["owner@example.org"]}
                 ],
             },
             "calls": [],
@@ -263,7 +282,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             updater,
             "z1",
             "example.com",
-            "owner@example.com",
+            "owner@example.org",
             email_prefixes="Support, contact",
         )
         self.assertEqual(status, "ok")
@@ -279,7 +298,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             all(
                 rule["enabled"]
                 and rule["actions"]
-                == [{"type": "forward", "value": ["owner@example.com"]}]
+                == [{"type": "forward", "value": ["owner@example.org"]}]
                 for rule in state["rules"]
             )
         )
@@ -291,7 +310,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             updater,
             "z1",
             "example.com",
-            "owner@example.com",
+            "owner@example.org",
             email_prefixes="support",
         )
         self.assertEqual(status, "error")
@@ -308,7 +327,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
                 {"type": "literal", "field": "to", "value": "spam@example.com"}
             ],
             "actions": [
-                {"type": "forward", "value": ["owner@example.com"]}
+                {"type": "forward", "value": ["owner@example.org"]}
             ],
         }
         updater, state = self.make_updater(rules=[existing])
@@ -316,7 +335,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             updater,
             "z1",
             "example.com",
-            "owner@example.com",
+            "owner@example.org",
             email_prefixes="support",
         )
         self.assertEqual(status, "error")
@@ -333,7 +352,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
                 {"type": "literal", "field": "to", "value": "support@example.com"}
             ],
             "actions": [
-                {"type": "forward", "value": ["owner@example.com"]}
+                {"type": "forward", "value": ["owner@example.org"]}
             ],
         }
         updater, state = self.make_updater(
@@ -343,7 +362,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             updater,
             "z1",
             "example.com",
-            "owner@example.com",
+            "owner@example.org",
         )
         self.assertEqual(status, "ok")
         self.assertTrue(state["catch_all"]["enabled"])
@@ -356,7 +375,7 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             updater,
             "z1",
             "example.com",
-            "owner@example.com",
+            "owner@example.org",
             email_prefixes="support@example.com",
         )
         self.assertEqual(status, "error")
@@ -381,14 +400,14 @@ class EmailPrefixWhitelistTest(unittest.TestCase):
             updater,
             "z1",
             "example.com",
-            "owner@example.com",
+            "owner@example.org",
             email_prefixes="support",
         )
         self.assertEqual(status, "error")
         self.assertIn("DNS 记录写入失败", message)
         self.assertTrue(state["catch_all"]["enabled"])
         self.assertEqual(state["rules"], [])
-        self.assertEqual(state["calls"], [("ensure", "owner@example.com")])
+        self.assertEqual(state["calls"], [("ensure", "owner@example.org")])
         self.assertTrue(any("error" in item for item in records))
 
 

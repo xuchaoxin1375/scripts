@@ -262,7 +262,8 @@ python domain_fix.py --apply --record @:A:1.2.3.4 --record www:A:1.2.3.4
   `email_prefixes`/`邮箱前缀`（显式 `catch-all`/`all`/`*` 可切回 catch-all）优先，其次默认参数
   JSON 顶层 `default_email_prefixes`；都为空时为 catch-all。
 - 邮箱转发状态：目标邮箱未验证时只确保目标地址存在并记 `pending_verification`，**不修改
-  DNS/MX/路由**，需收件人点击验证邮件后重跑；zone 尚未激活则记
+  DNS/MX/路由**，需收件人点击验证邮件后重跑；目标邮箱与当前 zone 同域时直接记 `error:`
+  （防转发循环，不修改任何远端配置）；zone 尚未激活则记
   `deferred:requires-active-zone`（Email Routing 要求 active），由批量回访在激活后补配。
   前缀白名单模式会创建/维护带 `wp-site:prefix:` 标记的托管规则，回读确认后禁用 catch-all；
   存在启用中的非托管冲突规则时保持 catch-all 并报错，托管规则停用不删除。
@@ -392,7 +393,7 @@ CF 秒判 `active`，50 秒绰绰有余，所以体感像“没等”。今天�
 | `zone_status`     | `pending`/`active`/`exists`                                                                                | zone 当前状态；回访确认为 active 时会刷新（不再出现“pending 却 activation=active”的矛盾）；`exists` 为已存在但回查不到状态                                                                     |
 | `activation`      | `active`/`pending:<status>`/`skipped`/`error:<msg>`（可带 `nameservers-set`/`unchanged` 前缀，见下） | 激活结果                                                                                                                                                                                           |
 | `record_status`   | `@:added;www:unchanged`                                                                                        | 每条记录状态（added/updated/unchanged/error）                                                                                                                                                      |
-| `email_status`    | `ok`/`pending_verification:<msg>`/`deferred:requires-active-zone`/`error:<msg>`/`no-forward-email`     | 邮箱转发结果（`deferred` 为 zone 未激活，待激活后重跑补配；`error:` 包含目标/规则失败及 MX/SPF/DKIM 写入失败） |
+| `email_status`    | `ok`/`pending_verification:<msg>`/`deferred:requires-active-zone`/`error:<msg>`/`no-forward-email`     | 邮箱转发结果（`deferred` 为 zone 未激活，待激活后重跑补配；`error:` 包含同域目标防循环拒绝、目标/规则失败及 MX/SPF/DKIM 写入失败） |
 | `email_mode`      | `catch-all`/`prefix-only`/`skipped`                                                                        | 本次邮箱转发模式（回访补配后更新） |
 | `email_prefixes`  | `support,contact`/空                                                                                       | 本次启用的邮箱前缀白名单（catch-all 模式为空） |
 | `ssl_status`      | `flexible`/`no-ssl-mode`/`error:<msg>`                                                                     | SSL 结果                                                                                                                                                                                           |

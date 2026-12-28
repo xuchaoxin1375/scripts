@@ -399,6 +399,15 @@ def email_prefix_rule_name(prefix: str) -> str:
     return f"{EMAIL_PREFIX_MANAGED_NAME_PREFIX}{prefix}"
 
 
+def email_target_matches_zone(zone_name: str, email: str) -> bool:
+    """判断邮箱转发目标是否位于当前 zone 域名下（同域转发会形成循环）。"""
+    zone = str(zone_name or "").strip().lower().rstrip(".")
+    text = str(email or "").strip().lower()
+    if not zone or "@" not in text:
+        return False
+    return text.rsplit("@", 1)[1].strip().rstrip(".") == zone
+
+
 def _email_rule_literal_address(rule: Mapping[str, Any]) -> str:
     for matcher in rule.get("matchers") or []:
         if isinstance(matcher, Mapping) and matcher.get("type") == "literal":
@@ -3211,15 +3220,24 @@ class CloudflareDNSUpdater:
         ``email_prefixes`` 为空时保持 catch-all 转发；非空时启用白名单模式：
         为每个前缀创建/启用 literal forward 命名规则（名称带 ``wp-site:prefix:``
         标记），确认生效后禁用 catch-all，未列入名单的托管规则会停用但不删除。
-        未验证的目标地址只确保存在并返回 pending_verification；在目标邮箱
-        验证完成前不修改 DNS、MX 或路由。
+        目标邮箱与当前 zone 同域时直接返回 error（ Email Routing 不是本地邮箱，
+        同域转发会形成循环）；未验证的目标地址只确保存在并返回 pending_verification；
+        在目标邮箱验证完成前不修改 DNS、MX 或路由。
 
         Returns:
             (status, message, records_status)
             status: ok / pending_verification / error
         """
-        if not (forward_email or "").strip():
+        target = (forward_email or "").strip()
+        if not target:
             return "error", "邮箱转发目标为空", []
+        if email_target_matches_zone(zone_name, target):
+            return (
+                "error",
+                f"邮箱转发目标 {target} 与当前域名 {zone_name} 相同，会形成转发循环；"
+                "请改用当前域名之外的已验证真实邮箱",
+                [],
+            )
         try:
             prefixes = normalize_email_prefixes(email_prefixes)
         except ValueError as exc:
@@ -6825,7 +6843,8 @@ def parse_args() -> argparse.Namespace:
         default="",
         help=(
             "--provision 整批显式邮箱转发目标；缺省按域名所属账号解析："
-            "账号 forward_email 列 > 账号注册邮箱 > 旧全局 default_forward_email 兜底。"
+            "账号 forward_email 列 > 账号注册邮箱 > 旧全局 default_forward_email 兜底；"
+            "目标域不能与当前 zone 同域（防转发循环）。"
         ),
     )
     parser.add_argument(
