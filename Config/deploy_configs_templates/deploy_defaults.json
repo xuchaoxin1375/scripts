@@ -5,7 +5,7 @@
     "table_config": "/path/to/deploy_configs/site_table.json",
     "ns_table": "/path/to/deploy_configs/domains_nameservers.csv",
     "routes_map": "/path/to/deploy_configs/routes.map.conf",
-    "server_config": "/path/to/deploy_configs/server_config.json",
+    "server_config": "/path/to/deploy_configs/servers.csv",
     "cf_config": "/path/to/deploy_configs/cf_config.csv",
     "cf_defaults": "/path/to/deploy_configs/cf_config.json",
     "spaceship_config": "/path/to/deploy_configs/domain_accounts/spaceship.csv",

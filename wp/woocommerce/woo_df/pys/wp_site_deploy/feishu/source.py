@@ -631,7 +631,7 @@ def pull_sheet(
         raise ConfigError("内部映射错误：解析行数与待部署行数不一致")
 
     server_cfg_path = config.resolve_server_config_path(server_config)
-    server_cfg = config.load_json(server_cfg_path, label="服务器配置")
+    server_cfg = config.load_server_config(server_cfg_path, label="服务器配置")
     groups = config.resolve_server_groups(parsed_rows, server_cfg)
     reverse_targets = config.resolve_reverse_targets_for_groups(
         parsed_rows, groups, server_cfg

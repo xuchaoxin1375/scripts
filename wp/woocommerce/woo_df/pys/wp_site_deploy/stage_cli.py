@@ -365,7 +365,7 @@ def _load_server_context(
     rows: Sequence[DomainRow],
 ) -> tuple[Any, Any]:
     """单服务器兼容入口；独立阶段多服务器支持使用 _load_server_groups。"""
-    raw = config.load_json(
+    raw = config.load_server_config(
         config.resolve_server_config_path(getattr(args, "server_config", "")),
         label="服务器配置文件",
     )
@@ -380,7 +380,7 @@ def _load_server_groups(
     args: argparse.Namespace,
     rows: Sequence[DomainRow],
 ) -> tuple[dict[str, Any], list[ServerGroup]]:
-    raw = config.load_json(
+    raw = config.load_server_config(
         config.resolve_server_config_path(getattr(args, "server_config", "")),
         label="服务器配置文件",
     )
@@ -406,7 +406,7 @@ def _resolve_rows_and_reverse_plan(
     rows: Sequence[DomainRow],
 ) -> tuple[list[DomainRow], list[ServerGroup], list[ReverseTarget]]:
     """解析服务器分组、逐行反代目标，并校验 --reverse-ip 与记录类型。"""
-    raw = config.load_json(
+    raw = config.load_server_config(
         config.resolve_server_config_path(getattr(args, "server_config", "")),
         label="服务器配置文件",
     )
@@ -2018,7 +2018,7 @@ def _build_ledger_import_context(
     rows: Sequence[DomainRow],
     logger: StageLogger,
 ) -> LedgerImportContext:
-    raw = config.load_json(
+    raw = config.load_server_config(
         config.resolve_server_config_path(args.server_config or ""),
         label="服务器配置文件",
     )
@@ -2360,8 +2360,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_cf_identity_options(zone)
     _add_table_options(zone)
-    zone.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
-    zone.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    zone.add_argument("--server", default="", help="服务器配置（servers.csv/server_config.json）中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
+    zone.add_argument("--server-config", default="", help="服务器配置文件（servers.csv 或旧版 server_config.json）路径；默认自动发现（优先 servers.csv）。")
     zone.add_argument(
         "--reverse-ip",
         default="",
@@ -2410,8 +2410,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_cf_identity_options(prov)
     _add_table_options(prov)
-    prov.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
-    prov.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    prov.add_argument("--server", default="", help="服务器配置（servers.csv/server_config.json）中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
+    prov.add_argument("--server-config", default="", help="服务器配置文件（servers.csv 或旧版 server_config.json）路径；默认自动发现（优先 servers.csv）。")
     prov.add_argument(
         "--reverse-ip",
         default="",
@@ -2574,10 +2574,10 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser = sub.add_parser(
         "bt",
         help="只在宝塔创建站点并写入 WordPress 伪静态",
-        description="读取域名表与 server_config.json，按主表服务器列分组，在各服务器宝塔面板批量创建空站点；已存在站点跳过，不写 CF/nginx。",
+        description="读取域名表与服务器配置（servers.csv/server_config.json），按主表服务器列分组，在各服务器宝塔面板批量创建空站点；已存在站点跳过，不写 CF/nginx。",
     )
-    bt_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
-    bt_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    bt_parser.add_argument("--server", default="", help="服务器配置（servers.csv/server_config.json）中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
+    bt_parser.add_argument("--server-config", default="", help="服务器配置文件（servers.csv 或旧版 server_config.json）路径；默认自动发现（优先 servers.csv）。")
     _add_table_options(bt_parser)
     bt_parser.add_argument("--team-json", default="", help="人员到目录名映射 JSON；默认自动发现。")
     bt_parser.add_argument("--sites-home", default="/www/wwwroot", help="宝塔站点总目录；默认 /www/wwwroot。")
@@ -2612,8 +2612,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--report 做远端只读对账；默认上传当前仓库服务端脚本到稳定运行目录以支持续跑。"
         ),
     )
-    bt_server_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
-    bt_server_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    bt_server_parser.add_argument("--server", default="", help="服务器配置（servers.csv/server_config.json）中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
+    bt_server_parser.add_argument("--server-config", default="", help="服务器配置文件（servers.csv 或旧版 server_config.json）路径；默认自动发现（优先 servers.csv）。")
     _add_table_options(bt_server_parser)
     bt_server_parser.add_argument("--team-json", default="", help="人员到目录名映射 JSON；默认自动发现。")
     bt_server_parser.add_argument("--sites-home", default="/www/wwwroot", help="宝塔站点总目录；默认 /www/wwwroot。")
@@ -2675,8 +2675,8 @@ def build_parser() -> argparse.ArgumentParser:
             "不生成路由；每个独立反代生成只含其域名的 routes.map 并上传合并、reload nginx。"
         ),
     )
-    routes_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
-    routes_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    routes_parser.add_argument("--server", default="", help="服务器配置（servers.csv/server_config.json）中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
+    routes_parser.add_argument("--server-config", default="", help="服务器配置文件（servers.csv 或旧版 server_config.json）路径；默认自动发现（优先 servers.csv）。")
     _add_table_options(routes_parser)
     routes_parser.add_argument(
         "--routes-map",
@@ -2707,8 +2707,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="只上传站点表并维护目标机 nginx vhost",
         description="按主表服务器列分组上传兼容站点表到各目标服务器，执行现有远端 vhost 维护脚本并 reload nginx。",
     )
-    nginx_parser.add_argument("--server", default="", help="server_config.json 中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
-    nginx_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    nginx_parser.add_argument("--server", default="", help="服务器配置（servers.csv/server_config.json）中的服务器筛选（名称或 IP）；省略时按主表每行服务器列自动分组，显式提供时只处理该服务器的行。")
+    nginx_parser.add_argument("--server-config", default="", help="服务器配置文件（servers.csv 或旧版 server_config.json）路径；默认自动发现（优先 servers.csv）。")
     _add_table_options(nginx_parser)
     nginx_parser.add_argument("--remote-site-table", default="/www/site_table.conf", help="远端站点表路径；默认 /www/site_table.conf。")
     nginx_parser.add_argument("--force-nginx", action="store_true", help="reload 前先 pkill -9 nginx 再启动。")
@@ -2777,8 +2777,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Cloudflare 默认参数 JSON 路径；省略时若账号配置为 CSV/Excel 则读取同目录 cf_config.json。",
     )
-    ledger_parser.add_argument("--server", default="", help="server_config.json 中的服务器名；可省略，由主表服务器列推导；ledger 导入仍要求单服务器主表。")
-    ledger_parser.add_argument("--server-config", default="", help="server_config.json 路径；默认自动发现。")
+    ledger_parser.add_argument("--server", default="", help="服务器配置（servers.csv/server_config.json）中的服务器名；可省略，由主表服务器列推导；ledger 导入仍要求单服务器主表。")
+    ledger_parser.add_argument("--server-config", default="", help="服务器配置文件（servers.csv 或旧版 server_config.json）路径；默认自动发现（优先 servers.csv）。")
     ledger_parser.add_argument("--record-type", type=_record_type, default="auto", help="DNS 记录类型 auto/A/AAAA；默认 auto。")
     ledger_proxied = ledger_parser.add_mutually_exclusive_group()
     ledger_proxied.add_argument("--proxied", dest="proxied", action="store_true", default=True, help="DNS 记录开启 Cloudflare 代理。")

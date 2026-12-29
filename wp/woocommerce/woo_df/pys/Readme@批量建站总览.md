@@ -63,16 +63,16 @@ flowchart TB
 
 | 环节 | 作用 | 主要输入 | 主要输出 | 独立入口 |
 | --- | --- | --- | --- | --- |
-| 本地计划 | 解析配置与域名表（含逐行反代入口目标）、按独立反代目标生成本地 `routes.map`，不联网 | 域名表（可选 `CF账号`、`反代服务器` 列）、`server_config.json`、人员映射 | 控制台计划与拓扑摘要、本地分组 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
-| CF zone/DNS | 按行目标账号创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启）；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account`；DNS 目标 IP 按主表 `反代服务器` 列与服务器配置逐行解析 | 域名表、CF 配置、逐行入口目标 IP（由主表与 `server_config.json` 解析） | `domains_nameservers.csv`、结果 CSV（含 `cf_account`） | `wp_site_stage.py cf-zone-dns` |
+| 本地计划 | 解析配置与域名表（含逐行反代入口目标）、按独立反代目标生成本地 `routes.map`，不联网 | 域名表（可选 `CF账号`、`反代服务器` 列）、服务器配置（优先 `servers.csv`，兼容旧版 `server_config.json`）、人员映射 | 控制台计划与拓扑摘要、本地分组 `routes.map` | `deploy_wpsitesonline.py --local-debug` |
+| CF zone/DNS | 按行目标账号创建或复用 zone，幂等写入 `@`、`www` DNS 记录（默认不写泛解析 `*`，可用 `--include-wildcard` 显式开启）；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account`；DNS 目标 IP 按主表 `反代服务器` 列与服务器配置逐行解析 | 域名表、CF 配置、逐行入口目标 IP（由主表与服务器配置解析） | `domains_nameservers.csv`、结果 CSV（含 `cf_account`） | `wp_site_stage.py cf-zone-dns` |
 | CF moved zone 清理 | 删除指定 CF 账号中 `status=moved` 的旧 zone，释放 zone 名额；默认只预览，`--execute` 才删除 | CF 配置、`--cf-account`（必须显式指定单个账号）、可选 `--offset/--limit` | 结果 CSV（`zone_action=would-remove/removed/skipped-not-moved/error`） | `wp_site_stage.py cf-remove-moved` |
 | DNSSEC 检查/关闭 | 检查域名 DNSSEC 状态；显式 `--disable` 时关闭已开启或状态未知的域名并回读确认（当前仅 OpenProvider） | 与 `ns` 相同的 NS 表、域名商配置 | 结果 CSV（`dnssec_action`、`dnssec_provider`、`dnssec_status`） | `wp_site_stage.py dnssec` |
 | 域名商改 NS | 按 NS 表把域名 NS 改到 CF 分配值；OpenProvider 启用/未知 DNSSEC 时默认阻止；无 API 时生成手动待办 | `domains_nameservers.csv` 或结果 CSV、统一建站主表（可选，补充注册商提示与原因）、域名商配置（可选） | 结果 CSV（`registrar`、`ns_action`、`ns_provider`、`ns_manual_reason`、`dnssec_*`）、`<结果名>-manual-ns.csv` 手动待办 | `wp_site_stage.py ns` |
 | CF provision | 对已有 zone 逐行补齐 DNS、SSL 模式、基础安全、加速与邮箱转发；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置、逐行入口目标 IP | 结果 CSV 的 `provision_*` 字段与 `cf_account` | `wp_site_stage.py cf-provision` |
-| 宝塔建站 | 在后端服务器创建空站点并写入 WordPress 伪静态 | 域名表、`server_config.json`、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
-| 服务器端宝塔建站 | 按主表服务器列分组，上传宝塔五列批次与脚本到各后端服务器，用 `btpython create_baota_sites.py --new-site` 新建站点；不走 HTTP API，不要求站点文件已部署 | 统一建站主表（支持多后端服务器）、`server_config.json`、人员映射、SSH/SCP | 各服务器远端稳定运行目录（批次、状态、日志、脚本）、本地合并结果 CSV（含 `server` 列） | `wp_site_stage.py bt-server`；支持 `--dry-run`、`--report`、`--only`、`--server` 筛选 |
-| 反代路由 | 按独立反代目标分组生成并上传 `routes.map`，分别合并后 reload 各反代 nginx；基础方案行不参与，全表基础方案时跳过 | 域名表（含 `反代服务器` 列）、`server_config.json` | 各反代远端 `routes.map`、本地分组 map、结果 CSV | `wp_site_stage.py routes` |
-| 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、`server_config.json` | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
+| 宝塔建站 | 在后端服务器创建空站点并写入 WordPress 伪静态 | 域名表、服务器配置、人员映射 | 结果 CSV（`bt_status`） | `wp_site_stage.py bt` |
+| 服务器端宝塔建站 | 按主表服务器列分组，上传宝塔五列批次与脚本到各后端服务器，用 `btpython create_baota_sites.py --new-site` 新建站点；不走 HTTP API，不要求站点文件已部署 | 统一建站主表（支持多后端服务器）、服务器配置、人员映射、SSH/SCP | 各服务器远端稳定运行目录（批次、状态、日志、脚本）、本地合并结果 CSV（含 `server` 列） | `wp_site_stage.py bt-server`；支持 `--dry-run`、`--report`、`--only`、`--server` 筛选 |
+| 反代路由 | 按独立反代目标分组生成并上传 `routes.map`，分别合并后 reload 各反代 nginx；基础方案行不参与，全表基础方案时跳过 | 域名表（含 `反代服务器` 列）、服务器配置 | 各反代远端 `routes.map`、本地分组 map、结果 CSV | `wp_site_stage.py routes` |
+| 目标机 nginx | 上传站点表并维护目标机 vhost | 域名表、服务器配置 | 远端站点表与 nginx 配置 | `wp_site_stage.py nginx` |
 | 激活等待 | 轮询 CF 账号中已有 zone 的激活状态，可按需触发检查；主表 `CF账号` 非空按表列账号，空白行用 `--cf-account` | 域名表、CF 配置 | 结果 CSV（`activation`、`cf_account`） | `wp_site_stage.py activation` |
 | CF 只读状态检查 | 按建站表只读核对 CF zone 状态与分配 NS、公共 DNS NS、注册商当前 NS、DNS 记录、邮箱转发与功能开关；不修改任何远端配置 | 域名表、CF 凭据（配置或环境变量）、可选域名商配置 | 结果 CSV（`result`、`zone_status`、`cf_ns`、`public_ns*`、`registrar_ns*`、DNS/邮箱/功能字段）与汇总 | `wp_site_stage.py cf-status` |
 | 部署记录与导入 | 按域名×阶段保存成功状态与参数指纹；完整部署与独立阶段二次执行时自动跳过参数一致的成功部分；支持导入历史结果 CSV | 域名表；导入时还需可解析 CF 配置、服务器配置、反代目标与 provision 参数；`--import-result`（可重复）、`--dry-run` | 桌面 `deploy_results/<主表名>.deploy-ledger.json`、终端汇总 | `wp_site_stage.py ledger` |

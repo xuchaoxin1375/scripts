@@ -66,7 +66,8 @@ def remote_routes_path(
     prefix = str(nginx_prefix or "").strip().rstrip("/")
     if not prefix:
         raise ConfigError(
-            "未找到反代服务器的 nginx.prefix；请检查 server_config.json 的 vps.vps_set，"
+            "未找到反代服务器的 nginx.prefix；请检查服务器配置的 vps_set"
+            "（servers.csv 的 type=vps 行 nginx_prefix 列），"
             "或用 --reverse-nginx-conf-dir 显式指定。"
         )
     if reverse_mode == "base":

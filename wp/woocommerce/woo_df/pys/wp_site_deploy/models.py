@@ -18,7 +18,7 @@ class DomainRow:
     （兼容中文表头别名）。
 
     ``ip`` 保存线上部署使用的后端目标 IP（服务器列解析后的值），
-    ``resolved_server`` 保存该行所属服务器在 ``server_config.json`` 中的规范名称，
+    ``resolved_server`` 保存该行所属服务器在服务器配置中的规范名称，
     ``reverse_ip`` 保存该行 Cloudflare 入口目标 IP（反代服务器列解析后的值），
     ``raw`` 保留主表原始行文本；``has_server_column`` 与
     ``has_reverse_server_column`` 标记主表是否包含对应列。

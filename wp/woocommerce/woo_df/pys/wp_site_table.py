@@ -45,11 +45,11 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "退出码：0=通过；1=校验失败或参数/配置错误；130=用户中断。\n\n"
             "示例：\n"
-            "  # 只读预检，自动发现默认 server_config.json 与人员映射\n"
+            "  # 只读预检，自动发现默认服务器配置（优先 servers.csv）与人员映射\n"
             "  python wp_site_table.py validate --table /path/to/table.csv\n\n"
             "  # 指定服务器配置、人员映射与本地模板目录，检查对应字段\n"
             "  python wp_site_table.py validate --table /path/to/table.csv "
-            "--server-config /path/to/server_config.json "
+            "--server-config /path/to/servers.csv "
             "--team-json /path/to/SpiderTeam.json "
             "--templates-dir /path/to/wp_sites_templates\n\n"
             "  # 导出规范化 JSON 供 PowerShell 本地建站或其他工具消费\n"
@@ -69,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="只读校验主表并输出解析摘要",
         description=(
             "解析主表并校验表头、域名、注册商别名、插件标记、服务器列与可选的反代服务器列；"
-            "指定或默认发现 server_config.json 时校验服务器映射与逐行反代目标"
+            "指定或默认发现服务器配置（servers.csv/server_config.json）时校验服务器映射与逐行反代目标"
             "（基础方案/独立反代及 vps.vps_set 匹配），指定 "
             "--templates-dir 时检查模板目录。"
         ),
@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument(
         "--server-config",
         default="",
-        help="server_config.json 路径；未指定时尝试自动发现，找不到仅警告并跳过服务器映射。",
+        help="服务器配置文件路径（servers.csv 或旧版 server_config.json）；未指定时尝试自动发现（优先 servers.csv），找不到仅警告并跳过服务器映射。",
     )
     validate.add_argument(
         "--team-json",
@@ -262,10 +262,12 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     except ConfigError:
         if args.server_config:
             raise
-        warning_messages.append("未找到 server_config.json，跳过服务器映射校验")
+        warning_messages.append(
+            "未找到服务器配置（servers.csv/server_config.json），跳过服务器映射校验"
+        )
         server_config_path = None
     if server_config_path is not None:
-        raw = config.load_json(server_config_path, label="服务器配置文件")
+        raw = config.load_server_config(server_config_path, label="服务器配置文件")
         server_groups = config.resolve_server_groups(rows, raw, "")
         reverse_targets = config.resolve_reverse_targets_for_groups(
             rows, server_groups, raw

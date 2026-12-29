@@ -105,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="server",
         default="",
         help=(
-            "server_config.json 中的服务器名称；可省略，由统一主表的服务器列推导，"
+            "服务器配置（servers.csv/server_config.json）中的服务器名称；可省略，由统一主表的服务器列推导，"
             "显式提供时必须与主表一致。"
         ),
     )
@@ -159,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--server-config",
         default="",
-        help="server_config.json 路径；默认桌面 deploy_configs/server_config.json。",
+        help="服务器配置文件路径（servers.csv 或旧版 server_config.json）；默认优先桌面 deploy_configs/servers.csv。",
     )
     parser.add_argument(
         "--cf-config",

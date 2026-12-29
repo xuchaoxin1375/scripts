@@ -76,7 +76,9 @@ def default_routes_map_path() -> Path:
 
 
 def default_server_config_candidates() -> list[Path]:
-    return [deploy_configs_dir() / "server_config.json"]
+    """服务器配置默认候选：优先全量宽表 servers.csv，旧版 JSON 兜底。"""
+    base = deploy_configs_dir()
+    return [base / "servers.csv", base / "server_config.json"]
 
 
 def default_cf_config_candidates() -> list[Path]:

@@ -1,6 +1,7 @@
 """配置文件加载与服务器/VPS 解析。
 
-只读取 JSON 配置文件；Cloudflare/Spaceship 的 CSV/Excel 由各自工具库解析。
+服务器配置优先读取 ``servers.csv``，兼容旧版 ``server_config.json``；
+Cloudflare/Spaceship 的 CSV/Excel 由各自工具库解析。
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from .paths import (
     default_team_json_candidates,
     resolve_input_path,
 )
+from .server_config_csv import parse_server_config_csv
 from .text_codec import TextDecodeError, decode_text_bytes
 
 
@@ -34,6 +36,22 @@ def load_json(path: str | Path, *, label: str = "配置文件") -> dict[str, Any
     if not isinstance(data, dict):
         raise ConfigError(f"{label}顶层必须是对象：{source}")
     return data
+
+
+def load_server_config(
+    path: str | Path, *, label: str = "服务器配置文件"
+) -> dict[str, Any]:
+    """加载服务器配置：``.csv`` 按全量宽表解析，其他按旧版 JSON 解析。"""
+    source = Path(path).expanduser()
+    if not source.exists():
+        raise ConfigError(f"{label}不存在：{source}")
+    if source.suffix.lower() != ".csv":
+        return load_json(source, label=label)
+    try:
+        decoded = decode_text_bytes(source.read_bytes())
+    except (OSError, TextDecodeError) as exc:
+        raise ConfigError(f"读取{label}失败：{source}（{exc}）") from exc
+    return parse_server_config_csv(decoded.text, path=source, label=label)
 
 
 def resolve_server_config_path(explicit: str | Path | None) -> Path:
@@ -132,7 +150,7 @@ def _as_int(value: object, default: int) -> int:
 def resolve_server(config: dict[str, Any], name: str) -> ServerInfo:
     servers = config.get("servers")
     if not isinstance(servers, dict) or not servers:
-        raise ConfigError("server_config.json 缺少 servers 配置块。")
+        raise ConfigError("服务器配置缺少 servers 配置块。")
     key = str(name or "").strip()
     if not key:
         raise ConfigError("必须通过 --server 指定服务器名称。")
@@ -168,10 +186,10 @@ def resolve_server(config: dict[str, Any], name: str) -> ServerInfo:
 
 
 def _match_server_name(config: dict[str, Any], value: str) -> str:
-    """把服务器名称或服务器 IP 映射为 server_config 中的唯一服务器名。"""
+    """把服务器名称或服务器 IP 映射为服务器配置中的唯一服务器名。"""
     servers = config.get("servers")
     if not isinstance(servers, dict) or not servers:
-        raise ConfigError("server_config.json 缺少 servers 配置块。")
+        raise ConfigError("服务器配置缺少 servers 配置块。")
     text = str(value or "").strip()
     if not text:
         raise ConfigError("服务器表为空。")
@@ -186,7 +204,7 @@ def _match_server_name(config: dict[str, Any], value: str) -> str:
     except ValueError as exc:
         available = "、".join(str(name) for name in servers)
         raise ConfigError(
-            f"服务器 {value!r} 无法匹配 server_config.json 中的服务器；"
+            f"服务器 {value!r} 无法匹配服务器配置中的服务器；"
             f"可用服务器：{available}"
         ) from exc
     matches = [
@@ -202,7 +220,7 @@ def _match_server_name(config: dict[str, Any], value: str) -> str:
         )
     available = "、".join(str(name) for name in servers)
     raise ConfigError(
-        f"服务器 IP {ip} 未出现在 server_config.json 中；可用服务器：{available}"
+        f"服务器 IP {ip} 未出现在服务器配置中；可用服务器：{available}"
     )
 
 
@@ -260,7 +278,7 @@ def resolve_server_groups(
 ) -> list[ServerGroup]:
     """按统一主表逐行解析所属服务器并分组。
 
-    - 每行 ``server`` 必须非空且能匹配 ``server_config.json``；
+    - 每行 ``server`` 必须非空且能匹配服务器配置；
     - 按服务器在主表中首次出现的顺序返回分组，组内行保持原表相对顺序；
     - 解析后把每行 ``resolved_server`` 设为规范服务器名、``ip`` 设为该服务器 IP；
     - 显式 ``--server`` 作为筛选器，仅返回该服务器组；主表不包含该服务器时
@@ -413,8 +431,8 @@ def _resolve_explicit_reverse_target(
         if vps is None:
             raise ConfigError(
                 f"域名 {domain} 的反代服务器 {candidate}（IP {ip}）未出现在 "
-                "server_config.json 的 vps.vps_set 中；请先在 vps.vps_set 配置"
-                "该反代服务器的 SSH 与 nginx 信息。"
+                "服务器配置的 vps.vps_set 中；请先在 vps_set（servers.csv 的 "
+                "type=vps 行）配置该反代服务器的 SSH 与 nginx 信息。"
             )
         return ip, vps, False
 
@@ -446,8 +464,9 @@ def _resolve_explicit_reverse_target(
         if vps is None:
             raise ConfigError(
                 f"域名 {domain} 的反代服务器 {candidate}（服务器 {server_key}，"
-                f"IP {entry_ip}）未出现在 server_config.json 的 vps.vps_set 中；"
-                "请先在 vps.vps_set 配置该反代服务器的 SSH 与 nginx 信息。"
+                f"IP {entry_ip}）未出现在服务器配置的 vps.vps_set 中；"
+                "请先在 vps_set（servers.csv 的 type=vps 行）配置该反代服务器的 "
+                "SSH 与 nginx 信息。"
             )
         return entry_ip, vps, False
 
@@ -479,8 +498,8 @@ def _resolve_explicit_reverse_target(
         return ip, vps, False
 
     raise ConfigError(
-        f"域名 {domain} 的反代服务器 {candidate!r} 无法匹配 server_config.json 的 "
-        f"servers 或 vps.vps_set；可用 servers：{_available_names(servers)}；"
+        f"域名 {domain} 的反代服务器 {candidate!r} 无法匹配服务器配置的 "
+        f"servers 或 vps_set；可用 servers：{_available_names(servers)}；"
         f"可用 vps 条目：{_available_names(_vps_set(server_config))}"
     )
 
@@ -588,7 +607,7 @@ def validate_reverse_record_types(
             address = ipaddress.ip_address(candidate)
         except ValueError as exc:
             raise ConfigError(
-                f"反代 IP 不是合法 IP：{candidate}；请检查 server_config.json 的 "
+                f"反代 IP 不是合法 IP：{candidate}；请检查服务器配置的 "
                 "ip_reverse 或主表 reverse_server（反代服务器）列。"
             ) from exc
         if requested == "A" and address.version == 6:

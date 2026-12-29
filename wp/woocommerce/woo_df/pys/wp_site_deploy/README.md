@@ -65,7 +65,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv --local-debug
 ```
 
-统一建站主表路径通过 `--table` 显式传入，或在统一部署默认参数 `deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `server`/`服务器` 列逐行映射到 `server_config.json`，核心独立阶段支持同表多服务器自动分组，显式 `--server` 作为服务器筛选器；完整部署仍要求单服务器表，`--server` 必须与主表一致。可选的 `reverse_server`/`反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”，多服务器分组见 [同表多服务器设计](DESIGN.multi-server-table.md)。
+统一建站主表路径通过 `--table` 显式传入，或在统一部署默认参数 `deploy_defaults.json` 的 `table` 字段配置；后端服务器由主表 `server`/`服务器` 列逐行映射到服务器配置（优先 `servers.csv`，兼容旧版 `server_config.json`），核心独立阶段支持同表多服务器自动分组，显式 `--server` 作为服务器筛选器；完整部署仍要求单服务器表，`--server` 必须与主表一致。可选的 `reverse_server`/`反代服务器` 列按行决定 Cloudflare 入口目标，两种后端工作模式见下文“后端工作模式：基础方案与增强反代”，多服务器分组见 [同表多服务器设计](DESIGN.multi-server-table.md)。
 
 只重跑某个环节时，使用同一目录下的独立阶段入口：
 
@@ -88,7 +88,7 @@ python -m wp_site_deploy --cf-account account2 `
 ```powershell
 python $pys/deploy_wpsitesonline.py --cf-account account2 `
   --table /path/to/table.csv `
-  --server-config /path/to/server_config.json `
+  --server-config /path/to/servers.csv `
   --cf-config /path/to/cf_config.csv `
   --spaceship-config /path/to/spaceship_config.csv `
   --team-json /path/to/SpiderTeam.json
@@ -105,7 +105,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 - 飞书自建应用凭据从环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 读取，不写入仓库、脚本或日志；
 - 拉取需要应用身份的 `sheets:spreadsheet:readonly`（或等效只读 scope）；自动回写需要应用身份的 `sheets:spreadsheet` 等编辑类 scope，并需要应用对目标文档或知识库节点具备编辑权限；
 - 目标子表需包含可识别的建站列（域名等，兼容中文别名与 `site_table.json` 别名配置）和独立的 `部署状态` 列；需要回写时还需 `部署结果`、`部署时间` 列。列名可用参数修改，传入空字符串可关闭对应回写列；
-- 服务器配置按 `--server-config`、部署默认参数或自动发现规则加载；`pull` 会校验逐行建站字段、服务器映射与反代目标，CF 账号、人员映射、模板目录等完整部署预检仍由完整部署入口在远端写入前执行。
+- 服务器配置按 `--server-config`、部署默认参数或自动发现规则加载（优先 `servers.csv`，兼容旧版 `server_config.json`）；`pull` 会校验逐行建站字段、服务器映射与反代目标，CF 账号、人员映射、模板目录等完整部署预检仍由完整部署入口在远端写入前执行。
 
 子命令与写入行为：
 
@@ -146,7 +146,7 @@ python $pys/wp_site_feishu.py run --url 'https://sample.feishu.cn/sheets/<spread
 - Python 3.11 或更高版本（`spaceship_api` 使用 `datetime.UTC` 与 `typing.Self`）；
 - 必需依赖 `requests`；Cloudflare 配置为 CSV/Excel 时需要 `pandas`，为 Excel 时还需要对应的 pandas 读取引擎（`.xlsx` 常用 `openpyxl`，`.xls` 常用 `xlrd`）；Spaceship 或内置域名商配置为 `.xlsx` 时需要 `openpyxl`（CSV/JSON 配置不需要额外依赖）；
 - 本机 `ssh`、`scp` 命令可用，目标服务器与反代服务器已配置 SSH 公钥登录（SSH 使用 `BatchMode=yes`，密钥不可用时立即失败而不是停在密码提示）；
-- `server_config.json`、Cloudflare 配置、API 域名商配置可用（完整部署的 NS 阶段至少提供一个可发现的 API 域名商配置或 `--registrar-config`；内置适配器会自动发现 `domain_accounts` 下的同名 CSV；`wp_site_stage.py ns` 在没有任何 API 域名商配置时可全部按 `manual` 处理）；人员映射文件可选，缺失时保留域名表中的原始人员名并输出警告；
+- 服务器配置（优先 `servers.csv`，兼容旧版 `server_config.json`）、Cloudflare 配置、API 域名商配置可用（完整部署的 NS 阶段至少提供一个可发现的 API 域名商配置或 `--registrar-config`；内置适配器会自动发现 `domain_accounts` 下的同名 CSV；`wp_site_stage.py ns` 在没有任何 API 域名商配置时可全部按 `manual` 处理）；人员映射文件可选，缺失时保留域名表中的原始人员名并输出警告；
 - 宝塔面板 API 已开启，输出 IP 在 IP 白名单中，并且服务器配置中的 `bt_panel` 与 `bt_key` 可用；
 - 使用 Cloudflare provision 配置 SSL、邮箱转发或基础安全时，需要默认参数 JSON 提供顶层默认字段（见下方说明）；默认参数 JSON 与账号 CSV/Excel 相互独立，也可直接通过命令行参数提供。
 
@@ -157,7 +157,7 @@ python $pys/wp_site_feishu.py run --url 'https://sample.feishu.cn/sheets/<spread
 | 配置 | 默认解析 |
 | --- | --- |
 | 部署默认参数 | 显式 `--defaults PATH` 优先；否则自动查找 `DEPLOY_CONFIGS/deploy_defaults.json`（默认 `DESKTOP/deploy_configs/deploy_defaults.json`）；`--no-defaults` 可关闭自动发现 |
-| 服务器配置 | `DESKTOP/deploy_configs/server_config.json`；`DEPLOY_CONFIGS` 可覆盖目录 |
+| 服务器配置 | `DESKTOP/deploy_configs/servers.csv`；不存在时回退同目录 `server_config.json`；`DEPLOY_CONFIGS` 可覆盖目录；显式 `--server-config` 可指定 `.csv` 或 `.json` |
 | Cloudflare 账号配置 | 同目录下的 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json`（含 `accounts` 时才可用作账号配置）；也可用 `--cf-config` 指定 |
 | Cloudflare 默认参数配置 | 显式 `--cf-defaults` 优先；否则账号配置为 CSV/Excel 时查找同目录 `cf_config.json`，账号配置为旧版 JSON 时读取其自身顶层字段 |
 | API 域名商配置 | 显式 `--registrar-config NAME=PATH` 优先；未指定时按已注册适配器的 `default_config_candidates()` 自动发现，默认先 Spaceship 再按名称排序。内置域名商优先复用 `deploy_configs/domain_accounts/<name>.csv`（Hostinger 兼容 `hostiginer.csv`），也支持 JSON 与 `registrars/<name>_config.*`；Spaceship 兼容 `SP_CONFIG_PATH` 与 CSV 优先顺序：`spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json` |
@@ -250,53 +250,30 @@ python $pys/wp_site_feishu.py run --url 'https://sample.feishu.cn/sheets/<spread
 
 代理优先级为 `--registrar-proxy NAME=URL` / `--ultahost-proxy URL` > 环境变量（Ultahost 为 `ULTAHOST_PROXY`）> `registrars.<name>.proxy` > 系统代理。未在任何位置配置代理时，Ultahost 直连被 Cloudflare 挑战仍会报错并给出配置提示；不在仓库或文档中保存真实代理地址与凭据。
 
-### 服务器配置 server_config.json 结构
+### 服务器配置 servers.csv（兼容 server_config.json）
 
-`server_config.json` 同时定义后端服务器与可选的反代服务器：主表 `服务器` 列映射 `servers.<name>` 作为后端，可选 `反代服务器` 列决定每行 Cloudflare 入口目标。当前实现读取的字段如下：
+批量建站优先读取本机 `deploy_configs/servers.csv`；找不到时回退同目录 `server_config.json`，显式 `--server-config` 可按扩展名指定任一格式。服务器配置同时定义后端服务器与可选的反代服务器：主表 `服务器` 列映射 `type=server` 行的 `name` 作为后端，可选 `反代服务器` 列决定每行 Cloudflare 入口目标；`type=vps` 行对应独立反代服务器配置，可选 `type=default` 行对应旧版 `default` 默认值节。
 
-```json
-{
-  "servers": {
-    "server2": {
-      "ip": "192.0.2.20",
-      "ip_reverse": "198.51.100.30",
-      "ssh": {
-        "user": "root",
-        "port": 22
-      },
-      "bt": {
-        "bt_panel": "http://192.0.2.20:8888",
-        "bt_key": "your_bt_key"
-      }
-    }
-  },
-  "vps": {
-    "vps_set": {
-      "vps1": {
-        "ips": ["198.51.100.30"],
-        "ssh": {
-          "user": "root",
-          "port": 22
-        },
-        "nginx": {
-          "prefix": "/etc/nginx"
-        }
-      }
-    }
-  }
-}
-```
+`servers.csv` 为全量宽表，一行一个实体，表头必须包含 `type` 与 `name`，列顺序不影响解析；未填写或留空的单元格按未配置处理。`type` 支持 `default`、`server`、`vps`（兼容别名 `servers`、`vps_set`），`default` 行最多一行且 `name` 可留空或填 `default`。以下情况在加载阶段报错：表头出现未知列、重复列或空列名，缺少 `type`/`name`，未知 `type`，同一类型下重名，非法布尔值/端口/整数，`type` 对应的行填写了不支持的列，或数据行字段数多于表头。
 
-字段说明：
+主要列（完整顺序见模板）：
 
-- `servers.<name>.ip`：后端服务器 IP，用于 SSH 执行宝塔建站与 nginx vhost 维护脚本；在增强反代链路中同时作为 `routes.map` 的后端目标；
-- `servers.<name>.ip_reverse`：服务器默认入口 IP；主表没有 `反代服务器` 列或该列为空时使用。可以是独立反代服务器 IP，也可以等于 `ip` 或留空（回退为 `ip`）；显式填写 `反代服务器` 列时以表列为准；
-- `servers.<name>.ssh.user` / `ssh.port`：后端服务器 SSH 登录参数，默认 `root` / `22`；
-- `servers.<name>.bt.bt_panel` / `bt.bt_key`：宝塔面板地址与 API 密钥；兼容旧的顶层 `bt_panel` / `bt_key` 写法；
-- `vps.vps_set.<name>.ips`：独立反代服务器 IP 列表，供主表 `反代服务器` 列的 IP 或 `ip_reverse` 匹配；条目名也可直接填入 `反代服务器` 列，但要求该条目 `ips` 唯一（含多个 IP 时请填具体 IP）；
-- `vps.vps_set.<name>.ssh`、`nginx.prefix`：反代服务器 SSH 参数与反代 nginx 配置前缀；仅在增强反代时需要，基础方案不要求在 `vps.vps_set` 中配置条目。
+- `comment`：备注；
+- `ip`、`ip_reverse`：后端服务器 IP 与默认入口 IP（仅 `server` 行；`ip_reverse` 留空时回退 `ip`，显式填写主表 `反代服务器` 列时以表列为准）；
+- `ips`：独立反代服务器 IP 列表（仅 `vps` 行，多个 IP 用分号 `;` 或逗号 `,` 分隔），供主表 `反代服务器` 列的 IP 或 `ip_reverse` 匹配；条目名也可直接填入 `反代服务器` 列，但要求该条目 `ips` 唯一（含多个 IP 时请填具体 IP）；
+- `ssh_user`、`ssh_port`、`ssh_password`、`ssh_manage_mode`：SSH 登录参数，用户/端口默认 `root`/`22`；`default` 行只使用 `ssh_port`；
+- `bt_ssl`、`bt_panel`、`bt_key`、`bt_account`、`bt_password`：宝塔面板地址与 API 密钥等参数（`server` 与 `vps` 行可用；`default` 行只使用 `bt_ssl`）；
+- `mysql_root_localhost`、`mysql_root_password`、`mysql_root_all`、`mysql_root_all_password`、`mysql_port`：MySQL 参数（`default` 行对应旧 `mysql.mysql_port`，`server` 行对应旧 `mysql.port`，仅 `server` 与 `default` 行可用）；
+- `openlist_enable`、`openlist_port`、`openlist_admin`、`openlist_password`、`openlist_config_file`：OpenList 参数（仅 `server` 行）；
+- `cf_ssl_mode`、`cf_security_mode`、`cf_default_forward_email`：旧版 `default.cf` 默认参数（仅 `default` 行）；
+- `cf_api_email`、`cf_api_key`、`cf_is_global_key`：服务器级 Cloudflare 账号（仅 `server` 行，对应旧 `cf_account`）；
+- `nginx_prefix`：反代 nginx 配置前缀（仅 `vps` 行，对应旧 `nginx.prefix`）；仅在增强反代时需要，基础方案不要求在 `vps` 行配置条目。
 
-模板文件位于 [deploy_configs_templates/server_config.json](../../../../../Config/deploy_configs_templates/server_config.json)。模板只给出字段骨架，使用前应替换占位内容。
+布尔列使用 `true`/`false`；`ssh_port`、`mysql_port`、`openlist_port` 为 1-65535 的整数；`cf_security_mode` 为整数。各类型只接受对应列，例如 `vps` 行填写 `ip` 或 `server` 行填写 `nginx_prefix` 会在加载阶段报错。批量建站阶段读取 `server`/`vps` 行的实际字段；`default` 行仅用于保留旧版 `default` 节，不会把未填写字段自动合并到 `server` 行（`server` 行未填写的 SSH 用户/端口仍按 `root`/`22` 处理）。
+
+旧版 `server_config.json` 继续兼容，字段语义不变：`servers.<name>.ip`/`ip_reverse`/`ssh.*`/`bt.*`（兼容顶层 `bt_panel`/`bt_key`）、`vps.vps_set.<name>.ips`/`ssh.*`/`nginx.prefix` 分别对应 CSV 的 `server`/`vps` 行；两者同时存在时 Python 批量建站优先读取 `servers.csv`，PowerShell 模块与其他旧脚本仍读取 `server_config.json`，同时使用时请保持两份配置一致。
+
+模板文件位于 [deploy_configs_templates/servers.csv](../../../../../Config/deploy_configs_templates/servers.csv)（旧版 JSON 模板为 [deploy_configs_templates/server_config.json](../../../../../Config/deploy_configs_templates/server_config.json)）。模板只给出字段骨架与占位示例，使用前应替换占位内容并放到本机 `deploy_configs/`。
 
 ### 后端工作模式：基础方案与增强反代
 
@@ -374,7 +351,7 @@ https://www.example.org,ultahost,account2,李四,2.us,Example Site,1,A192.0.2.20
 
 ```powershell
 python $pys/wp_site_table.py validate --table /path/to/table.csv `
-  --server-config /path/to/server_config.json `
+  --server-config /path/to/servers.csv `
   --team-json /path/to/SpiderTeam.json `
   --templates-dir /path/to/wp_sites_templates `
   --cf-config /path/to/cf_config.csv
@@ -390,13 +367,13 @@ python $pys/wp_site_table.py export --table /path/to/table.csv `
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--server` | 由主表 `server` 列推导 | `server_config.json` 中的服务器名称或 IP，例如 `server2`；核心独立阶段在多服务器表下作为筛选器（只处理该服务器行），未提供时处理全部分组；完整部署与 `ledger --import-result` 仍要求单服务器表且显式值必须与主表一致 |
+| `--server` | 由主表 `server` 列推导 | 服务器配置中的服务器名称或 IP，例如 `server2`；核心独立阶段在多服务器表下作为筛选器（只处理该服务器行），未提供时处理全部分组；完整部署与 `ledger --import-result` 仍要求单服务器表且显式值必须与主表一致 |
 | `--cf-account` | `account1`；`deploy_defaults.json` 的 `deploy.cf_account` 可覆盖为空 | 主表 `cf_account`/`CF账号` 列为空或没有该列时使用的默认 Cloudflare 账号（账号名/邮箱/序号）；表内 `cf_account` 非空的行按表列账号执行；默认参数明确留空时完整部署/CF 写阶段不再回退 `account1`，空账号行需显式传 `--cf-account`（`cf-status` 保留环境变量/account1 兜底） |
 | `--table` | 必填，可在部署默认参数中配置 `table` | 统一建站主表路径（CSV/TSV，默认英文表头并兼容中文别名，列顺序与多余列不影响读取）；无表头旧表会被拒绝 |
 | `--table-config` | 自动发现可选配置 | 表头与域名商别名配置 JSON（`columns` 映射表头到规范字段、`registrars` 映射注册商别名）；优先级：显式参数 > `deploy_defaults.json` 的 `paths.table_config` > `deploy_configs/site_table.json` > 内置别名；模板见 [Config/deploy_configs_templates/site_table.json](../../../../../Config/deploy_configs_templates/site_table.json) |
 | `--ns-table` | 桌面 `domains_nameservers.csv` | Cloudflare 分配的 NS 结果表 |
 | `--routes-map` | 桌面 `routes.map.conf` | 本地生成的 map 文件；单独立反代目标沿用该路径，多目标在同目录派生 `<基名>.<反代IP>.conf`，基础方案行不生成路由 |
-| `--server-config` | 自动发现 | 服务器配置路径 |
+| `--server-config` | 自动发现 | 服务器配置文件路径；未指定时优先 `deploy_configs/servers.csv`，不存在时回退 `server_config.json`；显式路径可按扩展名指定 `.csv` 或旧版 `.json` |
 | `--cf-config` | 自动发现 | Cloudflare 账号配置路径（CSV/Excel，或含 `accounts` 的旧版 JSON） |
 | `--cf-defaults` | 同目录 `cf_config.json` 或旧版 JSON 自身 | Cloudflare 默认参数 JSON 路径（顶层 `ssl_mode`、`security_mode`、`default_forward_email`、`default_email_prefixes`；其中 `default_forward_email` 仅在账号无注册邮箱且未配置 `forward_email` 列时兜底），与账号配置独立；显式指定优先 |
 | `--spaceship-config` | 自动发现 | Spaceship 配置路径（兼容选项，等价于 `--registrar-config spaceship=PATH`） |

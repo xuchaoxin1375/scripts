@@ -176,7 +176,7 @@ class Deployment:
 
     # -------------------------------------------------------------- 本地准备
     def _load_local(self) -> None:
-        self.server_config = config_loader.load_json(
+        self.server_config = config_loader.load_server_config(
             self.options.server_config, label="服务器配置文件"
         )
         parsed_rows, warnings = tables.parse_domain_table(

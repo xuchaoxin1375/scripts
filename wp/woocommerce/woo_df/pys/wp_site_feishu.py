@@ -355,7 +355,7 @@ def _add_pull_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--server-config",
         default="",
-        help="server_config.json 路径；未指定时读取部署默认参数或自动查找。",
+        help="服务器配置文件路径（servers.csv 或旧版 server_config.json）；未指定时读取部署默认参数或自动查找（优先 servers.csv）。",
     )
     parser.add_argument(
         "--table-config",
