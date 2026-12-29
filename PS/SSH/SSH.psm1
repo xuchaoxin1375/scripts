@@ -988,6 +988,61 @@ $ErrorActionPreference = 'Stop'
     }
     return $foundPositive
 }
+ function Split-CxxuConfigTokens {
+    param([string]$Text)
+    $tokens = @()
+    $current = New-Object System.Text.StringBuilder
+    $quote = [char]0
+    $index = 0
+    while ($index -lt $Text.Length) {
+        $ch = $Text[$index]
+        if ($quote -ne [char]0) {
+            if ($ch -eq $quote) { $quote = [char]0 }
+            else { [void]$current.Append($ch) }
+        } elseif ($ch -eq '"' -or $ch -eq "'") {
+            $quote = $ch
+        } elseif ([char]::IsWhiteSpace($ch)) {
+            if ($current.Length -gt 0) {
+                $tokens += $current.ToString()
+                [void]$current.Clear()
+            }
+        } else {
+            [void]$current.Append($ch)
+        }
+        $index++
+    }
+    if ($current.Length -gt 0) { $tokens += $current.ToString() }
+    return $tokens
+}
+ function Read-CxxuConfigLines {
+    param([string]$Path, [System.Collections.ArrayList]$Lines, [int]$Depth, [System.Collections.ArrayList]$Visited)
+    if ($Depth -gt 8 -or -not (Test-Path -LiteralPath $Path)) { return }
+    $resolvedPath = [IO.Path]::GetFullPath($Path)
+    if ($Visited -contains $resolvedPath) { return }
+    [void]$Visited.Add($resolvedPath)
+    foreach ($rawLine in [IO.File]::ReadAllLines($resolvedPath, [Text.Encoding]::UTF8)) {
+        $trimmedLine = ([string]$rawLine).Trim()
+        if ($trimmedLine.Length -eq 0 -or $trimmedLine.StartsWith('#')) {
+            [void]$Lines.Add($rawLine)
+            continue
+        }
+        $cleanLine = [regex]::Replace($trimmedLine, '\s+#.*$', '').Trim()
+        if ($cleanLine -match '^Include\s+(.+)$') {
+            $includeTokens = @(Split-CxxuConfigTokens -Text $matches[1])
+            foreach ($pattern in $includeTokens) {
+                $includePattern = [string]$pattern
+                if (-not [IO.Path]::IsPathRooted($includePattern)) {
+                    $includePattern = Join-Path (Split-Path -Parent $resolvedPath) $includePattern
+                }
+                foreach ($includeFile in @(Get-ChildItem -Path $includePattern -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                    Read-CxxuConfigLines -Path $includeFile.FullName -Lines $Lines -Depth ($Depth + 1) -Visited $Visited
+                }
+            }
+            continue
+        }
+        [void]$Lines.Add($rawLine)
+    }
+}
 $key = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CXXU_KEY_B64__')).Trim()
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = $false
@@ -1017,9 +1072,10 @@ try {
     }
 } catch { }
 $configPath = Join-Path (Join-Path $programData 'ssh') 'sshd_config'
-$configLines = @()
+$configLines = New-Object System.Collections.ArrayList
+$visitedConfigPaths = New-Object System.Collections.ArrayList
 if (Test-Path -LiteralPath $configPath) {
-    $configLines = @(Get-Content -LiteralPath $configPath -ErrorAction Stop)
+    Read-CxxuConfigLines -Path $configPath -Lines $configLines -Depth 0 -Visited $visitedConfigPaths
 }
 $globalAuthorizedKeysFile = $null
 $matchAuthorizedKeysFile = $null
@@ -1034,7 +1090,7 @@ foreach ($rawLine in $configLines) {
     if ($line -match '^Match\s+(.+)$') {
         $inMatch = $true
         $activeMatch = $true
-        $tokens = @($matches[1].Trim() -split '\s+')
+        $tokens = @(Split-CxxuConfigTokens -Text $matches[1])
         $tokenIndex = 0
         while ($tokenIndex -lt $tokens.Count) {
             $criterion = [string]$tokens[$tokenIndex]
@@ -1061,30 +1117,30 @@ foreach ($rawLine in $configLines) {
         continue
     }
     if ($line -match '^AuthorizedKeysFile(?:\s*=\s*|\s+)(.+)$') {
-        $value = $matches[1].Trim()
-        if ($value.Length -eq 0) { continue }
+        $valueTokens = @(Split-CxxuConfigTokens -Text $matches[1])
+        if ($valueTokens.Count -eq 0) { continue }
         if (-not $inMatch) {
-            if ($null -eq $globalAuthorizedKeysFile) { $globalAuthorizedKeysFile = $value }
+            if ($null -eq $globalAuthorizedKeysFile) { $globalAuthorizedKeysFile = [string[]]$valueTokens }
         } elseif ($activeMatch -and -not $matchFound) {
-            $matchAuthorizedKeysFile = $value
+            $matchAuthorizedKeysFile = [string[]]$valueTokens
             $matchFound = $true
         }
     }
 }
 $effectiveValue = $globalAuthorizedKeysFile
-if ($matchFound -and $matchAuthorizedKeysFile) { $effectiveValue = $matchAuthorizedKeysFile }
-if ([string]::IsNullOrWhiteSpace($effectiveValue)) { $effectiveValue = '.ssh/authorized_keys' }
-$authValues = @($effectiveValue -split '\s+' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
-$rawAuthPath = [string]$authValues[0]
+if ($matchFound -and $null -ne $matchAuthorizedKeysFile -and $matchAuthorizedKeysFile.Count -gt 0) { $effectiveValue = $matchAuthorizedKeysFile }
+if ($null -eq $effectiveValue -or $effectiveValue.Count -eq 0) { $effectiveValue = @('.ssh/authorized_keys') }
+$rawAuthPath = [string]$effectiveValue[0]
 if ($rawAuthPath -ieq 'none') {
     [Console]::Error.WriteLine('ERROR:AUTHORIZED_KEYS_DISABLED')
     exit 1
 }
-$expandedPath = $rawAuthPath
-$expandedPath = [regex]::Replace($expandedPath, '(?i)__PROGRAMDATA__', $programData.Replace('$', '$$'))
+$tokenSentinel = [string][char]1
+$expandedPath = $rawAuthPath.Replace('%%', $tokenSentinel)
 $expandedPath = [regex]::Replace($expandedPath, '(?i)%h', $userProfile.Replace('$', '$$'))
 $expandedPath = [regex]::Replace($expandedPath, '(?i)%u', $userName.Replace('$', '$$'))
-$expandedPath = $expandedPath.Replace('%%', '%').Replace('/', '\')
+$expandedPath = [regex]::Replace($expandedPath, '(?i)__PROGRAMDATA__', $programData.Replace('$', '$$'))
+$expandedPath = $expandedPath.Replace($tokenSentinel, '%').Replace('/', '\')
 if (-not [IO.Path]::IsPathRooted($expandedPath)) { $expandedPath = Join-Path $userProfile $expandedPath }
 $authFile = [IO.Path]::GetFullPath($expandedPath)
 $sshDir = Split-Path -Parent $authFile
@@ -1192,7 +1248,31 @@ function Get-SSHWindowsKeyInstallCommand
 {
     param([Parameter(Mandatory = $true)][string]$PublicKeyLine)
     $script = Get-SSHWindowsKeyInstallScript -PublicKeyLine $PublicKeyLine
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    $scriptBytes = [Text.Encoding]::UTF8.GetBytes($script)
+    $memory = New-Object System.IO.MemoryStream
+    $gzip = New-Object System.IO.Compression.GZipStream -ArgumentList $memory, ([System.IO.Compression.CompressionMode]::Compress)
+    $gzip.Write($scriptBytes, 0, $scriptBytes.Length)
+    $gzip.Close()
+    $payload = [Convert]::ToBase64String($memory.ToArray())
+    $memory.Dispose()
+    $bootstrapTemplate = @'
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+$raw = [Convert]::FromBase64String('__CXXU_WIN_PAYLOAD__')
+$inputStream = New-Object System.IO.MemoryStream
+$inputStream.Write($raw, 0, $raw.Length)
+$inputStream.Position = 0
+$gzip = New-Object System.IO.Compression.GZipStream -ArgumentList $inputStream, ([System.IO.Compression.CompressionMode]::Decompress)
+$reader = New-Object System.IO.StreamReader -ArgumentList $gzip, ([Text.Encoding]::UTF8)
+$scriptText = $reader.ReadToEnd()
+$reader.Dispose()
+$gzip.Dispose()
+$inputStream.Dispose()
+$scriptBlock = [ScriptBlock]::Create($scriptText)
+& $scriptBlock
+'@
+    $bootstrap = $bootstrapTemplate.Replace('__CXXU_WIN_PAYLOAD__', $payload)
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
     return "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
 }
 
@@ -1204,7 +1284,7 @@ function Add-SSHkeyOnHost
 
     .DESCRIPTION
     函数先确认本地存在指定类型的 SSH 密钥；密钥不存在时按 -Force 决定非交互生成或进入 ssh-keygen 交互流程。随后通过只读探测确认目标主机是 Unix/Linux 还是 Windows，再以幂等方式把公钥追加到远端授权文件，并在远端完成写入后回读校验。
-    目标为 Unix/Linux 时写入 ~/.ssh/authorized_keys，并将 ~/.ssh 权限设为 700、authorized_keys 权限设为 600；目标为 Windows 时读取 %ProgramData%\ssh\sshd_config 主文件中的 AuthorizedKeysFile 及各 Match 块（支持 Group、User 与 All 条件），展开 %h、%u、__PROGRAMDATA__ 与相对用户目录路径后写入实际授权文件，不展开 Include 子配置；未配置 AuthorizedKeysFile 时按 OpenSSH 默认使用 .ssh/authorized_keys，配置为 none 时报错。授权文件为 administrators_authorized_keys 时规范化所有者并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
+    目标为 Unix/Linux 时写入 ~/.ssh/authorized_keys，并将 ~/.ssh 权限设为 700、authorized_keys 权限设为 600；目标为 Windows 时读取 %ProgramData%\ssh\sshd_config 及其 Include 子配置中的 AuthorizedKeysFile 与各 Match 块（支持 Group、User 与 All 条件，可带引号），展开 %% 、%h、%u、__PROGRAMDATA__ 与相对用户目录路径后写入实际授权文件，多个 AuthorizedKeysFile 取第一项；未配置 AuthorizedKeysFile 时按 OpenSSH 默认使用 .ssh/authorized_keys，配置为 none 时报错。授权文件为 administrators_authorized_keys 时规范化所有者并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
     写入前会检查公钥是否已存在；已存在时不重复追加。写入前会备份原文件，追加、设置权限或回读校验任一步失败时恢复原备份（新建文件则删除），不保留本次新增的公钥行。
     探测结果与显式 -RemoteOSIsWindows 参数不一致时，以探测结果为准并给出警告。只读探测无法确认系统且已显式指定该参数时，先按显式参数执行；若该分支写入失败，远端已恢复后自动尝试另一分支一次。
     目标系统优先通过未认证的服务器版本标识判断；标识无法识别时才执行一次需要登录的只读探测。首次配置且远端尚未信任本地密钥时，通常只有写入连接会提示一次远端用户密码；若执行了登录探测，最多再提示一次密码。
@@ -1232,7 +1312,7 @@ function Add-SSHkeyOnHost
     保留兼容参数。当前实现会自动检查并在缺少换行时先补换行，不再需要此开关；指定与否行为一致。
 
     .NOTES
-    前置条件：本地已安装 OpenSSH 客户端（ssh 与 ssh-keygen 命令可用），远端运行 OpenSSH 服务端且允许公钥认证。Windows 目标按 %ProgramData%\ssh\sshd_config 主文件定位授权文件；若远端通过 Include 子配置改变 AuthorizedKeysFile 或默认 shell 被改为 WSL，函数可能写入非 sshd 实际读取的文件，需按远端配置手动核对。
+    前置条件：本地已安装 OpenSSH 客户端（ssh 与 ssh-keygen 命令可用），远端运行 OpenSSH 服务端且允许公钥认证。Windows 目标按 %ProgramData%\ssh\sshd_config 及其 Include 子配置定位授权文件；若 Match 使用 Address、LocalPort 等本函数未求值的条件，或默认 shell 被改为 WSL，函数可能写入非 sshd 实际读取的文件，需按远端配置手动核对。
     返回值：成功时输出对象，包含 ComputerName、UserName、Port、OS、Scope（Unix、WindowsUser、WindowsAdministrator 或 WindowsCustom）、AuthorizedKeysPath（远端实际路径）、KeyType、Status（Added 或 AlreadyPresent）与 KeyAuthVerified（公钥登录校验是否通过）。
     失败表现：参数无效、缺少本地命令、SSH 连接或认证失败、无法探测系统、远端写入或校验失败时抛出错误；远端写入或校验失败时已由远端脚本恢复原文件。SSH 连接在写入完成后中断时无法确认远端最终状态，可重新执行（幂等）核对。
 

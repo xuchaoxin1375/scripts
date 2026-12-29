@@ -20,29 +20,50 @@ function Assert-True
 function Invoke-ChildPowerShell
 {
     param(
-        [string]$ScriptText,
-        [hashtable]$EnvironmentOverrides
+        [string]$ScriptText = '',
+        [string]$EncodedCommand = '',
+        [hashtable]$EnvironmentOverrides = @{}
     )
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptText))
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'powershell.exe'
-    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    foreach ($name in $EnvironmentOverrides.Keys)
+    $tempScriptFile = ''
+    try
     {
-        $psi.EnvironmentVariables[$name] = [string]$EnvironmentOverrides[$name]
+        if ($EncodedCommand)
+        {
+            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $EncodedCommand"
+        }
+        else
+        {
+            $tempScriptFile = Join-Path ([IO.Path]::GetTempPath()) ('cxxu-remote-script-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+            [IO.File]::WriteAllText($tempScriptFile, $ScriptText, (New-Object System.Text.UTF8Encoding($true)))
+            $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $tempScriptFile + '"'
+        }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = $arguments
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        foreach ($name in $EnvironmentOverrides.Keys)
+        {
+            $psi.EnvironmentVariables[$name] = [string]$EnvironmentOverrides[$name]
+        }
+        $process = [System.Diagnostics.Process]::Start($psi)
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            StdOut = $stdout.Trim()
+            StdErr = $stderr.Trim()
+        }
     }
-    $process = [System.Diagnostics.Process]::Start($psi)
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
-    $process.WaitForExit()
-    return [pscustomobject]@{
-        ExitCode = $process.ExitCode
-        StdOut = $stdout.Trim()
-        StdErr = $stderr.Trim()
+    finally
+    {
+        if ($tempScriptFile -and (Test-Path -LiteralPath $tempScriptFile))
+        {
+            Remove-Item -LiteralPath $tempScriptFile -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -146,7 +167,7 @@ AuthorizedKeysFile      .ssh/authorized_keys
 "@
     $adminMatchConfig = @"
 AuthorizedKeysFile .ssh/authorized_keys
-Match Group administrators
+Match Group "administrators"
        AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
 "@
     $existingLine = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingKeyOnly existing'
@@ -242,6 +263,33 @@ Match Group administrators
     Assert-True ($info6.Marker -eq 'OK:ADDED:Custom') "custom path must report Custom scope: $($res6.StdOut)"
     Assert-True ($info6.Path -ieq $expectedAuth6) "custom path mismatch: $($info6.Path)"
     Assert-True (Test-Path -LiteralPath $expectedAuth6) 'custom authorized_keys must exist'
+
+    # Include files and quoted paths with spaces plus %% literal token must be resolved.
+    $win8 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win8') -ConfigText "Include sshd_config.d/*.conf`n"
+    $includeDir = Join-Path $win8.ProgramData 'ssh\sshd_config.d'
+    New-Item -ItemType Directory -Path $includeDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $includeDir '10-keys.conf'), 'AuthorizedKeysFile "%h/custom 100%% dir/authorized keys"', (New-Object System.Text.UTF8Encoding($false)))
+    $res8 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win8.Env
+    $info8 = Get-WinScriptResultInfo $res8.StdOut
+    $expectedAuth8 = [IO.Path]::GetFullPath((Join-Path $win8.UserProfile 'custom 100% dir\authorized keys'))
+    Assert-True ($res8.ExitCode -eq 0) "Windows installer Include/custom path failed: $($res8.ExitCode) $($res8.StdErr)"
+    Assert-True ($info8.Marker -eq 'OK:ADDED:Custom') "Include config must report Custom scope: $($res8.StdOut)"
+    Assert-True ($info8.Path -ieq $expectedAuth8) "Include config path mismatch: $($info8.Path)"
+    Assert-True (Test-Path -LiteralPath $expectedAuth8) 'Include config authorized_keys must exist'
+
+    # Compressed EncodedCommand wrapper must stay below the Windows command-line limit and execute the script.
+    $win9 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win9') -ConfigText $userConfig
+    $winCommand = & $module { param($k) Get-SSHWindowsKeyInstallCommand -PublicKeyLine $k } $keyLine
+    Assert-True ($winCommand.Length -lt 30000) "compressed Windows command is too long: $($winCommand.Length)"
+    Assert-True ($winCommand -match '^powershell\.exe .*-EncodedCommand [A-Za-z0-9+/=]+$') 'Windows command must use EncodedCommand bootstrap'
+    $encodedPart = ($winCommand -split ' -EncodedCommand ', 2)[1]
+    $res9 = Invoke-ChildPowerShell -EncodedCommand $encodedPart -EnvironmentOverrides $win9.Env
+    $info9 = Get-WinScriptResultInfo $res9.StdOut
+    $expectedAuth9 = [IO.Path]::GetFullPath((Join-Path $win9.UserProfile '.ssh\authorized_keys'))
+    Assert-True ($res9.ExitCode -eq 0) "compressed Windows command failed: $($res9.ExitCode) $($res9.StdErr)"
+    Assert-True ($info9.Marker -eq 'OK:ADDED:User') "compressed Windows command marker mismatch: $($res9.StdOut)"
+    Assert-True ($info9.Path -ieq $expectedAuth9) 'compressed Windows command path mismatch'
+    Assert-True (Test-Path -LiteralPath $expectedAuth9) 'compressed Windows command must create authorized_keys'
 
     # Read-only authorized_keys must fail without changing content.
     $win7 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win7') -ConfigText $userConfig
