@@ -292,21 +292,22 @@ try
     {
         $mockKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForFlowTests mock'
         $flowScript = {
-            param([string]$ComputerName, [string]$UserName, [bool]$IsWindows, [bool]$UseHint)
+            param([string]$ComputerName, [string]$UserName, [bool]$IsWindows, [bool]$UseHint, [string]$PortValue = '22022')
             function Get-SSHPublicKeyLine
             {
                 param($KeyType, [switch]$Force)
                 return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForFlowTests mock'
             }
             $warnings = @()
-            if ($UseHint)
-            {
-                $result = Add-SSHkeyOnHost -ComputerName $ComputerName -UserName $UserName -RemoteOSIsWindows:$IsWindows -WarningVariable warnings -WarningAction SilentlyContinue
+            $params = @{
+                ComputerName = $ComputerName
+                UserName = $UserName
+                WarningVariable = 'warnings'
+                WarningAction = 'SilentlyContinue'
             }
-            else
-            {
-                $result = Add-SSHkeyOnHost -ComputerName $ComputerName -UserName $UserName -WarningVariable warnings -WarningAction SilentlyContinue
-            }
+            if ($UseHint) { $params['RemoteOSIsWindows'] = $IsWindows }
+            if ($PortValue) { $params['Port'] = [int]$PortValue }
+            $result = Add-SSHkeyOnHost @params
             return [pscustomobject]@{ Result = $result; Warnings = @($warnings) }
         }
 
@@ -314,49 +315,82 @@ try
         $global:sshCalls.Clear()
         $global:sshMockHandler = {
             param($last, $all)
-            if ($last -eq 'uname -s') { return @{ Output = @('Linux'); ExitCode = 0 } }
-            if ($last -eq 'cmd.exe /c ver') { return @{ Output = @(); ExitCode = 1 } }
+            if ($last -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') { return @{ Output = @('CXXU_PROBE', '/home/root', '%OS%'); ExitCode = 0 } }
             return @{ Output = @('OK:ADDED:Unix'); ExitCode = 0 }
         }
         $flow1 = & $module $flowScript 'host.example' 'root' $true $true
         Assert-True ($null -ne $flow1.Result -and $flow1.Result.OS -eq 'Unix' -and $flow1.Result.Scope -eq 'Unix' -and $flow1.Result.Status -eq 'Added') 'mismatched hint must auto-switch to detected Unix branch'
         Assert-True ($flow1.Warnings.Count -ge 1 -and (($flow1.Warnings -join ' ') -match '已自动改用探测结果对应的分支')) 'mismatched hint must warn about auto-switch'
-        Assert-True ($global:sshCalls.Count -eq 3) 'mismatch flow must use probe, alternate probe and write'
-        Assert-True ($global:sshCalls[0][-1] -eq 'cmd.exe /c ver') 'Windows hint must probe Windows first'
-        Assert-True ($global:sshCalls[1][-1] -eq 'uname -s') 'failed Windows probe must try Unix probe'
-        Assert-True (([string]$global:sshCalls[2][-1]).Contains('authorized_keys') -and -not ([string]$global:sshCalls[2][-1]).Contains('-EncodedCommand')) 'detected Unix must run Unix write script'
+        Assert-True ($global:sshCalls.Count -eq 2) 'mismatch flow must use one probe and one write'
+        Assert-True ($global:sshCalls[0][-1] -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') 'probe must use the portable cross-shell command'
+        Assert-True (([string]$global:sshCalls[1][-1]).Contains('authorized_keys') -and -not ([string]$global:sshCalls[1][-1]).Contains('-EncodedCommand')) 'detected Unix must run Unix write script'
 
         # No hint on Unix host: single probe then write, no warning.
         $global:sshCalls.Clear()
         $global:sshMockHandler = {
             param($last, $all)
-            if ($last -eq 'uname -s') { return @{ Output = @('Linux'); ExitCode = 0 } }
+            if ($last -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') { return @{ Output = @('CXXU_PROBE /home/root %OS%'); ExitCode = 0 } }
             return @{ Output = @('OK:ADDED:Unix'); ExitCode = 0 }
         }
         $flow2 = & $module $flowScript 'host.example' 'root' $false $false
         Assert-True ($null -ne $flow2.Result -and $flow2.Result.OS -eq 'Unix' -and $flow2.Result.Status -eq 'Added') 'Unix host must be detected and written'
         Assert-True ($flow2.Warnings.Count -eq 0) 'matching auto-detection must not warn'
         Assert-True ($global:sshCalls.Count -eq 2) 'Unix auto-detection must use one probe and one write'
-        Assert-True ($global:sshCalls[0][-1] -eq 'uname -s') 'Unix auto-detection must probe Unix first'
+        Assert-True ($global:sshCalls[0][-1] -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') 'Unix auto-detection must use the portable probe'
+
+        # Windows probe output from cmd.exe and PowerShell must both be recognized.
+        $global:sshCalls.Clear()
+        $global:sshMockHandler = {
+            param($last, $all)
+            if ($last -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') { return @{ Output = @('CXXU_PROBE $HOME Windows_NT $PSHOME'); ExitCode = 0 } }
+            return @{ Output = @('OK:ADDED:User'); ExitCode = 0 }
+        }
+        $flowWinCmd = & $module $flowScript 'host.example' 'root' $false $false
+        Assert-True ($null -ne $flowWinCmd.Result -and $flowWinCmd.Result.OS -eq 'Windows' -and $flowWinCmd.Result.Scope -eq 'WindowsUser') 'cmd.exe probe output must detect Windows'
+        Assert-True (([string]$global:sshCalls[1][-1]).Contains('-EncodedCommand')) 'detected Windows must run the PowerShell write command'
+
+        $global:sshCalls.Clear()
+        $global:sshMockHandler = {
+            param($last, $all)
+            if ($last -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') { return @{ Output = @('CXXU_PROBE', 'C:\Users\demo', '%OS%', 'C:\Windows\System32\WindowsPowerShell\v1.0'); ExitCode = 0 } }
+            return @{ Output = @('OK:ADDED:Admin'); ExitCode = 0 }
+        }
+        $flowWinPs = & $module $flowScript 'host.example' 'Administrator' $false $false
+        Assert-True ($null -ne $flowWinPs.Result -and $flowWinPs.Result.OS -eq 'Windows' -and $flowWinPs.Result.Scope -eq 'WindowsAdministrator') 'PowerShell probe output must detect Windows'
+
+        # Omitted Port must resolve the effective port from ssh config via ssh -G.
+        $global:sshCalls.Clear()
+        $global:sshMockHandler = {
+            param($last, $all)
+            if ($all[0] -eq '-G') { return @{ Output = @('host host.example', 'port 22022'); ExitCode = 0 } }
+            if ($last -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') { return @{ Output = @('CXXU_PROBE /home/root %OS%'); ExitCode = 0 } }
+            return @{ Output = @('OK:ADDED:Unix'); ExitCode = 0 }
+        }
+        $flowConfigPort = & $module $flowScript 'host.example' 'root' $false $false ''
+        Assert-True ($null -ne $flowConfigPort.Result -and $flowConfigPort.Result.Port -eq 22022) 'omitted Port must resolve to ssh config port'
+        Assert-True ($global:sshCalls.Count -eq 3) 'omitted Port must query ssh -G, probe once and write once'
+        Assert-True ($global:sshCalls[0][0] -eq '-G') 'omitted Port must resolve using ssh -G'
+        Assert-True (([string]::Join(' ', [string[]]$global:sshCalls[1])).Contains('-p 22022')) 'probe must use the resolved ssh config port'
+        Assert-True (([string]::Join(' ', [string[]]$global:sshCalls[2])).Contains('-p 22022')) 'write must use the resolved ssh config port'
 
         # Detection fails but explicit hint is given: try hinted branch, then fallback once to the other branch.
         $global:sshCalls.Clear()
         $global:sshMockHandler = {
             param($last, $all)
-            if ($last -eq 'uname -s' -or $last -eq 'cmd.exe /c ver') { return @{ Output = @(); ExitCode = 1 } }
+            if ($last -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') { return @{ Output = @(); ExitCode = 1 } }
             if (([string]$last).Contains('-EncodedCommand')) { return @{ Output = @(); ExitCode = 1 } }
             return @{ Output = @('OK:ADDED:Unix'); ExitCode = 0 }
         }
         $flow3 = & $module $flowScript 'host.example' 'root' $true $true
         Assert-True ($null -ne $flow3.Result -and $flow3.Result.OS -eq 'Unix' -and $flow3.Result.Status -eq 'Added') 'explicit fallback must retry the other branch once'
         Assert-True ($flow3.Warnings.Count -ge 2 -and (($flow3.Warnings -join ' ') -match '回退重试') -and (($flow3.Warnings -join ' ') -match '无法通过只读探测确认')) 'explicit fallback must warn about detection failure and retry'
-        Assert-True ($global:sshCalls.Count -eq 4) 'explicit fallback must probe twice, fail hinted write, then retry alternate write'
+        Assert-True ($global:sshCalls.Count -eq 3) 'explicit fallback must probe once, fail hinted write, then retry alternate write'
 
         # Connection error during hinted write (exit 255) must not trigger the alternate branch retry.
         $global:sshCalls.Clear()
         $global:sshMockHandler = {
             param($last, $all)
-            if ($last -eq 'uname -s' -or $last -eq 'cmd.exe /c ver') { return @{ Output = @(); ExitCode = 1 } }
+            if ($last -eq 'echo CXXU_PROBE $HOME %OS% $PSHOME') { return @{ Output = @(); ExitCode = 1 } }
             return @{ Output = @(); ExitCode = 255 }
         }
         $threwWrite255 = $false
@@ -370,7 +404,7 @@ try
             Assert-True ($_.Exception.Message -match 'SSH 连接或认证失败') 'write exit 255 must report connection/auth failure'
         }
         Assert-True $threwWrite255 'write exit 255 must throw'
-        Assert-True ($global:sshCalls.Count -eq 3) 'write exit 255 must not retry the alternate branch'
+        Assert-True ($global:sshCalls.Count -eq 2) 'write exit 255 must not retry the alternate branch'
 
         # -WhatIf must not probe or write.
         $global:sshCalls.Clear()
@@ -399,9 +433,9 @@ try
             Assert-True ($_.Exception.Message -match '无法通过只读探测确认目标系统') 'unconfirmed detection error must explain the failure'
         }
         Assert-True $threwNoHint 'unconfirmed detection without hint must throw'
-        Assert-True ($global:sshCalls.Count -eq 2) 'unconfirmed detection without hint must not attempt a write'
+        Assert-True ($global:sshCalls.Count -eq 1) 'unconfirmed detection without hint must not attempt a write'
 
-        # SSH connection/auth error (exit 255) on first probe must stop immediately.
+        # SSH connection/auth error (exit 255) on the probe must stop immediately.
         $global:sshCalls.Clear()
         $global:sshMockHandler = {
             param($last, $all)

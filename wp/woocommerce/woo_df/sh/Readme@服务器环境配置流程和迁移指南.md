@@ -45,11 +45,12 @@ Windows 上虽然没有内置 `ssh-copy-id`，但可以通过 PowerShell 调用 
 
 - Windows 客户端已安装 OpenSSH 客户端，`ssh` 与 `ssh-keygen` 命令可用。
 - 远端服务器运行 OpenSSH 服务端并允许公钥认证。
-- 首次配置且远端尚未信任本机密钥时，每条 SSH 连接都可能提示输入远端用户密码；显式指定 `-RemoteOSIsWindows` 可减少一次探测连接。
+- 首次配置且远端尚未信任本机密钥时，探测与写入各建立一次 SSH 连接，可能分别提示输入远端用户密码。
 
 函数会先确认本地密钥（不存在时按 `-Force` 非交互生成，或进入 `ssh-keygen` 交互流程），再通过只读探测确认远端是 Unix/Linux 还是 Windows，随后幂等追加公钥并在远端回读校验：
 
-- 显式传入 `-RemoteOSIsWindows`（别名 `-Windows`）时优先探测 Windows，否则优先探测 Unix/Linux；探测结果与显式参数预期不一致时，自动按探测结果执行并给出警告。
+- 未指定 `-Port` 时，函数通过 `ssh -G` 读取 SSH 配置（含 `~/.ssh/config`）中的生效端口；指定 `-Port` 时以参数为准。
+- 显式传入 `-RemoteOSIsWindows`（别名 `-Windows`）用于探测无法确认系统时的回退选择；探测结果与显式参数预期不一致时，自动按探测结果执行并给出警告。
 - 目标为 Unix/Linux 时写入 `~/.ssh/authorized_keys`，并将 `~/.ssh` 权限设为 `700`、`authorized_keys` 权限设为 `600`。
 - 目标为 Windows 时，普通用户写入 `%USERPROFILE%\.ssh\authorized_keys`，Administrators 组成员写入 `%ProgramData%\ssh\administrators_authorized_keys` 并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
 - 写入前检查公钥是否已存在，已存在时不重复追加；写入前备份原文件，追加、设置权限或回读校验任一步失败时恢复原文件（新建文件则删除）。只读探测无法确认系统且已显式指定参数时，先按显式分支执行，写入失败并恢复原文件后自动尝试另一分支一次。
@@ -64,7 +65,10 @@ Add-SSHkeyOnHost -ComputerName <server> -UserName <username>
 # 非默认端口
 Add-SSHkeyOnHost -ComputerName <server> -UserName root -Port 22022
 
-# Windows 目标可显式提示，减少一次探测连接
+# 也可直接使用 SSH 配置里的主机别名，端口等设置按 ~/.ssh/config 生效
+Add-SSHkeyOnHost -ComputerName <ssh-alias> -UserName <username>
+
+# 探测无法确认系统时可按 Windows 处理
 Add-SSHkeyOnHost -ComputerName <windows-server> -UserName Administrator -RemoteOSIsWindows
 
 # 本地无密钥时非交互生成后再推送

@@ -775,50 +775,74 @@ function Get-SSHPublicKeyLine
     return $keyLine
 }
 
+function Get-SSHConfiguredPort
+{
+    param([Parameter(Mandatory = $true)][string]$Authority)
+    $queryArgs = @('-G', $Authority)
+    $output = @(& ssh @queryArgs 2>$null)
+    foreach ($line in $output)
+    {
+        if ("$line" -match '^port\s+(\d+)\s*$')
+        {
+            return [int]$Matches[1]
+        }
+    }
+    return 22
+}
+
 function Get-SSHRemoteOperatingSystem
 {
     param(
         [Parameter(Mandatory = $true)][string]$Authority,
-        [Parameter(Mandatory = $true)][int]$Port,
-        [switch]$PreferWindows
+        [Parameter(Mandatory = $true)][int]$Port
     )
     $commonArgs = @('-o', 'ConnectTimeout=10', '-p', "$Port")
-    if ($PreferWindows)
+    $output = @(& ssh @commonArgs $Authority 'echo CXXU_PROBE $HOME %OS% $PSHOME')
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -eq 255)
     {
-        $probeOrder = @('Windows', 'Unix')
+        throw "SSH 连接或认证失败（目标 $Authority，端口 $Port，ssh 退出码 255）。请先确认网络、端口、用户名与主机密钥；未对远端文件做任何修改。"
     }
-    else
+    if ($exitCode -ne 0)
     {
-        $probeOrder = @('Unix', 'Windows')
+        return [pscustomobject]@{ OS = $null; Evidence = '' }
     }
-    foreach ($candidate in $probeOrder)
+    $text = (($output | ForEach-Object { "$_" }) -join ' ').Trim()
+    $marker = 'CXXU_PROBE'
+    $markerIndex = $text.IndexOf($marker)
+    if ($markerIndex -lt 0)
     {
-        if ($candidate -eq 'Unix')
+        return [pscustomobject]@{ OS = $null; Evidence = '' }
+    }
+    $payload = $text.Substring($markerIndex + $marker.Length).Trim()
+    $detectedOS = $null
+    if ($payload -match 'Windows_NT' -or $payload -match '\$HOME' -or $payload -match '\$PSHOME')
+    {
+        $detectedOS = 'Windows'
+    }
+    elseif ($payload -match '%OS%')
+    {
+        $osIndex = $payload.IndexOf('%OS%')
+        $suffix = $payload.Substring($osIndex + 4).Trim()
+        if ($suffix -match '^[A-Za-z]:[\\/]')
         {
-            $output = @(& ssh @commonArgs $Authority 'uname -s' 2>$null)
-            $exitCode = $LASTEXITCODE
-            $text = (($output | ForEach-Object { "$_" }) -join ' ').Trim()
-            if ($exitCode -eq 0 -and $text -match '^(Linux|Darwin|FreeBSD|OpenBSD|NetBSD|SunOS|AIX)(\s|$)')
-            {
-                return [pscustomobject]@{ OS = 'Unix'; Evidence = "uname -s => $text" }
-            }
+            $detectedOS = 'Windows'
         }
         else
         {
-            $output = @(& ssh @commonArgs $Authority 'cmd.exe /c ver' 2>$null)
-            $exitCode = $LASTEXITCODE
-            $text = (($output | ForEach-Object { "$_" }) -join ' ').Trim()
-            if ($exitCode -eq 0 -and $text -match '(?i)Microsoft Windows')
-            {
-                return [pscustomobject]@{ OS = 'Windows'; Evidence = "cmd.exe /c ver => $text" }
-            }
-        }
-        if ($exitCode -eq 255)
-        {
-            throw "SSH 连接或认证失败（目标 $Authority，端口 $Port，ssh 退出码 255）。请先确认网络、端口、用户名与主机密钥；未对远端文件做任何修改。"
+            $detectedOS = 'Unix'
         }
     }
-    return [pscustomobject]@{ OS = $null; Evidence = '' }
+    if ($null -eq $detectedOS)
+    {
+        return [pscustomobject]@{ OS = $null; Evidence = '' }
+    }
+    $evidenceText = $payload
+    if ($evidenceText.Length -gt 160)
+    {
+        $evidenceText = $evidenceText.Substring(0, 160) + '...'
+    }
+    return [pscustomobject]@{ OS = $detectedOS; Evidence = "probe => $evidenceText" }
 }
 
 function Get-SSHUnixKeyInstallScript
@@ -1030,7 +1054,7 @@ function Add-SSHkeyOnHost
     目标为 Unix/Linux 时写入 ~/.ssh/authorized_keys，并将 ~/.ssh 权限设为 700、authorized_keys 权限设为 600；目标为 Windows 时，普通用户写入 %USERPROFILE%\.ssh\authorized_keys，Administrators 组成员写入 %ProgramData%\ssh\administrators_authorized_keys 并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
     写入前会检查公钥是否已存在；已存在时不重复追加。写入前会备份原文件，追加、设置权限或回读校验任一步失败时恢复原备份（新建文件则删除），不保留本次新增的公钥行。
     探测结果与显式 -RemoteOSIsWindows 参数不一致时，以探测结果为准并给出警告。只读探测无法确认系统且已显式指定该参数时，先按显式参数执行；若该分支写入失败，远端已恢复后自动尝试另一分支一次。
-    首次配置且远端尚未信任本地密钥时，每条 SSH 连接都可能提示输入远端用户密码；显式指定 -RemoteOSIsWindows 可减少一次探测连接。
+    首次配置且远端尚未信任本地密钥时，探测与写入各建立一次 SSH 连接，可能分别提示输入远端用户密码。
 
     .PARAMETER ComputerName
     目标主机名或 IP 地址。必填，不能包含空白字符或以 - 开头。
@@ -1042,10 +1066,10 @@ function Add-SSHkeyOnHost
     本地密钥类型，可用值为 dsa、ecdsa、ecdsa-sk、ed25519、ed25519-sk、rsa，默认 ed25519；对应本地文件为 ~/.ssh/id_<Type> 与 ~/.ssh/id_<Type>.pub。
 
     .PARAMETER Port
-    远端 SSH 端口，默认 22。
+    远端 SSH 端口。未指定时通过 ssh -G 读取 SSH 配置（含 ~/.ssh/config）中的生效端口，没有匹配配置时为 22。
 
     .PARAMETER RemoteOSIsWindows
-    目标系统提示开关，别名 Windows（保留历史拼写 Winodws）。指定后优先探测 Windows，否则优先探测 Unix/Linux；若探测结果与开关预期不一致，函数自动按探测结果执行并警告。该参数同时用于探测无法确认时的回退选择。
+    目标系统提示开关，别名 Windows（保留历史拼写 Winodws）。用于探测无法确认时的回退选择；若探测结果与开关预期不一致，函数自动按探测结果执行并警告。
 
     .PARAMETER Force
     本地密钥不存在时，使用 ssh-keygen 非交互生成无口令密钥并跳过生成确认；未指定时进入 ssh-keygen 交互流程。
@@ -1064,7 +1088,7 @@ function Add-SSHkeyOnHost
 
     .EXAMPLE
     PS> Add-SSHkeyOnHost -ComputerName 192.0.2.10 -UserName Administrator -RemoteOSIsWindows -Port 22022
-    优先按 Windows 探测目标主机，使用 22022 端口写入管理员授权文件。
+    使用 22022 端口写入目标主机的授权文件，并在探测无法确认时按 Windows 处理。
 
     .EXAMPLE
     PS> Add-SSHkeyOnHost -ComputerName server.example.com -UserName deploy -Force
@@ -1084,7 +1108,7 @@ function Add-SSHkeyOnHost
         [ValidateSet('dsa', 'ecdsa', 'ecdsa-sk', 'ed25519', 'ed25519-sk', 'rsa')]
         [string]$Type = 'ed25519',
         [ValidateRange(1, 65535)]
-        [int]$Port = 22,
+        [Nullable[int]]$Port = $null,
         [Alias('Winodws', 'Windows')]
         [switch]$RemoteOSIsWindows,
         [switch]$Force,
@@ -1107,14 +1131,31 @@ function Add-SSHkeyOnHost
         throw '未找到 ssh-keygen 命令，请先安装 OpenSSH 客户端（Windows 可使用 scoop install openssh）。'
     }
     $authority = "$UserName@$ComputerName"
-    if (-not $PSCmdlet.ShouldProcess($authority, "将 SSH 公钥（$Type）追加到远端 authorized_keys，端口 $Port"))
+    if ($PSBoundParameters.ContainsKey('Port'))
+    {
+        $portText = "$Port"
+    }
+    else
+    {
+        $portText = '按 SSH 配置决定'
+    }
+    if (-not $PSCmdlet.ShouldProcess($authority, "将 SSH 公钥（$Type）追加到远端 authorized_keys，端口 $portText"))
     {
         return
     }
+    if ($PSBoundParameters.ContainsKey('Port'))
+    {
+        $effectivePort = [int]$Port
+    }
+    else
+    {
+        $effectivePort = Get-SSHConfiguredPort -Authority $authority
+    }
+    Write-Verbose "目标 $authority，端口 $effectivePort"
     $keyLine = Get-SSHPublicKeyLine -KeyType $Type -Force:$Force
     $hasOsHint = $PSBoundParameters.ContainsKey('RemoteOSIsWindows')
     $hintWindows = [bool]$RemoteOSIsWindows
-    $detected = Get-SSHRemoteOperatingSystem -Authority $authority -Port $Port -PreferWindows:$hintWindows
+    $detected = Get-SSHRemoteOperatingSystem -Authority $authority -Port $effectivePort
     $targetOS = $detected.OS
     $osSource = 'Probe'
     if (-not $targetOS)
@@ -1134,7 +1175,7 @@ function Add-SSHkeyOnHost
         }
         else
         {
-            throw '无法通过只读探测确认目标系统（已尝试 uname -s 与 cmd.exe /c ver）。请确认 SSH 登录后的默认 shell 可用，或显式指定 -RemoteOSIsWindows 后重试；未对远端文件做任何修改。'
+            throw '无法通过只读探测确认目标系统。请确认 SSH 登录后的默认 shell 可用，或显式指定 -RemoteOSIsWindows 后重试；未对远端文件做任何修改。'
         }
     }
     elseif ($hasOsHint)
@@ -1186,7 +1227,7 @@ function Add-SSHkeyOnHost
             $remoteCommand = Get-SSHUnixKeyInstallScript -PublicKeyLine $keyLine
         }
         Write-Verbose "执行远端写入（$candidate 分支）..."
-        $writeArgs = @('-o', 'ConnectTimeout=10', '-p', "$Port", $authority, $remoteCommand)
+        $writeArgs = @('-o', 'ConnectTimeout=10', '-p', "$effectivePort", $authority, $remoteCommand)
         $output = @(& ssh @writeArgs)
         $exitCode = $LASTEXITCODE
         $markers = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^OK:(ADDED|ALREADY_PRESENT):(Unix|User|Admin)$' })
@@ -1223,7 +1264,7 @@ function Add-SSHkeyOnHost
             return [pscustomobject]@{
                 ComputerName = $ComputerName
                 UserName = $UserName
-                Port = $Port
+                Port = $effectivePort
                 OS = $candidate
                 Scope = $scope
                 AuthorizedKeysPath = $authorizedKeysPath
@@ -1233,7 +1274,7 @@ function Add-SSHkeyOnHost
         }
         if ($exitCode -eq 255)
         {
-            throw "SSH 连接或认证失败（目标 $authority，端口 $Port，ssh 退出码 255）。远端写入未确认完成，请检查远端 authorized_keys 后重试（重复执行是幂等的）。"
+            throw "SSH 连接或认证失败（目标 $authority，端口 $effectivePort，ssh 退出码 255）。远端写入未确认完成，请检查远端 authorized_keys 后重试（重复执行是幂等的）。"
         }
         $hasNext = ($index -lt ($candidates.Count - 1))
         if ($hasNext)
