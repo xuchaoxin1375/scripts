@@ -252,26 +252,25 @@ python $pys/wp_site_feishu.py run --url 'https://sample.feishu.cn/sheets/<spread
 
 ### 服务器配置 servers.csv（兼容 server_config.json）
 
-批量建站优先读取本机 `deploy_configs/servers.csv`；找不到时回退同目录 `server_config.json`，显式 `--server-config` 可按扩展名指定任一格式。服务器配置同时定义后端服务器与可选的反代服务器：主表 `服务器` 列映射 `type=server` 行的 `name` 作为后端，可选 `反代服务器` 列决定每行 Cloudflare 入口目标；`type=vps` 行对应独立反代服务器配置，可选 `type=default` 行对应旧版 `default` 默认值节。
+批量建站优先读取本机 `deploy_configs/servers.csv`；找不到时回退同目录 `server_config.json`，显式 `--server-config` 可按扩展名指定任一格式。`servers.csv` 只保存服务器信息：主表 `服务器` 列映射 `type=server` 行的 `name` 作为后端服务器，可选 `反代服务器` 列决定每行 Cloudflare 入口目标，`type=vps` 行对应独立反代服务器配置。默认参数由 JSON 配置维护（`deploy_defaults.json` 与 `cf_config.json`；旧版 `server_config.json` 的 `default` 节继续兼容保留），不写入 `servers.csv`。
 
-`servers.csv` 为全量宽表，一行一个实体，表头必须包含 `type` 与 `name`，列顺序不影响解析；未填写或留空的单元格按未配置处理。`type` 支持 `default`、`server`、`vps`（兼容别名 `servers`、`vps_set`），`default` 行最多一行且 `name` 可留空或填 `default`。以下情况在加载阶段报错：表头出现未知列、重复列或空列名，缺少 `type`/`name`，未知 `type`，同一类型下重名，非法布尔值/端口/整数，`type` 对应的行填写了不支持的列，或数据行字段数多于表头。
+`servers.csv` 为全量宽表，一行一个服务器条目，表头必须包含 `type` 与 `name`，列顺序不影响解析；未填写或留空的单元格按未配置处理。`type` 支持 `server`、`vps`（兼容别名 `servers`、`vps_set`）；写入 `type=default` 行会在加载阶段报错并提示默认参数放到 JSON 配置。以下情况同样在加载阶段报错：表头出现未知列、重复列或空列名，缺少 `type`/`name`，未知 `type`，同一类型下重名，非法布尔值/端口，`type` 对应的行填写了不支持的列，或数据行字段数多于表头。
 
 主要列（完整顺序见模板）：
 
 - `comment`：备注；
 - `ip`、`ip_reverse`：后端服务器 IP 与默认入口 IP（仅 `server` 行；`ip_reverse` 留空时回退 `ip`，显式填写主表 `反代服务器` 列时以表列为准）；
 - `ips`：独立反代服务器 IP 列表（仅 `vps` 行，多个 IP 用分号 `;` 或逗号 `,` 分隔），供主表 `反代服务器` 列的 IP 或 `ip_reverse` 匹配；条目名也可直接填入 `反代服务器` 列，但要求该条目 `ips` 唯一（含多个 IP 时请填具体 IP）；
-- `ssh_user`、`ssh_port`、`ssh_password`、`ssh_manage_mode`：SSH 登录参数，用户/端口默认 `root`/`22`；`default` 行只使用 `ssh_port`；
-- `bt_ssl`、`bt_panel`、`bt_key`、`bt_account`、`bt_password`：宝塔面板地址与 API 密钥等参数（`server` 与 `vps` 行可用；`default` 行只使用 `bt_ssl`）；
-- `mysql_root_localhost`、`mysql_root_password`、`mysql_root_all`、`mysql_root_all_password`、`mysql_port`：MySQL 参数（`default` 行对应旧 `mysql.mysql_port`，`server` 行对应旧 `mysql.port`，仅 `server` 与 `default` 行可用）；
+- `ssh_user`、`ssh_port`、`ssh_password`、`ssh_manage_mode`：SSH 登录参数，用户/端口默认 `root`/`22`；
+- `bt_ssl`、`bt_panel`、`bt_key`、`bt_account`、`bt_password`：宝塔面板地址与 API 密钥等参数（`server` 与 `vps` 行可用）；
+- `mysql_root_localhost`、`mysql_root_password`、`mysql_root_all`、`mysql_root_all_password`、`mysql_port`：MySQL 参数（仅 `server` 行；`mysql_port` 对应旧 `mysql.port`）；
 - `openlist_enable`、`openlist_port`、`openlist_admin`、`openlist_password`、`openlist_config_file`：OpenList 参数（仅 `server` 行）；
-- `cf_ssl_mode`、`cf_security_mode`、`cf_default_forward_email`：旧版 `default.cf` 默认参数（仅 `default` 行）；
 - `cf_api_email`、`cf_api_key`、`cf_is_global_key`：服务器级 Cloudflare 账号（仅 `server` 行，对应旧 `cf_account`）；
 - `nginx_prefix`：反代 nginx 配置前缀（仅 `vps` 行，对应旧 `nginx.prefix`）；仅在增强反代时需要，基础方案不要求在 `vps` 行配置条目。
 
-布尔列使用 `true`/`false`；`ssh_port`、`mysql_port`、`openlist_port` 为 1-65535 的整数；`cf_security_mode` 为整数。各类型只接受对应列，例如 `vps` 行填写 `ip` 或 `server` 行填写 `nginx_prefix` 会在加载阶段报错。批量建站阶段读取 `server`/`vps` 行的实际字段；`default` 行仅用于保留旧版 `default` 节，不会把未填写字段自动合并到 `server` 行（`server` 行未填写的 SSH 用户/端口仍按 `root`/`22` 处理）。
+布尔列使用 `true`/`false`；`ssh_port`、`mysql_port`、`openlist_port` 为 1-65535 的整数。各 `type` 只接受对应列，例如 `vps` 行填写 `ip` 或 `server` 行填写 `nginx_prefix` 会在加载阶段报错。`server` 行未填写的 SSH 用户/端口仍按 `root`/`22` 处理；`default` 默认参数不会合并到 `server` 行，请按实际需要直接填写在对应行或使用 JSON 默认配置。
 
-旧版 `server_config.json` 继续兼容，字段语义不变：`servers.<name>.ip`/`ip_reverse`/`ssh.*`/`bt.*`（兼容顶层 `bt_panel`/`bt_key`）、`vps.vps_set.<name>.ips`/`ssh.*`/`nginx.prefix` 分别对应 CSV 的 `server`/`vps` 行；两者同时存在时 Python 批量建站优先读取 `servers.csv`，PowerShell 模块与其他旧脚本仍读取 `server_config.json`，同时使用时请保持两份配置一致。
+旧版 `server_config.json` 继续兼容，字段语义不变：`servers.<name>.ip`/`ip_reverse`/`ssh.*`/`bt.*`（兼容顶层 `bt_panel`/`bt_key`）、`vps.vps_set.<name>.ips`/`ssh.*`/`nginx.prefix` 分别对应 CSV 的 `server`/`vps` 行；其顶层 `default` 节仅保留在 JSON 中。两者同时存在时 Python 批量建站优先读取 `servers.csv`，PowerShell 模块与其他旧脚本仍读取 `server_config.json`，同时使用时请保持两份配置一致。
 
 模板文件位于 [deploy_configs_templates/servers.csv](../../../../../Config/deploy_configs_templates/servers.csv)（旧版 JSON 模板为 [deploy_configs_templates/server_config.json](../../../../../Config/deploy_configs_templates/server_config.json)）。模板只给出字段骨架与占位示例，使用前应替换占位内容并放到本机 `deploy_configs/`。
 

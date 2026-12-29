@@ -1,8 +1,9 @@
 """servers.csv 全量宽表解析。
 
-CSV 一行表示一个配置实体：``type`` 列区分 ``default``（可选默认值行）、
-``server``（后端服务器）与 ``vps``（独立反代服务器）。解析结果转换为与旧版
-``server_config.json`` 兼容的字典结构，供批量建站各阶段复用。
+CSV 只保存服务器信息：``type`` 列区分 ``server``（后端服务器）与 ``vps``
+（独立反代服务器）；默认参数由 JSON 配置（如 ``deploy_defaults.json`` 与
+``cf_config.json``）维护。解析结果转换为与旧版 ``server_config.json``
+兼容的字典结构，供批量建站各阶段复用。
 """
 
 from __future__ import annotations
@@ -42,9 +43,6 @@ COLUMN_NAMES: tuple[str, ...] = (
     "openlist_admin",
     "openlist_password",
     "openlist_config_file",
-    "cf_ssl_mode",
-    "cf_security_mode",
-    "cf_default_forward_email",
     "cf_api_email",
     "cf_api_key",
     "cf_is_global_key",
@@ -52,27 +50,12 @@ COLUMN_NAMES: tuple[str, ...] = (
 )
 
 _TYPE_ALIASES = {
-    "default": "default",
     "server": "server",
     "servers": "server",
     "vps": "vps",
     "vps_set": "vps",
 }
 _BASE_COLUMNS = frozenset({"type", "name", "comment"})
-_DEFAULT_COLUMNS = _BASE_COLUMNS | frozenset(
-    {
-        "bt_ssl",
-        "ssh_port",
-        "mysql_root_localhost",
-        "mysql_root_password",
-        "mysql_root_all",
-        "mysql_root_all_password",
-        "mysql_port",
-        "cf_ssl_mode",
-        "cf_security_mode",
-        "cf_default_forward_email",
-    }
-)
 _SERVER_COLUMNS = _BASE_COLUMNS | frozenset(
     {
         "ip",
@@ -117,13 +100,11 @@ _VPS_COLUMNS = _BASE_COLUMNS | frozenset(
     }
 )
 _ALLOWED_COLUMNS = {
-    "default": _DEFAULT_COLUMNS,
     "server": _SERVER_COLUMNS,
     "vps": _VPS_COLUMNS,
 }
 _TRUE_VALUES = frozenset({"true", "1", "yes", "y", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "n", "off"})
-_PORT_COLUMNS = frozenset({"ssh_port", "mysql_port", "openlist_port"})
 _IPS_SPLIT_PATTERN = re.compile(r"[;,\s]+")
 
 
@@ -206,114 +187,8 @@ def _parse_port(
     return str(int(text))
 
 
-def _parse_int(
-    values: dict[str, str],
-    column: str,
-    *,
-    source: Path,
-    label: str,
-    line_no: int,
-    row_label: str,
-) -> int | None:
-    text = values.get(column, "")
-    if not text:
-        return None
-    try:
-        return int(text)
-    except ValueError as exc:
-        raise _row_error(
-            source,
-            label,
-            line_no,
-            row_label,
-            f"{column} 不是合法整数：{text!r}",
-        ) from exc
-
-
 def _optional(values: dict[str, str], column: str) -> str:
     return values.get(column, "")
-
-
-def _build_default(
-    values: dict[str, str],
-    *,
-    source: Path,
-    label: str,
-    line_no: int,
-    row_label: str,
-) -> dict[str, Any]:
-    entry: dict[str, Any] = {}
-    comment = _optional(values, "comment")
-    if comment:
-        entry["comment"] = comment
-    bt_ssl = _parse_bool(
-        values,
-        "bt_ssl",
-        source=source,
-        label=label,
-        line_no=line_no,
-        row_label=row_label,
-    )
-    if bt_ssl is not None:
-        entry["bt_ssl"] = bt_ssl
-
-    ssh: dict[str, Any] = {}
-    ssh_port = _parse_port(
-        values,
-        "ssh_port",
-        source=source,
-        label=label,
-        line_no=line_no,
-        row_label=row_label,
-    )
-    if ssh_port:
-        ssh["port"] = ssh_port
-    if ssh:
-        entry["ssh"] = ssh
-
-    mysql: dict[str, Any] = {}
-    for column, key in (
-        ("mysql_root_localhost", "root_localhost"),
-        ("mysql_root_password", "root_password"),
-        ("mysql_root_all", "root_all"),
-        ("mysql_root_all_password", "root_all_password"),
-    ):
-        value = _optional(values, column)
-        if value:
-            mysql[key] = value
-    mysql_port = _parse_port(
-        values,
-        "mysql_port",
-        source=source,
-        label=label,
-        line_no=line_no,
-        row_label=row_label,
-    )
-    if mysql_port:
-        mysql["mysql_port"] = mysql_port
-    if mysql:
-        entry["mysql"] = mysql
-
-    cf: dict[str, Any] = {}
-    ssl_mode = _optional(values, "cf_ssl_mode")
-    if ssl_mode:
-        cf["ssl_mode"] = ssl_mode
-    security_mode = _parse_int(
-        values,
-        "cf_security_mode",
-        source=source,
-        label=label,
-        line_no=line_no,
-        row_label=row_label,
-    )
-    if security_mode is not None:
-        cf["security_mode"] = security_mode
-    forward_email = _optional(values, "cf_default_forward_email")
-    if forward_email:
-        cf["default_forward_email"] = forward_email
-    if cf:
-        entry["cf"] = cf
-    return entry
 
 
 def _build_ssh(
@@ -543,6 +418,7 @@ def parse_server_config_csv(
 ) -> dict[str, Any]:
     """把 ``servers.csv`` 文本解析为与旧版 JSON 兼容的配置字典。
 
+    仅接受 ``type=server`` 与 ``type=vps`` 两种行；默认参数请放在 JSON 配置。
     支持 UTF-8（可带 BOM）、UTF-16/UTF-32（带 BOM）与 GB18030 解码后的文本；
     必需表头为 ``type`` 与 ``name``，其余列按名称匹配。未知列、重复实体、
     非法布尔值/端口、行字段数多于表头时抛出 ``ConfigError``。
@@ -552,7 +428,6 @@ def parse_server_config_csv(
     header: list[str] | None = None
     servers: dict[str, Any] = {}
     vps_set: dict[str, Any] = {}
-    default_entry: dict[str, Any] | None = None
 
     for line_no, raw_row in _iter_csv_rows(reader, source, label):
         cells = [str(cell).replace("\ufeff", "").strip() for cell in raw_row]
@@ -601,7 +476,16 @@ def parse_server_config_csv(
         row_label = _format_row_label(raw_type or type_name, name)
         if not raw_type:
             raise _row_error(
-                source, label, line_no, row_label, "缺少 type（可用 default/server/vps）。"
+                source, label, line_no, row_label, "缺少 type（可用 server/vps）。"
+            )
+        if raw_type == "default":
+            raise _row_error(
+                source,
+                label,
+                line_no,
+                row_label,
+                "servers.csv 只保存 server/vps 配置；默认参数请放在 JSON 配置中"
+                "（如 deploy_defaults.json 与 cf_config.json）。",
             )
         if not type_name:
             raise _row_error(
@@ -609,22 +493,9 @@ def parse_server_config_csv(
                 label,
                 line_no,
                 row_label,
-                f"未知 type：{raw_type!r}（可用 default/server/vps）",
+                f"未知 type：{raw_type!r}（可用 server/vps）",
             )
-        if type_name == "default":
-            if name and name.lower() != "default":
-                raise _row_error(
-                    source,
-                    label,
-                    line_no,
-                    row_label,
-                    "type=default 的 name 必须留空或填写 default。",
-                )
-            if default_entry is not None:
-                raise _row_error(
-                    source, label, line_no, row_label, "存在多行 type=default 配置。"
-                )
-        elif not name:
+        if not name:
             raise _row_error(
                 source, label, line_no, row_label, f"type={type_name} 缺少 name。"
             )
@@ -656,7 +527,7 @@ def parse_server_config_csv(
                 line_no=line_no,
                 row_label=row_label,
             )
-        elif type_name == "vps":
+        else:
             if name in vps_set:
                 raise _row_error(
                     source, label, line_no, row_label, "反代服务器名称重复。"
@@ -668,22 +539,11 @@ def parse_server_config_csv(
                 line_no=line_no,
                 row_label=row_label,
             )
-        else:
-            default_entry = _build_default(
-                values,
-                source=source,
-                label=label,
-                line_no=line_no,
-                row_label=row_label,
-            )
 
     if header is None:
         raise ConfigError(f"{label}格式错误：{source} 缺少表头行。")
 
-    config: dict[str, Any] = {}
-    if default_entry is not None:
-        config["default"] = default_entry
-    config["servers"] = servers
+    config: dict[str, Any] = {"servers": servers}
     if vps_set:
         config["vps"] = {"vps_set": vps_set}
     return config

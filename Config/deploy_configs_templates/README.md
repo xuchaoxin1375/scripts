@@ -12,7 +12,7 @@
 | `cf_config.csv` | Cloudflare 账号配置 | 兼容 `.xlsx`/`.xls` 与旧版 `cf_config.json`；此目录中的模板文件名为 `cf_config_accounts.csv`，复制时改名为 `cf_config.csv` |
 | `cf_config_accounts.csv` | Cloudflare 账号 CSV 示例 | 由模板复制为本地 `cf_config.csv` 后填写账号与 API 凭据 |
 | `cf_config.json` | Cloudflare 默认参数 | `ssl_mode`、`security_mode`、`default_forward_email`，不放账号密钥 |
-| `servers.csv` | 服务器与反代服务器配置（推荐） | 全量宽表，`type` 列区分 `default`/`server`/`vps`，复制为本地 `deploy_configs/servers.csv` 后替换全部示例值 |
+| `servers.csv` | 服务器与反代服务器配置（推荐） | 全量宽表，`type` 列区分 `server`/`vps`（不含默认参数），复制为本地 `deploy_configs/servers.csv` 后替换全部示例值；默认参数放在 `deploy_defaults.json`、`cf_config.json` 等 JSON 配置中 |
 | `server_config.json` | 旧版服务器配置 JSON（兼容） | `servers` 与 `vps.vps_set` 骨架；Python 批量建站优先读取 `servers.csv`，仅在缺少 CSV 或显式指定 `.json` 时回退本文件，PowerShell 模块仍读取本文件 |
 | `SpiderTeam.json` | 人员到目录名映射 | 键为人员名，值为站点目录名；保留 `DFTableStructure` 字段 |
 | `spaceship_config.json` | Spaceship 旧版多账号配置 | 新配置优先使用 `domain_accounts/spaceship.csv` |
@@ -28,7 +28,7 @@
 ## 使用方式
 
 - 最少只需要 `sites_template.csv` 改名或另存为实际主表，并复制 `deploy_defaults.json` 与 `servers.csv`；需要自动修改 NS 时再配置 `domain_accounts/` 或 Cloudflare 账号配置。
-- `servers.csv` 一行一个实体：`type=default` 为可选默认值行（最多一行，仅保留旧版 `default` 节，不会自动覆盖 `server` 行未填写的字段），`type=server` 为后端服务器，`type=vps` 为独立反代服务器；`ips` 列有多个 IP 时用分号 `;` 或逗号 `,` 分隔；完整列说明与兼容规则见 [wp_site_deploy/README.md](../../wp/woocommerce/woo_df/pys/wp_site_deploy/README.md) 的“服务器配置”章节。
+- `servers.csv` 一行一个服务器条目：`type=server` 为后端服务器，`type=vps` 为独立反代服务器（不接受 `default` 行）；默认参数与全局 Cloudflare 参数放在 `deploy_defaults.json`、`cf_config.json` 或旧版 `server_config.json` 的 `default` 节；`ips` 列有多个 IP 时用分号 `;` 或逗号 `,` 分隔；完整列说明与兼容规则见 [wp_site_deploy/README.md](../../wp/woocommerce/woo_df/pys/wp_site_deploy/README.md) 的“服务器配置”章节。
 - 旧的 `server_config.json` 仅作兼容回退：Python 批量建站自动发现时优先使用 `deploy_configs/servers.csv`，找不到时才读取 `deploy_configs/server_config.json`；显式 `--server-config` 可按扩展名指定 `.csv` 或 `.json`。同时使用 PowerShell 模块时请保持两份配置一致。
 - 表头别名只需在 `site_table.json` 中写入新增项，例如 `{"columns": {"反代ip": "reverse_server"}, "registrars": {"我的商": "spaceship"}}`；内置英文与中文别名继续生效，无需重复声明。
 - 显式路径参数优先于本目录模板：`--table-config` / `-TableConfig` 高于 `deploy_defaults.json` 的 `paths.table_config`，再回退 `deploy_configs/site_table.json`，最后使用内置别名。
