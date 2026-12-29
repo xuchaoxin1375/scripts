@@ -80,6 +80,34 @@ function Invoke-UnixShellScript
     }
 }
 
+function Get-WinScriptResultInfo
+{
+    param([string]$StdOut)
+    $lines = @($StdOut -split "`r?`n")
+    $markerLine = @($lines | Where-Object { $_ -match '^OK:(ADDED|ALREADY_PRESENT):(Admin|User|Custom)$' } | Select-Object -Last 1)
+    $pathLine = @($lines | Where-Object { $_ -match '^PATH:[A-Za-z0-9+/=]+$' } | Select-Object -Last 1)
+    $marker = ''
+    if ($markerLine.Count -gt 0) { $marker = $markerLine[0] }
+    $path = ''
+    if ($pathLine.Count -gt 0)
+    {
+        $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pathLine[0].Substring(5)))
+    }
+    return [pscustomobject]@{ Marker = $marker; Path = $path }
+}
+
+function New-WinEnvConfig
+{
+    param([string]$EnvRoot, [string]$ConfigText)
+    $pd = Join-Path $EnvRoot 'ProgramData'
+    $up = Join-Path $EnvRoot 'UserProfile'
+    $sshDir = Join-Path $pd 'ssh'
+    New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $up -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $sshDir 'sshd_config'), $ConfigText, (New-Object System.Text.UTF8Encoding($false)))
+    return [pscustomobject]@{ ProgramData = $pd; UserProfile = $up; Env = @{ ProgramData = $pd; USERPROFILE = $up } }
+}
+
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('ssh-key-on-host-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 
@@ -108,78 +136,64 @@ try
     }
     Assert-True $missingPubThrew 'private key without public key file must throw'
 
-    # Windows installer: write, idempotence, newline separation, UTF-16 repair and failure paths.
+    # Windows installer: config-driven path selection, write, idempotence, newline separation, UTF-16 repair and failure paths.
     $winScript = & $module { param($k) Get-SSHWindowsKeyInstallScript -PublicKeyLine $k } $keyLine
-    $pd1 = Join-Path $tempRoot 'win1/ProgramData'
-    $up1 = Join-Path $tempRoot 'win1/UserProfile'
-    New-Item -ItemType Directory -Path (Join-Path $pd1 'ssh') -Force | Out-Null
-    New-Item -ItemType Directory -Path $up1 -Force | Out-Null
-    $winEnv1 = @{ ProgramData = $pd1; USERPROFILE = $up1 }
-    $res1 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $winEnv1
+    $userConfig = @"
+PubkeyAuthentication yes
+AuthorizedKeysFile      .ssh/authorized_keys
+# Match Group administrators
+#        AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+"@
+    $adminMatchConfig = @"
+AuthorizedKeysFile .ssh/authorized_keys
+Match Group administrators
+       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+"@
+    $existingLine = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingKeyOnly existing'
+
+    $win1 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win1') -ConfigText $userConfig
+    $res1 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win1.Env
+    $info1 = Get-WinScriptResultInfo $res1.StdOut
+    $expectedAuth1 = [IO.Path]::GetFullPath((Join-Path $win1.UserProfile '.ssh\authorized_keys'))
     Assert-True ($res1.ExitCode -eq 0) "Windows installer initial write failed: $($res1.ExitCode) $($res1.StdErr)"
-    Assert-True ($res1.StdOut -match '^OK:ADDED:(Admin|User)$') "unexpected initial marker: $($res1.StdOut)"
-    if ($res1.StdOut.EndsWith(':Admin'))
-    {
-        $winScope = 'Admin'
-        $auth1 = Join-Path $pd1 'ssh/administrators_authorized_keys'
-    }
-    else
-    {
-        $winScope = 'User'
-        $auth1 = Join-Path $up1 '.ssh/authorized_keys'
-    }
-    Assert-True (Test-Path -LiteralPath $auth1) 'Windows authorized_keys must exist after write'
-    $bytes1 = [IO.File]::ReadAllBytes($auth1)
+    Assert-True ($info1.Marker -eq 'OK:ADDED:User') "commented administrator match must use user path: $($res1.StdOut)"
+    Assert-True ($info1.Path -ieq $expectedAuth1) "reported path mismatch: $($info1.Path)"
+    Assert-True (Test-Path -LiteralPath $expectedAuth1) 'user authorized_keys must exist after write'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $win1.ProgramData 'ssh\administrators_authorized_keys'))) 'commented match must not write administrators_authorized_keys'
+    $bytes1 = [IO.File]::ReadAllBytes($expectedAuth1)
     Assert-True (-not ($bytes1.Length -ge 3 -and $bytes1[0] -eq 0xEF -and $bytes1[1] -eq 0xBB -and $bytes1[2] -eq 0xBF)) 'Windows installer must write UTF-8 without BOM'
-    $text1 = [IO.File]::ReadAllText($auth1, [Text.Encoding]::UTF8)
+    $text1 = [IO.File]::ReadAllText($expectedAuth1, [Text.Encoding]::UTF8)
     Assert-True (@($text1 -split "`r?`n" | Where-Object { $_ -ceq $keyLine }).Count -eq 1) 'Windows installer must append the key exactly once'
 
-    $res1b = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $winEnv1
+    $res1b = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win1.Env
+    $info1b = Get-WinScriptResultInfo $res1b.StdOut
     Assert-True ($res1b.ExitCode -eq 0) "Windows installer second run failed: $($res1b.ExitCode) $($res1b.StdErr)"
-    Assert-True ($res1b.StdOut -eq "OK:ALREADY_PRESENT:$winScope") "second run must report AlreadyPresent: $($res1b.StdOut)"
-    $text1b = [IO.File]::ReadAllText($auth1, [Text.Encoding]::UTF8)
+    Assert-True ($info1b.Marker -eq 'OK:ALREADY_PRESENT:User') "second run must report AlreadyPresent: $($res1b.StdOut)"
+    Assert-True ($info1b.Path -ieq $expectedAuth1) 'second run must report the same resolved path'
+    $text1b = [IO.File]::ReadAllText($expectedAuth1, [Text.Encoding]::UTF8)
     Assert-True (@($text1b -split "`r?`n" | Where-Object { $_ -ceq $keyLine }).Count -eq 1) 'second run must not duplicate the key'
 
-    $pd2 = Join-Path $tempRoot 'win2/ProgramData'
-    $up2 = Join-Path $tempRoot 'win2/UserProfile'
-    New-Item -ItemType Directory -Path (Join-Path $pd2 'ssh') -Force | Out-Null
-    New-Item -ItemType Directory -Path $up2 -Force | Out-Null
-    if ($winScope -eq 'Admin')
-    {
-        $auth2 = Join-Path $pd2 'ssh/administrators_authorized_keys'
-    }
-    else
-    {
-        $auth2 = Join-Path $up2 '.ssh/authorized_keys'
-        New-Item -ItemType Directory -Path (Split-Path -Parent $auth2) -Force | Out-Null
-    }
-    $existingLine = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingKeyOnly existing'
+    $win2 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win2') -ConfigText $userConfig
+    $auth2 = [IO.Path]::GetFullPath((Join-Path $win2.UserProfile '.ssh\authorized_keys'))
+    New-Item -ItemType Directory -Path (Split-Path -Parent $auth2) -Force | Out-Null
     [IO.File]::WriteAllBytes($auth2, (New-Object System.Text.UTF8Encoding($false)).GetBytes($existingLine))
-    $res2 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides @{ ProgramData = $pd2; USERPROFILE = $up2 }
+    $res2 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win2.Env
+    $info2 = Get-WinScriptResultInfo $res2.StdOut
     Assert-True ($res2.ExitCode -eq 0) "Windows installer append failed: $($res2.ExitCode) $($res2.StdErr)"
-    Assert-True ($res2.StdOut -match '^OK:ADDED:') "unexpected append marker: $($res2.StdOut)"
+    Assert-True ($info2.Marker -eq 'OK:ADDED:User') "unexpected append marker: $($res2.StdOut)"
     $text2 = [IO.File]::ReadAllText($auth2, [Text.Encoding]::UTF8)
     $lines2 = @($text2 -split "`r?`n" | Where-Object { $_ -ne '' })
     Assert-True ($lines2.Count -eq 2 -and $lines2[0] -ceq $existingLine -and $lines2[1] -ceq $keyLine) 'existing content must be preserved and separated from the appended key'
 
-    $pd3 = Join-Path $tempRoot 'win3/ProgramData'
-    $up3 = Join-Path $tempRoot 'win3/UserProfile'
-    New-Item -ItemType Directory -Path (Join-Path $pd3 'ssh') -Force | Out-Null
-    New-Item -ItemType Directory -Path $up3 -Force | Out-Null
-    if ($winScope -eq 'Admin')
-    {
-        $auth3 = Join-Path $pd3 'ssh/administrators_authorized_keys'
-    }
-    else
-    {
-        $auth3 = Join-Path $up3 '.ssh/authorized_keys'
-        New-Item -ItemType Directory -Path (Split-Path -Parent $auth3) -Force | Out-Null
-    }
+    $win3 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win3') -ConfigText $userConfig
+    $auth3 = [IO.Path]::GetFullPath((Join-Path $win3.UserProfile '.ssh\authorized_keys'))
+    New-Item -ItemType Directory -Path (Split-Path -Parent $auth3) -Force | Out-Null
     $utf16 = New-Object System.Text.UnicodeEncoding($false, $true)
     [IO.File]::WriteAllText($auth3, "$existingLine`r`n$keyLine`r`n", $utf16)
-    $res3 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides @{ ProgramData = $pd3; USERPROFILE = $up3 }
+    $res3 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win3.Env
+    $info3 = Get-WinScriptResultInfo $res3.StdOut
     Assert-True ($res3.ExitCode -eq 0) "Windows installer UTF-16 repair failed: $($res3.ExitCode) $($res3.StdErr)"
-    Assert-True ($res3.StdOut -eq "OK:ALREADY_PRESENT:$winScope") "UTF-16 repair marker mismatch: $($res3.StdOut)"
+    Assert-True ($info3.Marker -eq 'OK:ALREADY_PRESENT:User') "UTF-16 repair marker mismatch: $($res3.StdOut)"
     $bytes3 = [IO.File]::ReadAllBytes($auth3)
     Assert-True (-not ($bytes3.Length -ge 2 -and $bytes3[0] -eq 0xFF -and $bytes3[1] -eq 0xFE)) 'UTF-16 file must be rewritten as UTF-8'
     Assert-True (-not ($bytes3.Length -ge 3 -and $bytes3[0] -eq 0xEF -and $bytes3[1] -eq 0xBB -and $bytes3[2] -eq 0xBF)) 'rewritten file must not have UTF-8 BOM'
@@ -188,42 +202,63 @@ try
     Assert-True (@($text3 -split "`r?`n" | Where-Object { $_ -ceq $existingLine }).Count -eq 1) 'UTF-16 repair must preserve existing key'
     Assert-True (@($text3 -split "`r?`n" | Where-Object { $_ -ceq $keyLine }).Count -eq 1) 'UTF-16 repair must preserve generated key'
 
-    $pd4 = Join-Path $tempRoot 'win4/ProgramData'
-    $up4 = Join-Path $tempRoot 'win4/UserProfile'
-    New-Item -ItemType Directory -Path $pd4 -Force | Out-Null
-    New-Item -ItemType Directory -Path $up4 -Force | Out-Null
-    if ($winScope -eq 'Admin')
-    {
-        $res4 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides @{ ProgramData = $pd4; USERPROFILE = $up4 }
-        Assert-True ($res4.ExitCode -ne 0) 'missing ProgramData ssh directory must fail for administrators'
-        Assert-True (-not (Test-Path -LiteralPath (Join-Path $pd4 'ssh'))) 'failed admin run must not create ProgramData ssh directory'
-    }
+    # AuthorizedKeysFile none must fail fast without creating a file.
+    $win4 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win4') -ConfigText "AuthorizedKeysFile none`n"
+    $res4 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win4.Env
+    Assert-True ($res4.ExitCode -ne 0) 'AuthorizedKeysFile none must fail'
+    Assert-True ($res4.StdErr -match 'AUTHORIZED_KEYS_DISABLED') "AuthorizedKeysFile none must report disabled marker: $($res4.StdErr)"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $win4.UserProfile '.ssh\authorized_keys'))) 'disabled config must not create authorized_keys'
 
-    $pd5 = Join-Path $tempRoot 'win5/ProgramData'
-    $up5 = Join-Path $tempRoot 'win5/UserProfile'
-    New-Item -ItemType Directory -Path (Join-Path $pd5 'ssh') -Force | Out-Null
-    New-Item -ItemType Directory -Path $up5 -Force | Out-Null
-    if ($winScope -eq 'Admin')
+    # Active Match Group administrators selects administrators_authorized_keys for administrators.
+    $win5 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win5') -ConfigText $adminMatchConfig
+    $res5 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win5.Env
+    $info5 = Get-WinScriptResultInfo $res5.StdOut
+    $testIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $testIsAdmin = $false
+    foreach ($testGroup in $testIdentity.Groups)
     {
-        $auth5 = Join-Path $pd5 'ssh/administrators_authorized_keys'
+        if ($testGroup.Value -eq 'S-1-5-32-544') { $testIsAdmin = $true; break }
+    }
+    Assert-True ($res5.ExitCode -eq 0) "Windows installer admin match failed: $($res5.ExitCode) $($res5.StdErr)"
+    if ($testIsAdmin)
+    {
+        $expectedAuth5 = [IO.Path]::GetFullPath((Join-Path $win5.ProgramData 'ssh\administrators_authorized_keys'))
+        Assert-True ($info5.Marker -eq 'OK:ADDED:Admin') "active admin match must select Admin scope: $($res5.StdOut)"
     }
     else
     {
-        $auth5 = Join-Path $up5 '.ssh/authorized_keys'
-        New-Item -ItemType Directory -Path (Split-Path -Parent $auth5) -Force | Out-Null
+        $expectedAuth5 = [IO.Path]::GetFullPath((Join-Path $win5.UserProfile '.ssh\authorized_keys'))
+        Assert-True ($info5.Marker -eq 'OK:ADDED:User') "non-administrator with admin match must select User scope: $($res5.StdOut)"
     }
-    [IO.File]::WriteAllBytes($auth5, (New-Object System.Text.UTF8Encoding($false)).GetBytes($existingLine + "`n"))
-    Set-ItemProperty -LiteralPath $auth5 -Name IsReadOnly -Value $true
+    Assert-True ($info5.Path -ieq $expectedAuth5) "admin match resolved path mismatch: $($info5.Path)"
+    Assert-True (Test-Path -LiteralPath $expectedAuth5) 'admin match authorized_keys must exist'
+
+    # Custom AuthorizedKeysFile with %h token resolves to a custom path.
+    $win6 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win6') -ConfigText "AuthorizedKeysFile %h/custom/authorized_keys`n"
+    $res6 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win6.Env
+    $info6 = Get-WinScriptResultInfo $res6.StdOut
+    $expectedAuth6 = [IO.Path]::GetFullPath((Join-Path $win6.UserProfile 'custom\authorized_keys'))
+    Assert-True ($res6.ExitCode -eq 0) "Windows installer custom path failed: $($res6.ExitCode) $($res6.StdErr)"
+    Assert-True ($info6.Marker -eq 'OK:ADDED:Custom') "custom path must report Custom scope: $($res6.StdOut)"
+    Assert-True ($info6.Path -ieq $expectedAuth6) "custom path mismatch: $($info6.Path)"
+    Assert-True (Test-Path -LiteralPath $expectedAuth6) 'custom authorized_keys must exist'
+
+    # Read-only authorized_keys must fail without changing content.
+    $win7 = New-WinEnvConfig -EnvRoot (Join-Path $tempRoot 'win7') -ConfigText $userConfig
+    $auth7 = [IO.Path]::GetFullPath((Join-Path $win7.UserProfile '.ssh\authorized_keys'))
+    New-Item -ItemType Directory -Path (Split-Path -Parent $auth7) -Force | Out-Null
+    [IO.File]::WriteAllBytes($auth7, (New-Object System.Text.UTF8Encoding($false)).GetBytes($existingLine + "`n"))
+    Set-ItemProperty -LiteralPath $auth7 -Name IsReadOnly -Value $true
     try
     {
-        $res5 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides @{ ProgramData = $pd5; USERPROFILE = $up5 }
-        Assert-True ($res5.ExitCode -ne 0) 'read-only authorized_keys must fail'
-        $text5 = [IO.File]::ReadAllText($auth5, [Text.Encoding]::UTF8)
-        Assert-True ($text5 -ceq ($existingLine + "`n")) 'failed write must leave original file content unchanged'
+        $res7 = Invoke-ChildPowerShell -ScriptText $winScript -EnvironmentOverrides $win7.Env
+        Assert-True ($res7.ExitCode -ne 0) 'read-only authorized_keys must fail'
+        $text7 = [IO.File]::ReadAllText($auth7, [Text.Encoding]::UTF8)
+        Assert-True ($text7 -ceq ($existingLine + "`n")) 'failed write must leave original file content unchanged'
     }
     finally
     {
-        Set-ItemProperty -LiteralPath $auth5 -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+        Set-ItemProperty -LiteralPath $auth7 -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
     }
 
     # Unix installer: write, idempotence, newline separation, quote escaping and cleanup.
@@ -375,10 +410,12 @@ try
         $global:sshBannerOutput = $bannerWindows
         $global:sshMockHandler = {
             param($last, $all)
-            return @{ Output = @('OK:ADDED:User'); ExitCode = 0 }
+            $pathB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('C:\Users\demo\.ssh\authorized_keys'))
+            return @{ Output = @('OK:ADDED:User', ('PATH:' + $pathB64)); ExitCode = 0 }
         }
         $flowWin = & $module $flowScript 'host.example' 'root' $false $false
         Assert-True ($null -ne $flowWin.Result -and $flowWin.Result.OS -eq 'Windows' -and $flowWin.Result.Scope -eq 'WindowsUser') 'Windows banner must detect Windows'
+        Assert-True ($flowWin.Result.AuthorizedKeysPath -eq 'C:\Users\demo\.ssh\authorized_keys') 'Windows flow must decode PATH line into AuthorizedKeysPath'
         Assert-True ($global:sshCalls.Count -eq 3) 'Windows banner flow must use banner query, write and verification'
         Assert-True (([string]$global:sshCalls[1][-1]).Contains('-EncodedCommand')) 'detected Windows must run the PowerShell write command'
 

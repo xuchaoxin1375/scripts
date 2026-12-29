@@ -52,7 +52,7 @@ Windows 上虽然没有内置 `ssh-copy-id`，但可以通过 PowerShell 调用 
 - 未指定 `-Port` 时，函数通过 `ssh -G` 读取 SSH 配置（含 `~/.ssh/config`）中的生效端口；指定 `-Port` 时以参数为准。
 - 显式传入 `-RemoteOSIsWindows`（别名 `-Windows`）用于探测无法确认系统时的回退选择；探测结果与显式参数预期不一致时，自动按探测结果执行并给出警告。
 - 目标为 Unix/Linux 时写入 `~/.ssh/authorized_keys`，并将 `~/.ssh` 权限设为 `700`、`authorized_keys` 权限设为 `600`。
-- 目标为 Windows 时，普通用户写入 `%USERPROFILE%\.ssh\authorized_keys`，Administrators 组成员写入 `%ProgramData%\ssh\administrators_authorized_keys` 并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
+- 目标为 Windows 时，解析 `%ProgramData%\ssh\sshd_config` 主文件中的 `AuthorizedKeysFile` 及生效的 `Match Group`/`Match User` 块，写入实际解析到的授权文件；未配置时按 OpenSSH 默认使用 `%USERPROFILE%\.ssh\authorized_keys`。当解析结果指向 `administrators_authorized_keys` 时，会自动规范化所有者并设置仅 SYSTEM 与 Administrators 可访问的 ACL。该解析不展开 `Include` 子配置，自定义包含文件时需要手动核对。
 - 写入前检查公钥是否已存在，已存在时不重复追加；写入前备份原文件，追加、设置权限或回读校验任一步失败时恢复原文件（新建文件则删除）。只读探测无法确认系统且已显式指定参数时，先按显式分支执行，写入失败并恢复原文件后自动尝试另一分支一次。
 - 成功时返回包含 `OS`、`Scope`、`AuthorizedKeysPath`、`Status` 与 `KeyAuthVerified` 等字段的对象；写入后会以 BatchMode 尝试一次公钥登录校验，`KeyAuthVerified` 为 `false` 时表示文件已写入但免密登录尚未通过，需要检查远端 `AuthorizedKeysFile`、`Match Group administrators`、授权文件 ACL 或本地私钥的 ssh-agent 托管状态。SSH 连接在写入完成后中断时无法确认远端最终状态，可重复执行函数（幂等）核对。
 
@@ -75,7 +75,7 @@ Add-SSHkeyOnHost -ComputerName <windows-server> -UserName Administrator -RemoteO
 Add-SSHkeyOnHost -ComputerName <server> -UserName root -Force
 ```
 
-Windows 目标按 Windows OpenSSH 默认配置定位授权文件；如果远端自定义了 `AuthorizedKeysFile` 或把默认 shell 改为 WSL，函数可能写入 sshd 实际不读取的文件，需要按远端配置手动核对。
+如果远端默认 shell 被改为 WSL，函数可能写入 sshd 实际不读取的文件，需要按远端配置手动核对。
 
 手动准备本地密钥时可执行：
 

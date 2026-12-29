@@ -968,6 +968,26 @@ $ErrorActionPreference = 'Stop'
     }
     return [pscustomobject]@{ Text = $utf8Text; NeedsRewrite = $false }
 }
+ function Test-CxxuPatternList {
+    param([string[]]$Candidates, [string]$PatternList)
+    $foundPositive = $false
+    foreach ($rawPattern in ($PatternList -split ',')) {
+        $pattern = $rawPattern.Trim()
+        if ($pattern.Length -eq 0) { continue }
+        $negate = $false
+        if ($pattern.StartsWith('!')) { $negate = $true; $pattern = $pattern.Substring(1) }
+        $hit = $false
+        foreach ($candidate in $Candidates) {
+            if ($candidate -and ($candidate -like $pattern)) { $hit = $true; break }
+        }
+        if ($negate) {
+            if ($hit) { return $false }
+        } elseif ($hit) {
+            $foundPositive = $true
+        }
+    }
+    return $foundPositive
+}
 $key = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CXXU_KEY_B64__')).Trim()
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = $false
@@ -976,24 +996,115 @@ try {
         if ($null -ne $group -and $group.Value -eq 'S-1-5-32-544') { $isAdmin = $true; break }
     }
 } catch { $isAdmin = $false }
+$userName = [Environment]::UserName
+$userProfile = $env:USERPROFILE
+if ([string]::IsNullOrWhiteSpace($userProfile)) { $userProfile = [Environment]::GetFolderPath('UserProfile') }
+$programData = $env:ProgramData
+if ([string]::IsNullOrWhiteSpace($programData)) { $programData = [Environment]::GetFolderPath('CommonApplicationData') }
+$groupNames = New-Object System.Collections.ArrayList
 if ($isAdmin) {
-    $programData = $env:ProgramData
-    if ([string]::IsNullOrWhiteSpace($programData)) { $programData = [Environment]::GetFolderPath('CommonApplicationData') }
-    $sshDir = Join-Path $programData 'ssh'
-    if (-not (Test-Path -LiteralPath $sshDir)) {
-        [Console]::Error.WriteLine('ERROR:PROGRAMDATA_SSH_MISSING')
-        exit 1
-    }
-    $authFile = Join-Path $sshDir 'administrators_authorized_keys'
-    $scope = 'Admin'
-} else {
-    $userProfile = $env:USERPROFILE
-    if ([string]::IsNullOrWhiteSpace($userProfile)) { $userProfile = [Environment]::GetFolderPath('UserProfile') }
-    $sshDir = Join-Path $userProfile '.ssh'
-    $authFile = Join-Path $sshDir 'authorized_keys'
-    $scope = 'User'
+    [void]$groupNames.Add('Administrators')
+    [void]$groupNames.Add('BUILTIN\Administrators')
 }
+try {
+    foreach ($group in $identity.Groups) {
+        try {
+            $accountName = $group.Translate([Security.Principal.NTAccount]).Value
+            [void]$groupNames.Add($accountName)
+            $shortName = $accountName.Split('\')[-1]
+            if ($shortName -and $groupNames -notcontains $shortName) { [void]$groupNames.Add($shortName) }
+        } catch { }
+    }
+} catch { }
+$configPath = Join-Path (Join-Path $programData 'ssh') 'sshd_config'
+$configLines = @()
+if (Test-Path -LiteralPath $configPath) {
+    $configLines = @(Get-Content -LiteralPath $configPath -ErrorAction Stop)
+}
+$globalAuthorizedKeysFile = $null
+$matchAuthorizedKeysFile = $null
+$matchFound = $false
+$inMatch = $false
+$activeMatch = $true
+foreach ($rawLine in $configLines) {
+    $line = ([string]$rawLine).Trim()
+    if ($line.Length -eq 0 -or $line.StartsWith('#')) { continue }
+    $line = [regex]::Replace($line, '\s+#.*$', '').Trim()
+    if ($line.Length -eq 0) { continue }
+    if ($line -match '^Match\s+(.+)$') {
+        $inMatch = $true
+        $activeMatch = $true
+        $tokens = @($matches[1].Trim() -split '\s+')
+        $tokenIndex = 0
+        while ($tokenIndex -lt $tokens.Count) {
+            $criterion = [string]$tokens[$tokenIndex]
+            if ($criterion -ieq 'All') { $tokenIndex++; continue }
+            if ($tokenIndex + 1 -ge $tokens.Count) { $activeMatch = $false; break }
+            $criterionValue = [string]$tokens[$tokenIndex + 1]
+            if ($criterion -ieq 'Group') {
+                if (-not (Test-CxxuPatternList -Candidates ([string[]]$groupNames.ToArray()) -PatternList $criterionValue)) {
+                    $activeMatch = $false
+                    break
+                }
+            } elseif ($criterion -ieq 'User') {
+                $userCandidates = @($userName, "$env:USERDOMAIN\$userName")
+                if (-not (Test-CxxuPatternList -Candidates $userCandidates -PatternList $criterionValue)) {
+                    $activeMatch = $false
+                    break
+                }
+            } else {
+                $activeMatch = $false
+                break
+            }
+            $tokenIndex += 2
+        }
+        continue
+    }
+    if ($line -match '^AuthorizedKeysFile(?:\s*=\s*|\s+)(.+)$') {
+        $value = $matches[1].Trim()
+        if ($value.Length -eq 0) { continue }
+        if (-not $inMatch) {
+            if ($null -eq $globalAuthorizedKeysFile) { $globalAuthorizedKeysFile = $value }
+        } elseif ($activeMatch -and -not $matchFound) {
+            $matchAuthorizedKeysFile = $value
+            $matchFound = $true
+        }
+    }
+}
+$effectiveValue = $globalAuthorizedKeysFile
+if ($matchFound -and $matchAuthorizedKeysFile) { $effectiveValue = $matchAuthorizedKeysFile }
+if ([string]::IsNullOrWhiteSpace($effectiveValue)) { $effectiveValue = '.ssh/authorized_keys' }
+$authValues = @($effectiveValue -split '\s+' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+$rawAuthPath = [string]$authValues[0]
+if ($rawAuthPath -ieq 'none') {
+    [Console]::Error.WriteLine('ERROR:AUTHORIZED_KEYS_DISABLED')
+    exit 1
+}
+$expandedPath = $rawAuthPath
+$expandedPath = [regex]::Replace($expandedPath, '(?i)__PROGRAMDATA__', $programData.Replace('$', '$$'))
+$expandedPath = [regex]::Replace($expandedPath, '(?i)%h', $userProfile.Replace('$', '$$'))
+$expandedPath = [regex]::Replace($expandedPath, '(?i)%u', $userName.Replace('$', '$$'))
+$expandedPath = $expandedPath.Replace('%%', '%').Replace('/', '\')
+if (-not [IO.Path]::IsPathRooted($expandedPath)) { $expandedPath = Join-Path $userProfile $expandedPath }
+$authFile = [IO.Path]::GetFullPath($expandedPath)
+$sshDir = Split-Path -Parent $authFile
+$adminAuthFile = [IO.Path]::GetFullPath((Join-Path (Join-Path $programData 'ssh') 'administrators_authorized_keys'))
+$userAuthFile = [IO.Path]::GetFullPath((Join-Path (Join-Path $userProfile '.ssh') 'authorized_keys'))
+if ($authFile -ieq $adminAuthFile) {
+    $scope = 'Admin'
+} elseif ($authFile -ieq $userAuthFile) {
+    $scope = 'User'
+} else {
+    $scope = 'Custom'
+}
+$needsAdminAcl = ($scope -eq 'Admin')
 $createdDir = $false
+$createdParents = @()
+$probeDir = $sshDir
+while ($probeDir -and -not (Test-Path -LiteralPath $probeDir)) {
+    $createdParents = @($probeDir) + $createdParents
+    $probeDir = Split-Path -Parent $probeDir
+}
 if (-not (Test-Path -LiteralPath $sshDir)) {
     New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
     $createdDir = $true
@@ -1007,7 +1118,7 @@ $alreadyPresent = $false
 $needsRewrite = $false
 if ($existed) {
     $originalBytes = [IO.File]::ReadAllBytes($authFile)
-    if ($isAdmin) {
+    if ($needsAdminAcl) {
         try { $originalAcl = Get-Acl -LiteralPath $authFile } catch { $originalAcl = $null }
     }
     $decoded = Decode-KeyFileBytes -Bytes $originalBytes
@@ -1017,7 +1128,7 @@ if ($existed) {
     if ($lines -ccontains $key) { $alreadyPresent = $true }
 }
 if ($alreadyPresent -and -not $needsRewrite) {
-    if ($isAdmin) {
+    if ($needsAdminAcl) {
         try { Set-CxxuAdminAcl -Path $authFile } catch {
             if ($null -ne $originalAcl) { try { Set-Acl -LiteralPath $authFile -AclObject $originalAcl } catch { } }
             [Console]::Error.WriteLine('ERROR:ACL_FAILED')
@@ -1025,6 +1136,7 @@ if ($alreadyPresent -and -not $needsRewrite) {
         }
     }
     Write-Output ("OK:ALREADY_PRESENT:{0}" -f $scope)
+    Write-Output ("PATH:{0}" -f [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($authFile)))
     exit 0
 }
 $nl = "`n"
@@ -1038,7 +1150,7 @@ $modified = $false
 try {
     $modified = $true
     [IO.File]::WriteAllBytes($authFile, $utf8.GetBytes($newText))
-    if ($isAdmin) { Set-CxxuAdminAcl -Path $authFile }
+    if ($needsAdminAcl) { Set-CxxuAdminAcl -Path $authFile }
     $verifyText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($authFile))
     $foundCount = 0
     foreach ($line in ($verifyText -split "`r?`n")) { if ($line -ceq $key) { $foundCount++ } }
@@ -1048,19 +1160,24 @@ try {
     } else {
         Write-Output ("OK:ADDED:{0}" -f $scope)
     }
+    Write-Output ("PATH:{0}" -f [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($authFile)))
     exit 0
 } catch {
     try {
         if ($existed) {
             if ($modified) {
                 [IO.File]::WriteAllBytes($authFile, $originalBytes)
-                if ($isAdmin -and $null -ne $originalAcl) { Set-Acl -LiteralPath $authFile -AclObject $originalAcl }
+                if ($needsAdminAcl -and $null -ne $originalAcl) { Set-Acl -LiteralPath $authFile -AclObject $originalAcl }
             }
         } else {
             if (Test-Path -LiteralPath $authFile) { Remove-Item -LiteralPath $authFile -Force }
-            if ($createdDir -and (Test-Path -LiteralPath $sshDir)) {
-                $left = @(Get-ChildItem -LiteralPath $sshDir -Force)
-                if ($left.Count -eq 0) { Remove-Item -LiteralPath $sshDir -Force }
+            if ($createdDir) {
+                foreach ($createdDirPath in @($createdParents | Sort-Object { $_.Length } -Descending)) {
+                    if (Test-Path -LiteralPath $createdDirPath) {
+                        $left = @(Get-ChildItem -LiteralPath $createdDirPath -Force)
+                        if ($left.Count -eq 0) { Remove-Item -LiteralPath $createdDirPath -Force }
+                    }
+                }
             }
         }
     } catch { }
@@ -1087,7 +1204,7 @@ function Add-SSHkeyOnHost
 
     .DESCRIPTION
     函数先确认本地存在指定类型的 SSH 密钥；密钥不存在时按 -Force 决定非交互生成或进入 ssh-keygen 交互流程。随后通过只读探测确认目标主机是 Unix/Linux 还是 Windows，再以幂等方式把公钥追加到远端授权文件，并在远端完成写入后回读校验。
-    目标为 Unix/Linux 时写入 ~/.ssh/authorized_keys，并将 ~/.ssh 权限设为 700、authorized_keys 权限设为 600；目标为 Windows 时，普通用户写入 %USERPROFILE%\.ssh\authorized_keys，Administrators 组成员写入 %ProgramData%\ssh\administrators_authorized_keys 并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
+    目标为 Unix/Linux 时写入 ~/.ssh/authorized_keys，并将 ~/.ssh 权限设为 700、authorized_keys 权限设为 600；目标为 Windows 时读取 %ProgramData%\ssh\sshd_config 主文件中的 AuthorizedKeysFile 及各 Match 块（支持 Group、User 与 All 条件），展开 %h、%u、__PROGRAMDATA__ 与相对用户目录路径后写入实际授权文件，不展开 Include 子配置；未配置 AuthorizedKeysFile 时按 OpenSSH 默认使用 .ssh/authorized_keys，配置为 none 时报错。授权文件为 administrators_authorized_keys 时规范化所有者并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
     写入前会检查公钥是否已存在；已存在时不重复追加。写入前会备份原文件，追加、设置权限或回读校验任一步失败时恢复原备份（新建文件则删除），不保留本次新增的公钥行。
     探测结果与显式 -RemoteOSIsWindows 参数不一致时，以探测结果为准并给出警告。只读探测无法确认系统且已显式指定该参数时，先按显式参数执行；若该分支写入失败，远端已恢复后自动尝试另一分支一次。
     目标系统优先通过未认证的服务器版本标识判断；标识无法识别时才执行一次需要登录的只读探测。首次配置且远端尚未信任本地密钥时，通常只有写入连接会提示一次远端用户密码；若执行了登录探测，最多再提示一次密码。
@@ -1115,8 +1232,8 @@ function Add-SSHkeyOnHost
     保留兼容参数。当前实现会自动检查并在缺少换行时先补换行，不再需要此开关；指定与否行为一致。
 
     .NOTES
-    前置条件：本地已安装 OpenSSH 客户端（ssh 与 ssh-keygen 命令可用），远端运行 OpenSSH 服务端且允许公钥认证。Windows 目标按 Windows OpenSSH 默认配置定位授权文件；若远端自定义了 AuthorizedKeysFile 或默认 shell 被改为 WSL，函数可能写入非 sshd 实际读取的文件，需按远端配置手动核对。
-    返回值：成功时输出对象，包含 ComputerName、UserName、Port、OS、Scope、AuthorizedKeysPath、KeyType、Status（Added 或 AlreadyPresent）与 KeyAuthVerified（公钥登录校验是否通过）。
+    前置条件：本地已安装 OpenSSH 客户端（ssh 与 ssh-keygen 命令可用），远端运行 OpenSSH 服务端且允许公钥认证。Windows 目标按 %ProgramData%\ssh\sshd_config 主文件定位授权文件；若远端通过 Include 子配置改变 AuthorizedKeysFile 或默认 shell 被改为 WSL，函数可能写入非 sshd 实际读取的文件，需按远端配置手动核对。
+    返回值：成功时输出对象，包含 ComputerName、UserName、Port、OS、Scope（Unix、WindowsUser、WindowsAdministrator 或 WindowsCustom）、AuthorizedKeysPath（远端实际路径）、KeyType、Status（Added 或 AlreadyPresent）与 KeyAuthVerified（公钥登录校验是否通过）。
     失败表现：参数无效、缺少本地命令、SSH 连接或认证失败、无法探测系统、远端写入或校验失败时抛出错误；远端写入或校验失败时已由远端脚本恢复原文件。SSH 连接在写入完成后中断时无法确认远端最终状态，可重新执行（幂等）核对。
 
     .EXAMPLE
@@ -1267,7 +1384,7 @@ function Add-SSHkeyOnHost
         $writeArgs = @('-o', 'ConnectTimeout=10', '-p', "$effectivePort", $authority, $remoteCommand)
         $output = @(& ssh @writeArgs)
         $exitCode = $LASTEXITCODE
-        $markers = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^OK:(ADDED|ALREADY_PRESENT):(Unix|User|Admin)$' })
+        $markers = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^OK:(ADDED|ALREADY_PRESENT):(Unix|User|Admin|Custom)$' })
         if ($exitCode -eq 0 -and $markers.Count -gt 0)
         {
             $markerParts = $markers[$markers.Count - 1] -split ':'
@@ -1279,20 +1396,47 @@ function Add-SSHkeyOnHost
             {
                 $status = 'AlreadyPresent'
             }
+            $resolvedPath = $null
+            $pathLines = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^PATH:[A-Za-z0-9+/=]+$' })
+            if ($pathLines.Count -gt 0)
+            {
+                try
+                {
+                    $encodedPath = $pathLines[$pathLines.Count - 1].Substring(5)
+                    $resolvedPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedPath))
+                }
+                catch
+                {
+                    $resolvedPath = $null
+                }
+            }
             if ($markerParts[2] -eq 'Unix')
             {
                 $scope = 'Unix'
-                $authorizedKeysPath = '~/.ssh/authorized_keys'
+                $defaultPath = '~/.ssh/authorized_keys'
             }
             elseif ($markerParts[2] -eq 'Admin')
             {
                 $scope = 'WindowsAdministrator'
-                $authorizedKeysPath = '%ProgramData%\ssh\administrators_authorized_keys'
+                $defaultPath = '%ProgramData%\ssh\administrators_authorized_keys'
+            }
+            elseif ($markerParts[2] -eq 'User')
+            {
+                $scope = 'WindowsUser'
+                $defaultPath = '%USERPROFILE%\.ssh\authorized_keys'
             }
             else
             {
-                $scope = 'WindowsUser'
-                $authorizedKeysPath = '%USERPROFILE%\.ssh\authorized_keys'
+                $scope = 'WindowsCustom'
+                $defaultPath = ''
+            }
+            if ($resolvedPath)
+            {
+                $authorizedKeysPath = $resolvedPath
+            }
+            else
+            {
+                $authorizedKeysPath = $defaultPath
             }
             if ($osSource -eq 'ExplicitFallback' -and $index -gt 0)
             {
