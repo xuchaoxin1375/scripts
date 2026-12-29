@@ -329,7 +329,7 @@ if __name__ == "__main__":
 - 获取 `tenant_access_token` 返回 `code=0` 与 7200 秒过期时间；在权限管理中仅开通用户身份 `sheets:spreadsheet:readonly` 时，`metainfo` 仍返回 HTTP 400 / `99991672`；补开应用身份 `sheets:spreadsheet:readonly` 后，无需额外添加文档应用的步骤即可读取元数据与单元格，说明该环境的知识库节点权限已覆盖当前应用。
 - `metainfo` 返回 `data.properties.revision` 与多个子表的 `sheetId`、标题、行列数；按 URL 中的 `?sheet=<sheetId>` 定位子表后，使用 `FormattedValue` 与 `FormattedString` 读取整表范围，返回 `data.valueRange.values` 与一致的 `revision`。
 - 该表格中的超链接列返回对象数组而非纯字符串；转换为 CSV 时需要从对象中提取 `text` 或 `link`，直接字符串化会得到复杂结构。
-- 2026-12-29 补充实测：在开发者后台为应用身份开通 `sheets:spreadsheet`，并在目标知识库电子表格的「添加文档应用」中把应用设为可编辑；调用 `POST /open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/values_batch_update` 写回原值返回 `code=0`，核对单元格内容未变化。写入单个单元格时范围使用 `A1:A1` 这类起止相同的形式，且 `values` 必须是二维数组；`wp_site_feishu.py` 的回写实现按该形式构造请求。真实待部署队列回写验收需目标子表补充 `部署状态`、`部署结果`、`部署时间` 列与可识别 `域名` 列后执行。
+- 2026-12-29 补充实测：在开发者后台为应用身份开通 `sheets:spreadsheet`，并在目标知识库电子表格的「添加文档应用」中把应用设为可编辑；调用 `POST /open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/values_batch_update` 写回原值返回 `code=0`，核对单元格内容未变化。写入单个单元格时范围使用 `A1:A1` 这类起止相同的形式，且 `values` 必须是二维数组；`wp_site_feishu.py` 的回写实现按该形式构造请求。目标子表已追加 `域名`、`部署状态`、`部署结果`、`部署时间` 列并通过真实 `pull --dry-run` 读取校验（当前无待部署行）；真实待部署行回写验收待有测试行后执行。
 - 以下内容未在本次实测覆盖，仅依据[飞书开放平台官方文档](https://open.feishu.cn/document/)整理：多维表格记录的读写与批量接口、云空间文件清单与协作者接口、在线文档块接口、用户身份 OAuth 授权流程、跨区域国际版 Lark 端点以及云空间文档版本接口。接入这些能力前应按对应官方 API 文档核对权限、参数与限制并做最小范围验证。
 
 ## 参考文档
