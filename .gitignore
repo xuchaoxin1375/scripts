@@ -108,6 +108,7 @@ python/scrapling/*.scrapling_cli.blocked.html
 **/cf_config.json
 **/cf_config.csv
 **/cf_config.xlsx
+**/feishu_config.csv
 **/server_config.json
 **/servers.csv
 **/spaceship_config.json

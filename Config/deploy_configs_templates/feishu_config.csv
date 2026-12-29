@@ -1,0 +1,2 @@
+﻿app_id,app_secret,base_url,spreadsheet_url,spreadsheet_token,sheet_id,sheet_name,status_column,pending_value,result_column,time_column,notes
+your_app_id,your_app_secret,https://open.feishu.cn/open-apis,https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id>,<spreadsheet_token>,<sheet_id>,服务器总表,部署状态,待部署,部署结果,部署时间,模板：复制为本地 deploy_configs/feishu_config.csv 后填入真实值；spreadsheet_url 优先于 spreadsheet_token，sheet_id 优先于 sheet_name；应用身份需开通 sheets:spreadsheet:readonly（读取）与 sheets:spreadsheet（回写）并添加为文档可编辑协作者

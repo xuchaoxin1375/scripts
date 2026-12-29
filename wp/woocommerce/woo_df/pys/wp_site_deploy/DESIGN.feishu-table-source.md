@@ -49,10 +49,11 @@ flowchart LR
 
 代码位置：
 
-- `wp_site_deploy/feishu/client.py`：飞书开放平台最小客户端，负责获取并缓存 `tenant_access_token`、解析 wiki/sheets 链接、读取元数据与分块读取区域、分批写回单元格；不包含业务筛选与部署逻辑。
+- `wp_site_deploy/feishu/config.py`：本地配置 CSV 的路径发现、读取与校验（默认 `deploy_configs/feishu_config.csv`，支持 `--feishu-config`、`FEISHU_CONFIG_PATH` 与 `--no-feishu-config`）。
+- `wp_site_deploy/feishu/client.py`：飞书开放平台最小客户端，负责凭据/基址解析、获取并缓存 `tenant_access_token`、解析 wiki/sheets 链接、读取元数据与分块读取区域、分批写回单元格；不包含业务筛选与部署逻辑。
 - `wp_site_deploy/feishu/source.py`：拉取、状态筛选、表头映射、快照与 manifest 生成、预检衔接。
 - `wp_site_deploy/feishu/writeback.py`：结果分类、回写前重新定位行、状态冲突检查、分批写回与回写记录。
-- `wp_site_feishu.py`：用户命令行入口，提供 `pull`、`writeback`、`run` 子命令（`run` 为后续编排入口，见命令设计）。
+- `wp_site_feishu.py`：用户命令行入口，提供 `pull`、`writeback`、`run` 与只读 `config` 子命令（`config` 查看生效配置且不输出凭据明文）。
 - 测试位于 `wp_site_deploy/tests/test_feishu_*.py`，全部使用假客户端与合成表格数据，不访问真实飞书接口。
 
 ## 术语与状态定义
@@ -194,7 +195,7 @@ Python 入口为 `wp_site_feishu.py`，实际参数与示例以 `python wp_site_
 
 ## 权限、安全与隐私
 
-- 凭据从 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 环境变量读取（或后续增加仓库外本地配置路径）；不写入代码、manifest、日志或命令行示例。获取到的 `tenant_access_token` 只在进程内缓存，不落盘、不打印完整值。
+- 本地配置从 `deploy_configs/feishu_config.csv` 读取（单行 CSV，含 `app_id`、`app_secret`、`base_url`、默认 `spreadsheet_url`/`spreadsheet_token`、`sheet_id`/`sheet_name`、状态/结果/时间列名；`--feishu-config` > `FEISHU_CONFIG_PATH` > 默认路径，`--no-feishu-config` 禁用；模板见 [feishu_config.csv](../../../../../Config/deploy_configs_templates/feishu_config.csv)），环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 优先于配置文件中的凭据；真实配置由 `.gitignore` 排除，不写入代码、manifest、日志或命令行示例。`app_secret` 不出现在对象 `repr` 或 `config` 子命令输出中；获取到的 `tenant_access_token` 只在进程内缓存，不落盘、不打印完整值。
 - 拉取只需应用身份的 `sheets:spreadsheet:readonly`（或满足接口要求的等效 scope）；自动回写需要应用身份的 `sheets:spreadsheet` 等编辑类 scope，并需要在飞书文档权限中把应用添加为可编辑协作者或在知识库空间授予编辑权限。本次实测已在开发者后台为应用身份开通 `sheets:spreadsheet`，并在目标知识库电子表格中添加应用为可编辑协作者；通过 `values_batch_update` 写回原值验证权限与接口成功。
 - 飞书接口错误按错误码区分：`99991672` 提示检查应用身份 scope 与版本发布；`1310213`/`131006` 提示文档/知识库权限；429 遵守等待时间且只对读请求有界重试；写请求异常先回读确认。
 - 回写摘要只写简短结果，不写本机绝对路径、凭据、服务器 IP 或表格外的业务数据；完整日志与结果 CSV 保存在仓库外的轮次目录。
@@ -221,6 +222,7 @@ Python 入口为 `wp_site_feishu.py`，实际参数与示例以 `python wp_site_
 
 - 离线单测已覆盖（假飞书客户端与合成表格）：wiki/sheets 链接解析与子表选择、token 缓存与刷新、分块读取、富文本单元格展开、状态列筛选与空白处理、表头别名映射与未识别列警告、缺少列/重复域名/非法字段/无待部署行、revision 变化中止、服务器与反代目标预检、快照与 manifest 生成、多服务器分组、结果分类到四种状态、回写前按域名重定位与状态冲突跳过、回写幂等续跑、默认预览与 `--apply`、回写请求失败后续跑、日志不含凭据。
 - 编排测试已覆盖：mock 完整部署返回不同结果与退出码，验证按服务器分组执行、显式 ledger 与结果路径、`--no-writeback`、写回失败时的退出码与提示、中断时不自动回写。
+- 本地配置测试已覆盖：显式/环境变量/默认路径解析、禁用配置、未知列/缺列/多行报错、`app_secret` 脱敏、环境变量凭据覆盖配置、`config` 子命令脱敏输出、CLI 无 `--url` 使用配置默认目标与列名，以及显式 `--url` 覆盖配置目标；真实入口在未设置凭据环境变量时通过 `config` 与无 `--url` 的 `pull --dry-run` 验证配置生效。
 - 已完成的真实只读验收：应用编辑权限、表格可编辑协作者权限、`域名`/部署状态列/`CF账号` 列准备、108 个存量 active zone 补登记后的行与列核对、`old` 表匹配字段补齐后的单元格核对，以及 `pull --dry-run` 表头与列映射核对（追加后共 911 行，最新 revision 35，仍无待部署行）。
 - 真实待部署行验收待执行：由负责人准备测试行或把测试行设为 `待部署` 后，运行 `pull` 生成快照；回写先预览确认变更单元格，再对测试行执行 `--apply` 并复核状态列、结果列与本地回写记录。真实验收不提交任何真实表格内容、域名或凭据。
 

@@ -111,10 +111,16 @@ setx PsModulePath C:/repos/scripts/PS
 
 ## 飞书表格待部署队列来源
 
-除了手工准备主表，也可以用飞书在线表格作为待部署队列（入口 `wp_site_feishu.py`）。前置条件：自建应用凭据放在环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`；应用身份开通 `sheets:spreadsheet:readonly` 读取，自动回写还需 `sheets:spreadsheet` 等编辑类 scope 以及目标文档/知识库节点的编辑权限；目标子表准备独立的 `部署状态` 列（待部署/已部署/待人工/部署失败）及可选的 `部署结果`、`部署时间` 列，建站列沿用统一主表字段与别名规则。
+除了手工准备主表，也可以用飞书在线表格作为待部署队列（入口 `wp_site_feishu.py`）。前置条件：自建应用凭据与默认目标表从本地未提交的 `deploy_configs/feishu_config.csv` 读取（模板见 [feishu_config.csv](../../../../Config/deploy_configs_templates/feishu_config.csv)，复制到本机后填入真实值；也可用 `--feishu-config` 或 `FEISHU_CONFIG_PATH` 指定路径，`--no-feishu-config` 忽略配置；环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 优先于配置文件凭据）；应用身份开通 `sheets:spreadsheet:readonly` 读取，自动回写还需 `sheets:spreadsheet` 等编辑类 scope 以及目标文档/知识库节点的编辑权限；目标子表准备独立的 `部署状态` 列（待部署/已部署/待人工/部署失败）及可选的 `部署结果`、`部署时间` 列，建站列沿用统一主表字段与别名规则。
 
 ```powershell
-# 只读预览待部署行、服务器分组与预检结果（不写快照）
+# 查看生效配置（app_secret 脱敏显示，不访问飞书 API）
+python $pys/wp_site_feishu.py config
+
+# 使用配置中的默认目标表与列名做只读预览（不写快照）
+python $pys/wp_site_feishu.py pull --dry-run
+
+# 只读预览待部署行、服务器分组与预检结果（显式指定链接）
 python $pys/wp_site_feishu.py pull --url 'https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id>' --dry-run
 
 # 拉取最新状态并生成快照与 manifest（默认 deploy_results/feishu/ 下）
@@ -128,6 +134,7 @@ python $pys/wp_site_feishu.py writeback --manifest /path/to/round/manifest.json 
 python $pys/wp_site_feishu.py run --url 'https://sample.feishu.cn/sheets/<spreadsheet_token>?sheet=<sheet_id>' -- --cf-account account2
 ```
 
+- 配置文件为单行 CSV：`app_id`、`app_secret`、`base_url`、`spreadsheet_url`、`spreadsheet_token`、`sheet_id`、`sheet_name`、`status_column`、`pending_value`、`result_column`、`time_column`、`notes`；`spreadsheet_url` 优先于 `spreadsheet_token`，`sheet_id` 优先于 `sheet_name`；命令行未传目标链接与列名时使用配置默认值，命令行显式参数（含空字符串关闭回写列）仍优先。
 - `pull` 只按 `部署状态` 去除首尾空白后精确等于 `待部署` 筛选全部行；表头、逐行建站字段、服务器与反代目标在拉取阶段校验，CF 账号/人员映射/模板等完整部署预检仍由完整部署入口执行；无待部署行时正常退出且不生成快照。
 - 默认快照目录为 `deploy_results/feishu/<spreadsheet_token>-<sheet_id>/<时间戳>/`，含 `manifest.json` 与 `table.csv`（单服务器）或按服务器拆分的 `table-<server>.csv`；同来源共用稳定部署记录 `deploy_results/feishu/<spreadsheet_token>-<sheet_id>.deploy-ledger.json`。拉取期间 `revision` 变化会中止，要求重跑。
 - 结果回写前会重新读取当前表格按域名定位行并核对部署状态；找不到、重复或状态已被人工修改的行记为冲突并跳过，不覆盖人工修改；`writeback` 默认只预览，`--apply` 才写入并生成 `writeback.json` 回写记录。需要重试的行请人工把 `部署状态` 改回 `待部署`。

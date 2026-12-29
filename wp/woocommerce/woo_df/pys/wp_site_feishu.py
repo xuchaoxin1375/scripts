@@ -6,7 +6,9 @@
     python wp_site_feishu.py writeback --manifest /path/to/manifest.json --result /path/to/result.csv [--apply]
     python wp_site_feishu.py run --url <飞书链接> [--no-writeback] -- [完整部署参数...]
 
-凭据通过环境变量 ``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET`` 提供；
+凭据与默认目标表从本地 ``deploy_configs/feishu_config.csv`` 读取（可用
+``--feishu-config`` 或 ``FEISHU_CONFIG_PATH`` 指定）；环境变量
+``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET`` 优先于配置文件中的凭据。
 快照与 manifest 默认写入桌面 deploy_results/feishu/ 下。
 """
 
@@ -34,13 +36,85 @@ from wp_site_deploy.exit_codes import (
     EXIT_INTERRUPTED,
     EXIT_OK,
 )
+from wp_site_deploy.feishu import config as feishu_config
 from wp_site_deploy.feishu import source, writeback
-from wp_site_deploy.feishu.client import FeishuClient
+from wp_site_deploy.feishu.client import DEFAULT_BASE_URL, FeishuClient
 
 
-def build_client() -> FeishuClient:
+def build_client(
+    config_path: str = "",
+    *,
+    use_config_file: bool = True,
+) -> FeishuClient:
     """创建飞书客户端；测试可通过替换该函数注入假客户端。"""
-    return FeishuClient()
+    return FeishuClient(
+        config_path=config_path or None,
+        use_config_file=use_config_file,
+    )
+
+
+def _build_client_for_args(args: argparse.Namespace) -> FeishuClient:
+    return build_client(
+        str(getattr(args, "feishu_config", "") or ""),
+        use_config_file=not bool(getattr(args, "no_feishu_config", False)),
+    )
+
+
+def _load_args_feishu_config(args: argparse.Namespace) -> feishu_config.FeishuConfig:
+    return feishu_config.load_feishu_config(
+        str(getattr(args, "feishu_config", "") or "") or None,
+        disabled=bool(getattr(args, "no_feishu_config", False)),
+    )
+
+
+def _apply_feishu_config_defaults(
+    args: argparse.Namespace, cfg: feishu_config.FeishuConfig
+) -> None:
+    """把配置中的默认目标与列名应用到尚未显式指定的参数。"""
+    if hasattr(args, "status_column"):
+        if getattr(args, "status_column", None) is None:
+            args.status_column = cfg.status_column or source.DEFAULT_STATUS_COLUMN
+        if getattr(args, "pending_value", None) is None:
+            args.pending_value = cfg.pending_value or source.DEFAULT_PENDING_VALUE
+        if getattr(args, "result_column", None) is None:
+            args.result_column = cfg.result_column or source.DEFAULT_RESULT_COLUMN
+        if getattr(args, "time_column", None) is None:
+            args.time_column = cfg.time_column or source.DEFAULT_TIME_COLUMN
+    if hasattr(args, "url") and not args.url and not args.spreadsheet_token:
+        if cfg.spreadsheet_url:
+            args.url = cfg.spreadsheet_url
+        elif cfg.spreadsheet_token:
+            args.spreadsheet_token = cfg.spreadsheet_token
+        if not args.sheet_id and not args.sheet_name:
+            if cfg.sheet_id:
+                args.sheet_id = cfg.sheet_id
+            elif cfg.sheet_name:
+                args.sheet_name = cfg.sheet_name
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    cfg = getattr(args, "_feishu_config", feishu_config.FeishuConfig())
+    env_id = os.environ.get("FEISHU_APP_ID", "").strip()
+    env_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
+    app_id = env_id or cfg.app_id
+    app_secret = env_secret or cfg.app_secret
+    base_url = cfg.base_url or DEFAULT_BASE_URL
+    print(f"飞书配置文件：{cfg.path if cfg.path is not None else '未找到'}")
+    print(f"app_id：{app_id or '(未配置)'}{'（环境变量覆盖）' if env_id else ''}")
+    print(f"app_secret：{'已配置' if app_secret else '未配置'}"
+          f"{'（环境变量覆盖）' if env_secret else ''}")
+    print(f"base_url：{base_url}")
+    print(f"spreadsheet_url：{cfg.spreadsheet_url or '(未配置)'}")
+    print(f"spreadsheet_token：{cfg.spreadsheet_token or '(未配置)'}")
+    print(f"sheet_id：{cfg.sheet_id or '(未配置)'}")
+    print(f"sheet_name：{cfg.sheet_name or '(未配置)'}")
+    print(f"status_column：{cfg.status_column or source.DEFAULT_STATUS_COLUMN}")
+    print(f"pending_value：{cfg.pending_value or source.DEFAULT_PENDING_VALUE}")
+    print(f"result_column：{cfg.result_column or source.DEFAULT_RESULT_COLUMN}")
+    print(f"time_column：{cfg.time_column or source.DEFAULT_TIME_COLUMN}")
+    if cfg.notes:
+        print(f"notes：{cfg.notes}")
+    return EXIT_OK
 
 
 def run_full_deploy(
@@ -128,7 +202,7 @@ def _print_pull_summary(outcome: source.PullOutcome) -> None:
 
 
 def _cmd_pull(args: argparse.Namespace) -> int:
-    client = build_client()
+    client = _build_client_for_args(args)
     try:
         outcome = source.pull_sheet(
             client, dry_run=bool(args.dry_run), **_pull_kwargs(args)
@@ -172,7 +246,7 @@ def _print_writeback_summary(outcome: writeback.WritebackOutcome) -> None:
 
 
 def _cmd_writeback(args: argparse.Namespace) -> int:
-    client = build_client()
+    client = _build_client_for_args(args)
     try:
         outcome = writeback.run_writeback(
             client,
@@ -217,7 +291,7 @@ def _combine_deploy_exit(codes: Sequence[int]) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    client = build_client()
+    client = _build_client_for_args(args)
     try:
         outcome = source.pull_sheet(
             client,
@@ -284,7 +358,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_FAILED if deploy_exit == EXIT_OK else deploy_exit
-    client = build_client()
+    client = _build_client_for_args(args)
     try:
         wb_outcome = writeback.run_writeback(
             client,
@@ -300,51 +374,79 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return deploy_exit
 
 
+def _add_feishu_config_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--feishu-config",
+        default="",
+        metavar="CSV",
+        help=(
+            "飞书配置 CSV 路径；未指定时优先读取环境变量 FEISHU_CONFIG_PATH，"
+            "否则读取 deploy_configs/feishu_config.csv（存在才使用）。"
+        ),
+    )
+    group.add_argument(
+        "--no-feishu-config",
+        action="store_true",
+        help="忽略飞书配置 CSV（不读取默认路径或 FEISHU_CONFIG_PATH），仅使用命令行参数与环境变量。",
+    )
+
+
 def _add_pull_arguments(parser: argparse.ArgumentParser) -> None:
+    _add_feishu_config_arguments(parser)
     parser.add_argument(
         "--url",
         default="",
-        help="飞书表格链接：/sheets/<spreadsheet_token>?sheet=<sheetId> 或 /wiki/<node_token>?sheet=<sheetId>。",
+        help=(
+            "飞书表格链接：/sheets/<spreadsheet_token>?sheet=<sheetId> 或 "
+            "/wiki/<node_token>?sheet=<sheetId>；未指定 --url/--spreadsheet-token 时读取配置中的默认链接。"
+        ),
     )
     parser.add_argument(
         "--spreadsheet-token",
         default="",
-        help="直接指定电子表格 token；与 --url 互斥。",
+        help="直接指定电子表格 token；与 --url 互斥；未指定链接时可回退配置中的 spreadsheet_token。",
     )
     parser.add_argument(
         "--sheet-id",
         default="",
-        help="目标子表 sheetId；优先级高于链接中的 ?sheet=。",
+        help="目标子表 sheetId；优先级高于链接中的 ?sheet=；目标来自配置时可回退配置中的 sheet_id。",
     )
     parser.add_argument(
         "--sheet-name",
         default="",
-        help="按子表名称选择；与 --sheet-id 互斥。",
+        help="按子表名称选择；与 --sheet-id 互斥；目标来自配置时可回退配置中的 sheet_name。",
     )
     parser.add_argument(
         "--status-column",
-        default=source.DEFAULT_STATUS_COLUMN,
-        help=f"部署状态列名，默认 {source.DEFAULT_STATUS_COLUMN}。",
+        default=None,
+        help=(
+            "部署状态列名；未指定时优先读取飞书配置中的 status_column，"
+            f"其次默认 {source.DEFAULT_STATUS_COLUMN}。"
+        ),
     )
     parser.add_argument(
         "--pending-value",
-        default=source.DEFAULT_PENDING_VALUE,
-        help=f"待部署筛选值，默认 {source.DEFAULT_PENDING_VALUE}。",
+        default=None,
+        help=(
+            "待部署筛选值；未指定时优先读取飞书配置中的 pending_value，"
+            f"其次默认 {source.DEFAULT_PENDING_VALUE}。"
+        ),
     )
     parser.add_argument(
         "--result-column",
-        default=source.DEFAULT_RESULT_COLUMN,
+        default=None,
         help=(
-            f"回写结果摘要列名，默认 {source.DEFAULT_RESULT_COLUMN}；"
-            "传入空字符串表示关闭该列回写。"
+            "回写结果摘要列名；未指定时优先读取飞书配置中的 result_column，"
+            f"其次默认 {source.DEFAULT_RESULT_COLUMN}；传入空字符串表示关闭该列回写。"
         ),
     )
     parser.add_argument(
         "--time-column",
-        default=source.DEFAULT_TIME_COLUMN,
+        default=None,
         help=(
-            f"回写时间列名，默认 {source.DEFAULT_TIME_COLUMN}；"
-            "传入空字符串表示关闭该列回写。"
+            "回写时间列名；未指定时优先读取飞书配置中的 time_column，"
+            f"其次默认 {source.DEFAULT_TIME_COLUMN}；传入空字符串表示关闭该列回写。"
         ),
     )
     parser.add_argument(
@@ -375,8 +477,12 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "退出码：0=成功或无待部署行；1=读取/校验/权限/回写失败或存在冲突；"
             "3=部署激活等待超时；130=用户中断。\n\n"
-            "凭据：从环境变量 FEISHU_APP_ID、FEISHU_APP_SECRET 读取，不写入代码或日志。\n\n"
+            "配置与凭据：默认读取 deploy_configs/feishu_config.csv（可用 --feishu-config 或 "
+            "FEISHU_CONFIG_PATH 指定，--no-feishu-config 禁用）；环境变量 FEISHU_APP_ID、"
+            "FEISHU_APP_SECRET 优先于配置文件中的凭据。配置中的默认目标表与列名仅在命令行未显式提供时生效。\n\n"
             "示例：\n"
+            "  # 查看生效配置（app_secret 脱敏显示）\n"
+            "  python wp_site_feishu.py config\n\n"
             "  # 只读预览：拉取表格并校验待部署行与服务器分组，不写快照\n"
             "  python wp_site_feishu.py pull --url https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id> --dry-run\n\n"
             "  # 拉取并生成快照与 manifest（不修改飞书表格）\n"
@@ -416,6 +522,7 @@ def build_parser() -> argparse.ArgumentParser:
             "默认只预览计划，不修改飞书表格。"
         ),
     )
+    _add_feishu_config_arguments(wb)
     wb.add_argument("--manifest", required=True, help="本轮 manifest.json 路径。")
     wb.add_argument(
         "--result",
@@ -459,6 +566,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="部署完成后不回写飞书，仅保留本地结果。",
     )
     run.set_defaults(handler=_cmd_run)
+
+    cfg_cmd = sub.add_parser(
+        "config",
+        help="查看飞书配置来源与生效值（凭据脱敏）",
+        description=(
+            "只读显示当前飞书配置文件路径、生效的 app_id/app_secret 来源状态、"
+            "默认目标表与回写列名；不访问飞书 API，不输出 app_secret 明文。"
+        ),
+    )
+    _add_feishu_config_arguments(cfg_cmd)
+    cfg_cmd.set_defaults(handler=_cmd_config)
     return parser
 
 
@@ -482,6 +600,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_warnings(profile.warnings)
         if args.command == "run":
             args.deploy_args = deploy_args
+        cfg = _load_args_feishu_config(args)
+        args._feishu_config = cfg
+        _apply_feishu_config_defaults(args, cfg)
         return int(args.handler(args))
     except DeployError as exc:
         print(f"错误：{exc}", file=sys.stderr)

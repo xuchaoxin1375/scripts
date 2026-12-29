@@ -9,12 +9,14 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Self
 from urllib.parse import quote
 
 import requests
 
 from ..errors import ConfigError, DeployError
+from . import config as feishu_config
 
 DEFAULT_BASE_URL = "https://open.feishu.cn/open-apis"
 _TOKEN_ENV_ID = "FEISHU_APP_ID"
@@ -80,7 +82,9 @@ class FeishuClient:
         app_id: str | None = None,
         app_secret: str | None = None,
         *,
-        base_url: str = DEFAULT_BASE_URL,
+        base_url: str | None = None,
+        config_path: str | Path | None = None,
+        use_config_file: bool = True,
         session: Any = None,
         timeout: float = 30.0,
         max_retries: int = 2,
@@ -89,6 +93,8 @@ class FeishuClient:
         chunk_rows: int = 500,
         token_margin: float = 300.0,
     ) -> None:
+        if not use_config_file and config_path not in (None, ""):
+            raise ConfigError("use_config_file=False 时不能同时指定 config_path。")
         resolved_id = (
             app_id if app_id is not None else os.environ.get(_TOKEN_ENV_ID, "")
         ).strip()
@@ -97,14 +103,40 @@ class FeishuClient:
             if app_secret is not None
             else os.environ.get(_TOKEN_ENV_SECRET, "")
         ).strip()
+        config: feishu_config.FeishuConfig | None = None
+        config_env_set = bool(
+            os.environ.get(feishu_config.ENV_CONFIG_PATH, "").strip()
+        )
+        if use_config_file and (
+            config_path not in (None, "")
+            or config_env_set
+            or not resolved_id
+            or not resolved_secret
+        ):
+            config = feishu_config.load_feishu_config(config_path)
+            if not resolved_id:
+                resolved_id = config.app_id
+            if not resolved_secret:
+                resolved_secret = config.app_secret
         if not resolved_id or not resolved_secret:
             raise ConfigError(
                 f"缺少飞书应用凭据：请设置环境变量 {_TOKEN_ENV_ID} 与 {_TOKEN_ENV_SECRET}，"
-                "或通过本地未提交配置提供；不要把凭据写入仓库文件或命令行示例。"
+                f"或在本地未提交配置 {feishu_config.FEISHU_CONFIG_FILENAME}"
+                f"（{feishu_config.ENV_CONFIG_PATH} 可覆盖路径）中配置 app_id、app_secret；"
+                "不要把凭据写入仓库文件或命令行示例。"
             )
+        resolved_base_url = (
+            base_url
+            if base_url is not None
+            else (
+                config.base_url
+                if config is not None and config.base_url
+                else DEFAULT_BASE_URL
+            )
+        ).strip().rstrip("/") or DEFAULT_BASE_URL
         self._app_id = resolved_id
         self._app_secret = resolved_secret
-        self._base_url = str(base_url).rstrip("/")
+        self._base_url = resolved_base_url
         self._session = session if session is not None else requests.Session()
         self._owns_session = session is None
         self.timeout = float(timeout)

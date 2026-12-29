@@ -102,7 +102,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 前置条件：
 
-- 飞书自建应用凭据从环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 读取，不写入仓库、脚本或日志；
+- 飞书自建应用凭据与默认目标表从本地未提交配置 `deploy_configs/feishu_config.csv` 读取（路径优先级：`--feishu-config` > `FEISHU_CONFIG_PATH` > 默认路径；`--no-feishu-config` 忽略配置文件）；环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 优先于配置文件中的凭据。模板见 [feishu_config.csv](../../../../../Config/deploy_configs_templates/feishu_config.csv)，不把真实凭据提交仓库或写入日志；
 - 拉取需要应用身份的 `sheets:spreadsheet:readonly`（或等效只读 scope）；自动回写需要应用身份的 `sheets:spreadsheet` 等编辑类 scope，并需要应用对目标文档或知识库节点具备编辑权限；
 - 目标子表需包含可识别的建站列（域名等，兼容中文别名与 `site_table.json` 别名配置）和独立的 `部署状态` 列；需要回写时还需 `部署结果`、`部署时间` 列。列名可用参数修改，传入空字符串可关闭对应回写列；
 - 服务器配置按 `--server-config`、部署默认参数或自动发现规则加载（优先 `servers.csv`，兼容旧版 `server_config.json`）；`pull` 会校验逐行建站字段、服务器映射与反代目标，CF 账号、人员映射、模板目录等完整部署预检仍由完整部署入口在远端写入前执行。
@@ -111,6 +111,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 | 模式 | 命令 | 读取/写入行为 | 结果与失败表现 |
 | --- | --- | --- | --- |
+| 配置检查 | `config` | 只读打印配置文件路径、凭据是否已配置（`app_secret` 不显示明文）与生效默认值；不访问飞书 API | 输出配置来源、默认目标表与列名；0=成功，1=配置文件无效 |
 | 只读预览 | `pull --dry-run` | 只读取飞书表格并做本地校验，不写快照、不写飞书 | 输出待部署行数、服务器分组与样例域名；0=通过（含无待部署行），1=读取/校验/配置错误 |
 | 生成快照 | `pull` | 只读飞书表格，将本轮快照与 manifest 写到仓库外 `deploy_results/feishu/` | 输出快照目录、manifest、每台服务器快照文件与稳定部署记录路径；不修改飞书表格 |
 | 回写预览 | `writeback --manifest ... --result ...` | 重新读取当前表格与结果 CSV，只计算回写计划，不写单元格 | 列出计划变更、跳过与冲突；有冲突或错误返回 1 |
@@ -119,6 +120,7 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 关键行为与边界：
 
+- 配置文件为单行 CSV：`app_id`、`app_secret`、`base_url`、`spreadsheet_url`、`spreadsheet_token`、`sheet_id`、`sheet_name`、`status_column`、`pending_value`、`result_column`、`time_column`、`notes`；`spreadsheet_url` 优先于 `spreadsheet_token`，`sheet_id` 优先于 `sheet_name`。命令行未传 `--url`/`--spreadsheet-token` 时使用配置中的默认目标；未显式传状态/结果/时间列时使用配置列名，配置留空回退内置默认，命令行显式空字符串仍可关闭对应回写列。
 - 默认待部署筛选值为 `部署状态 = 待部署`（去除首尾空白后精确匹配）；无待部署行时正常退出且不创建轮次目录。
 - 拉取前记录元数据 `revision`，读完再次核对；若拉取期间版本变化会中止并提示重跑，避免生成跨版本混合快照。
 - 快照文件使用统一建站主表的规范英文列（仅包含源表中可识别的建站列）；默认目录为 `deploy_results/feishu/<spreadsheet_token>-<sheet_id>/<yyyyMMdd-HHmmss>/`，包含 `manifest.json` 与 `table.csv`（单服务器）或 `table-<server>.csv`（多服务器按服务器拆分，manifest 记录每行对应的源表行号与快照行号）。同一来源跨轮次共用 `deploy_results/feishu/<spreadsheet_token>-<sheet_id>.deploy-ledger.json` 部署记录，便于已完成阶段跳过。
@@ -130,6 +132,10 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 常用示例（`$pys` 指 `wp/woocommerce/woo_df/pys`）：
 
 ```powershell
+python $pys/wp_site_feishu.py config
+
+python $pys/wp_site_feishu.py pull --dry-run
+
 python $pys/wp_site_feishu.py pull --url 'https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id>' --dry-run
 
 python $pys/wp_site_feishu.py pull --url 'https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id>'
@@ -157,6 +163,7 @@ python $pys/wp_site_feishu.py run --url 'https://sample.feishu.cn/sheets/<spread
 | 配置 | 默认解析 |
 | --- | --- |
 | 部署默认参数 | 显式 `--defaults PATH` 优先；否则自动查找 `DEPLOY_CONFIGS/deploy_defaults.json`（默认 `DESKTOP/deploy_configs/deploy_defaults.json`）；`--no-defaults` 可关闭自动发现 |
+| 飞书配置 | 显式 `--feishu-config PATH` 优先；否则 `FEISHU_CONFIG_PATH`；否则 `deploy_configs/feishu_config.csv`（存在才使用）；`--no-feishu-config` 可关闭自动发现；环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 优先于配置文件凭据 |
 | 服务器配置 | `DESKTOP/deploy_configs/servers.csv`；不存在时回退同目录 `server_config.json`；`DEPLOY_CONFIGS` 可覆盖目录；显式 `--server-config` 可指定 `.csv` 或 `.json` |
 | Cloudflare 账号配置 | 同目录下的 `cf_config.csv`、`cf_config.xlsx`、`cf_config.xls`、旧版 `cf_config.json`（含 `accounts` 时才可用作账号配置）；也可用 `--cf-config` 指定 |
 | Cloudflare 默认参数配置 | 显式 `--cf-defaults` 优先；否则账号配置为 CSV/Excel 时查找同目录 `cf_config.json`，账号配置为旧版 JSON 时读取其自身顶层字段 |

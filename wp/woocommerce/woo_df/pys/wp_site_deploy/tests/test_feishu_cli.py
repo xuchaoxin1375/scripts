@@ -21,6 +21,20 @@ RESULT_FIELDS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _isolate_feishu_config(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """避免测试读取本机 deploy_configs 下的真实飞书配置。"""
+    monkeypatch.setenv(
+        "DEPLOY_CONFIGS", str(tmp_path_factory.mktemp("deploy-configs"))
+    )
+    monkeypatch.delenv("FEISHU_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("FEISHU_APP_ID", raising=False)
+    monkeypatch.delenv("FEISHU_APP_SECRET", raising=False)
+
+
 def _write_result(path: Path, rows: list[dict[str, Any]]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
@@ -91,7 +105,7 @@ def test_cli_pull_dry_run_and_real(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     client = _client()
-    monkeypatch.setattr(wp_site_feishu, "build_client", lambda: client)
+    monkeypatch.setattr(wp_site_feishu, "build_client", lambda *args, **kwargs: client)
     server_cfg = _server_config(tmp_path)
     url = "https://sample.feishu.cn/sheets/sht1?sheet=s01"
     code = wp_site_feishu.main(
@@ -114,7 +128,7 @@ def test_cli_pull_dry_run_and_real(
     assert client.closed is True
 
     client2 = _client()
-    monkeypatch.setattr(wp_site_feishu, "build_client", lambda: client2)
+    monkeypatch.setattr(wp_site_feishu, "build_client", lambda *args, **kwargs: client2)
     code = wp_site_feishu.main(
         [
             "pull",
@@ -169,7 +183,7 @@ def test_cli_writeback_preview_and_apply(
             {"domain": "example.org", "errors": "预检失败"},
         ],
     )
-    monkeypatch.setattr(wp_site_feishu, "build_client", lambda: client)
+    monkeypatch.setattr(wp_site_feishu, "build_client", lambda *args, **kwargs: client)
     code = wp_site_feishu.main(
         [
             "writeback",
@@ -209,7 +223,7 @@ def test_cli_run_single_and_multi_server(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     client = _client()
-    monkeypatch.setattr(wp_site_feishu, "build_client", lambda: client)
+    monkeypatch.setattr(wp_site_feishu, "build_client", lambda *args, **kwargs: client)
     calls: list[dict[str, Any]] = []
 
     def fake_runner(
@@ -282,7 +296,7 @@ def test_cli_run_no_writeback_and_failure_exit(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     client = _client()
-    monkeypatch.setattr(wp_site_feishu, "build_client", lambda: client)
+    monkeypatch.setattr(wp_site_feishu, "build_client", lambda *args, **kwargs: client)
 
     def failing_runner(
         table_path: Path,
@@ -324,7 +338,7 @@ def test_cli_run_no_writeback_and_failure_exit(
 
     # 自动回写后：部署失败状态写入，但部署退出码仍使 CLI 返回 1
     client2 = _client()
-    monkeypatch.setattr(wp_site_feishu, "build_client", lambda: client2)
+    monkeypatch.setattr(wp_site_feishu, "build_client", lambda *args, **kwargs: client2)
     code = wp_site_feishu.main(
         [
             "run",
@@ -349,7 +363,7 @@ def test_cli_run_dry_run_and_interrupt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _client()
-    monkeypatch.setattr(wp_site_feishu, "build_client", lambda: client)
+    monkeypatch.setattr(wp_site_feishu, "build_client", lambda *args, **kwargs: client)
     called: list[str] = []
 
     def runner(*args: Any) -> int:

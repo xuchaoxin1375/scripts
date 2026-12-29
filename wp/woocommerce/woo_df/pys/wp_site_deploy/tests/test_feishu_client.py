@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -52,9 +53,13 @@ def test_column_letter() -> None:
         column_letter(0)
 
 
-def test_missing_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("FEISHU_APP_ID", raising=False)
     monkeypatch.delenv("FEISHU_APP_SECRET", raising=False)
+    monkeypatch.delenv("FEISHU_CONFIG_PATH", raising=False)
+    monkeypatch.setenv("DEPLOY_CONFIGS", str(tmp_path))
     with pytest.raises(ConfigError, match="缺少飞书应用凭据"):
         FeishuClient()
 

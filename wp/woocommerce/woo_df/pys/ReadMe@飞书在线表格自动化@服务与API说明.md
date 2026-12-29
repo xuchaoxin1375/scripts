@@ -8,7 +8,7 @@
 
 - [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md)：本仓库建站主表的字段、解析与导出约定；飞书表格来源沿用该文的字段模型与校验边界。
 - [飞书表格待部署队列接入设计](wp_site_deploy/DESIGN.feishu-table-source.md)：把飞书在线表格作为待部署队列的拉取、快照、完整部署集成与结果回写设计及实现边界。
-- [wp_site_deploy 部署说明](wp_site_deploy/README.md)：`wp_site_feishu.py` 的 `pull`、`writeback`、`run` 命令、快照目录与回写规则。
+- [wp_site_deploy 部署说明](wp_site_deploy/README.md)：`wp_site_feishu.py` 的 `pull`、`writeback`、`run`、`config` 命令、本地配置、快照目录与回写规则。
 
 ## 结论摘要
 
@@ -85,7 +85,7 @@
 - **应用身份的 `tenant_access_token`**：以应用自身身份调用，适合后台任务和无人值守脚本。自建应用用 App ID(应用唯一标识)与 App Secret 调用 `POST /open-apis/auth/v3/tenant_access_token/internal` 获取，响应包含 `tenant_access_token` 与过期时间(本次实测字段为 `expire`，值 7200 秒)；官方文档说明有效期最长约 2 小时，应在服务端缓存并在临近过期时刷新，不要硬编码固定有效期；请求体与返回字段见[自建应用获取 tenant_access_token](https://open.feishu.cn/document/server-docs/authentication-management/access-token/tenant_access_token_internal)。
 - **用户身份的 `user_access_token`**：以登录用户身份调用，能读写的数据范围与该用户本人一致，适合代替用户操作其个人云文档。获取需要 OAuth(Open Authorization，开放授权)授权码流程，需在开发者后台配置重定向地址；该流程需要浏览器交互与用户授权，本文不展开。
 
-App ID 与 App Secret 属于应用凭据，不要写入仓库、脚本常量或日志；建议通过环境变量或仓库外的本地凭据文件注入。请求示例中的 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 均为环境变量名。App ID 与 App Secret 的获取位置见[常用直达入口](#常用直达入口)。
+App ID 与 App Secret 属于应用凭据，不要写入仓库、脚本常量或日志；建议通过仓库外的本地凭据文件注入，或使用环境变量。本仓库 `wp_site_feishu.py` 默认读取本地未提交的 `deploy_configs/feishu_config.csv`（模板见 [feishu_config.csv](../../../../Config/deploy_configs_templates/feishu_config.csv)，含应用凭据、API 基址、默认目标表与回写列名；可用 `--feishu-config` 或 `FEISHU_CONFIG_PATH` 指定路径，`--no-feishu-config` 禁用）；环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 优先于配置文件中的凭据。请求示例中的 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 均为环境变量名。App ID 与 App Secret 的获取位置见[常用直达入口](#常用直达入口)。
 
 ### 接口申请与文档授权
 
@@ -185,7 +185,7 @@ flowchart LR
 
 ### 步骤说明
 
-1. 准备应用凭据：在[飞书开放平台开发者后台](https://open.feishu.cn/app)选择应用，在“基础信息 > 凭证与基础信息”获取 App ID 与 App Secret（步骤见[如何获取应用的 App ID](https://open.feishu.cn/document/faq/trouble-shooting/how-to-obtain-app-id?lang=zh-CN)），放入环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，不要在命令行历史或仓库文件中硬编码。
+1. 准备应用凭据：在[飞书开放平台开发者后台](https://open.feishu.cn/app)选择应用，在“基础信息 > 凭证与基础信息”获取 App ID 与 App Secret（步骤见[如何获取应用的 App ID](https://open.feishu.cn/document/faq/trouble-shooting/how-to-obtain-app-id?lang=zh-CN)），填入仓库外的本地配置文件（本仓库 `wp_site_feishu.py` 使用 `deploy_configs/feishu_config.csv`）或环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，不要在命令行历史、仓库文件或日志中硬编码凭据。
 2. 获取 `tenant_access_token`：调用 `POST /open-apis/auth/v3/tenant_access_token/internal`（见[自建应用获取 tenant_access_token](https://open.feishu.cn/document/server-docs/authentication-management/access-token/tenant_access_token_internal)），检查 `code` 为 `0`，保存 token 与过期时间；后续请求统一带 `Authorization: Bearer <access_token>`。
 3. 解析链接：`/sheets/` 链接直接取 `/sheets/` 后的路径段作为 `spreadsheet_token`；`/wiki/` 链接调用 `GET /open-apis/wiki/v2/spaces/get_node?token=<node_token>`（见[获取知识空间节点信息](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/get_node)），取 `data.node.obj_type` 与 `data.node.obj_token`；如果 `obj_type` 不是 `sheet`，说明该节点不是电子表格，应改用对应的多维表格、文档或文件 API。
 4. 读取表格元数据：调用 `GET /open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/metainfo`（见[获取表格元数据](https://open.feishu.cn/document/server-docs/historic-version/docs/sheets/obtain-spreadsheet-metadata)），保存 `data.properties.revision`、`data.properties.title` 与 `data.sheets[]`；URL 中带 `?sheet=<sheetId>` 时按 `sheetId` 匹配目标子表，否则可按标题选择或处理全部子表。
