@@ -96,6 +96,51 @@ python $pys/deploy_wpsitesonline.py --cf-account account2 `
 
 直接调用 Python 时不读取 PowerShell 会话变量（如 `$cf_config`、`$spaceship_config`），也不使用 `PYS`、`PYTHON` 环境变量（这两个变量只供 PowerShell 包装定位包目录与解释器）；配置路径按下方“配置发现顺序”解析，或通过命令行参数显式传入。
 
+## 飞书表格待部署队列来源
+
+`wp_site_feishu.py` 把飞书在线表格作为待部署队列来源：读取目标子表最新状态，筛选部署状态等于待部署的全部行，生成本地统一建站主表快照并交给现有完整线上部署流程；部署结束后可按结果 CSV 回写最终状态、结果摘要与时间。完整设计、边界与未覆盖项见 [飞书表格待部署队列接入设计](DESIGN.feishu-table-source.md)，飞书服务区分与 API 说明见 [飞书在线表格自动化说明](../ReadMe@飞书在线表格自动化@服务与API说明.md)。
+
+前置条件：
+
+- 飞书自建应用凭据从环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 读取，不写入仓库、脚本或日志；
+- 拉取需要应用身份的 `sheets:spreadsheet:readonly`（或等效只读 scope）；自动回写需要应用身份的 `sheets:spreadsheet` 等编辑类 scope，并需要应用对目标文档或知识库节点具备编辑权限；
+- 目标子表需包含可识别的建站列（域名等，兼容中文别名与 `site_table.json` 别名配置）和独立的 `部署状态` 列；需要回写时还需 `部署结果`、`部署时间` 列。列名可用参数修改，传入空字符串可关闭对应回写列；
+- 服务器配置按 `--server-config`、部署默认参数或自动发现规则加载；`pull` 会校验逐行建站字段、服务器映射与反代目标，CF 账号、人员映射、模板目录等完整部署预检仍由完整部署入口在远端写入前执行。
+
+子命令与写入行为：
+
+| 模式 | 命令 | 读取/写入行为 | 结果与失败表现 |
+| --- | --- | --- | --- |
+| 只读预览 | `pull --dry-run` | 只读取飞书表格并做本地校验，不写快照、不写飞书 | 输出待部署行数、服务器分组与样例域名；0=通过（含无待部署行），1=读取/校验/配置错误 |
+| 生成快照 | `pull` | 只读飞书表格，将本轮快照与 manifest 写到仓库外 `deploy_results/feishu/` | 输出快照目录、manifest、每台服务器快照文件与稳定部署记录路径；不修改飞书表格 |
+| 回写预览 | `writeback --manifest ... --result ...` | 重新读取当前表格与结果 CSV，只计算回写计划，不写单元格 | 列出计划变更、跳过与冲突；有冲突或错误返回 1 |
+| 实际回写 | `writeback ... --apply` | 按配置列批量写入状态、结果摘要与时间，写后重读核对 | 生成 `writeback.json` 回写记录；状态冲突行跳过不覆盖，失败可重跑续写 |
+| 编排执行 | `run --url ... -- [完整部署参数]` | 拉取快照 -> 按服务器分组依次调用完整线上部署 -> 默认自动回写 | 完整部署参数放在 `--` 后原样传递；`--no-writeback` 只部署不回写；部署退出码沿用 0/1/3/130，回写失败或冲突返回 1 |
+
+关键行为与边界：
+
+- 默认待部署筛选值为 `部署状态 = 待部署`（去除首尾空白后精确匹配）；无待部署行时正常退出且不创建轮次目录。
+- 拉取前记录元数据 `revision`，读完再次核对；若拉取期间版本变化会中止并提示重跑，避免生成跨版本混合快照。
+- 快照文件使用统一建站主表的规范英文列（仅包含源表中可识别的建站列）；默认目录为 `deploy_results/feishu/<spreadsheet_token>-<sheet_id>/<yyyyMMdd-HHmmss>/`，包含 `manifest.json` 与 `table.csv`（单服务器）或 `table-<server>.csv`（多服务器按服务器拆分，manifest 记录每行对应的源表行号与快照行号）。同一来源跨轮次共用 `deploy_results/feishu/<spreadsheet_token>-<sheet_id>.deploy-ledger.json` 部署记录，便于已完成阶段跳过。
+- 结果状态分为 `已部署`、`待人工`、`部署失败` 三态终态：`已部署` 要求无错误、宝塔阶段为 `created` 或 `exists` 且 Cloudflare 处于活跃状态；需手动改 NS、DNSSEC 阻止、NS 写入未确认或激活未完成等无脚本错误的情况记为 `待人工`；存在错误或阶段失败记为 `部署失败`。需要重试的行由负责人在表格中把部署状态改回 `待部署` 后再拉取，脚本不自动重试失败行。
+- 回写前重新读取当前子表，按域名定位当前行并检查部署状态；域名找不到、重复或状态已被人工修改时记为冲突并跳过，不覆盖人工修改；已回写相同终态的行幂等跳过，状态一致但摘要或时间为空时只补齐缺失列。
+- 首版未实现本机锁文件或“部署中”领取状态，默认由负责人单人触发一轮；同一行在回写前被人工改动会作为冲突报告。`run` 被 Ctrl+C 中断时不自动回写，已完成阶段保留在部署记录中。
+- 快照、manifest、结果 CSV 与回写记录可能包含真实域名与业务数据，必须保留在仓库外，不得提交到版本库。命令行示例与文档中只使用占位链接与合成域名。
+
+常用示例（`$pys` 指 `wp/woocommerce/woo_df/pys`）：
+
+```powershell
+python $pys/wp_site_feishu.py pull --url 'https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id>' --dry-run
+
+python $pys/wp_site_feishu.py pull --url 'https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id>'
+
+python $pys/wp_site_feishu.py writeback --manifest /path/to/round/manifest.json --result /path/to/result.csv
+
+python $pys/wp_site_feishu.py writeback --manifest /path/to/round/manifest.json --result /path/to/result.csv --apply
+
+python $pys/wp_site_feishu.py run --url 'https://sample.feishu.cn/sheets/<spreadsheet_token>?sheet=<sheet_id>' -- --cf-account account2
+```
+
 ## 前置条件与依赖
 
 - Python 3.11 或更高版本（`spaceship_api` 使用 `datetime.UTC` 与 `typing.Self`）；
@@ -768,6 +813,7 @@ Deploy-WpSitesOnline -ShowEffectiveConfig
 | `wp_site_stage.py`、`wp_site_deploy/stage_cli.py` | 独立阶段入口与各阶段子命令实现 |
 | `wp_site_table.py`、`wp_site_deploy/site_table.py`、`table_diff.py` | 统一建站主表预检、规范化导出、剩余差异与分批表生成、表头别名、多余列忽略与服务器 IP 提取 |
 | `wp_site_watch.py`、`wp_site_deploy/watch.py` | 部署日志看门狗：检测卡死、5xx/错误激增、进程提前退出与部署汇总标记 |
+| `wp_site_feishu.py`、`wp_site_deploy/feishu/` | 飞书表格待部署队列：拉取筛选生成快照、manifest 与回写最终状态；设计见 [飞书表格待部署队列接入设计](DESIGN.feishu-table-source.md) |
 | `wp_site_local.py`、`wp_site_deploy/local/` | 本地批量建站阶段（preflight/build/clean/package/robots/db-url/db-title），说明见 [本地建站阶段](local/README.md) |
 | `wp_site_deploy/__main__.py`、`cli.py`、`options.py` | `python -m wp_site_deploy` 入口、参数解析与选项模型 |
 | `wp_site_deploy/pipeline.py`、`stage_cli.py`、`paths.py`、`config.py`、`defaults.py` | 阶段编排、独立阶段入口、默认路径发现、配置解析、统一部署默认参数加载与优先级合并 |
@@ -791,6 +837,7 @@ python deploy_wpsitesonline.py --help
 python wp_site_stage.py --help
 python wp_site_table.py --help
 python wp_site_local.py --help
+python wp_site_feishu.py --help
 python wp_site_table.py validate --table /path/to/table.csv
 python deploy_wpsitesonline.py --cf-account account2 \
   --table /path/to/table.csv --local-debug
@@ -804,6 +851,8 @@ python deploy_wpsitesonline.py --cf-account account2 \
 - [批量建站总览：流程、域名商接入与阶段独立执行](../Readme@批量建站总览.md)
 - [服务器端宝塔建站阶段（bt-server）设计](DESIGN.bt-server.md)
 - [同表多服务器阶段设计](DESIGN.multi-server-table.md)
+- [飞书表格待部署队列接入设计](DESIGN.feishu-table-source.md)
+- [飞书在线表格自动化说明](../ReadMe@飞书在线表格自动化@服务与API说明.md)
 - [本地建站阶段 wp_site_local](local/README.md)
 - [域名商适配器开发约定](registrars/README.md)
 - [Cloudflare 账号添加域名、获取 NS 与激活](../ReadMe@CF账号添加域名@获取NS与激活.md)

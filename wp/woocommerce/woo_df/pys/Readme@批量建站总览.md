@@ -10,7 +10,7 @@
 | [统一建站表适配与工作流设计](Readme@统一建站表适配与工作流设计.md) | 统一建站主表规范、默认英文表头与中文兼容、多余列忽略、服务器值提取与反代语义、预检与模块边界 |
 | [wp_site_deploy 部署说明](wp_site_deploy/README.md) | 主流程 Python 包、完整参数表、阶段行为与结果字段 |
 | [服务器端宝塔建站设计（bt-server）](wp_site_deploy/DESIGN.bt-server.md) | 本地生成批次、上传服务器并通过 btpython 新建宝塔站点的设计、实现与验收边界 |
-| [飞书表格待部署队列接入设计](wp_site_deploy/DESIGN.feishu-table-source.md) | 以飞书表格“部署状态=待部署”为队列，拉取快照、复用完整线上部署并回写最终状态的设计（待确认，尚未实现） |
+| [飞书表格待部署队列接入设计](wp_site_deploy/DESIGN.feishu-table-source.md) | 以飞书表格“部署状态=待部署”为队列，拉取快照、复用完整线上部署并回写最终状态的设计与实现边界 |
 | [域名商适配器开发约定](wp_site_deploy/registrars/README.md) | 新增 API 域名商适配器的接口、配置与测试约定 |
 | [CF 账号添加域名、获取 NS 与激活](ReadMe@CF账号添加域名@获取NS与激活.md) | Cloudflare zone 创建、NS 获取、注册商改 NS 与激活核对 |
 | [Cloudflare 域名配置说明](ReadMe@Cloudflare域名配置@SSL@邮箱转发与投诉邮件.md) | DNS、SSL、基础安全、免费加速、免费套餐安全与爬虫防护建议、安全配置只读审计、邮箱转发与投诉邮件区别 |
@@ -21,6 +21,18 @@
 | [本地建站环境与流程说明](Readme@本地建站环境依赖和流程说明.md) | 本地模板站、图片下载、产品导入与打包 |
 | [wp_site_local 本地建站阶段](wp_site_deploy/local/README.md) | 本地建站 Python 阶段（preflight/build/clean/package/robots/db-url/db-title）与 PowerShell 薄包装 |
 | [服务器环境配置流程和迁移指南](../sh/Readme@服务器环境配置流程和迁移指南.md) | 目标服务器与反代服务器环境、nginx 与站点部署脚本 |
+| [飞书在线表格自动化说明](ReadMe@飞书在线表格自动化@服务与API说明.md) | 飞书电子表格、多维表格、知识库与云空间的服务区分、鉴权、权限与 API 使用说明 |
+
+## 飞书表格待部署队列来源
+
+除手工准备 CSV/TSV 主表外，也可以把飞书在线表格作为待部署队列：组内成员在表格登记站点条目并维护独立的 `部署状态` 列，负责人按需运行 `wp_site_feishu.py` 拉取最新状态，筛选 `待部署` 的全部行生成统一建站快照，再复用完整线上部署流程创建空站与入口配置，并在结束后回写 `已部署`、`待人工` 或 `部署失败` 与结果摘要。站点数据上传与解压仍由服务器侧负责，不在本流程内。
+
+- 只读预览：`python $pys/wp_site_feishu.py pull --url 'https://sample.feishu.cn/wiki/<node_token>?sheet=<sheet_id>' --dry-run`
+- 生成快照：`python $pys/wp_site_feishu.py pull --url 'https://sample.feishu.cn/sheets/<spreadsheet_token>?sheet=<sheet_id>'`
+- 回写结果：先预览 `writeback --manifest /path/to/round/manifest.json --result /path/to/result.csv`，确认后加 `--apply`
+- 编排执行：`python $pys/wp_site_feishu.py run --url '...' -- --cf-account account2` 一次完成拉取、按服务器分组部署与自动回写；`--no-writeback` 可关闭自动回写
+
+完整前置条件、状态与冲突规则、快照目录与稳定部署记录、参数与边界见 [wp_site_deploy 部署说明](wp_site_deploy/README.md) 的「飞书表格待部署队列来源」与 [设计文档](wp_site_deploy/DESIGN.feishu-table-source.md)。该能力需要飞书自建应用凭据与应用身份权限；自动回写还需要应用对目标表格/知识库节点具备编辑权限。
 
 ## 批量建站环节与独立执行
 
@@ -289,6 +301,7 @@ flowchart TD
 | 幂等与失败处理 | CF zone/DNS 与宝塔已做复用/预查；单域名失败不阻断批次 | 适配器查询错误不再被当成“未归属”从而误标手动；只读能力与错误分别处理 | 证书签发状态仍需人工等待；跨 CF 账号迁移未自动化 |
 | 状态核对 | 只看部署结果或 zone `active` 容易把“NS 已生效”误当成“DNS/邮箱已配置”；各账号其它 zone 与清单外域名没有统一核对入口 | `cf-status` 只读核对 zone/NS/公共 NS/注册商 NS/DNS/邮箱模式与托管前缀规则/功能开关，并对同域转发循环告警；`active` 不等于已配置的边界写入文档；已知误报（MX 末尾点、分段 DKIM TXT、缺失 `speed_brain`）已修正 | `cf-status` 无检查深度分档，只遍历主表域名，不自动发现其它账号未入表的 active zone；不校验 `@`/`www` A/AAAA 期望 IP，邮箱配置核对不发收测试邮件，公共 DNS 只查 NS 不查 MX/SPF/DKIM；外部清单需先补进主表再核对 |
 | 日志、并发、结果 | 完整部署支持分阶段线程池、日志文件与结果 CSV | 独立阶段复用同一日志、进度、结果 CSV 与退出码约定；NS 更新可单独 `--dry-run` 预览；部署记录可在完整部署与独立阶段间共享成功状态 | 阶段之间仍以 NS 表/结果 CSV 交接输入输出；部署记录只缓存本机成功状态与参数指纹，不替代远端状态核对；日志文件建议放 `deploy_results/logs/` 等专门目录 |
+| 待部署表来源 | 需要从表格手工选中区域或复制子表作为主表 | 新增 `wp_site_feishu.py`：按 `部署状态=待部署` 拉取飞书子表生成快照、按服务器拆分并分组部署，部署结果可回写状态与摘要 | 需自建应用编辑权限与目标表格列；首版单轮由负责人单人触发，未实现领取状态/本机锁；站点数据仍由服务器侧部署 |
 | 文档组织 | 文档分散在多份 README，域名商接入与阶段独立执行缺少统一入口 | 新增本总览与 [域名商适配器开发约定](wp_site_deploy/registrars/README.md)，并更新相关 README 的交叉链接 | 旧文档中的示例仍以完整部署为主，后续可按需补充独立阶段示例 |
 
 后续可按收益排序考虑的改进：
