@@ -244,8 +244,6 @@ Host <alias>
 
 包括压缩包解压工具等,如果有就跳过.
 
-
-
 ### linux基础软件包
 
 假设服务器为ubuntu,一键安装命令行
@@ -321,7 +319,6 @@ FILES
 这里使用浅克隆提高速度并节约资源
 
 > 如果之前git clone过旧版本,或者想要重新clone,移除掉现有目录 `/repos/scripts`
->
 
 一键部署(单行部署)
 
@@ -412,7 +409,6 @@ cat $sh\update_repos.sh
   ```bash
   bash <(curl -sSfL https://github.com/xuchaoxin1375/scripts/raw/main/wp/woocommerce/woo_df/sh/install_shell_deps.sh) -y
   ```
-
 - 执行如下命令行
 
   ```bash
@@ -421,14 +417,14 @@ cat $sh\update_repos.sh
   apt install zsh 
   ## 方案2:上述代码应用成功执行的情况下(配置了bash函数),可以执行: 
   install_zsh_bymake # 安装较新版本的zsh(编译安装,中间可能会有一些警告warning等,请耐性等待几分钟.如果失败,自行使用合适的包管理器安装)
-  
+
   # zsh配置
   # 可能需要2个阶段.
   # 第一阶段安装oh-my-zsh(如果此前没有安装过omz,安装完omz后输入exit),第二阶段安装相关zsh插件并修改配置文件
   bash <(curl -sSfL https://github.com/xuchaoxin1375/scripts/raw/main/wp/woocommerce/woo_df/sh/deploy_omz.sh) -s github  # 国内(服务器)用户这里的链接github也可以换成gitee,可能需要登录gitee账号.
-  
+
   ```
-  
+
   部署(zsh系列插件,包括补全提示和prompt主题);
 
   Ubuntu 22 自带 zsh 5.8.1 时，启动可能出现 `zsh-syntax-highlighting: unhandled ZLE widget 'menu-search'` / `'recent-paths'`。同一套配置在 zsh ≥ 5.9 的机器上没有这条。新版 `deploy_omz.sh` 会在 `~/.zshrc` 写入 `# >>> zac zsyh widgets` 占位；细节见 [Readme@deploy_omz.md](Readme@deploy_omz.md)。若系统包是 5.8，也可改用 `install_zsh_bymake` 装 5.9+。
@@ -560,8 +556,6 @@ usage: image_compressor.py [-h] [-i INPUT] [-I INPUT_DIRLIST_FILE] [-o OUTPUT] [
 ...
 ```
 
-
-
 ### 批量添加站点基础准备
 
 #### api key
@@ -585,8 +579,6 @@ bash ~/sh/adduser_uploader.sh #将要输入密码(时uploader的密码)
 
 ## 服务器相关组件安装和配置(宝塔)🎈
 
-
-
 ### fail2ban
 
 这个是可选的组件;
@@ -599,8 +591,6 @@ bash ~/sh/adduser_uploader.sh #将要输入密码(时uploader的密码)
   ```
 
 ### mysql
-
-
 
 #### 初次登录或修改mysql密码
 
@@ -624,8 +614,6 @@ mysql5+:
 ```sql
 ALTER USER 'root'@'localhost' IDENTIFIED BY 'new_password';
 ```
-
-
 
 #### mysql免密登录配置
 
@@ -660,12 +648,12 @@ password = "your_password"
 host = localhost
 # 按需启用(宝塔用户通常设置此行):
 socket=/tmp/mysql.sock
-port=3306" >> ~/.my.cnf
+port=3306
 
 [mysqld]
 #关闭二进制日志保护
 skip-log-bin
-# end
+" >> ~/.my.cnf
 ```
 
 验证:
@@ -678,7 +666,6 @@ skip-log-bin
 **关闭二进制日志文件备份功能**,节约空间和资源消耗,防止网站数量增多而导致数据库资源耗尽
 
 > 如果忘记关闭,使用命令删除
->
 
 ```bash
 rm /www/server/data/mysql-bin.* -fv
@@ -733,8 +720,6 @@ mysql> select user();
 ```
 
 #### 限制任何ip登录的root方式
-
-
 
 ##### 检查root相关用户(可选)
 
@@ -881,9 +866,9 @@ mysql  -e "SELECT 1" # &>/dev/null
 
 - 配置修改:设置脚本内存限制(1G)
 - 性能调整:
+
   - 并发方案128+G,
   - 相关进程数参数:1000,100,100,300(简单写就是1111,111,111,333)
-
 - 加速扩展插件:opcache
 - 运行时基线：面向 WooCommerce/Elementor 站点，把 FPM 的 `memory_limit` 保持在 1G 量级（`.user.ini` 若单独设置更低值会覆盖它，PHP-FPM pool 的 `php_admin_value[memory_limit]` 则不可被覆盖），修改 `php.ini`/`.user.ini` 后重载 PHP-FPM；CLI 的 `php-cli.ini` 可能仍是 128M，执行 WP-CLI 时按需加 `php -d memory_limit=768M`。迁移前后用 [precheck_wp_php_runtime.py](precheck_wp_php_runtime.py) 只读检查站点有效内存、执行时间和错误日志中的内存耗尽记录，完整说明见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) 的 PHP 运行时与内存预检章节。
 
@@ -919,8 +904,6 @@ mysql  -e "SELECT 1" # &>/dev/null
 # 按需启用--insert-marker (指定标记参数)来确定插入位置 ,例如 --insert-marker '#ERROR-PAGE-START ' 
 bash /www/sh/nginx_conf/update_nginx_vhosts_conf.sh -m old --force  
 ```
-
-
 
 ### nginx 日志文件过多问题🎈
 
@@ -1025,7 +1008,6 @@ fi
 对于宝塔用户,可以按如下步骤配置:
 
 - 检查nginx配置文件(使用专属的日志格式),并确保对应的日志文件存在(spider.log),其他的可选(比如warn.log,all.log)
-
 - 创建目录和文件符号链接
 
   ```bash
@@ -1034,12 +1016,10 @@ fi
   ln  /www/wwwlogs/{warn,spider,all}.log "$logchart_root" -fv
   ln  /repos/scripts/wp/logchart/* "$logchart_root" -fv
   ```
-
 - cdn配置(cloudflare)
 
   - 可以登录网站用GUI配置,在指定域名下增加一个DNS记录绑定到指定ip(包含logchart站的ip)
   - 也可以用api或者flarectl配置
-
 - 服务器上配置logchart网站配置
 
   - 设置对应的网站和域名
@@ -1058,8 +1038,6 @@ fi
 > # 或者
 > VISUAL=vim crontab -e
 > ```
->
->
 
 如果不清楚crontab,可以参考[Linux crontab 命令 ](https://www.runoob.com/linux/linux-comm-crontab.html)
 
@@ -1130,7 +1108,7 @@ ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 22  "remote_user@server"
 
 获取最新版本备份:仓库中提供了配套脚本(目录`/www/sh/backup_sites/`下)
 
-#### 备份包导出脚本	
+#### 备份包导出脚本
 
 > 通常对于网站迁移来说,最大的变数在于数据库软件之间版本的不同,因此尽量使用版本相近的数据库,不过简单的数据库(例如wordpress)一般不需要担心,经验表明mysql5.7和mysql8之间导出的wp数据库是良好兼容的.
 
@@ -1141,6 +1119,7 @@ ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 22  "remote_user@server"
 > 此外,理想情况下应该是定期更新网站备份包,因为网站的插件和`functions.php`是可能变化的(不过我们可以通过批量更新插件的方式来兜底),最重要的还是某些产品需要下架,如果使用之前的备份包,这些需要下架的产品又会重新上架(细心一点的话就是每次被下架产品的站都标记处理来,然后针对这些站做备份包的更新,但我们可以采取折中的方案,并且也是最佳实践:在迁移前仅更新数据库包,这样下架的产品就可以同步,而插件和`functions.php`保存在网站根目录中,总是会过时的,在迁移解压后,统一将所有插件更新统一更新即可,特殊插件则要使用黑(白)名单方式跳过(针对性)安装.)
 
 关于是否支持多线程:考虑到备份大压缩包基本上都是跑满带宽,设计并行备份意义不是很大.不过后来发现,`rsync`在更新压缩包而不是全新上传的情况(传输前压缩和增量检查),速度会明显变慢.出于现象,有几个方案优化:
+
 - 关闭`-z`选项;
 - 仍然使用rsync,但是增加并行设计,让几个压缩包同时传输
 - 或者直接在rsync任务启动前,计算哪些包将要备份,事先在服务器`s`上将对应的包删除
@@ -1175,7 +1154,6 @@ ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 22  "remote_user@server"
 > 服务器`a`的站迁移到服务器`b`:由于我们有一台备份服务器`s`,理想情况下,每天自动将服务器`a`上新增的网站压缩包完整的备份到`s`;
 >
 > 但是可能有例外出现,例如某次更新脚本(包含了错误的修改)导致备份功能故障,或者备份服务器`s`恰好在备份时故障,就可能有些站没有备份到服务器`s`,为了保证备份服务器拥有`a`所有站的完整备份,此外,为了节约服务器空间,每周末都会定时清理网站压缩包,如果刚好有错过了清理前的传输(备份到`s`)
->
 
 我们需要计算一下哪些站需要备份(这种漏掉的站一般不多)
 
@@ -1307,9 +1285,9 @@ rsync_copy -W -p 22 <remote_ip> /srv/uploads/uploader/recovery /www/wwwroot/admi
 # -p 指定远程服务器端口,默认22,可以不指定.
 ```
 
->  远程路径的最后一段目录名称将在本地路径中自动创建
+> 远程路径的最后一段目录名称将在本地路径中自动创建
 >
->  这个例子中,远程路径中的`username`文件夹会搬到本地recovery目录下,也就是会得到目录:`/srv/uploads/uploader/recovery/username`
+> 这个例子中,远程路径中的`username`文件夹会搬到本地recovery目录下,也就是会得到目录:`/srv/uploads/uploader/recovery/username`
 
 ```bash
 # 全量拉取(不指定具体的人员名级别目录)
@@ -1413,8 +1391,6 @@ bash $sh/deploy_wp_full.sh --pack-root /srv/uploads/uploader/recovery --user-dir
 bash $sh/deploy_wp_full.sh --pack-root /srv/uploads/uploader/recovery  --ssp '' --remove-after-deploy
 ```
 
-
-
 #### 方案2
 
 **移动**从备份服务器拉取到的包到指定待解压目录下,然后就可以利用部署脚本进行部署(导入网站).
@@ -1426,7 +1402,7 @@ for dir_path in "$uploader_files"/*/; do
     # 移除末尾的 / 以便构造字符串
     dir_name=$(basename "$dir_path")
     user_pack_home="$uploader_files/$dir_name"
-    
+  
     # 构造新字符串
     from_backupsrv="$user_pack_home/from_backupsrv/deployed"
     [[ -d "$from_backupsrv" ]] && mv "$from_backupsrv"/* "$user_pack_home" -v
@@ -1472,11 +1448,8 @@ bash $sh/backup_sites/rsync_pull_pkgs.sh -f <(echo 'domain.com') -r 192.... -u z
 > 这里指的是宝塔中网站列表中添加对应的网站,方便后期管理;而不是解压网站;这个环节会覆盖伪静态!
 
 - 使用宝塔api可以批量创建站点,但是速度并没有想象中的快速;如果线程数开太多的话,还容易报错,线程数建议不超过10;
-
 - 常规批量建站推荐使用 Python 主流程 [wp_site_deploy](../pys/wp_site_deploy/README.md)（`Deploy-WpSitesOnline` 或 `wp_site_stage.py bt`），会自动预查已有站点、控制调用间隔、在未安装指定 PHP 版本时回退并写入 WordPress 伪静态；服务器端迁移建站可使用 [backup_sites/create_baota_sites.py](backup_sites/create_baota_sites.py)（`--dry-run` 可预览宝塔批量格式行，实际写入需在目标宝塔服务器上用 `/usr/bin/btpython` 运行）。说明见 [建站命令行说明](../pys/Readme@建站命令行说明.md) 与 [批量建站总览](../pys/Readme@批量建站总览.md)。
-
 - 需要大量新建网站、但希望绕过宝塔 HTTP API 时，可使用服务器端批次路径 `wp_site_stage.py bt-server`：本地读取统一建站主表并按服务器列分组，上传五列批次文件与脚本，在各目标服务器本机用 `/usr/bin/btpython create_baota_sites.py --new-site` 新建站点。该模式不要求站点目录或 `wp-config.php` 已部署，创建后写入 WordPress 伪静态并保留已有 `.user.ini` 条目，支持先建站后部署或先部署后建站；支持多后端服务器分组与主域、`www` 别名，不创建 FTP/数据库，不修改 SSL/DNS。说明见 [建站命令行说明](../pys/Readme@建站命令行说明.md) 与 [服务器端宝塔建站设计](../pys/wp_site_deploy/DESIGN.bt-server.md)。
-
 - 另一种方案是构造宝塔约定的建站字符串,例如仓库包含专门的powershell命令来生成（仍保留，用于人工粘贴到宝塔面板“批量建站”）：
 
   ```powershell
@@ -1493,7 +1466,6 @@ bash $sh/backup_sites/rsync_pull_pkgs.sh -f <(echo 'domain.com') -r 192.... -u z
       ...
       n.com,www.n.com,*.n.com      |/www/wwwroot/yxj/n.com/wordpress      |0|0|74
   ```
-
 
 #### 批量设置伪静态
 
@@ -1519,8 +1491,6 @@ for r in "${res[@]}"; do
 done
 
 ```
-
-
 
 #### 宝塔站点重叠现象和清理方法
 
@@ -1566,8 +1536,6 @@ done
  python $pys/cf_api/cf_update_dns_ip.py --new-ip oldip  --old-ip newip --config $deploy_configs/cf_config.json --whitelist $Desktop/domains_to_update.txt
 ```
 
-
-
 #### cloudflare账号分散问题
 
 针对无缝迁移需要额外考虑如下问题:
@@ -1583,8 +1551,6 @@ done
 > ```shell
 >  python $pys/cf_api/cf_update_dns_ip.py --new-ip $env:DF_SERVER6 --config C:\repos\configs\deploy_configs\cf_config.json  --whitelist $desktop\domains_to_update.txt
 > ```
->
->
 
 然后分别针对`cf1`,`cf2`(甚至更多账号也是类似的)
 
@@ -1610,8 +1576,6 @@ done
  python cf_update_dns_ip.py --new-ip "ip-b" --whitelist "white-list-file" --config $deploy_configs/cf_config.json
 ```
 
-
-
 #### cloudflare更改dns ip指向后的检查工作
 
 迁移一大批站点的过程中,通常难免会遇到一些没有正确恢复的网站;
@@ -1635,8 +1599,6 @@ done
 >      6  </body>
 >      7  </html>
 > ```
->
->
 
 这种情况下建议:
 
@@ -1740,7 +1702,6 @@ merge_dir -u yxj ./s4 ./s1 deployed
     --site <domain> --apply --backup-dir /www/backup/yoast_repair_<时间> \
     --report /path/to/yoast_result.tsv
   ```
-
 - **不要只改 URL 不改哈希**：`permalink_hash` 是 Yoast 查找索引记录的键，直接 SQL `REPLACE(permalink, ...)` 会造成索引查找不一致；优先使用上述定向修复脚本，需要整体刷新时再使用 `wp yoast index --reindex`。
 - **何时使用全量重建**：定向脚本只处理域名相关字段，不重建标题、描述、链接计数或其它派生 SEO 数据。需要整体刷新派生数据、索引结构与当前 Yoast 版本不一致或怀疑索引损坏时，才执行：
 
@@ -1765,7 +1726,6 @@ merge_dir -u yxj ./s4 ./s1 deployed
   # 批量检查并保存 TSV，存在 fail/error 时退出码为 1
   python3 /www/sh/precheck_wp_php_runtime.py --report /tmp/php_runtime_<时间>.tsv
   ```
-
 - **判定与处理**：默认建议最低 256M、危险阈值 128M、日志回溯 24 小时，可用 `--min-memory-mb`、`--critical-memory-mb`、`--log-window-hours` 调整。`fail` 表示有效内存不高于危险阈值、低于建议值且启用重插件，或当前配置修改后仍出现致命错误；`warn` 用于接近阈值、历史错误或 `max_execution_time < 60`。按报告提升 `php.ini` 的 `memory_limit`（本机基线 1G）或站点 `.user.ini` 并重载 PHP-FPM，确认日志不再新增错误后重新运行预检；判定规则、错误日志排查与完整命令见 [Readme@WordPress迁移注意事项与常见坑.md](Readme@WordPress迁移注意事项与常见坑.md) 的 PHP 运行时与内存预检章节。
 
 ### 清理备份包
@@ -1788,7 +1748,7 @@ merge_dir -u yxj ./s4 ./s1 deployed
 
 配置新备份服务器backsrv2向backsrv1的免密ssh key登录
 
-> ssh-keygen -t ed25519 
+> ssh-keygen -t ed25519
 >
 > ssh-copy-id ....
 
@@ -1800,8 +1760,6 @@ merge_dir -u yxj ./s4 ./s1 deployed
 > mv /www/wwwroot /www/wwwroot.bak
 > ln -s -T /data /www/wwwroot -vf
 > ```
->
->
 
 运行传输命令:(通过`bash /www/sh/remote_rsync.sh -h`获取使用帮助和选项说明.)
 
@@ -1817,7 +1775,7 @@ bash /www/sh/remote_rsync.sh -r <remote_ip> -p /www/wwwroot/xcx -l /data/xcx
 - 逐个登录生产服务器,使用`ssh-copy-id`命令推送公钥到`backsrv2`;
 
   > `ssh-copy-id -i ~/.ssh/id_ed25519.pub remote_user@backsrv2`
-
+  >
 - 逐个更改定时任务中的备份服务器`ip`;(例如crontab用户执行`crontab -e`)
 
 注意,每个生产服务器更改完cron中的任务后,手动验证对应的备份命令行能否工作;
