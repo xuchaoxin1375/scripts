@@ -796,6 +796,36 @@ function Get-SSHRemoteOperatingSystem
         [Parameter(Mandatory = $true)][string]$Authority,
         [Parameter(Mandatory = $true)][int]$Port
     )
+    $bannerArgs = @(
+        '-v',
+        '-o', 'BatchMode=yes',
+        '-o', 'PreferredAuthentications=none',
+        '-o', 'PubkeyAuthentication=no',
+        '-o', 'KbdInteractiveAuthentication=no',
+        '-o', 'ConnectTimeout=10',
+        '-p', "$Port",
+        $Authority,
+        'exit'
+    )
+    $bannerOutput = @(& ssh @bannerArgs 2>&1)
+    $bannerText = (($bannerOutput | ForEach-Object { "$_" }) -join "`n")
+    if ($bannerText -match 'remote software version\s+(\S+)')
+    {
+        $software = $Matches[1]
+        if ($software -match 'OpenSSH_for_Windows|Win32-OpenSSH')
+        {
+            return [pscustomobject]@{ OS = 'Windows'; Evidence = "server banner => $software" }
+        }
+        if ($software -match '^OpenSSH_')
+        {
+            return [pscustomobject]@{ OS = 'Unix'; Evidence = "server banner => $software" }
+        }
+    }
+    if ($bannerText -match '(?i)Connection refused|Connection timed out|Operation timed out|Could not resolve hostname|No route to host|Network is unreachable')
+    {
+        throw "SSH 连接失败（目标 $Authority，端口 $Port，无法建立连接）。请先确认网络、端口、用户名与主机密钥；未对远端文件做任何修改。"
+    }
+    Write-Verbose '服务器标识未识别目标系统，改用只读登录探测（可能需要输入远端密码）。'
     $commonArgs = @('-o', 'ConnectTimeout=10', '-p', "$Port")
     $output = @(& ssh @commonArgs $Authority 'echo CXXU_PROBE $HOME %OS% $PSHOME')
     $exitCode = $LASTEXITCODE
@@ -913,6 +943,12 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
  function Set-CxxuAdminAcl {
     param([string]$Path)
+    $ownerSid = ''
+    try { $ownerSid = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { $ownerSid = '' }
+    if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+        & takeown.exe /F $Path /A | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "TAKEOWN_FAILED:$LASTEXITCODE" }
+    }
     & icacls.exe $Path /inheritance:r /grant '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "ICACLS_FAILED:$LASTEXITCODE" }
 }
@@ -1054,7 +1090,8 @@ function Add-SSHkeyOnHost
     目标为 Unix/Linux 时写入 ~/.ssh/authorized_keys，并将 ~/.ssh 权限设为 700、authorized_keys 权限设为 600；目标为 Windows 时，普通用户写入 %USERPROFILE%\.ssh\authorized_keys，Administrators 组成员写入 %ProgramData%\ssh\administrators_authorized_keys 并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
     写入前会检查公钥是否已存在；已存在时不重复追加。写入前会备份原文件，追加、设置权限或回读校验任一步失败时恢复原备份（新建文件则删除），不保留本次新增的公钥行。
     探测结果与显式 -RemoteOSIsWindows 参数不一致时，以探测结果为准并给出警告。只读探测无法确认系统且已显式指定该参数时，先按显式参数执行；若该分支写入失败，远端已恢复后自动尝试另一分支一次。
-    首次配置且远端尚未信任本地密钥时，探测与写入各建立一次 SSH 连接，可能分别提示输入远端用户密码。
+    目标系统优先通过未认证的服务器版本标识判断；标识无法识别时才执行一次需要登录的只读探测。首次配置且远端尚未信任本地密钥时，通常只有写入连接会提示一次远端用户密码；若执行了登录探测，最多再提示一次密码。
+    写入完成后会以 BatchMode 尝试一次公钥登录校验，结果字段为 KeyAuthVerified；校验失败时给出警告，提示检查 AuthorizedKeysFile、Match Group administrators、ACL 或本地私钥 ssh-agent 托管状态。
 
     .PARAMETER ComputerName
     目标主机名或 IP 地址。必填，不能包含空白字符或以 - 开头。
@@ -1079,7 +1116,7 @@ function Add-SSHkeyOnHost
 
     .NOTES
     前置条件：本地已安装 OpenSSH 客户端（ssh 与 ssh-keygen 命令可用），远端运行 OpenSSH 服务端且允许公钥认证。Windows 目标按 Windows OpenSSH 默认配置定位授权文件；若远端自定义了 AuthorizedKeysFile 或默认 shell 被改为 WSL，函数可能写入非 sshd 实际读取的文件，需按远端配置手动核对。
-    返回值：成功时输出对象，包含 ComputerName、UserName、Port、OS、Scope、AuthorizedKeysPath、KeyType 与 Status（Added 或 AlreadyPresent）。
+    返回值：成功时输出对象，包含 ComputerName、UserName、Port、OS、Scope、AuthorizedKeysPath、KeyType、Status（Added 或 AlreadyPresent）与 KeyAuthVerified（公钥登录校验是否通过）。
     失败表现：参数无效、缺少本地命令、SSH 连接或认证失败、无法探测系统、远端写入或校验失败时抛出错误；远端写入或校验失败时已由远端脚本恢复原文件。SSH 连接在写入完成后中断时无法确认远端最终状态，可重新执行（幂等）核对。
 
     .EXAMPLE
@@ -1226,7 +1263,7 @@ function Add-SSHkeyOnHost
         {
             $remoteCommand = Get-SSHUnixKeyInstallScript -PublicKeyLine $keyLine
         }
-        Write-Verbose "执行远端写入（$candidate 分支）..."
+        Write-Verbose "正在连接 $authority（端口 $effectivePort）写入远端授权文件（$candidate 分支，尚未免密时可能提示一次密码）..."
         $writeArgs = @('-o', 'ConnectTimeout=10', '-p', "$effectivePort", $authority, $remoteCommand)
         $output = @(& ssh @writeArgs)
         $exitCode = $LASTEXITCODE
@@ -1261,6 +1298,25 @@ function Add-SSHkeyOnHost
             {
                 Write-Warning "已按探测回退重试结果改用 $candidate 分支完成写入。"
             }
+            $verifyArgs = @(
+                '-o', 'BatchMode=yes',
+                '-o', 'PreferredAuthentications=publickey',
+                '-o', 'ConnectTimeout=10',
+                '-p', "$effectivePort",
+                $authority,
+                'exit'
+            )
+            $null = & ssh @verifyArgs 2>$null
+            $verifyExitCode = $LASTEXITCODE
+            if ($verifyExitCode -eq 0)
+            {
+                $keyAuthVerified = $true
+            }
+            else
+            {
+                $keyAuthVerified = $false
+                Write-Warning "公钥已写入远端（$scope），但密钥登录校验未通过（ssh 退出码 $verifyExitCode）。请检查远端 sshd 的 AuthorizedKeysFile 与 Match Group administrators 配置、授权文件 ACL，或确认本地私钥由 ssh-agent 托管。"
+            }
             return [pscustomobject]@{
                 ComputerName = $ComputerName
                 UserName = $UserName
@@ -1270,6 +1326,7 @@ function Add-SSHkeyOnHost
                 AuthorizedKeysPath = $authorizedKeysPath
                 KeyType = $Type
                 Status = $status
+                KeyAuthVerified = $keyAuthVerified
             }
         }
         if ($exitCode -eq 255)
