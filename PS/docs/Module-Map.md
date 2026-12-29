@@ -45,7 +45,7 @@
 | `WIFI` | 77/6 | WiFi 连接/重连/测试（B 档 5.1） |
 | `NetDrivers` | 443/9 | 网络驱动器挂载、alist/chfs/aria2 服务（B 档 5.1） |
 | `Proxy` | 168/5 | 代理开关与系统代理设置（B 档 5.1，2026-09-22 酌情降档） |
-| `SSH` | 766/12 | SSH 密钥/服务端/客户端初始化 + 远程执行（`Invoke-RemoteSSH(0)`、`Add-SSHkeyOnHost` 2026-09-22 从 `Web` 迁入） |
+| `SSH` | 1246/12 | SSH 密钥/服务端/客户端初始化 + 远程执行（`Invoke-RemoteSSH(0)`、`Add-SSHkeyOnHost` 2026-09-22 从 `Web` 迁入；`Add-SSHkeyOnHost` 自动探测目标系统、幂等写入并在失败时回滚，B 档 5.1） |
 | `TestLinks` | 347/4 | GitHub 镜像站可用性测试（含数据源；`Get-FastestGithubMirror` 按 git 传输测速，`Test-GitRemoteUrl` 带超时、跨域重定向过滤与 `-Detailed` 错误分类，429 不补发 GET；B 档 5.1；候选与 Python 脚本手工同步） |
 | `FileSystem` | 1733/29 | 文件/目录度量（`Get-Size` 等）+ Robocopy 封装 + 日常操作（浏览/检索/改名/链接，2026-09-22 从 `Basic` 迁入 19 函数，B 档 5.1） |
 | `WinSys` | 351/16 | Windows 本机设置：键盘输入法/TTS 语音/电源管理（2026-09-21 从 `Basic` 迁入，命令名不变；B 档 5.1） |

@@ -39,103 +39,47 @@
 
 ## 配置ssh免密登录
 
-建议先配置一下通过密钥登录ssh,方面后续命令行操作.
+通过 SSH 公钥认证登录可减少重复输入密码。Windows 客户端优先使用仓库 PowerShell 模块 `SSH` 中的 `Add-SSHkeyOnHost`，函数定义见 [SSH.psm1](../../../../PS/SSH/SSH.psm1)，完整参数说明可通过 `Get-Help Add-SSHkeyOnHost -Full` 查看。若当前 PowerShell 会话尚未加载该模块，请先按 [PS 模块部署说明](../../../../PS/docs/Deploy-Guide.md) 初始化或导入 `PS/SSH/SSH.psd1`。
 
-[ssh免密登录配置@上传公钥到ssh server](https://blog.csdn.net/xuchaoxin1375/article/details/120733071?sharetype=blogdetail&sharerId=120733071&sharerefer=PC&sharesource=xuchaoxin1375&spm=1011.2480.3001.8118)
+Windows 上虽然没有内置 `ssh-copy-id`，但可以通过 PowerShell 调用 `ssh` 将本机公钥追加到远端授权文件。前置条件：
 
-windows上,虽然没有自带ssh-copy-id工具,可以通过powershell+ssh调用服务器上的shell工具的方式实现
+- Windows 客户端已安装 OpenSSH 客户端，`ssh` 与 `ssh-keygen` 命令可用。
+- 远端服务器运行 OpenSSH 服务端并允许公钥认证。
+- 首次配置且远端尚未信任本机密钥时，每条 SSH 连接都可能提示输入远端用户密码；显式指定 `-RemoteOSIsWindows` 可减少一次探测连接。
 
-> 请确保已经事先生成密钥:`ssh-keygen -t ed25519 -C "your-email"`
->
-> ```powershell
-> ssh-keygen -t ed25519 -C "$env:COMPUTERNAME" # 或者用计算机名代替邮箱
-> ```
+函数会先确认本地密钥（不存在时按 `-Force` 非交互生成，或进入 `ssh-keygen` 交互流程），再通过只读探测确认远端是 Unix/Linux 还是 Windows，随后幂等追加公钥并在远端回读校验：
 
-或者使用powershell实现:
+- 显式传入 `-RemoteOSIsWindows`（别名 `-Windows`）时优先探测 Windows，否则优先探测 Unix/Linux；探测结果与显式参数预期不一致时，自动按探测结果执行并给出警告。
+- 目标为 Unix/Linux 时写入 `~/.ssh/authorized_keys`，并将 `~/.ssh` 权限设为 `700`、`authorized_keys` 权限设为 `600`。
+- 目标为 Windows 时，普通用户写入 `%USERPROFILE%\.ssh\authorized_keys`，Administrators 组成员写入 `%ProgramData%\ssh\administrators_authorized_keys` 并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
+- 写入前检查公钥是否已存在，已存在时不重复追加；写入前备份原文件，追加、设置权限或回读校验任一步失败时恢复原文件（新建文件则删除）。只读探测无法确认系统且已显式指定参数时，先按显式分支执行，写入失败并恢复原文件后自动尝试另一分支一次。
+- 成功时返回包含 `OS`、`Scope`、`AuthorizedKeysPath` 与 `Status` 等字段的对象；SSH 连接在写入完成后中断时无法确认远端最终状态，可重复执行函数（幂等）核对。
 
-打开powershell,输入下面的代码片段:
-
-```bash
-function Add-SSHkeyOnHost
-{
-    <# 
-    .SYNOPSIS
-    将当前用户SSH公钥添加到指定主机的authorized_keys文件中
-    .DESCRIPTION
-    使用此函数添加不会覆盖掉原文件,可以在不同设备上使用此函数向同一个服务器添加公钥
-    .NOTES
-    为了避免之前不规范添加文件末尾可能缺少换行符,可以使用 -PrefixNextLine 参数在公钥周围添加换行符,
-    保证防止和之前的添加的公钥粘连
-    .EXAMPLE
-    PS> Add-SSHkeyOnHost -ComputerName 192.168.1.1 -UserName root
-    #>
-    [CmdletBinding()]
-    param(
-        $ComputerName,
-        $UserName = 'root',
-        $Type = 'ed25519',
-        $Port = 22,
-        [Alias('Winodws')][switch]$RemoteOSIsWindows,
-        # 尽可能跳过ssh-keygen的生成确认环节.
-        [switch]$Force,
-        [switch]$PrefixNextLine
-    )
-    $authority = "$UserName@$ComputerName" 
-    $keypath = "~/.ssh/id_$Type"
-    $pubkey = Get-Content "${keypath}.pub"
-    # START (密钥检查,如有需要生成密钥)
-    if(Test-Path $keypath)
-    {
-        Write-Verbose "已存在${type}密钥"
-    }
-    else
-    {
-        if($Force)
-        {
-
-            ssh-keygen -t $Type -C "$env:COMPUTERNAME" -N '' -f "$HOME\.ssh\id_$Type" -q
-        }
-        else
-        {
-            
-            ssh-keygen -t $Type -C "$env:COMPUTERNAME " # 或者用计算机名代替邮箱
-        }
-    }
-    # END
-    $pubkey = "$pubkey`n"
-    if ($PrefixNextLine)
-    {
-        $pubkey = "`n$pubkey"
-    }
-    Write-Verbose "本次将添加公开密钥内容[$pubkey]到服务器[$ComputerName]($authority),by port=$port"
-    if ($RemoteOSIsWindows)
-    {
-        Write-Warning "确保被链接服务器是windows系统(并且不是链接到wsl中且存在powershell),否则推送语句失效!"
-        # $cmd="ssh $authority powershell -Command mkdir -p ~/.ssh ; Write-Output '${pubkey}' >> ~/.ssh/authorized_keys -v -p $port"
-        # Write-Host "cmd=[$cmd]"
-        ssh $authority -v -p $port "powershell.exe -noprofile -Nologo -NonInteractive -Command `" mkdir -p ~/.ssh ; echo '${pubkey}' >> ~/.ssh/authorized_keys`"" 
-    }
-    else
-    {
-        
-        Write-Warning "确保被链接服务器是windows之外的系统(linux等系统),否则推送语句失效!"
-        # && 针对于linux系统(windows不适用),这里使用';'代替'&&'
-        ssh $authority -v -p $port "mkdir -p ~/.ssh && echo '${pubkey}' >> ~/.ssh/authorized_keys" 
-    }
-    # 初次运行需要输入服务器ssh对应user用户的密码
-}
-```
-
-然后执行:
+用法示例：
 
 ```powershell
-# 根据自己的服务器情况替换两个尖括号为真实值(非默认端口情况在,通过 -Port 指定.)
+# 自动探测目标系统并推送默认 ed25519 公钥
 Add-SSHkeyOnHost -ComputerName <server> -UserName <username>
-# 例如:  
-# Add-SSHkeyOnHost -ComputerName $env:DF_SERVER5 -UserName root -Port 22022
+
+# 非默认端口
+Add-SSHkeyOnHost -ComputerName <server> -UserName root -Port 22022
+
+# Windows 目标可显式提示，减少一次探测连接
+Add-SSHkeyOnHost -ComputerName <windows-server> -UserName Administrator -RemoteOSIsWindows
+
+# 本地无密钥时非交互生成后再推送
+Add-SSHkeyOnHost -ComputerName <server> -UserName root -Force
 ```
 
-通常上述操作配合默认的ssh配置已经足够了,如果不行,可能是其他sshd配置的问题.
+Windows 目标按 Windows OpenSSH 默认配置定位授权文件；如果远端自定义了 `AuthorizedKeysFile` 或把默认 shell 改为 WSL，函数可能写入 sshd 实际不读取的文件，需要按远端配置手动核对。
+
+手动准备本地密钥时可执行：
+
+```powershell
+ssh-keygen -t ed25519 -C "$env:COMPUTERNAME"
+```
+
+通常上述操作配合默认的 ssh 配置已经足够；如果仍无法免密登录，请检查远端 sshd 配置，例如 `PubkeyAuthentication`、`AuthorizedKeysFile` 与 `~/.ssh`、`authorized_keys` 权限。
 
 ### 重启ssh服务(按需)
 

@@ -695,72 +695,553 @@ function Invoke-RemoteSSH
 }
 
 
-function Add-SSHkeyOnHost
+function Get-SSHPublicKeyLine
 {
-    <# 
-    .SYNOPSIS
-    将当前用户SSH公钥添加到指定主机的authorized_keys文件中
-    .DESCRIPTION
-    使用此函数添加不会覆盖掉原文件,可以在不同设备上使用此函数向同一个服务器添加公钥
-    .NOTES
-    为了避免之前不规范添加文件末尾可能缺少换行符,可以使用 -PrefixNextLine 参数在公钥周围添加换行符,
-    保证防止和之前的添加的公钥粘连
-    .EXAMPLE
-    PS> Add-SSHkeyOnHost -ComputerName 192.168.1.1 -UserName root
-    #>
-    [CmdletBinding()]
     param(
-        $ComputerName,
-        $UserName = 'root',
-        $Type = 'ed25519',
-        $Port = 22,
-        [Alias('Winodws')][switch]$RemoteOSIsWindows,
-        # 尽可能跳过ssh-keygen的生成确认环节.
+        [ValidateSet('dsa', 'ecdsa', 'ecdsa-sk', 'ed25519', 'ed25519-sk', 'rsa')]
+        [string]$KeyType = 'ed25519',
         [switch]$Force,
-        [switch]$PrefixNextLine
+        [string]$SshDirectory = ''
     )
-    $authority = "$UserName@$ComputerName" 
-    $keypath = "~/.ssh/id_$Type"
-    $pubkey = Get-Content "${keypath}.pub"
-    # START (密钥检查,如有需要生成密钥)
-    if(Test-Path $keypath)
+    if ([string]::IsNullOrWhiteSpace($SshDirectory))
     {
-        Write-Verbose "已存在${type}密钥"
+        $SshDirectory = Join-Path $HOME '.ssh'
     }
-    else
+    if (-not (Get-Command ssh-keygen -ErrorAction SilentlyContinue))
     {
-        if($Force)
+        throw '未找到 ssh-keygen 命令，请先安装 OpenSSH 客户端（Windows 可使用 scoop install openssh）。'
+    }
+    $keyPath = Join-Path $SshDirectory ("id_{0}" -f $KeyType)
+    $pubPath = "$keyPath.pub"
+    if (-not (Test-Path -LiteralPath $keyPath))
+    {
+        if (-not (Test-Path -LiteralPath $SshDirectory))
         {
-
-            ssh-keygen -t $Type -C "$env:COMPUTERNAME" -N '' -f "$HOME\.ssh\id_$Type" -q
+            New-Item -ItemType Directory -Path $SshDirectory -Force | Out-Null
+        }
+        $comment = [Environment]::MachineName
+        if ([string]::IsNullOrWhiteSpace($comment))
+        {
+            $comment = [Environment]::UserName
+        }
+        if ($Force)
+        {
+            # Windows PowerShell 5.1 会丢弃空字符串实参，需以 "" 形式传给 ssh-keygen。
+            if ($PSVersionTable.PSVersion.Major -lt 7)
+            {
+                & ssh-keygen -t $KeyType -C $comment -N '""' -f $keyPath -q
+            }
+            else
+            {
+                & ssh-keygen -t $KeyType -C $comment -N '' -f $keyPath -q
+            }
+            if ($LASTEXITCODE -ne 0)
+            {
+                throw "生成本地 SSH 密钥失败（ssh-keygen 退出码 $LASTEXITCODE，目标路径 $keyPath）。"
+            }
         }
         else
         {
-            
-            ssh-keygen -t $Type -C "$env:COMPUTERNAME " # 或者用计算机名代替邮箱
+            & ssh-keygen -t $KeyType -C $comment
+            if ($LASTEXITCODE -ne 0)
+            {
+                throw "ssh-keygen 未成功完成（退出码 $LASTEXITCODE）；请重新执行并完成交互提示，或使用 -Force 非交互生成。"
+            }
         }
+        if (-not (Test-Path -LiteralPath $keyPath) -or -not (Test-Path -LiteralPath $pubPath))
+        {
+            throw "未在预期路径找到密钥文件（$keyPath 与 $pubPath）。请确认密钥生成在默认路径，或使用 -Force 由函数生成。"
+        }
+        Write-Verbose "已生成本地 $KeyType 密钥：$keyPath"
     }
-    # END
-    $pubkey = "$pubkey`n"
-    if ($PrefixNextLine)
+    elseif (-not (Test-Path -LiteralPath $pubPath))
     {
-        $pubkey = "`n$pubkey"
-    }
-    Write-Verbose "本次将添加公开密钥内容[$pubkey]到服务器[$ComputerName]($authority),by port=$port"
-    if ($RemoteOSIsWindows)
-    {
-        Write-Warning "确保被链接服务器是windows系统(并且不是链接到wsl中且存在powershell),否则推送语句失效!"
-        # $cmd="ssh $authority powershell -Command mkdir -p ~/.ssh ; Write-Output '${pubkey}' >> ~/.ssh/authorized_keys -v -p $port"
-        # Write-Host "cmd=[$cmd]"
-        ssh $authority -v -p $port "powershell.exe -noprofile -Nologo -NonInteractive -Command `" mkdir -p ~/.ssh ; echo '${pubkey}' >> ~/.ssh/authorized_keys`"" 
+        throw "私钥已存在但公钥文件缺失：$pubPath。可执行 ssh-keygen -y -f `"$keyPath`" 重新导出公钥，或删除私钥后重新生成。"
     }
     else
     {
-        
-        Write-Warning "确保被链接服务器是windows之外的系统(linux等系统),否则推送语句失效!"
-        # && 针对于linux系统(windows不适用),这里使用';'代替'&&'
-        ssh $authority -v -p $port "mkdir -p ~/.ssh && echo '${pubkey}' >> ~/.ssh/authorized_keys" 
+        Write-Verbose "已存在本地 $KeyType 密钥：$keyPath"
     }
-    # 初次运行需要输入服务器ssh对应user用户的密码
+    $lines = @(Get-Content -LiteralPath $pubPath -Encoding UTF8 -ErrorAction Stop | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($lines.Count -lt 1)
+    {
+        throw "公钥文件为空：$pubPath。"
+    }
+    $keyLine = ([string]$lines[0]).Trim()
+    if ($keyLine -match '[\x00-\x1F\x7F]' -or $keyLine -notmatch '^(ssh-|ecdsa-|sk-)')
+    {
+        throw "公钥文件内容格式无效：$pubPath。"
+    }
+    return $keyLine
+}
+
+function Get-SSHRemoteOperatingSystem
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$Authority,
+        [Parameter(Mandatory = $true)][int]$Port,
+        [switch]$PreferWindows
+    )
+    $commonArgs = @('-o', 'ConnectTimeout=10', '-p', "$Port")
+    if ($PreferWindows)
+    {
+        $probeOrder = @('Windows', 'Unix')
+    }
+    else
+    {
+        $probeOrder = @('Unix', 'Windows')
+    }
+    foreach ($candidate in $probeOrder)
+    {
+        if ($candidate -eq 'Unix')
+        {
+            $output = @(& ssh @commonArgs $Authority 'uname -s' 2>$null)
+            $exitCode = $LASTEXITCODE
+            $text = (($output | ForEach-Object { "$_" }) -join ' ').Trim()
+            if ($exitCode -eq 0 -and $text -match '^(Linux|Darwin|FreeBSD|OpenBSD|NetBSD|SunOS|AIX)(\s|$)')
+            {
+                return [pscustomobject]@{ OS = 'Unix'; Evidence = "uname -s => $text" }
+            }
+        }
+        else
+        {
+            $output = @(& ssh @commonArgs $Authority 'cmd.exe /c ver' 2>$null)
+            $exitCode = $LASTEXITCODE
+            $text = (($output | ForEach-Object { "$_" }) -join ' ').Trim()
+            if ($exitCode -eq 0 -and $text -match '(?i)Microsoft Windows')
+            {
+                return [pscustomobject]@{ OS = 'Windows'; Evidence = "cmd.exe /c ver => $text" }
+            }
+        }
+        if ($exitCode -eq 255)
+        {
+            throw "SSH 连接或认证失败（目标 $Authority，端口 $Port，ssh 退出码 255）。请先确认网络、端口、用户名与主机密钥；未对远端文件做任何修改。"
+        }
+    }
+    return [pscustomobject]@{ OS = $null; Evidence = '' }
+}
+
+function Get-SSHUnixKeyInstallScript
+{
+    param([Parameter(Mandatory = $true)][string]$PublicKeyLine)
+    $escapedKey = $PublicKeyLine.Replace("'", "'\''")
+    $script = @'
+set -eu
+umask 077
+key='__CXXU_SSH_PUBKEY__'
+ssh_dir="$HOME/.ssh"
+auth="$ssh_dir/authorized_keys"
+created_dir=0
+if [ ! -d "$ssh_dir" ]; then
+    mkdir -p "$ssh_dir" || { printf '%s\n' 'ERROR:MKDIR_FAILED' >&2; exit 1; }
+    created_dir=1
+fi
+chmod 700 "$ssh_dir" || { printf '%s\n' 'ERROR:CHMOD_DIR_FAILED' >&2; exit 1; }
+if [ -f "$auth" ] && grep -qxF "$key" "$auth"; then
+    chmod 600 "$auth" || { printf '%s\n' 'ERROR:CHMOD_FILE_FAILED' >&2; exit 1; }
+    printf '%s\n' 'OK:ALREADY_PRESENT:Unix'
+    exit 0
+fi
+backup=''
+if [ -f "$auth" ]; then
+    backup="$ssh_dir/.authorized_keys.bak.$$"
+    cp -p "$auth" "$backup" || { rm -f "$backup" 2>/dev/null || true; printf '%s\n' 'ERROR:BACKUP_FAILED' >&2; exit 1; }
+fi
+rollback() {
+    if [ -n "$backup" ]; then
+        if cp -p "$backup" "$auth" 2>/dev/null; then
+            rm -f "$backup" 2>/dev/null || true
+        fi
+    else
+        rm -f "$auth" 2>/dev/null || true
+        if [ "$created_dir" -eq 1 ]; then
+            rmdir "$ssh_dir" 2>/dev/null || true
+        fi
+    fi
+}
+if [ -f "$auth" ] && [ -s "$auth" ]; then
+    last_byte_newline=$(tail -c 1 "$auth" | wc -l | tr -d ' ')
+    if [ "$last_byte_newline" -eq 0 ]; then
+        printf '\n' >> "$auth" || { rollback; printf '%s\n' 'ERROR:APPEND_FAILED' >&2; exit 1; }
+    fi
+fi
+printf '%s\n' "$key" >> "$auth" || { rollback; printf '%s\n' 'ERROR:APPEND_FAILED' >&2; exit 1; }
+chmod 600 "$auth" || { rollback; printf '%s\n' 'ERROR:CHMOD_FILE_FAILED' >&2; exit 1; }
+if ! grep -qxF "$key" "$auth"; then
+    rollback
+    printf '%s\n' 'ERROR:VERIFY_FAILED' >&2
+    exit 1
+fi
+if [ -n "$backup" ]; then
+    rm -f "$backup" 2>/dev/null || true
+fi
+printf '%s\n' 'OK:ADDED:Unix'
+'@
+    return $script.Replace('__CXXU_SSH_PUBKEY__', $escapedKey)
+}
+
+function Get-SSHWindowsKeyInstallScript
+{
+    param([Parameter(Mandatory = $true)][string]$PublicKeyLine)
+    $keyB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($PublicKeyLine))
+    $script = @'
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+ function Set-CxxuAdminAcl {
+    param([string]$Path)
+    & icacls.exe $Path /inheritance:r /grant '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "ICACLS_FAILED:$LASTEXITCODE" }
+}
+ function Decode-KeyFileBytes {
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) {
+        return [pscustomobject]@{ Text = ''; NeedsRewrite = $false }
+    }
+    $utf8Text = [Text.Encoding]::UTF8.GetString($Bytes)
+    $hasUtf16Bom = ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE)
+    if ($hasUtf16Bom -or $utf8Text.IndexOf([char]0) -ge 0) {
+        $decodedText = [Text.Encoding]::Unicode.GetString($Bytes).TrimStart([char]0xFEFF)
+        return [pscustomobject]@{ Text = $decodedText; NeedsRewrite = $true }
+    }
+    if ($utf8Text.Length -gt 0 -and $utf8Text[0] -eq [char]0xFEFF) {
+        return [pscustomobject]@{ Text = $utf8Text.Substring(1); NeedsRewrite = $true }
+    }
+    return [pscustomobject]@{ Text = $utf8Text; NeedsRewrite = $false }
+}
+$key = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CXXU_KEY_B64__')).Trim()
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$isAdmin = $false
+try {
+    foreach ($group in $identity.Groups) {
+        if ($null -ne $group -and $group.Value -eq 'S-1-5-32-544') { $isAdmin = $true; break }
+    }
+} catch { $isAdmin = $false }
+if ($isAdmin) {
+    $programData = $env:ProgramData
+    if ([string]::IsNullOrWhiteSpace($programData)) { $programData = [Environment]::GetFolderPath('CommonApplicationData') }
+    $sshDir = Join-Path $programData 'ssh'
+    if (-not (Test-Path -LiteralPath $sshDir)) {
+        [Console]::Error.WriteLine('ERROR:PROGRAMDATA_SSH_MISSING')
+        exit 1
+    }
+    $authFile = Join-Path $sshDir 'administrators_authorized_keys'
+    $scope = 'Admin'
+} else {
+    $userProfile = $env:USERPROFILE
+    if ([string]::IsNullOrWhiteSpace($userProfile)) { $userProfile = [Environment]::GetFolderPath('UserProfile') }
+    $sshDir = Join-Path $userProfile '.ssh'
+    $authFile = Join-Path $sshDir 'authorized_keys'
+    $scope = 'User'
+}
+$createdDir = $false
+if (-not (Test-Path -LiteralPath $sshDir)) {
+    New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+    $createdDir = $true
+}
+$utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
+$existed = Test-Path -LiteralPath $authFile
+$originalBytes = $null
+$originalAcl = $null
+$existingText = ''
+$alreadyPresent = $false
+$needsRewrite = $false
+if ($existed) {
+    $originalBytes = [IO.File]::ReadAllBytes($authFile)
+    if ($isAdmin) {
+        try { $originalAcl = Get-Acl -LiteralPath $authFile } catch { $originalAcl = $null }
+    }
+    $decoded = Decode-KeyFileBytes -Bytes $originalBytes
+    $existingText = $decoded.Text
+    $needsRewrite = [bool]$decoded.NeedsRewrite
+    $lines = $existingText -split "`r?`n"
+    if ($lines -ccontains $key) { $alreadyPresent = $true }
+}
+if ($alreadyPresent -and -not $needsRewrite) {
+    if ($isAdmin) {
+        try { Set-CxxuAdminAcl -Path $authFile } catch {
+            if ($null -ne $originalAcl) { try { Set-Acl -LiteralPath $authFile -AclObject $originalAcl } catch { } }
+            [Console]::Error.WriteLine('ERROR:ACL_FAILED')
+            exit 1
+        }
+    }
+    Write-Output ("OK:ALREADY_PRESENT:{0}" -f $scope)
+    exit 0
+}
+$nl = "`n"
+if ($existingText.Contains("`r`n")) { $nl = "`r`n" }
+$hasTrailingNewline = $false
+if ($existingText.Length -gt 0 -and ($existingText.EndsWith("`n") -or $existingText.EndsWith("`r"))) { $hasTrailingNewline = $true }
+$newText = $existingText
+if ($newText.Length -gt 0 -and -not $hasTrailingNewline) { $newText += $nl }
+if (-not $alreadyPresent) { $newText += $key + $nl }
+$modified = $false
+try {
+    $modified = $true
+    [IO.File]::WriteAllBytes($authFile, $utf8.GetBytes($newText))
+    if ($isAdmin) { Set-CxxuAdminAcl -Path $authFile }
+    $verifyText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($authFile))
+    $foundCount = 0
+    foreach ($line in ($verifyText -split "`r?`n")) { if ($line -ceq $key) { $foundCount++ } }
+    if ($foundCount -lt 1) { throw 'VERIFY_FAILED' }
+    if ($alreadyPresent) {
+        Write-Output ("OK:ALREADY_PRESENT:{0}" -f $scope)
+    } else {
+        Write-Output ("OK:ADDED:{0}" -f $scope)
+    }
+    exit 0
+} catch {
+    try {
+        if ($existed) {
+            if ($modified) {
+                [IO.File]::WriteAllBytes($authFile, $originalBytes)
+                if ($isAdmin -and $null -ne $originalAcl) { Set-Acl -LiteralPath $authFile -AclObject $originalAcl }
+            }
+        } else {
+            if (Test-Path -LiteralPath $authFile) { Remove-Item -LiteralPath $authFile -Force }
+            if ($createdDir -and (Test-Path -LiteralPath $sshDir)) {
+                $left = @(Get-ChildItem -LiteralPath $sshDir -Force)
+                if ($left.Count -eq 0) { Remove-Item -LiteralPath $sshDir -Force }
+            }
+        }
+    } catch { }
+    [Console]::Error.WriteLine('ERROR:WRITE_FAILED')
+    exit 1
+}
+'@
+    return $script.Replace('__CXXU_KEY_B64__', $keyB64)
+}
+
+function Get-SSHWindowsKeyInstallCommand
+{
+    param([Parameter(Mandatory = $true)][string]$PublicKeyLine)
+    $script = Get-SSHWindowsKeyInstallScript -PublicKeyLine $PublicKeyLine
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    return "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
+}
+
+function Add-SSHkeyOnHost
+{
+    <#
+    .SYNOPSIS
+    将当前用户的 SSH 公钥追加到指定主机的 authorized_keys 文件中。
+
+    .DESCRIPTION
+    函数先确认本地存在指定类型的 SSH 密钥；密钥不存在时按 -Force 决定非交互生成或进入 ssh-keygen 交互流程。随后通过只读探测确认目标主机是 Unix/Linux 还是 Windows，再以幂等方式把公钥追加到远端授权文件，并在远端完成写入后回读校验。
+    目标为 Unix/Linux 时写入 ~/.ssh/authorized_keys，并将 ~/.ssh 权限设为 700、authorized_keys 权限设为 600；目标为 Windows 时，普通用户写入 %USERPROFILE%\.ssh\authorized_keys，Administrators 组成员写入 %ProgramData%\ssh\administrators_authorized_keys 并设置仅 SYSTEM 与 Administrators 可访问的 ACL。
+    写入前会检查公钥是否已存在；已存在时不重复追加。写入前会备份原文件，追加、设置权限或回读校验任一步失败时恢复原备份（新建文件则删除），不保留本次新增的公钥行。
+    探测结果与显式 -RemoteOSIsWindows 参数不一致时，以探测结果为准并给出警告。只读探测无法确认系统且已显式指定该参数时，先按显式参数执行；若该分支写入失败，远端已恢复后自动尝试另一分支一次。
+    首次配置且远端尚未信任本地密钥时，每条 SSH 连接都可能提示输入远端用户密码；显式指定 -RemoteOSIsWindows 可减少一次探测连接。
+
+    .PARAMETER ComputerName
+    目标主机名或 IP 地址。必填，不能包含空白字符或以 - 开头。
+
+    .PARAMETER UserName
+    远端 SSH 用户名，默认 root。
+
+    .PARAMETER Type
+    本地密钥类型，可用值为 dsa、ecdsa、ecdsa-sk、ed25519、ed25519-sk、rsa，默认 ed25519；对应本地文件为 ~/.ssh/id_<Type> 与 ~/.ssh/id_<Type>.pub。
+
+    .PARAMETER Port
+    远端 SSH 端口，默认 22。
+
+    .PARAMETER RemoteOSIsWindows
+    目标系统提示开关，别名 Windows（保留历史拼写 Winodws）。指定后优先探测 Windows，否则优先探测 Unix/Linux；若探测结果与开关预期不一致，函数自动按探测结果执行并警告。该参数同时用于探测无法确认时的回退选择。
+
+    .PARAMETER Force
+    本地密钥不存在时，使用 ssh-keygen 非交互生成无口令密钥并跳过生成确认；未指定时进入 ssh-keygen 交互流程。
+
+    .PARAMETER PrefixNextLine
+    保留兼容参数。当前实现会自动检查并在缺少换行时先补换行，不再需要此开关；指定与否行为一致。
+
+    .NOTES
+    前置条件：本地已安装 OpenSSH 客户端（ssh 与 ssh-keygen 命令可用），远端运行 OpenSSH 服务端且允许公钥认证。Windows 目标按 Windows OpenSSH 默认配置定位授权文件；若远端自定义了 AuthorizedKeysFile 或默认 shell 被改为 WSL，函数可能写入非 sshd 实际读取的文件，需按远端配置手动核对。
+    返回值：成功时输出对象，包含 ComputerName、UserName、Port、OS、Scope、AuthorizedKeysPath、KeyType 与 Status（Added 或 AlreadyPresent）。
+    失败表现：参数无效、缺少本地命令、SSH 连接或认证失败、无法探测系统、远端写入或校验失败时抛出错误；远端写入或校验失败时已由远端脚本恢复原文件。SSH 连接在写入完成后中断时无法确认远端最终状态，可重新执行（幂等）核对。
+
+    .EXAMPLE
+    PS> Add-SSHkeyOnHost -ComputerName 192.0.2.1 -UserName root
+    自动探测目标系统并将默认 ed25519 公钥追加到远端授权文件。
+
+    .EXAMPLE
+    PS> Add-SSHkeyOnHost -ComputerName 192.0.2.10 -UserName Administrator -RemoteOSIsWindows -Port 22022
+    优先按 Windows 探测目标主机，使用 22022 端口写入管理员授权文件。
+
+    .EXAMPLE
+    PS> Add-SSHkeyOnHost -ComputerName server.example.com -UserName deploy -Force
+    本地缺少密钥时非交互生成 ed25519 无口令密钥后再推送。
+
+    .EXAMPLE
+    PS> Add-SSHkeyOnHost -ComputerName 192.0.2.1 -UserName root -WhatIf
+    仅显示将执行的操作，不生成密钥、不连接远端也不写入文件。
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ComputerName,
+        [ValidateNotNullOrEmpty()]
+        [string]$UserName = 'root',
+        [ValidateSet('dsa', 'ecdsa', 'ecdsa-sk', 'ed25519', 'ed25519-sk', 'rsa')]
+        [string]$Type = 'ed25519',
+        [ValidateRange(1, 65535)]
+        [int]$Port = 22,
+        [Alias('Winodws', 'Windows')]
+        [switch]$RemoteOSIsWindows,
+        [switch]$Force,
+        [switch]$PrefixNextLine
+    )
+    if ($ComputerName -match '\s' -or $ComputerName.StartsWith('-'))
+    {
+        throw "ComputerName 无效：$ComputerName。请传入不含空白且不以 - 开头的主机名或 IP 地址。"
+    }
+    if ($UserName -match '\s' -or $UserName.StartsWith('-'))
+    {
+        throw "UserName 无效：$UserName。请传入不含空白且不以 - 开头的 SSH 用户名。"
+    }
+    if (-not (Get-Command ssh -ErrorAction SilentlyContinue))
+    {
+        throw '未找到 ssh 命令，请先安装 OpenSSH 客户端（Windows 可使用 scoop install openssh）。'
+    }
+    if (-not (Get-Command ssh-keygen -ErrorAction SilentlyContinue))
+    {
+        throw '未找到 ssh-keygen 命令，请先安装 OpenSSH 客户端（Windows 可使用 scoop install openssh）。'
+    }
+    $authority = "$UserName@$ComputerName"
+    if (-not $PSCmdlet.ShouldProcess($authority, "将 SSH 公钥（$Type）追加到远端 authorized_keys，端口 $Port"))
+    {
+        return
+    }
+    $keyLine = Get-SSHPublicKeyLine -KeyType $Type -Force:$Force
+    $hasOsHint = $PSBoundParameters.ContainsKey('RemoteOSIsWindows')
+    $hintWindows = [bool]$RemoteOSIsWindows
+    $detected = Get-SSHRemoteOperatingSystem -Authority $authority -Port $Port -PreferWindows:$hintWindows
+    $targetOS = $detected.OS
+    $osSource = 'Probe'
+    if (-not $targetOS)
+    {
+        if ($hasOsHint)
+        {
+            $osSource = 'ExplicitFallback'
+            if ($hintWindows)
+            {
+                $targetOS = 'Windows'
+            }
+            else
+            {
+                $targetOS = 'Unix'
+            }
+            Write-Warning "无法通过只读探测确认目标系统，沿用显式参数 -RemoteOSIsWindows 的选择（$targetOS）。"
+        }
+        else
+        {
+            throw '无法通过只读探测确认目标系统（已尝试 uname -s 与 cmd.exe /c ver）。请确认 SSH 登录后的默认 shell 可用，或显式指定 -RemoteOSIsWindows 后重试；未对远端文件做任何修改。'
+        }
+    }
+    elseif ($hasOsHint)
+    {
+        $detectedWindows = ($targetOS -eq 'Windows')
+        if ($detectedWindows -ne $hintWindows)
+        {
+            if ($hintWindows)
+            {
+                $hintLabel = 'Windows'
+            }
+            else
+            {
+                $hintLabel = '非 Windows（Unix/Linux）'
+            }
+            if ($detectedWindows)
+            {
+                $detectedLabel = 'Windows'
+            }
+            else
+            {
+                $detectedLabel = 'Unix/Linux'
+            }
+            Write-Warning "显式参数预期目标为 $hintLabel，但探测结果（$($detected.Evidence)）为 $detectedLabel；已自动改用探测结果对应的分支。"
+        }
+    }
+    Write-Verbose "目标系统判定：$targetOS（依据：$($detected.Evidence)，来源：$osSource）"
+    $candidates = @($targetOS)
+    if ($osSource -eq 'ExplicitFallback')
+    {
+        if ($targetOS -eq 'Windows')
+        {
+            $candidates += 'Unix'
+        }
+        else
+        {
+            $candidates += 'Windows'
+        }
+    }
+    for ($index = 0; $index -lt $candidates.Count; $index++)
+    {
+        $candidate = $candidates[$index]
+        if ($candidate -eq 'Windows')
+        {
+            $remoteCommand = Get-SSHWindowsKeyInstallCommand -PublicKeyLine $keyLine
+        }
+        else
+        {
+            $remoteCommand = Get-SSHUnixKeyInstallScript -PublicKeyLine $keyLine
+        }
+        Write-Verbose "执行远端写入（$candidate 分支）..."
+        $writeArgs = @('-o', 'ConnectTimeout=10', '-p', "$Port", $authority, $remoteCommand)
+        $output = @(& ssh @writeArgs)
+        $exitCode = $LASTEXITCODE
+        $markers = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^OK:(ADDED|ALREADY_PRESENT):(Unix|User|Admin)$' })
+        if ($exitCode -eq 0 -and $markers.Count -gt 0)
+        {
+            $markerParts = $markers[$markers.Count - 1] -split ':'
+            if ($markerParts[1] -eq 'ADDED')
+            {
+                $status = 'Added'
+            }
+            else
+            {
+                $status = 'AlreadyPresent'
+            }
+            if ($markerParts[2] -eq 'Unix')
+            {
+                $scope = 'Unix'
+                $authorizedKeysPath = '~/.ssh/authorized_keys'
+            }
+            elseif ($markerParts[2] -eq 'Admin')
+            {
+                $scope = 'WindowsAdministrator'
+                $authorizedKeysPath = '%ProgramData%\ssh\administrators_authorized_keys'
+            }
+            else
+            {
+                $scope = 'WindowsUser'
+                $authorizedKeysPath = '%USERPROFILE%\.ssh\authorized_keys'
+            }
+            if ($osSource -eq 'ExplicitFallback' -and $index -gt 0)
+            {
+                Write-Warning "已按探测回退重试结果改用 $candidate 分支完成写入。"
+            }
+            return [pscustomobject]@{
+                ComputerName = $ComputerName
+                UserName = $UserName
+                Port = $Port
+                OS = $candidate
+                Scope = $scope
+                AuthorizedKeysPath = $authorizedKeysPath
+                KeyType = $Type
+                Status = $status
+            }
+        }
+        if ($exitCode -eq 255)
+        {
+            throw "SSH 连接或认证失败（目标 $authority，端口 $Port，ssh 退出码 255）。远端写入未确认完成，请检查远端 authorized_keys 后重试（重复执行是幂等的）。"
+        }
+        $hasNext = ($index -lt ($candidates.Count - 1))
+        if ($hasNext)
+        {
+            Write-Warning "按显式参数尝试 $candidate 分支写入失败（ssh 退出码 $exitCode），远端已回滚；自动回退重试另一分支（$($candidates[$index + 1])）。"
+            continue
+        }
+        throw "远端写入或校验失败（$candidate 分支，ssh 退出码 $exitCode）。远端脚本会在失败时恢复原文件并清理临时文件；请根据上方 ssh 输出排查权限、目录或配置问题。"
+    }
 }
 
