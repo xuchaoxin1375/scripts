@@ -59,6 +59,7 @@
   不重复覆盖。
 - 克隆优先镜像，失败回退直连，再失败回退离线包。下载后校验 zip/PE 签名，不能只看文件非空。
 - 改动部署脚本或修复脚本后，跑离线回归：`pwsh -NoProfile -File PS/Deploy/tests/Deploy-CxxuPsModules.Tests.ps1`、`powershell -NoProfile -ExecutionPolicy Bypass -File PS/Deploy/tests/Deploy-CxxuPsModules.Tests.ps1` 与 `python -X utf8 PS/Git/tests/test_repair_mirror_remotes.py`；部署脚本在线获取与旧设备修复流程见 `Deploy-Guide.md` 的「旧版本修复与升级」。
+- 部署脚本带顶层真实执行调用，测试只加载 AST 中的函数定义或走沙箱入口，不能直接点源冒充函数库；离线 Git 夹具用临时 `GIT_CONFIG_GLOBAL` 并在克隆命令带 `-c core.autocrlf=false`，PS 5.1 捕获原生 stderr 时临时用 `Continue` 并核对退出码。
 - 补全栈二进制默认优先 `xuchaoxin1375/scripts-deps` 的固定版本（`Get-CxxuDepsMirrorAsset` 里的钉子），
   失败才回上游；发新版先跑 `PS/Deploy/Sync-GithubDepsMirror.ps1`，再把脚本打印的钉子同步回模块。
   版本钉子是有意为之：不在部署时查 release API，避免新机多一次网络往返与限流。
@@ -81,7 +82,8 @@
 - 文档不写死仓库清单数量、章节编号和日期；具体值以真相源为准。
 - 换行默认忽略 CRLF/LF 差异；仅 `.sh` 用 LF、`.cmd`/`.bat` 用 CRLF。
 - 含中文的提交信息先写 UTF-8 文件，由 pwsh 7 执行 `git commit -F`。提交前做隐私扫描。
-- 推送/PR 仅在用户明确指示时执行。
+- 推送/PR 仅在用户明确指示时执行。远端有新增提交且本地有未推送提交时，先 `fetch` 核对双方提交，把本地提交 rebase 到远端最新之后，再逐个推送远程；不改写历史、不 force push。
+- 隐私扫描按词匹配，AST 词法数组等普通变量名或中性示例词可能触发误报；先核对命中上下文，只有真实凭据/私密数据才阻断。测试里的凭据示例用 `demo-cred` 一类占位并验证脱敏输出，避免使用命中扫描词的字面量。
 
 ## WSL 访问仓库
 
