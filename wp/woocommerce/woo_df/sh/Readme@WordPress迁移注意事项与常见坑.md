@@ -214,6 +214,38 @@ WHERE meta_key = '_elementor_data' AND meta_value LIKE '%old.example.com%';
 
 发现残留后按 `--site`/`--site-file` 分批修复并保留报告；旧域名不是同级目录时先在 `--domain-map` 中补充映射。
 
+### 媒体文件缺失只读审计
+
+[audit_wp_missing_media.py](audit_wp_missing_media.py) 用于只读扫描 `/www/wwwroot/*/*/wordpress` 布局站点中引用缺失的上传媒体文件与附件文件，统一输出问题报告；脚本不修改数据库、文件或缓存。
+
+- 扫描范围：已发布页面/文章/商品的 Elementor `_elementor_data`、非 Elementor 文章 `post_content`、特色图 `_thumbnail_id`、站点 `site_logo`/`custom_logo`/`site_icon`、`widget_*` 与 `theme_mods_*` 选项。默认跳过 `elementor_library` 模板库以减少导入演示模板的旧引用噪音，需要时加 `--include-templates`；加 `--include-unused-attachments` 可额外列出全部缺失文件的附件元数据。
+- 统一报告列：`user`、`domain`、`issue_type`、`scope`、`location`、`post_id`、`post_type`、`post_status`、`post_title`、`attachment_id`、`attachment_file`、`reference_url`、`relative_path`、`candidate_files`、`candidate_attachment_ids`、`detail`。`candidate_files`/`candidate_attachment_ids` 给出同目录同主文件名（含去掉末尾 `-数字` 后缀）的候选文件与附件，可识别扩展名或文件名后缀不一致（如 `.webp` 缺失但同目录有 `.png`，`frlogo3-1.png` 缺失但存在 `frlogo3.png`）；站点加载失败会输出 `site_error` 行，便于和问题条目统一对账。
+- 报告格式按 `--report` 后缀选择：`.tsv`（默认）、`.csv`、`.jsonl`。依赖 Python 3.10+ 与 WP-CLI（默认命令 `wp`），无需 Python 第三方库；默认并发 `--workers 4`、单站超时 `--timeout 120`。默认扫描完成即返回 0、仅站点失败返回 1；加 `--fail-on-issues` 时发现问题也返回 1。
+
+常用流程：
+
+```bash
+# 单站只读审计并打印汇总
+python3 /www/sh/audit_wp_missing_media.py --site example.com
+
+# 全站统一报告（TSV；.csv 可按后缀切换，带 UTF-8 BOM）
+python3 /www/sh/audit_wp_missing_media.py \
+  --root /www/wwwroot --workers 4 --report /path/to/wp_missing_media.tsv
+
+# 按用户目录或站点清单分批审计
+python3 /www/sh/audit_wp_missing_media.py \
+  --user <user> --report /path/to/wp_missing_media.csv
+python3 /www/sh/audit_wp_missing_media.py \
+  --site-file /path/to/sites.txt --workers 4 --report /path/to/wp_missing_media.tsv
+
+# 需要检查模板库或全部未引用附件时
+python3 /www/sh/audit_wp_missing_media.py \
+  --include-templates --include-unused-attachments \
+  --report /path/to/all_media.jsonl
+```
+
+报告中的 `candidate_files`/`candidate_attachment_ids` 只提供修复线索，不代表脚本已自动修改站点；修复前仍应核对 `relative_path`、候选文件权限和附件元数据。修改审计脚本后运行 `python -X utf8 -m unittest discover -s wp/woocommerce/woo_df/sh/tests -p "test_audit_wp_missing_media.py" -v`，覆盖站点发现、WP-CLI 调用与输出解析、报告格式、退出码和统一报告写入。
+
 ### 浏览器自动化验收
 
 对启用 JS 挑战或 Cloudflare 的站点，`curl` 可能返回 302、403、444 或 520，不能作为页面正常的唯一依据。可使用 Playwright 等浏览器自动化工具加载 `https://www.<domain>/` 并检查：
