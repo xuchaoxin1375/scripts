@@ -15,7 +15,7 @@
 | Spaceship | [providers/spaceship.py](providers/spaceship.py) | 兼容 `spaceship_config.csv` → `domain_accounts/spaceship.csv` → `spaceship_config.json`；也支持 XLSX；列 `account,api_key,api_secret` | 多账号批量列表索引、读取与更新；2–6 个；默认每账号 1.0 秒/请求（可用 `SPACESHIP_REQUEST_INTERVAL` 覆盖），索引并发 3 个账号；指定账号时只使用该账号 | 支持，写入后查询确认；响应异常或 422 时先回读对账 |
 | Hostinger | [providers/hostinger.py](providers/hostinger.py) | `domain_accounts/hostinger.csv` 或 `hostiginer.csv`；也支持 `deploy_configs/hostiginer.csv`、JSON；列 `account,password,api_token` | 单 Token（Bearer）；列表索引、读取与更新；最多 4 个；默认 0.8 秒/请求 | 支持，写入后查询详情确认；响应异常时先回读对账 |
 | NameSilo | [providers/namesilo.py](providers/namesilo.py) | `domain_accounts/namesilo.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key，统一走 `/apibatch`；列表索引、读取与更新；2–13 个；默认 1.0 秒/请求，同配置账号共享 | 支持，写入后调用 `getDomainInfo` 确认；响应异常时先回读对账 |
-| OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新 NS；2–6 个；默认 0.5 秒/请求；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启；关闭前实时读取，原本已关闭时幂等跳过写请求） | 支持，写入后查询详情确认；写入响应异常时先回读对账；DNSSEC 关闭后回读确认，回读失败或仍开启记未确认；`ns_group` 清空与 DNSSEC 关闭真实写入均未实测 |
+| OpenProvider | [providers/openprovider.py](providers/openprovider.py) | `domain_accounts/openprovider.csv`；也支持 JSON；列 `account,password,endpoint` 或 `api_token` | 用户名/密码或 Token；按账号缓存域名列表与 ID；读取与更新 NS；2–6 个；默认 0.5 秒/请求；支持 DNSSEC 状态读取与关闭（仅关闭，不重新开启；关闭前实时读取，原本已关闭时幂等跳过写请求） | 支持，写入后查询详情确认；写入响应异常时先回读对账；DNSSEC 关闭后回读确认，回读失败或仍开启记未确认；`ns_group` 清空与 NS 写入已用内部转移域名批量实测并回读确认，DNSSEC 关闭真实写入仍未实测 |
 | Ultahost | [providers/ultahost.py](providers/ultahost.py) | `domain_accounts/ultahost.csv`；也支持 JSON；列 `account,password,api_key` | 单 API Key（`x-api-key`）；列表索引、域名归属查询与更新；2–5 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS）；写入请求成功且响应回显与目标一致按成功处理（`updated` 并列明无回读）；请求异常、结果不明或回显不一致记未确认；不自动重发 |
 | Wix | [providers/wix.py](providers/wix.py) | `domain_accounts/wix.csv`；也支持 JSON；列 `account,password,api_key,account_id,domains`（`password`/`domains` 忽略） | Account ID + API Key（`Authorization` 为 API Key、`wix-account-id` 为 Account ID）；通过 Premium Assets V2 分页索引、域名归属查询与更新；恰好 2 个；默认 1.0 秒/请求 | 不支持（API 不返回当前 NS，`GET registered-domains` 仍 403）；写入请求成功且响应 `registeredDomain.nameServers` 与目标一致按成功处理（`updated` 并列明无回读）；请求异常、结果不明、回显缺失或不一致记未确认；不自动重发 |
 
@@ -28,6 +28,7 @@
 - 显式代理入口：`deploy_defaults.json` 的 `registrars.<name>.proxy`、`--registrar-proxy NAME=URL` 与 `--ultahost-proxy URL`；优先级为命令行 > `ULTAHOST_PROXY` > 部署默认参数 > 系统代理。Ultahost、Hostinger、NameSilo、OpenProvider、Wix 的工厂接受 `proxy` 关键字参数；Spaceship 暂不支持独立代理配置（配置后会直接报错，继续使用系统/环境代理）。
 - 自动发现到但无法加载的配置（例如缺少 `api_key`/`api_token`）会在预检阶段输出警告并跳过该域名商，其他可用域名商继续工作；显式通过 `--registrar-config` 指定的配置仍然严格报错。未配置任何 API 域名商的域名按 `manual` 处理。
 - OpenProvider 的 `endpoint` 仅允许 `api.openprovider.eu` 与 `api.sandbox.openprovider.nl`，并自动归一为 `https://<host>/v1`；Token 模式与用户名/密码模式二选一。
+- OpenProvider 内部转移（`type=INTERNAL_TRANSFER`）会把域名重置为默认 NS 组（常见 `dns-openprovider`，即 `ns1/2/3.openprovider.*`）；域名状态仍可能是 `ACT`，但原自定义 NS 已被覆盖。恢复时需在转移后的账号写入该域名 CF zone 分配的 NS；适配器会同时发送 `ns_group: ""` 清空分组并回读确认，批量恢复前逐域名核对目标 NS，不使用统一默认 NS。
 
 ## 模块组成
 
